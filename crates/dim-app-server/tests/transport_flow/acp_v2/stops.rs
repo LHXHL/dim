@@ -1786,3 +1786,98 @@ async fn redirect_cancel_holds_keyed_resend_until_in_flight_stop_settles() {
     f.finish().await;
     relay.forward.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_stop_retries_after_reconnect_lookup_error_and_cancels_the_model() {
+    let mut f = Fixture::start().await;
+    let mut observer = Client::new_version(&f.server, false, 3).await;
+    assert_ok(
+        &observer
+            .rpc("session.attach", json!({"sessionId":f.id}))
+            .await,
+    );
+    let dir = private_temp_dir("acp-lost-stop-");
+    let endpoint = dir.path().join("relay");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path = f.server.unix_path.clone().unwrap();
+    let forward = tokio::spawn(async move {
+        let mut sid = Value::Null;
+        let mut stops = Vec::new();
+        let mut failed = false;
+        for reconnected in [false, true] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let upstream = UnixStream::connect(&path).await.unwrap();
+            let (read, mut write) = upstream.into_split();
+            let (requests, mut replies) = socket.into_split();
+            let mut requests = BufReader::new(requests).lines();
+            let mut responses = BufReader::new(read).lines();
+            loop {
+                tokio::select! {
+                    request = requests.next_line() => {
+                        let Ok(Some(line)) = request else { break };
+                        let frame: Value = serde_json::from_str(&line).unwrap();
+                        match frame["method"].as_str() {
+                            Some("session.submit") => {
+                                assert!(sid.is_null());
+                                sid = frame["params"]["submissionId"].clone();
+                                assert!(sid.is_string());
+                            }
+                            Some("session.stop") => {
+                                assert_eq!(frame["params"]["submissionId"], sid);
+                                stops.push(reconnected);
+                                if !reconnected {
+                                    break;
+                                }
+                                assert!(failed);
+                            }
+                            Some("session.input_lookup") if reconnected && !failed => {
+                                assert_eq!(frame["params"]["submissionId"], sid);
+                                failed = true;
+                                let error = json!({
+                                    "jsonrpc":"2.0", "id":frame["id"],
+                                    "error":{"code":-32000,"message":"reloading",
+                                        "data":{"appError":"service_reloading"}}
+                                });
+                                replies.write_all(format!("{error}\n").as_bytes()).await.unwrap();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                    }
+                    response = responses.next_line() => {
+                        let Ok(Some(line)) = response else { break };
+                        if !reconnected && sid.is_string() {
+                            continue;
+                        }
+                        if replies.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        (sid, stops)
+    });
+    let mut peer = Peer::connect_to(endpoint, None).await;
+    peer.initialize().await;
+    std::mem::swap(&mut f.peer, &mut peer);
+    peer.finish().await;
+    f.attach().await;
+    f.peer.updates.clear();
+    let req = f.send("lost-stop").await;
+    let mut call = f.call().await;
+    f.peer
+        .notify("$/cancel_request", json!({"requestId":req}))
+        .await;
+    let reply = f.peer.reply(req).await;
+    assert_eq!(reply["error"]["data"]["code"], "submission_unknown");
+    settled("cancelled model call", call.closed()).await;
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    f.finish().await;
+    let (sid, stops) = settled("relay shutdown", forward).await.unwrap();
+    assert_eq!(reply["error"]["data"]["submissionId"], sid);
+    assert_eq!(stops, [false, true]);
+}

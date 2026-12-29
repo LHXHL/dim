@@ -4879,4 +4879,92 @@ async fn consumed_submission_still_stops_after_reconnect_while_turn_is_open() {
     h.finish().await;
 }
 
+#[tokio::test]
+async fn lost_stop_retries_when_lookup_precedes_the_original_write() {
+    retry_lost_stop(false).await;
+}
+
+#[tokio::test]
+async fn lost_stop_retries_when_history_shows_consumption_but_lookup_fails() {
+    retry_lost_stop(true).await;
+}
+
+async fn retry_lost_stop(consumed: bool) {
+    let (mut h, mut c) = open(false).await;
+    if consumed {
+        h.prompt(3, "cancel-me").await;
+        c.unseen().await;
+    } else {
+        h.unkeyed(3, "cancel-me").await;
+    }
+    let submit = c.call("session.submit").await;
+    let sid = &submit["params"]["submissionId"];
+    h.cancel_request(3).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(&stop["params"]["submissionId"], sid);
+    c.frames.send(json!("fixture")).unwrap();
+    let events = [
+        input(&submit, "own", 9),
+        terminal("own", 10, "applied"),
+        turn("own_turn", 11, None),
+        terminal("own", 12, "consumed"),
+    ];
+    if consumed {
+        c.answer(
+            "session.attach",
+            json!({"sequence":12,"model":{"providerId":"test","modelId":"model"}}),
+        )
+        .await;
+        c.directory("main").await;
+        c.answer("session.history", page(12, json!(events))).await;
+        h.state("running").await;
+    } else {
+        c.attach("main").await;
+    }
+    let read = c.call("session.input_lookup").await;
+    assert_eq!(&read["params"]["submissionId"], sid);
+    if consumed {
+        c.reject(&read, "operation_interrupted");
+    } else {
+        c.ok(&read, json!({"status":"unknown"}));
+    }
+    let reply = h.answer(3).await;
+    assert_eq!(reply["error"]["data"]["code"], "submission_unknown");
+    assert_eq!(&reply["error"]["data"]["submissionId"], sid);
+    if !consumed {
+        for event in events {
+            c.event("main", event);
+        }
+        h.state("running").await;
+    }
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], stop["params"]);
+    c.ok(&retry, turn_stopped(13));
+    c.event("main", turn("own_turn", 13, Some("cancelled")));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn definitive_submit_rejection_does_not_trigger_another_stop() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "blocked").await;
+    let submit = c.call("session.submit").await;
+    h.cancel_request(3).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.reject(&submit, "input_blocked");
+    assert_eq!(
+        h.answer(3).await["error"]["data"]["nativeAppError"],
+        "input_blocked"
+    );
+    c.reject(&stop, "operation_interrupted");
+    assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
+    h.finish().await;
+}
+
 mod interactions;
