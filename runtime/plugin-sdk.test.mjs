@@ -628,6 +628,8 @@ const _acpErrors: import('dimcode/acp').AcpGatewayErrorData[] = [
   { code: 'no_available_model', nativeAppError: 'provider_failed' },
   { code: 'native_error', nativeAppError: 'session_closed' },
   { code: 'unsupported_control', field: 'steer' },
+  { sessionId: 'session' },
+  { uri: 'session' },
   { code: 'session_closed' },
   { code: 'unsupported_history_version', version: 2 },
   { code: 'submission_unknown', sessionId: 's1', submissionId: 'sub1' },
@@ -635,12 +637,27 @@ const _acpErrors: import('dimcode/acp').AcpGatewayErrorData[] = [
   { code: 'daemon_unavailable', sessionId: 's1' },
   { code: 'invalid_history_cursor', detail: 'bad token' },
   { code: 'future_gateway_code', detail: 'open envelope' },
+  { requested: 3, supported: [1, 2] },
 ];
 const _acpKnownSubset: import('dimcode/acp').AcpKnownGatewayErrorData[] = [
+  { sessionId: 'session' },
+  { uri: 'session' },
   { code: 'session_closed' },
   { code: 'unsupported_history_version', version: 2 },
 ];
-void _acpKnownSubset;
+const _acpNarrowing = (err: import('dimcode/acp').AcpKnownGatewayErrorData): string => {
+  if (err.code === 'frame_too_large') {
+    return String(err.maxBytes);
+  }
+  if (err.code === undefined && 'sessionId' in err) {
+    return err.sessionId;
+  }
+  if (err.code === undefined) {
+    return err.uri;
+  }
+  return err.code;
+};
+void [_acpKnownSubset, _acpNarrowing];
 const _acpBadCancellation: import('dimcode/acp').DimAcpMeta = {
   // @ts-expect-error nativeCancellation only accepts 'unconfirmed'.
   nativeCancellation: 'confirmed',

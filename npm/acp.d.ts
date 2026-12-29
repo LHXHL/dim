@@ -187,12 +187,26 @@ export interface AcpUnsupportedControlErrorData {
   field: string;
 }
 
-/** Documented subset of structured `error.data` payloads produced by `dimcode acp`. */
+/** JSON-RPC `-32002` error `data` returned by ACP v2 when a session is missing or closed (no `data.code`; check JSON-RPC `error.code`). */
+export interface AcpSessionNotFoundErrorData {
+  sessionId: string;
+  code?: never;
+}
+
+/** JSON-RPC `-32002` error `data` returned by ACP v1 when a resource or session is missing (no `data.code`; check JSON-RPC `error.code`). */
+export interface AcpResourceNotFoundErrorData {
+  uri: string;
+  code?: never;
+}
+
+/** Documented subset of structured `error.data` payloads produced by `dimcode acp`, including standard ACP `-32002` payloads and Dim-coded payloads. */
 export type AcpKnownGatewayErrorData =
   | AcpFrameTooLargeErrorData
   | AcpNoAvailableModelErrorData
   | AcpNativeErrorData
   | AcpUnsupportedControlErrorData
+  | AcpSessionNotFoundErrorData
+  | AcpResourceNotFoundErrorData
   | { code: "daemon_unavailable"; sessionId?: string }
   | { code: "session_busy" }
   | { code: "session_closed" }
@@ -213,7 +227,7 @@ export type AcpKnownGatewayErrorData =
   | { code: "model_get_answered_another_line" }
   | { code: "authentication_failed" };
 
-/** Open structured `error.data` envelope produced by `dimcode acp`. */
+/** Open structured `error.data` envelope produced by `dimcode acp`. Standard ACP errors carry their code in JSON-RPC `error.code` and omit `data.code`; Dim-specific errors set `data.code`. */
 export type AcpGatewayErrorData =
   | AcpKnownGatewayErrorData
-  | { code: string & {}; [key: string]: unknown };
+  | { code?: string & {}; [key: string]: unknown };
