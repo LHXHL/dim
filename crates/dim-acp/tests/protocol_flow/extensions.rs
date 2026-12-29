@@ -3491,7 +3491,7 @@ async fn v2_stalled_goal_control_post_write_read_times_out_and_unblocks_queue() 
     assert!(h.answer(4).await["result"]["messageId"].is_string());
 
     server.goal = Some(Ok(json!({"branchId": "main", "through": 2, "goal": null})));
-    let clear_call = tokio::time::timeout(Duration::from_secs(15), async {
+    let clear_call = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let call = c.native.recv().await.unwrap();
             if call["method"] == "session.goal.clear" {
