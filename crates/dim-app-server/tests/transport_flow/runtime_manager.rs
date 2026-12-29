@@ -2327,3 +2327,71 @@ async fn a_watch_streams_a_row_going_down() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_install_persists_auto_start_across_daemon_restarts() {
+    let fixture = FixtureUv::new("0.13.7");
+    let home = std::env::temp_dir().join(format!("drm-install-persist-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(home.join("runtimes")).unwrap();
+    let defaults = write_defaults(
+        &home,
+        r#"{"node": {"source": "download", "auto": false},
+            "python": {"source": "download", "auto": false},
+            "uv": {"source": "system", "auto": false}}"#,
+    );
+
+    let runtimes = load_runtimes(&home, &defaults, Some(environment(fixture.search_path())));
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.clone()),
+            session_typescript: Some(SessionTypeScriptConfig::acquired(&home, runtimes, vec![])),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let initial = client.rpc("runtime.list", json!({})).await;
+    assert_ok(&initial);
+    assert_eq!(initial["result"][2]["auto"], false, "{initial}");
+    assert_eq!(initial["result"][2]["status"], "off", "{initial}");
+
+    assert_ok(&client.rpc("runtime.install", json!({"name": "uv"})).await);
+    let ready = status(&mut client, 2, "ready").await;
+    assert_eq!(ready["auto"], true, "{ready}");
+    let config_file: Value =
+        serde_json::from_slice(&std::fs::read(home.join("runtimes/config.json")).unwrap()).unwrap();
+    assert_eq!(config_file["uv"]["auto"], true, "{config_file}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let reloaded = load_runtimes(&home, &defaults, Some(environment(fixture.search_path())));
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.clone()),
+            session_typescript: Some(SessionTypeScriptConfig::acquired(&home, reloaded, vec![])),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let after_restart = status(&mut client, 2, "ready").await;
+    assert_eq!(after_restart["auto"], true, "{after_restart}");
+
+    let disabled = client
+        .rpc("runtime.configure", json!({"name": "uv", "auto": false}))
+        .await;
+    assert_ok(&disabled);
+    assert_eq!(disabled["result"]["auto"], false, "{disabled}");
+    let config_file: Value =
+        serde_json::from_slice(&std::fs::read(home.join("runtimes/config.json")).unwrap()).unwrap();
+    assert_eq!(config_file["uv"]["auto"], false, "{config_file}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

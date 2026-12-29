@@ -734,6 +734,14 @@ impl RuntimeService {
     }
 
     pub fn install(self: &Arc<Self>, kind: Kind) -> Result<(), String> {
+        self.install_inner(kind, false)
+    }
+
+    pub fn install_persisting_auto(self: &Arc<Self>, kind: Kind) -> Result<(), String> {
+        self.install_inner(kind, true)
+    }
+
+    fn install_inner(self: &Arc<Self>, kind: Kind, persist_auto: bool) -> Result<(), String> {
         let fresh = self.runtimes.lock().unwrap().reload()?.plan(kind).clone();
         let index = Self::index(kind);
         let step = {
@@ -783,6 +791,13 @@ impl RuntimeService {
         if matches!(step, Step::Busy) {
             return Ok(());
         }
+        if matches!(step, Step::Keep) {
+            if persist_auto && !self.plans.lock().unwrap()[index].auto {
+                self.persist_auto(kind)?;
+            }
+            self.changed(kind.name());
+            return Ok(());
+        }
         self.changed(kind.name());
         let service = self.clone();
         match step {
@@ -790,7 +805,7 @@ impl RuntimeService {
             Step::Acquire => {
                 let task = tokio::spawn(async move {
                     let state = service
-                        .acquired(kind)
+                        .acquired(kind, persist_auto)
                         .await
                         .unwrap_or_else(|| State::Acquiring);
                     service.states.lock().unwrap()[index] = state;
@@ -808,10 +823,13 @@ impl RuntimeService {
                     }
                     let state = if acquire {
                         service
-                            .acquired(kind)
+                            .acquired(kind, persist_auto)
                             .await
                             .unwrap_or_else(|| State::Acquiring)
                     } else {
+                        if persist_auto && let Err(error) = service.persist_auto(kind) {
+                            tracing::warn!(runtime = kind.name(), %error, "runtime auto-start was not persisted");
+                        }
                         service.provide(kind)
                     };
                     service.states.lock().unwrap()[index] = state;
@@ -821,6 +839,32 @@ impl RuntimeService {
                 Ok(())
             }
         }
+    }
+
+    fn persist_auto(&self, kind: Kind) -> Result<(), String> {
+        let _guard = self.config.lock().unwrap();
+        let path = self.runtimes.lock().unwrap().config_file();
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)
+                .map_err(|e| format!("{}: {e}", directory.display()))?;
+        }
+        let mut user: Choices = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| format!("{}: {error}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Choices::new(),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let choice = user.entry(kind.name().to_owned()).or_default();
+        if choice.auto != Some(true) {
+            choice.auto = Some(true);
+            let bytes = serde_json::to_vec_pretty(&user).map_err(|e| e.to_string())?;
+            let partial = sibling(&path, &format!(".partial-{}", std::process::id()));
+            std::fs::write(&partial, bytes)
+                .and_then(|()| std::fs::rename(&partial, &path))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        self.plans.lock().unwrap()[Self::index(kind)].auto = true;
+        Ok(())
     }
 
     pub async fn install_packages(
@@ -930,11 +974,23 @@ impl RuntimeService {
         std::fs::write(&partial, bytes)
             .and_then(|()| std::fs::rename(&partial, &path))
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let skip_acquire = source.is_none()
+            && auto == Some(false)
+            && matches!(
+                self.states.lock().unwrap()[index],
+                State::Off | State::Failed(_)
+            );
+        if skip_acquire {
+            let fresh = self.runtimes.lock().unwrap().reload()?.plan(kind).clone();
+            self.plans.lock().unwrap()[index] = fresh;
+            self.changed(kind.name());
+            return Ok(());
+        }
         self.changed(kind.name());
         self.install(kind)
     }
 
-    async fn acquired(self: &Arc<Self>, kind: Kind) -> Option<State> {
+    async fn acquired(self: &Arc<Self>, kind: Kind, persist_auto: bool) -> Option<State> {
         let result = tokio::select! {
             result = self.acquire(kind) => result,
             _ = self.stop.cancelled() => return None,
@@ -942,6 +998,9 @@ impl RuntimeService {
         Some(match result {
             Ok(version) => {
                 self.versions.lock().unwrap()[Self::index(kind)] = Some(version);
+                if persist_auto && let Err(error) = self.persist_auto(kind) {
+                    tracing::warn!(runtime = kind.name(), %error, "runtime auto-start was not persisted");
+                }
                 self.provide(kind)
             }
             Err(reason) => {
@@ -1746,7 +1805,7 @@ impl DynPlugin for RuntimeManagerPlugin {
                                 let kind = Kind::parse(&name).ok_or_else(|| {
                                     RpcError::invalid(format!("unknown runtime {name}"))
                                 })?;
-                                service.install(kind).map_err(|error| {
+                                service.install_persisting_auto(kind).map_err(|error| {
                                     RpcError::app(-32000, "runtime_configuration", error)
                                 })?;
                                 reply(service.list().into_iter().find(|s| s.name == kind.name()))

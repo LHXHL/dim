@@ -5520,3 +5520,243 @@ export default Object.freeze({{
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_error_codes_and_schema_manifest_preserve_redaction() {
+    let home = home();
+    let (server, _, _) = start(config(&home)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let schema_dir = home.join("schema-plugin");
+    std::fs::create_dir_all(schema_dir.join("skills")).unwrap();
+    std::fs::write(
+        schema_dir.join("dim-plugin.json"),
+        json!({
+            "$schema": "./node_modules/dimcode/schemas/dim-plugin.schema.json",
+            "name": "schema-plugin",
+            "skills": "skills"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": schema_dir}}),
+    )
+    .await;
+    assert_ok(&installed);
+
+    let unknown_dir = home.join("unknown-field-plugin");
+    std::fs::create_dir_all(&unknown_dir).unwrap();
+    std::fs::write(
+        unknown_dir.join("dim-plugin.json"),
+        json!({
+            "name": "unknown-field-plugin",
+            "secretExtraKey": "leaked-value-123"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": unknown_dir}}),
+    )
+    .await;
+    assert_eq!(app_error(&refused), "unknown_manifest_field", "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["errorCode"], "unknown_manifest_field",
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field"),
+        "{refused}"
+    );
+    for secret in ["secretExtraKey", "leaked-value-123"] {
+        assert!(!refused.to_string().contains(secret), "{refused}");
+    }
+
+    #[cfg(unix)]
+    {
+        let escape_dir = home.join("ui-escape-plugin");
+        let outside = home.join("outside-ui-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.js"), "export default {}\n").unwrap();
+        std::fs::create_dir_all(escape_dir.join("ui")).unwrap();
+        std::os::unix::fs::symlink(&outside, escape_dir.join("ui/leak")).unwrap();
+        std::fs::write(
+            escape_dir.join("dim-plugin.json"),
+            json!({
+                "name": "ui-escape-plugin",
+                "ui": {
+                    "version": 1,
+                    "root": "ui",
+                    "panels": [{
+                        "id": "demo",
+                        "title": {"default": "Demo"},
+                        "entry": "leak/secret.js",
+                        "placement": "session-panel",
+                        "requires": [],
+                        "methods": []
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let escaped = call(
+            &mut client,
+            "plugin.install",
+            json!({"source": {"path": escape_dir}}),
+        )
+        .await;
+        assert_eq!(app_error(&escaped), "invalid_manifest", "{escaped}");
+        assert!(
+            !escaped.to_string().contains("outside-ui-secret"),
+            "{escaped}"
+        );
+    }
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_install_replace_and_overwrite_with_id_on_native_plugins() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let shipped = plugin_dir(&home.join("shipped"), "helper");
+    let defaults = home.join("defaults.json");
+    std::fs::write(
+        &defaults,
+        json!({
+            "plugins": {"helper": shipped},
+            "locked": ["PluginManager", "Rpc", "Transport"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        plugin_defaults: Some(defaults),
+        ..Default::default()
+    };
+    let (server, _, _) = start(cfg).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let alt_helper = plugin_dir(&home.join("src"), "alt-helper");
+    std::fs::create_dir_all(alt_helper.join("skills/alt-helper-skill")).unwrap();
+    std::fs::write(
+        alt_helper.join("skills/alt-helper-skill/SKILL.md"),
+        "---\nname: alt-helper-skill\ndescription: alt\n---\nbody\n",
+    )
+    .unwrap();
+
+    let unknown_slot = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": alt_helper}, "replace": "DoesNotExist"}),
+    )
+    .await;
+    assert_eq!(app_error(&unknown_slot), "slot_not_found", "{unknown_slot}");
+
+    let locked_slot = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": alt_helper}, "replace": "PluginManager"}),
+    )
+    .await;
+    assert_eq!(app_error(&locked_slot), "plugin_locked", "{locked_slot}");
+
+    let replaced = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": alt_helper}, "replace": "helper"}),
+    )
+    .await;
+    assert_ok(&replaced);
+    assert_eq!(replaced["result"]["name"], "helper", "{replaced}");
+    assert_eq!(replaced["result"]["id"], "alt-helper", "{replaced}");
+    assert_eq!(replaced["result"]["enabled"], true, "{replaced}");
+
+    let listed = call(&mut client, "plugin.list", json!({})).await;
+    assert_ok(&listed);
+    let helper_row = item(&listed, "helper");
+    assert_eq!(helper_row["use"], "alt-helper", "{helper_row}");
+    let reloaded = call(&mut client, "plugin.reload", json!({"name": "helper"})).await;
+    assert_ok(&reloaded);
+
+    let has_provides = listed["result"].as_array().unwrap().iter().any(|entry| {
+        entry["locked"] == false
+            && entry
+                .get("provides")
+                .and_then(Value::as_array)
+                .is_some_and(|services| !services.is_empty())
+    });
+    assert!(
+        has_provides,
+        "unlocked builtin slots should surface live provides in plugin.list: {listed}"
+    );
+
+    let v1 = plugin_dir(&home.join("native-v1"), "native-demo");
+    std::fs::create_dir_all(v1.join("skills/native-v1-skill")).unwrap();
+    std::fs::write(
+        v1.join("skills/native-v1-skill/SKILL.md"),
+        "---\nname: native-v1-skill\ndescription: v1\n---\nbody\n",
+    )
+    .unwrap();
+    let v2 = plugin_dir(&home.join("native-v2"), "native-demo");
+    std::fs::create_dir_all(v2.join("skills/native-v2-skill")).unwrap();
+    std::fs::write(
+        v2.join("skills/native-v2-skill/SKILL.md"),
+        "---\nname: native-v2-skill\ndescription: v2\n---\nbody\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &call(
+            &mut client,
+            "plugin.install",
+            json!({"source": {"path": v1}, "id": "my-native"}),
+        )
+        .await,
+    );
+    let duplicate = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": v2}, "id": "my-native"}),
+    )
+    .await;
+    assert_eq!(app_error(&duplicate), "plugin_exists", "{duplicate}");
+
+    let overwritten = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": v2}, "id": "my-native", "overwrite": true}),
+    )
+    .await;
+    assert_ok(&overwritten);
+    assert_eq!(overwritten["result"]["id"], "my-native", "{overwritten}");
+
+    let skills = call(&mut client, "skills.catalog", json!({})).await;
+    let skill_names: Vec<&str> = skills["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(skill_names.contains(&"native-v2-skill"), "{skills}");
+    assert!(!skill_names.contains(&"native-v1-skill"), "{skills}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

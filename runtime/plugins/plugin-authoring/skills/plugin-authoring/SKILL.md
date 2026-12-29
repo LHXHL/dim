@@ -290,9 +290,9 @@ export function mount(root, context) {
 
 ## Runtime & Slot Replacement
 
-- **Node runtime:** run `dimcode runtime enable node` to persist auto-start across daemon restarts (distinct from one-shot `dimcode runtime install node`).
-- **Replacing built-in non-locked slots:** set `"name": "<SlotName>"` in `dim-plugin.json`, install with `plugin install <dir> --id <id>`, and switch with `plugin enable <SlotName> --use <id>`.
-- **`run_js` visibility:** `run_js` uses `ToolMode::Codemode`.
+- **Node / Python runtime:** run `dimcode runtime install node` (or `python`) to acquire the runtime and persist `auto=on` across daemon restarts. Use `dimcode runtime enable <name>` or `dimcode runtime disable <name>` as explicit aliases for `dimcode runtime config <name> --auto on|off`.
+- **Discovering & replacing built-in non-locked slots:** run `dimcode plugin slots` to list replaceable slots and required `provides`, scaffold with `dimcode plugin init <dir> --template slot --slot <SlotName>`, validate offline with `dimcode plugin check <dir>`, and install in one step with `dimcode plugin install <dir> --replace <SlotName>` (or switch candidates with `plugin enable <SlotName> --use <id>`).
+- **`run_js` visibility:** `run_js` is active only in `ToolMode::Codemode` and is hidden in `ToolMode::Normal` (switch with `session.tool_mode.update`).
 
 ## Cross-Plugin Services, Payloads & Cancellation
 

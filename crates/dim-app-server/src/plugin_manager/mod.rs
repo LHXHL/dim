@@ -64,6 +64,10 @@ struct InstallParams {
     source: SourceParams,
     id: Option<String>,
     enable: Option<bool>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    replace: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -210,9 +214,32 @@ impl Manager {
         cancel: &CancellationToken,
     ) -> Result<Value, PluginError> {
         let enable = params.enable.unwrap_or(true);
+        let overwrite = params.overwrite;
+        if let Some(slot) = &params.replace {
+            if matches!(params.source, SourceParams::Optional { .. }) {
+                return Err(PluginError::new(
+                    "invalid_params",
+                    "optional plugins cannot use replace",
+                ));
+            }
+            if self.locked(slot) {
+                return Err(PluginError::new(
+                    "plugin_locked",
+                    format!("{slot} is locked"),
+                ));
+            }
+            if self.shipped(slot).is_none() {
+                return Err(PluginError::new(
+                    "slot_not_found",
+                    format!("no replaceable slot {slot:?}"),
+                ));
+            }
+        }
         if let Some(id) = &params.id {
             acquire::check_id(id)?;
-            self.refuse_installed(id)?;
+            if !overwrite {
+                self.refuse_installed(id)?;
+            }
         }
         let _fs = self.state.fs.lock().await;
         phase("fetch");
@@ -225,7 +252,13 @@ impl Manager {
                     })?;
                     phase("check");
                     let manifest = Manifest::read(&dir)?;
-                    let id = self.new_id(params.id.as_deref(), &manifest)?;
+                    let id = self.resolve_id(
+                        params.id.as_deref(),
+                        params.replace.as_deref(),
+                        &manifest,
+                        Some(&dir),
+                        overwrite,
+                    )?;
                     (id, manifest, Source::Path { path: dir.clone() }, dir)
                 }
                 SourceParams::Git { git, reference } => {
@@ -234,7 +267,13 @@ impl Manager {
                     let commit = acquire::clone(&git, reference.as_deref(), &staging).await?;
                     phase("check");
                     let manifest = acquire::manifest_of(&staging)?;
-                    let id = self.new_id(params.id.as_deref(), &manifest)?;
+                    let id = self.resolve_id(
+                        params.id.as_deref(),
+                        params.replace.as_deref(),
+                        &manifest,
+                        None,
+                        overwrite,
+                    )?;
                     self.dependencies(&manifest, &staging, phase, cancel)
                         .await?;
                     let target = self.state.dirs.acquisition_dir(&id, &commit)?;
@@ -263,7 +302,8 @@ impl Manager {
                             ),
                         ));
                     }
-                    let id = self.new_id(params.id.as_deref(), &manifest)?;
+                    let id =
+                        self.resolve_id(params.id.as_deref(), None, &manifest, None, overwrite)?;
                     self.dependencies(&manifest, &staging, phase, cancel)
                         .await?;
                     let version = manifest
@@ -277,19 +317,23 @@ impl Manager {
                     (id, manifest, Source::Optional { optional }, dir)
                 }
             };
+            let target_name = params
+                .replace
+                .clone()
+                .unwrap_or_else(|| manifest.name.clone());
             let version = match &source {
                 Source::Optional { .. } => manifest.version.clone(),
                 _ => None,
             };
             let entry = Installed {
                 id: id.clone(),
-                name: manifest.name.clone(),
+                name: target_name.clone(),
                 source,
                 dir,
                 kinds: manifest.kinds(),
                 version,
             };
-            let locked = self.locked(&manifest.name);
+            let locked = self.locked(&target_name);
             Ok::<_, PluginError>((id, entry, locked))
         }
         .await;
@@ -303,14 +347,44 @@ impl Manager {
         let _applying = self.state.applying.lock().await;
         let name = entry.name.clone();
         let turn_on = enable && !locked;
-        let ((), change) = match self.commit(
-            |_, ()| name.clone(),
+        let replacing_active = if overwrite {
+            let record = self.state.record.lock().unwrap();
+            record.installed(&id).is_some_and(|existing| {
+                self.using(&record, &existing.name) == Some(Use::Installed(id.clone()))
+            })
+        } else {
+            false
+        };
+        if replacing_active && let Err(failed) = self.owners.withdraw(&id, &CONTENT).await {
+            cleanup_placed(&self.state.dirs, placed);
+            return Err(withdraw_error(&failed));
+        }
+        let entry_dir = entry.dir.clone();
+        let entry_has_code = entry.kinds.contains(&record::Kind::Code);
+        let (replaced_same_dir, replaced, change) = match self.commit(
+            |_, _| name.clone(),
             |record| {
-                if record.installed(&id).is_some() {
-                    return Err(PluginError::new(
-                        "plugin_exists",
-                        format!("{id} is installed"),
-                    ));
+                let mut replaced_existing = false;
+                let mut previous_dir = None;
+                if let Some(position) = record.installed.iter().position(|item| item.id == id) {
+                    if !overwrite {
+                        return Err(PluginError::new(
+                            "plugin_exists",
+                            format!("{id} is installed"),
+                        ));
+                    }
+                    let previous = record.installed.remove(position);
+                    previous_dir = Some(previous.dir);
+                    replaced_existing = true;
+                    if previous.name != name
+                        && let Some(choice) = record.names.get_mut(&previous.name)
+                        && choice.use_.as_deref() == Some(id.as_str())
+                    {
+                        choice.use_ = None;
+                        if self.shipped(&previous.name).is_none() || *choice == Choice::default() {
+                            record.names.remove(&previous.name);
+                        }
+                    }
                 }
                 record.installed.push(entry);
                 if turn_on {
@@ -322,18 +396,42 @@ impl Manager {
                         },
                     );
                 }
-                Ok(())
+                Ok((
+                    previous_dir.as_deref() == Some(entry_dir.as_path()),
+                    replaced_existing,
+                ))
             },
         ) {
-            Ok(done) => done,
+            Ok(((same_dir, replaced_existing), change)) => (same_dir, replaced_existing, change),
             Err(error) => {
                 cleanup_placed(&self.state.dirs, placed);
                 return Err(error);
             }
         };
+        if replaced {
+            self.state.dirs.remove_python_link(&python_package(&id));
+            self.state.update_errors.lock().unwrap().remove(&id);
+        }
         phase("load");
         let enabled = change.after == Some(Use::Installed(id.clone()));
+        let same_active = replaced_same_dir && change.before == change.after && enabled;
         let outcome = self.switch_locked(&name, change, true).await;
+        if same_active
+            && entry_has_code
+            && let Ok(manifest) = Manifest::read(&entry_dir)
+            && let Some(code) = &manifest.code
+            && missing_instance_names(self.state.catalog.get().expect("set at startup"), code)
+                .is_empty()
+        {
+            let row = if code.isolated {
+                crate::plugin_manager::session_typescript::isolated_node_row(&name)
+            } else {
+                row_id(&name)
+            };
+            if let Err(error) = self.loader.reload(&row).await {
+                tracing::warn!(%row, %error, "plugin overwrite reload refused");
+            }
+        }
         let mut reply = outcome.into_map();
         reply.insert("id".into(), json!(id));
         reply.insert("name".into(), json!(name));
@@ -354,16 +452,43 @@ impl Manager {
         Ok(())
     }
 
-    fn new_id(&self, given: Option<&str>, manifest: &Manifest) -> Result<String, PluginError> {
-        match given {
-            Some(id) => Ok(id.to_owned()),
-            None => {
-                let id = manifest.name.to_lowercase();
-                acquire::check_id(&id)?;
-                self.refuse_installed(&id)?;
-                Ok(id)
-            }
+    fn resolve_id(
+        &self,
+        given: Option<&str>,
+        replace: Option<&str>,
+        manifest: &Manifest,
+        local_dir: Option<&Path>,
+        overwrite: bool,
+    ) -> Result<String, PluginError> {
+        if let Some(id) = given {
+            return Ok(id.to_owned());
         }
+        let id = if let Some(slot) = replace {
+            let from_manifest = (manifest.name != slot)
+                .then(|| manifest.name.to_lowercase())
+                .filter(|candidate| acquire::check_id(candidate).is_ok());
+            let from_dir = local_dir
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .map(str::to_lowercase)
+                .filter(|candidate| acquire::check_id(candidate).is_ok());
+            match from_manifest.or(from_dir) {
+                Some(candidate) => candidate,
+                None => {
+                    let fallback = manifest.name.to_lowercase();
+                    acquire::check_id(&fallback)?;
+                    fallback
+                }
+            }
+        } else {
+            let id = manifest.name.to_lowercase();
+            acquire::check_id(&id)?;
+            id
+        };
+        if !overwrite {
+            self.refuse_installed(&id)?;
+        }
+        Ok(id)
     }
 
     fn shipped_optional(&self, name: &str) -> Result<&Path, PluginError> {
@@ -614,7 +739,8 @@ impl Manager {
                 return Err(error);
             }
         };
-        if manifest.name != name {
+        let slot_alias = matches!(&used, Some(Use::Installed(_))) && self.shipped(name).is_some();
+        if manifest.name != name && !slot_alias {
             let plugin = own_id(name, used.as_ref().expect("in use")).expect("not built in");
             let _ = self.owners.withdraw(plugin, &[Kind::Ui]).await;
             return Err(PluginError::new(
@@ -1159,8 +1285,45 @@ impl Manager {
         Ok((Some(settings), sources))
     }
 
+    fn provided_services(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let Some(catalog) = self.state.catalog.get() else {
+            return BTreeMap::new();
+        };
+        let diagnostics = self.ctx.diagnostics();
+        let plugins: BTreeMap<_, _> = diagnostics
+            .plugins
+            .iter()
+            .map(|plugin| (plugin.id, plugin))
+            .collect();
+        let owner_slot = |mut id: rutis::host::PluginId| -> Option<&str> {
+            let mut seen = BTreeSet::new();
+            while seen.insert(id) {
+                let plugin = plugins.get(&id)?;
+                if let Some(row) = plugin.row.as_deref() {
+                    return Some(row.strip_prefix("plugin:").unwrap_or(row));
+                }
+                id = plugin.parent?;
+            }
+            None
+        };
+        let mut provided: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for binding in &diagnostics.bindings {
+            if binding.removing {
+                continue;
+            }
+            let Some(slot) = owner_slot(binding.provider) else {
+                continue;
+            };
+            if let Some(service) = catalog_service_name(catalog, &binding.key) {
+                provided.entry(slot.to_owned()).or_default().insert(service);
+            }
+        }
+        provided
+    }
+
     async fn list(&self) -> Value {
         let record = self.state.record.lock().unwrap().clone();
+        let provided = self.provided_services();
         let mut items = Vec::new();
         for name in names(&record, &self.state.defaults, self.builtins()) {
             let optional = self.state.defaults.optional.contains_key(&name)
@@ -1181,12 +1344,21 @@ impl Manager {
             items.push({
                 let choice = record.names.get(&name).cloned().unwrap_or_default();
                 let used = self.using(&record, &name);
+                let mut provides = provided.get(&name).cloned().unwrap_or_default();
                 let mut candidates = Vec::new();
                 if self.builtins().contains(&name) {
                     candidates.push(json!({"id": "builtin", "kinds": ["code"]}));
                 }
                 if let Some(dir) = self.state.defaults.plugins.get(&name) {
-                    let kinds = Manifest::read(dir).map(|m| m.kinds()).unwrap_or_default();
+                    let kinds = match Manifest::read(dir) {
+                        Ok(manifest) => {
+                            if let Some(code) = &manifest.code {
+                                provides.extend(code.provides.keys().cloned());
+                            }
+                            manifest.kinds()
+                        }
+                        Err(_) => Vec::new(),
+                    };
                     candidates.push(json!({"id": "default", "kinds": kinds}));
                 }
                 for entry in record.installed.iter().filter(|entry| entry.name == name) {
@@ -1251,6 +1423,7 @@ impl Manager {
                         {
                             Some(Ok(manifest)) => {
                                 if let Some(code) = &manifest.code {
+                                    provides.extend(code.provides.keys().cloned());
                                     fields.extend(object(self.code_status(&name, code)));
                                 }
                                 let plugin = own_id(&name, used).expect("not a built-in");
@@ -1268,11 +1441,33 @@ impl Manager {
                         }
                     }
                 }
+                if !provides.is_empty() {
+                    let list: Vec<String> = provides.into_iter().collect();
+                    fields.insert("provides".into(), json!(list));
+                }
                 item
             });
         }
         Value::Array(items)
     }
+}
+
+fn catalog_service_name(catalog: &ServiceCatalog, key: &TypeKey) -> Option<String> {
+    if key.type_id() == std::any::TypeId::of::<dyn rutis_bridge::session::HostDispatch>() {
+        return key.name().map(str::to_owned);
+    }
+    if let Some(name) = key.name() {
+        return catalog
+            .key(name)
+            .is_some_and(|registered| registered == *key)
+            .then(|| name.to_owned());
+    }
+    let name = dim_agent_runtime::names::name_of_type(key.type_name());
+    (!matches!(
+        dim_agent_runtime::names::registered_key(catalog, &name),
+        Err(LoaderError::UnknownService(_))
+    ))
+    .then_some(name)
 }
 
 fn object(value: Value) -> Map<String, Value> {
