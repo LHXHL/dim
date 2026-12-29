@@ -15,7 +15,7 @@ use crate::{
     prompt::PromptPlugin,
     prompt::sources::PromptSourcesConfig,
     timeline_tree::{BranchToolConfig, TimelineTreePlugin, TreeTimelinePlugin},
-    tool_registry::ToolRegistryPlugin,
+    tool_registry::{ToolRegistryPlugin, live::ToolLivePlugin},
     workspace_tools::tool_binding::ToolBindingPlugin,
     workspace_tools::tool_executor::ToolExecutorPlugin,
 };
@@ -128,6 +128,9 @@ fn install_with_prompt_capability_and_branch(
                     Ok(Box::new(InputQueuePlugin::new(names)?))
                 }),
         )
+        .require_feature(Feature::new("ToolLive").session("ToolLive", |names| {
+            Ok(Box::new(ToolLivePlugin::new(names)?))
+        }))
         .require_feature(
             Feature::new("ToolRegistry").session("ToolRegistry", |names| {
                 Ok(Box::new(ToolRegistryPlugin::new(names)?))

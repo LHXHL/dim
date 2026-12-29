@@ -3400,3 +3400,129 @@ async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_prompt_survives_tool_host_reload() {
+    let probe = Arc::new(Probe::default());
+    let (server, session, mut client, _) = setup_version(false, probe.clone(), 4).await;
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    let caller = approval.clone();
+    let admission = tokio::spawn(async move {
+        caller
+            .prompt(
+                dim_agent_capabilities::permission::approval::PromptRequest {
+                    call: dim_agent_types::ApprovalCallData {
+                        name: "confirm".into(),
+                        input: Default::default(),
+                    },
+                    source: dim_agent_types::BranchSource::Host {
+                        operation_id: "host-prompt-reload".into(),
+                    },
+                    reason: "Confirm host operation".into(),
+                    risk: None,
+                    env: None,
+                },
+                never_cancelled(),
+            )
+            .await
+    });
+    let request = client.notice("approval.request").await;
+    let id = request["params"]["requestId"].clone();
+    tokio::time::timeout(SETTLE, probe.tools.restart())
+        .await
+        .unwrap();
+    let successor = tokio::time::timeout(SETTLE, async {
+        loop {
+            if let Ok(owner) = session
+                .line("main")
+                .and_then(|owner| owner.service::<Approval>())
+            {
+                break owner;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        Arc::ptr_eq(&approval, &successor),
+        "reloading ToolHost must not restart Approval"
+    );
+    let response = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session.id(),
+                "branchId": "main",
+                "requestId": id,
+                "decision": "allow"
+            }),
+        )
+        .await;
+    let result = tokio::time::timeout(SETTLE, admission)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !client
+            .notices
+            .iter()
+            .any(|n| n["method"] == "approval.cancelled" && n["params"]["requestId"] == id),
+        "reloading ToolHost must not cancel a pending host approval"
+    );
+    assert_ok(&response);
+    assert!(result.is_ok(), "host prompt failed: {result:?}");
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_tool_get_survives_tool_host_reload() {
+    let probe = Arc::new(Probe::default());
+    let (server, session, mut client, _) = setup_version(false, probe.clone(), 4).await;
+    let params = json!({
+        "sessionId": session.id(),
+        "branchId": "main",
+        "requestId": "r1",
+        "callId": "x"
+    });
+    let before = client.rpc("session.tool.get", params.clone()).await;
+    assert_ok(&before);
+    let gate = probe.tools.hold_next();
+    let restarting = tokio::spawn({
+        let tools = probe.tools.clone();
+        async move { tools.restart().await }
+    });
+    tokio::time::timeout(SETTLE, async {
+        while probe.tools.1.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let methods = client
+        .rpc("session.methods", json!({"sessionId": session.id()}))
+        .await;
+    assert_ok(&methods);
+    let has_tool_get = methods["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|decl| decl["name"] == "session.tool.get");
+    let during = client.rpc("session.tool.get", params).await;
+    gate.notify_one();
+    restarting.await.unwrap();
+    assert!(
+        has_tool_get,
+        "session.tool.get must stay listed while ToolHost reloads"
+    );
+    assert_ok(&during);
+    assert_eq!(before["result"], during["result"]);
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
