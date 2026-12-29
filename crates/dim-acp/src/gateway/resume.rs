@@ -243,7 +243,7 @@ pub(super) struct Delivery {
 }
 
 impl Session {
-    fn received_through(&self) -> u64 {
+    pub(super) fn received_through(&self) -> u64 {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
 
@@ -415,12 +415,12 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt(&mut self, mut session: Session, questions: Vec<PendingQuestions>) {
-        if self.projection.branch == session.projection.branch {
-            if session.v2.activity.manual_ended_at > self.received_through() {
-                self.v2.discard_compaction_stop(&self.projection.branch);
-            }
-            session.v2.activity.merge_manual(&self.v2.activity);
+    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
+        if self.projection.branch != session.projection.branch
+            || self.received_through() < session.projection.through
+        {
+            self.v2
+                .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
@@ -892,7 +892,8 @@ async fn prepare(
                 .find(|b| b.branch_id == branch)
                 .ok_or_else(Error::internal_error)?
                 .head;
-            step(forward(rpc, id, branch, head, None)).await?;
+            let (page, _) = step(forward(rpc, id, branch, head, None)).await?;
+            receipts.replay_events(branch, page.events)?;
             Some(head)
         } else {
             None
@@ -1262,12 +1263,7 @@ impl Replay {
             loop {
                 let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
                 through = Some(page.through);
-                for raw in page.events {
-                    let event: Event = decode_native(raw)?;
-                    if event.sequence <= after {
-                        return Err(Error::internal_error());
-                    }
-                    after = event.sequence;
+                for event in s.v2.replay_events(branch, page.events)? {
                     s.v2.observe_submission(&event);
                     if index != chain.current()
                         && matches!(event.content, EventContent::InputApplied(_))
@@ -1494,7 +1490,7 @@ impl Gateway {
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
         let reconnect = switch.reconnect;
-        let receipts = s.v2.for_snapshot();
+        let receipts = s.v2.for_snapshot(None);
         let current = s.projection.branch.clone();
         let after = s.projection.through;
         let questions = s.config.methods.contains("session.question.pending");
@@ -1861,9 +1857,10 @@ impl Gateway {
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
                 s.config_delivery = ConfigDelivery::Held;
+                let branch = s.projection.branch.as_str();
                 (
-                    Some((s.projection.branch.clone(), s.projection.through)),
-                    s.v2.for_snapshot(),
+                    Some((branch.into(), s.projection.through)),
+                    s.v2.for_snapshot(args.replay_from.is_some().then_some(branch)),
                 )
             }
             _ => Default::default(),
