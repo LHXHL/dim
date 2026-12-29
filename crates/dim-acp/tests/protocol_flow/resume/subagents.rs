@@ -1526,6 +1526,46 @@ fn assert_announced_before_parent_background(frames: &[Value]) {
     }
 }
 
+fn assert_state_reported_before_parent_background(frames: &[Value], with_replay: bool) {
+    let start = if with_replay {
+        frames
+            .iter()
+            .position(|f| {
+                f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "replay_complete"
+            })
+            .unwrap_or_else(|| panic!("missing parent replay_complete:\n{}", json!(frames)))
+            + 1
+    } else {
+        0
+    };
+    let mut reported = std::collections::HashSet::new();
+    for frame in &frames[start..] {
+        let sid = frame["sessionId"].as_str().unwrap_or_default();
+        let update = &frame["update"];
+        if sid == "session"
+            && update["sessionUpdate"] == "subagent_update"
+            && update.get("state").is_some()
+        {
+            reported.insert(update["sessionId"].as_str().unwrap().to_owned());
+        }
+        if sid == "session"
+            && update["sessionUpdate"] == "state_update"
+            && let Some(items) = update["background"].as_array()
+        {
+            for item in items {
+                if item["type"] == "subagent" {
+                    let child = item["sessionId"].as_str().unwrap();
+                    assert!(
+                        reported.contains(child),
+                        "parent state_update referenced {child} before stateful subagent_update:\n{}",
+                        json!(frames)
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn same_branch_refresh_preserves_running_announces_new_and_idles_finished() {
     let (mut h, mut c) = initialized_subagents().await;
@@ -1763,6 +1803,7 @@ async fn cross_branch_replay_announces_before_parent_state_and_ends_with_target_
     h.finish().await;
 
     assert_announced_before_parent_background(&frames);
+    assert_state_reported_before_parent_background(&frames, true);
     for child in [&c_old, &c_new] {
         let marker = frames
             .iter()
@@ -1882,6 +1923,7 @@ async fn cross_branch_resume_announces_before_parent_state_and_ends_with_target_
         json!(frames)
     );
     assert_announced_before_parent_background(&frames);
+    assert_state_reported_before_parent_background(&frames, false);
     assert!(
         frames.iter().any(|f| {
             f["sessionId"] == "session"
@@ -1994,6 +2036,7 @@ async fn cross_branch_resume_into_running_turn_ends_running_with_target_backgrou
         h.finish().await;
 
         assert_announced_before_parent_background(&frames);
+        assert_state_reported_before_parent_background(&frames, with_replay);
         let last_root = frames
             .iter()
             .rev()
@@ -2055,6 +2098,7 @@ async fn fresh_connection_resume_recovers_other_open_branch_subagent_with_replay
 
     let frames = resume_updates(&mut h, 2).await;
     assert_announced_before_parent_background(&frames);
+    assert_state_reported_before_parent_background(&frames, true);
     let announce = frames
         .iter()
         .position(|f| {
@@ -2174,6 +2218,7 @@ async fn fresh_connection_resume_recovers_other_open_branch_subagent_without_rep
         json!(frames)
     );
     assert_announced_before_parent_background(&frames);
+    assert_state_reported_before_parent_background(&frames, false);
     assert!(
         frames.iter().any(|f| {
             f["sessionId"] == "session"
@@ -2410,6 +2455,8 @@ async fn cross_branch_resume_does_not_resurrect_subagent_settled_while_held() {
 
     let frames = resume_updates(&mut h, 3).await;
     h.finish().await;
+    assert_announced_before_parent_background(&frames);
+    assert_state_reported_before_parent_background(&frames, true);
     assert!(
         !frames
             .iter()
@@ -2440,4 +2487,274 @@ async fn cross_branch_resume_does_not_resurrect_subagent_settled_while_held() {
         "{}",
         json!(frames)
     );
+}
+
+fn cross_branch_tree(main: u64, other: u64) -> Value {
+    json!({
+        "defaultBranchId": "other",
+        "branches": [
+            {"branchId": "main", "head": main, "state": "open"},
+            {"branchId": "other", "head": other, "parentBranchId": "main", "branchPoint": 5, "state": "open"}
+        ]
+    })
+}
+
+async fn resume_to_other_branch(
+    h: &mut Harness,
+    c: &mut Controls,
+    with_replay: bool,
+    other_events: Value,
+    main_pending: Value,
+) -> Value {
+    let req = if with_replay {
+        replay()
+    } else {
+        json!({"sessionId": "session", "cwd": "/tmp"})
+    };
+    h.request(3, "session/resume", req).await;
+    c.answer("session.attach", json!({"sequence": 11})).await;
+    c.answer("session.branches", cross_branch_tree(11, 8)).await;
+    if with_replay {
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer("session.history", page(5, json!([]))).await;
+    } else {
+        c.answer(
+            "session.turn.get",
+            json!({"branchId": "other", "through": 8, "turn": null}),
+        )
+        .await;
+    }
+    c.answer("session.history", page(8, other_events)).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "other", "through": 8, "requests": []}),
+    )
+    .await;
+    let main_read = c.call("session.collaboration.pending").await;
+    assert_eq!(main_read["params"]["branchId"], "main");
+    c.ok(
+        &main_read,
+        json!({"branchId": "main", "through": 11, "requests": main_pending}),
+    );
+    c.call("session.branches").await
+}
+
+#[tokio::test]
+async fn cross_branch_resume_reports_child_state_before_parent_background() {
+    for with_replay in [true, false] {
+        let (mut h, mut c) = initialized_subagents().await;
+        open_subagents_session(&mut h, &mut c).await;
+        c.event("main", turn("turn", 9, None));
+        session_update(&mut h, "session", "state_update").await;
+        c.event("main", collab_request("r", 10, None));
+        c.event("main", collab_delivered_ok(11, "r", "m"));
+        for _ in 0..4 {
+            h.frame().await;
+        }
+        let verify = resume_to_other_branch(
+            &mut h,
+            &mut c,
+            with_replay,
+            json!([]),
+            json!([pending_delegation("r", 10, None, Some("m"))]),
+        )
+        .await;
+        c.ok(&verify, cross_branch_tree(11, 8));
+        let frames = resume_updates(&mut h, 3).await;
+        h.finish().await;
+
+        let child = child_session_id("m");
+        assert_announced_before_parent_background(&frames);
+        assert_state_reported_before_parent_background(&frames, with_replay);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["sessionId"] == child
+                    && f["update"]["sessionUpdate"] == "replay_complete")
+                .count(),
+            usize::from(with_replay),
+            "{}",
+            json!(frames)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["sessionId"] == child && f["update"]["state"] == "running")
+                .count(),
+            1,
+            "running state must not be duplicated:\n{}",
+            json!(frames)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| {
+                    f["sessionId"] == "session"
+                        && f["update"]["sessionUpdate"] == "subagent_update"
+                        && f["update"]["sessionId"] == child
+                        && f["update"]["state"]["state"] == "running"
+                })
+                .count(),
+            1,
+            "stateful mirror must not be duplicated:\n{}",
+            json!(frames)
+        );
+        let last_root = frames
+            .iter()
+            .rev()
+            .find(|f| f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "state_update")
+            .unwrap();
+        assert_eq!(
+            last_root["update"]["background"],
+            json!([{"type": "subagent", "sessionId": child}]),
+            "{}",
+            json!(frames)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_branch_resume_reports_current_state_after_history_only_announcement() {
+    for with_replay in [true, false] {
+        let (mut h, mut c) = initialized_subagents().await;
+        open_subagents_session(&mut h, &mut c).await;
+        c.event("main", turn("turn", 9, None));
+        session_update(&mut h, "session", "state_update").await;
+        let mut task = collab_request("r", 10, Some("Second"));
+        task["data"]["target"] = json!({"kind": "member", "agent_id": "helper", "session_id": "m"});
+        c.event("main", task.clone());
+        c.event("main", collab_delivered_ok(11, "r", "m"));
+        for _ in 0..4 {
+            h.frame().await;
+        }
+        let old = json!([
+            collab_request("old", 6, Some("First")),
+            collab_delivered_ok(7, "old", "m"),
+            collab_result(8, "old", "m", json!({"status": "completed"}))
+        ]);
+        let mut pending = pending_delegation("r", 10, Some("Second"), Some("m"));
+        pending["request"]["target"] = task["data"]["target"].clone();
+        let verify =
+            resume_to_other_branch(&mut h, &mut c, with_replay, old, json!([pending])).await;
+        c.ok(&verify, cross_branch_tree(11, 8));
+        let frames = resume_updates(&mut h, 3).await;
+        h.finish().await;
+
+        let child = child_session_id("m");
+        assert_announced_before_parent_background(&frames);
+        assert_state_reported_before_parent_background(&frames, with_replay);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["sessionId"] == child
+                    && f["update"]["sessionUpdate"] == "replay_complete")
+                .count(),
+            usize::from(with_replay),
+            "{}",
+            json!(frames)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["sessionId"] == child && f["update"]["state"] == "running")
+                .count(),
+            1,
+            "{}",
+            json!(frames)
+        );
+        let last_root = frames
+            .iter()
+            .rev()
+            .find(|f| f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "state_update")
+            .unwrap();
+        assert_eq!(
+            last_root["update"]["background"],
+            json!([{"type": "subagent", "sessionId": child}]),
+            "{}",
+            json!(frames)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_branch_resume_held_result_idles_child_without_duplicate_state() {
+    for with_replay in [true, false] {
+        let (mut h, mut c) = initialized_subagents().await;
+        open_subagents_session(&mut h, &mut c).await;
+        c.event("main", turn("turn", 9, None));
+        session_update(&mut h, "session", "state_update").await;
+        c.event("main", collab_request("r", 10, None));
+        c.event("main", collab_delivered_ok(11, "r", "m"));
+        for _ in 0..4 {
+            h.frame().await;
+        }
+        let verify = resume_to_other_branch(
+            &mut h,
+            &mut c,
+            with_replay,
+            json!([]),
+            json!([pending_delegation("r", 10, None, Some("m"))]),
+        )
+        .await;
+        c.event(
+            "main",
+            collab_result(12, "r", "m", json!({"status": "completed"})),
+        );
+        c.ok(&verify, cross_branch_tree(12, 8));
+        let frames = resume_updates(&mut h, 3).await;
+        h.finish().await;
+
+        let child = child_session_id("m");
+        assert_announced_before_parent_background(&frames);
+        assert_state_reported_before_parent_background(&frames, with_replay);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["sessionId"] == child
+                    && f["update"]["sessionUpdate"] == "replay_complete")
+                .count(),
+            usize::from(with_replay),
+            "{}",
+            json!(frames)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| {
+                    f["sessionId"] == child
+                        && f["update"]["state"] == "idle"
+                        && f["update"]["stopReason"] == "end_turn"
+                })
+                .count(),
+            1,
+            "held idle result must not be emitted twice:\n{}",
+            json!(frames)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| {
+                    f["sessionId"] == "session"
+                        && f["update"]["sessionUpdate"] == "subagent_update"
+                        && f["update"]["sessionId"] == child
+                        && f["update"]["state"]["state"] == "idle"
+                        && f["update"]["state"]["stopReason"] == "end_turn"
+                })
+                .count(),
+            1,
+            "held idle mirror must not be emitted twice:\n{}",
+            json!(frames)
+        );
+        let last_root = frames
+            .iter()
+            .rev()
+            .find(|f| f["sessionId"] == "session" && f["update"]["sessionUpdate"] == "state_update")
+            .unwrap();
+        assert_eq!(
+            last_root["update"]["background"],
+            json!([]),
+            "{}",
+            json!(frames)
+        );
+    }
 }

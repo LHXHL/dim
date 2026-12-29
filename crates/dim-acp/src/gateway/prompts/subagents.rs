@@ -306,11 +306,19 @@ impl Subagents {
         }
     }
 
-    pub(in crate::gateway) fn announced_sessions(&self) -> impl Iterator<Item = String> + '_ {
-        self.members
-            .values()
-            .filter(|member| member.announced)
-            .map(|member| member.session.clone())
+    pub(in crate::gateway) fn record_reported(
+        &self,
+        announced: &mut HashSet<String>,
+        reported_states: &mut HashMap<String, StateUpdate>,
+    ) {
+        for member in self.members.values() {
+            if member.announced {
+                announced.insert(member.session.clone());
+                if let Some(state) = &member.state {
+                    reported_states.insert(member.session.clone(), state.clone());
+                }
+            }
+        }
     }
 
     pub(in crate::gateway) fn adopt(
@@ -417,11 +425,12 @@ impl Subagents {
         sent
     }
 
-    pub(in crate::gateway) fn announce_all(
+    pub(in crate::gateway) fn resync(
         &mut self,
         announced: &mut HashSet<String>,
         send_markers: bool,
         markers_sent: &mut HashSet<String>,
+        reported_states: &mut HashMap<String, StateUpdate>,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
         for member in self.members.values_mut() {
@@ -440,28 +449,11 @@ impl Subagents {
                 ));
             }
         }
-        sent
-    }
-
-    pub(in crate::gateway) fn resync(
-        &mut self,
-        announced: &mut HashSet<String>,
-        send_markers: bool,
-        markers_sent: &mut HashSet<String>,
-    ) -> Vec<Sent> {
-        let mut sent = self.announce_all(announced, send_markers, markers_sent);
-        if send_markers {
-            for child in announced.iter() {
-                if markers_sent.insert(child.clone()) {
-                    sent.push(Sent::Child(
-                        child.clone(),
-                        Update::ReplayComplete(v2::ReplayComplete::new()),
-                    ));
-                }
-            }
-        }
         for member in self.members.values() {
-            if let Some(state) = &member.state {
+            if let Some(state) = &member.state
+                && reported_states.get(&member.session) != Some(state)
+            {
+                reported_states.insert(member.session.clone(), state.clone());
                 sent.push(Sent::Child(
                     member.session.clone(),
                     Update::StateUpdate(state.clone()),

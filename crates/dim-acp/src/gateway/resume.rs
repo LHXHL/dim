@@ -2564,6 +2564,7 @@ impl Gateway {
             ResumeState::Live(_) => HashSet::new(),
         };
         let mut markers_sent = HashSet::new();
+        let mut reported_states = HashMap::new();
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
@@ -2573,10 +2574,11 @@ impl Gateway {
             && let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id)
             && previous.projection.branch != snapshot.session.projection.branch
         {
-            let pre_sync = previous.v2.subagents.announce_all(
+            let pre_sync = previous.v2.subagents.resync(
                 &mut announced,
                 pending.replay,
                 &mut markers_sent,
+                &mut reported_states,
             );
             for sent in pre_sync {
                 previous.send_subagent(&self.cx, &self.outbox, &id, sent)?;
@@ -2591,7 +2593,10 @@ impl Gateway {
                 if let Some(markers) = previous.v2.delivery.replay_markers.take() {
                     markers_sent = markers;
                 }
-                announced.extend(previous.v2.subagents.announced_sessions());
+                previous
+                    .v2
+                    .subagents
+                    .record_reported(&mut announced, &mut reported_states);
             }
         }
         let mut moved_idle = None;
@@ -2668,9 +2673,12 @@ impl Gateway {
             for update in resets.into_iter().chain(moved_idle).chain(updates) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
-            let subagent_sync =
-                s.v2.subagents
-                    .resync(&mut announced, pending.replay, &mut markers_sent);
+            let subagent_sync = s.v2.subagents.resync(
+                &mut announced,
+                pending.replay,
+                &mut markers_sent,
+                &mut reported_states,
+            );
             for sent in subagent_sync {
                 s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
             }
