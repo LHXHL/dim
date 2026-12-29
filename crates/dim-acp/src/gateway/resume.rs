@@ -312,7 +312,6 @@ pub(super) struct Switch {
     reconnect: Option<Reconnect>,
     token: u64,
     held: Held,
-    title: Option<HeldTitle>,
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
@@ -428,8 +427,7 @@ impl prompts::State {
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
-        ) && !is_title_notice(method, params)
-        {
+        ) {
             return Ok(false);
         }
         let event = notice_event(method, params);
@@ -458,9 +456,6 @@ impl prompts::State {
             return Ok(true);
         }
         if !switch.held.push(method, params)? {
-            if let Some(title) = switch.held.take_title() {
-                HeldTitle::update(&mut switch.title, title);
-            }
             for item in std::mem::take(&mut switch.held).output {
                 if let Output::Notice(method, params) = item
                     && method == "approval.request"
@@ -1994,12 +1989,6 @@ impl Gateway {
                 }
             }
         }
-        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-            && let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token)
-            && let Some(title) = switch.held.take_title()
-        {
-            HeldTitle::update(&mut switch.title, title);
-        }
         while let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
             let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token) else {
                 return Ok(());
@@ -2016,11 +2005,9 @@ impl Gateway {
             }
             self.dispatch_notice(method, params).await?;
         }
-        let mut title = None;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-            && let Some(mut finished) = s.v2.switching.take_if(|switch| switch.token == token)
+            && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
-            title = finished.title.take();
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -2034,10 +2021,6 @@ impl Gateway {
                     self.load_image(id.clone(), input, read);
                 }
             }
-        }
-        if let Some(title) = title {
-            self.title(&id, title.title, title.revision, title.source)
-                .await?;
         }
         self.goal_settle(&id, None, true)?;
         self.usage(&id);
