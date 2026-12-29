@@ -67,10 +67,12 @@ async fn finish_cancel(f: &mut Fixture, relay: &mut OrderedRelay, sid: &Value) {
         answer_stop(relay, call, sid, "turnStopped").await;
         call = relay.next("session.stop").await;
     }
+    f.peer.updates.clear();
     stop_compaction(relay, &f.id, call).await;
     settled("compaction stopped", f.session().idle("main"))
         .await
         .unwrap();
+    f.peer.ended(1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
