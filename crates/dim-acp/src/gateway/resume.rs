@@ -525,6 +525,8 @@ impl Session {
         }
         self.v2.activity = session.v2.activity;
         self.v2.reset_turn();
+        self.usage_pending = None;
+        self.usage_again = false;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.config = session.config;
@@ -1145,7 +1147,7 @@ async fn snapshot(
         model_through: 0,
         questions: Default::default(),
         question_through: HashMap::new(),
-        usage_pending: false,
+        usage_pending: None,
         usage_again: false,
         usage_sent: false,
         usage_scope: None,
@@ -2030,6 +2032,10 @@ impl Gateway {
         if branch_moved {
             self.clear_suggestion(&id)?;
         }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            s.usage_pending = None;
+            s.usage_again = false;
+        }
         self.goal_settle(&id, None)?;
         self.usage(&id);
         self.rate_limits_refresh(&id);
@@ -2340,6 +2346,10 @@ impl Gateway {
             let branch = next.branch.clone();
             self.begin_switch(id.into(), branch);
         }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            s.usage_pending = None;
+            s.usage_again = false;
+        }
         self.interaction_state(id)?;
         self.goal_settle(id, None)?;
         self.usage(id);
@@ -2485,6 +2495,8 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.v2.reset_turn();
+                s.usage_pending = None;
+                s.usage_again = false;
                 s.title_revision = None;
                 s.v2.tools.calls(false)
             }

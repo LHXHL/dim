@@ -160,6 +160,7 @@ pub(crate) enum Work {
     Usage {
         id: String,
         branch: String,
+        token: u64,
         result: Result<Value, Error>,
     },
     Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
@@ -655,7 +656,7 @@ struct Session {
     model_through: u64,
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
-    usage_pending: bool,
+    usage_pending: Option<u64>,
     usage_again: bool,
     usage_sent: bool,
     usage_scope: Option<crate::lody::UsageScope>,
@@ -3138,7 +3139,7 @@ impl Gateway {
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
-                            usage_pending: false,
+                            usage_pending: None,
                             usage_again: false,
                             usage_sent: false,
                             usage_scope: self.declarations.usage.then(|| {
@@ -3836,12 +3837,17 @@ impl Gateway {
                         acp::StopReason::EndTurn
                     }))?;
             }
-            Work::Usage { id, branch, result } => {
+            Work::Usage {
+                id,
+                branch,
+                token,
+                result,
+            } => {
                 if self.protocol == ProtocolVersion::V2 {
-                    return self.usage_v2(&id, &branch, result).await;
+                    return self.usage_v2(&id, &branch, token, result).await;
                 }
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                    session.usage_pending = false;
+                    session.usage_pending = None;
                 }
                 if let Ok(value) = result
                     && self.sessions.contains_key(&id)
@@ -4758,7 +4764,7 @@ impl Gateway {
                 command.cancelled.cancel();
                 command.reply.respond_with_error(rpc::unavailable())?;
             }
-            session.usage_pending = false;
+            session.usage_pending = None;
             session.usage_again = false;
             if self.protocol == ProtocolVersion::V2 {
                 session.goal.reading = None;
@@ -5633,13 +5639,15 @@ impl Gateway {
         {
             return;
         }
-        if session.usage_pending {
+        if session.usage_pending.is_some() {
             if self.protocol == ProtocolVersion::V2 {
                 session.usage_again = true;
             }
             return;
         }
-        session.usage_pending = true;
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        session.usage_pending = Some(token);
         let conversation = session.projection.branch.clone();
         let id = id.to_owned();
         let branch = conversation.clone();
@@ -5654,6 +5662,7 @@ impl Gateway {
                     .await,
                 id,
                 branch,
+                token,
             }
         });
     }
@@ -5662,12 +5671,16 @@ impl Gateway {
         &mut self,
         id: &str,
         branch: &str,
+        token: u64,
         result: Result<Value, Error>,
     ) -> Result<(), Error> {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
-        session.usage_pending = false;
+        if session.usage_pending != Some(token) {
+            return Ok(());
+        }
+        session.usage_pending = None;
         let again = std::mem::take(&mut session.usage_again);
         let current = session.projection.branch == branch;
         let settled = session.v2.switching.is_none()

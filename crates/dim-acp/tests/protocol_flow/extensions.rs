@@ -2559,3 +2559,232 @@ async fn v2_single_key_and_unknown_declarations_isolate_handshake_live_and_repla
         verify_declaration_isolation(meta, expected).await;
     }
 }
+
+#[tokio::test]
+async fn v2_stale_usage_read_across_close_and_resume_does_not_revert_or_drop_refresh() {
+    let server = ExtServer {
+        usage: None,
+        ..Default::default()
+    };
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+
+    let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string(), "{opened}");
+    let stale_idle = c.call("session.context.usage").await;
+
+    h.request(3, "session/close", json!({"sessionId": "session"}))
+        .await;
+    let (closed, _) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| match call["method"]
+        .as_str()
+        .unwrap_or_default()
+    {
+        "session.branches" => {
+            c.ok(&call, single_branch_directory(0));
+            true
+        }
+        "session.summaries" | "session.list" => {
+            c.ok(
+                &call,
+                json!([{"sessionId": "session", "attachedClients": 1}]),
+            );
+            true
+        }
+        "session.stop" | "session.idle" | "session.close" => {
+            c.ok(&call, json!({}));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(closed["result"].is_object(), "{closed}");
+
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (resumed, _) =
+        drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+            match call["method"].as_str().unwrap_or_default() {
+                "session.attach" => {
+                    c.ok(
+                        &call,
+                        json!({"sequence": 0, "model": {"providerId": "p1", "modelId": "shared"}}),
+                    );
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(0));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 0, "turn": null}),
+                    );
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert!(resumed["result"].is_object(), "{resumed}");
+
+    let fresh_first = c.call("session.context.usage").await;
+    c.ok(
+        &fresh_first,
+        json!({"estimatedInputTokens": 500.0, "contextWindow": 1000.0}),
+    );
+    let (first_update, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    assert_eq!(first_update["params"]["update"]["used"], 500);
+
+    c.ok(
+        &stale_idle,
+        json!({"estimatedInputTokens": 111.0, "contextWindow": 1000.0}),
+    );
+    h.request(5, "session/list", json!({})).await;
+    let (list, after_stale_idle) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    assert!(
+        !after_stale_idle
+            .iter()
+            .any(|f| f["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "stale read from closed incarnation must not revert usage: {after_stale_idle:?}"
+    );
+
+    c.event("main", turn("t1", 1, Some("done")));
+    let stale_busy = c.call("session.context.usage").await;
+
+    h.request(6, "session/close", json!({"sessionId": "session"}))
+        .await;
+    let (closed, _) = drive_until_reply(&mut h, &mut c, 6, &server, |c, call| match call["method"]
+        .as_str()
+        .unwrap_or_default()
+    {
+        "session.branches" => {
+            c.ok(&call, single_branch_directory(1));
+            true
+        }
+        "session.summaries" | "session.list" => {
+            c.ok(
+                &call,
+                json!([{"sessionId": "session", "attachedClients": 1}]),
+            );
+            true
+        }
+        "session.stop" | "session.idle" | "session.close" => {
+            c.ok(&call, json!({}));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(closed["result"].is_object(), "{closed}");
+
+    h.request(
+        7,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (resumed, _) =
+        drive_until_reply(&mut h, &mut c, 7, &server, |c, call| {
+            match call["method"].as_str().unwrap_or_default() {
+                "session.attach" => {
+                    c.ok(
+                        &call,
+                        json!({"sequence": 1, "model": {"providerId": "p1", "modelId": "shared"}}),
+                    );
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(1));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 1, "turn": null}),
+                    );
+                    true
+                }
+                "session.history" => {
+                    c.ok(&call, page(1, json!([])));
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert!(resumed["result"].is_object(), "{resumed}");
+
+    let new_in_flight = c.call("session.context.usage").await;
+    c.event("main", turn("t2", 2, Some("done")));
+    let (end_frame, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "state_update"
+            && f["params"]["update"]["stopReason"] == "end_turn"
+    })
+    .await;
+    assert_eq!(end_frame["params"]["update"]["stopReason"], "end_turn");
+
+    c.ok(
+        &stale_busy,
+        json!({"estimatedInputTokens": 222.0, "contextWindow": 1000.0}),
+    );
+    h.request(8, "session/list", json!({})).await;
+    let (list, after_stale_busy) = drive_until_reply(&mut h, &mut c, 8, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.context.usage",
+            "stale read must not clear usage_pending or start queued refresh early"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    assert!(
+        !after_stale_busy
+            .iter()
+            .any(|f| f["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "stale read must not emit usage while new read is in flight: {after_stale_busy:?}"
+    );
+
+    c.ok(
+        &new_in_flight,
+        json!({"estimatedInputTokens": 600.0, "contextWindow": 1000.0}),
+    );
+    let (fresh_update, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    assert_eq!(fresh_update["params"]["update"]["used"], 600);
+
+    let queued_followup =
+        tokio::time::timeout(Duration::from_secs(30), c.call("session.context.usage"))
+            .await
+            .expect("queued usage_again refresh must still run after stale read was ignored");
+    c.ok(
+        &queued_followup,
+        json!({"estimatedInputTokens": 700.0, "contextWindow": 1000.0}),
+    );
+    let (followup_update, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    assert_eq!(followup_update["params"]["update"]["used"], 700);
+    h.finish().await;
+}
