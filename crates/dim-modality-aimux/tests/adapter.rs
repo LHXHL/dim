@@ -410,6 +410,48 @@ async fn speech_is_named_by_its_bytes_not_the_requested_format() {
 }
 
 #[tokio::test]
+async fn elevenlabs_transcription_preserves_diarize_fields_in_order() {
+    let dir = work_dir("elevenlabs");
+    for (params, expected) in [
+        (json!({}), vec!["true"]),
+        (json!({"language": "en"}), vec!["true", "false"]),
+        (json!({"prompt": "hello"}), vec!["true", "false"]),
+        (
+            json!({"providerOptions": {"elevenlabs": {"diarize": true}}}),
+            vec!["true", "true"],
+        ),
+    ] {
+        let audio = input(&dir, "clip.mp3", "audio/mpeg", MP3_HEADER);
+        let (adapter, requests) = scripted(|_| {
+            ok_json(json!({
+                "language_code": "en", "language_probability": 0.95, "text": "hello"
+            }))
+        });
+        let task = job(
+            "elevenlabs",
+            "scribe_v1",
+            "speech",
+            "transcribe",
+            params,
+            vec![audio],
+            &dir,
+        );
+        run(&adapter, task, "https://api.elevenlabs.io", "scribe_v1")
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = std::str::from_utf8(&requests[0].body).unwrap();
+        let values: Vec<_> = body
+            .split("name=\"diarize\"\r\n\r\n")
+            .skip(1)
+            .map(|field| field.split_once("\r\n").unwrap().0)
+            .collect();
+        assert_eq!(values, expected);
+    }
+}
+
+#[tokio::test]
 async fn transcription_pins_the_file_field_and_the_data() {
     let dir = work_dir("transcription");
     let audio = input(&dir, "clip.mp3", "audio/mpeg", MP3_HEADER);
