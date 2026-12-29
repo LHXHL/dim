@@ -654,8 +654,7 @@ fn build_decision_model(
                 fetch: Some(fetch),
                 ..GoogleProviderSettings::default()
             })?;
-            let model = provider.decision_model(model_id).ok_or_else(missing)??;
-            Ok((model, None))
+            Ok((Arc::new(provider.evaluation(model_id)), None))
         }
         ModelProtocol::Xai | ModelProtocol::XaiResponses | ModelProtocol::Bedrock => Err(missing()),
     }
