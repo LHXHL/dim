@@ -775,7 +775,7 @@ pub(super) struct PendingResize {
 
 pub(super) enum TerminalRequest {
     ReadClipboard(Vec<u8>),
-    Copy(String),
+    Copy { text: String, shortened: bool },
 }
 
 pub(super) enum Outcome {

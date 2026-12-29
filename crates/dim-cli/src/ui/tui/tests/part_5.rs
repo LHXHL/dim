@@ -1634,7 +1634,7 @@ fn fullscreen_copies_the_clicked_message_with_its_attachment_markers() {
             message.input = Some(dim_agent_types::UserInput {
                 content: original.clone(),
             });
-            message.prepare_text();
+            assert!(!message.prepare_text());
             let paste = message.text.replace('\n', "\r");
             assert_eq!(
                 message.text,

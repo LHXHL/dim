@@ -450,6 +450,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "Nicht gestartet",
         "Reason: {reason}" => "Grund: {reason}",
         "Copied to clipboard" => "In Zwischenablage kopiert",
+        "Copy shortened for privacy." => "Kopie aus Datenschutzgründen gekürzt.",
         "Opened link" => "Link geöffnet",
         "Link: {url}" => "Link: {url}",
         "Not available" => "Nicht verfügbar",

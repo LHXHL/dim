@@ -436,6 +436,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "未開始",
         "Reason: {reason}" => "理由：{reason}",
         "Copied to clipboard" => "コピーしました",
+        "Copy shortened for privacy." => "プライバシー保護のため一部を省略してコピーしました。",
         "Opened link" => "リンクを開きました",
         "Link: {url}" => "リンク：{url}",
         "Not available" => "利用不可",

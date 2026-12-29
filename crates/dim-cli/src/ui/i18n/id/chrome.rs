@@ -434,6 +434,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "Belum dimulai",
         "Reason: {reason}" => "Alasan: {reason}",
         "Copied to clipboard" => "Disalin ke clipboard",
+        "Copy shortened for privacy." => "Salinan dipersingkat demi privasi.",
         "Opened link" => "Tautan dibuka",
         "Link: {url}" => "Tautan: {url}",
         "Not available" => "Tak tersedia",

@@ -418,6 +418,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "시작 안 함",
         "Reason: {reason}" => "이유: {reason}",
         "Copied to clipboard" => "클립보드에 복사됨",
+        "Copy shortened for privacy." => "개인정보 보호를 위해 일부 내용을 생략하고 복사했습니다.",
         "Opened link" => "링크 열림",
         "Link: {url}" => "링크: {url}",
         "Not available" => "사용 불가",

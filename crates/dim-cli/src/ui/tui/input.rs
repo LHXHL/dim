@@ -835,7 +835,7 @@ impl App {
         if message.revision != clipboard_revision() {
             return;
         }
-        message.prepare_text();
+        let shortened = message.prepare_text();
         if let Some(id) = &message.submission_id
             && let Some(files) = self.sent_files.get(id)
         {
@@ -848,11 +848,17 @@ impl App {
             })
         {
             self.copied = Some(message);
-            self.set_notice(t("Copied to clipboard"));
+            self.set_notice(t(if shortened {
+                "Copy shortened for privacy."
+            } else {
+                "Copied to clipboard"
+            }));
             return;
         }
-        self.terminal_requests
-            .push(TerminalRequest::Copy(message.text.clone()));
+        self.terminal_requests.push(TerminalRequest::Copy {
+            text: message.text.clone(),
+            shortened,
+        });
         self.copied = Some(message);
     }
 
@@ -975,13 +981,15 @@ impl App {
         for request in std::mem::take(&mut self.terminal_requests) {
             match request {
                 TerminalRequest::ReadClipboard(bytes) => write(&bytes)?,
-                TerminalRequest::Copy(text) => {
+                TerminalRequest::Copy { text, shortened } => {
                     let bytes =
                         crate::media::clipboard::osc52(&text, crate::ui::terminal::in_tmux());
-                    self.set_notice(t(if write(&bytes).is_ok() {
-                        "Copy request sent to terminal."
-                    } else {
+                    self.set_notice(t(if write(&bytes).is_err() {
                         "Could not copy: clipboard unavailable."
+                    } else if shortened {
+                        "Copy shortened for privacy."
+                    } else {
+                        "Copy request sent to terminal."
                     }));
                 }
             }

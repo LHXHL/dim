@@ -446,6 +446,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "Não iniciado",
         "Reason: {reason}" => "Motivo: {reason}",
         "Copied to clipboard" => "Copiado",
+        "Copy shortened for privacy." => "Cópia abreviada por privacidade.",
         "Opened link" => "Ligação aberta",
         "Link: {url}" => "Ligação: {url}",
         "Not available" => "Indisponível",

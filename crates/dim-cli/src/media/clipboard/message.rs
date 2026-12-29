@@ -113,14 +113,16 @@ impl Message {
         }
     }
 
-    pub fn prepare_text(&mut self) {
+    pub fn prepare_text(&mut self) -> bool {
         let text = match &self.input {
             Some(input) => {
                 crate::projection::user_lines(&input.content, |_, name| format!("[{name}]"))
             }
             None => std::mem::take(&mut self.text),
         };
+        let original_len = text.len();
         self.text = redact_storage_labels(text, self.input.is_none());
+        self.text.len() < original_len
     }
 
     pub async fn load(

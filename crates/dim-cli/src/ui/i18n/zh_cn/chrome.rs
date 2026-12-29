@@ -411,6 +411,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "未启动",
         "Reason: {reason}" => "原因：{reason}",
         "Copied to clipboard" => "已复制到剪贴板",
+        "Copy shortened for privacy." => "为保护隐私，复制内容已省略部分文字。",
         "Opened link" => "已打开链接",
         "Link: {url}" => "链接：{url}",
         "Not available" => "不可用",

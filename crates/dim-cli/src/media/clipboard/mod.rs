@@ -242,7 +242,7 @@ mod native_flow {
                 link: "note".into(),
                 path: paths[1].clone(),
             });
-            plain.prepare_text();
+            assert!(plain.prepare_text());
             assert!(plain.write(&board));
             let items = board.pasteboardItems().unwrap();
             assert_eq!(items.len(), 1);
@@ -267,7 +267,7 @@ mod native_flow {
             plain.input = Some(dim_agent_types::UserInput {
                 content: vec![dim_agent_types::ContentBlock::Text { text: legacy }],
             });
-            plain.prepare_text();
+            assert!(plain.prepare_text());
             assert_eq!(
                 plain.text,
                 format!(

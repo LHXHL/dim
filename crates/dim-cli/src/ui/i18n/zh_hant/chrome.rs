@@ -400,6 +400,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "未啟動",
         "Reason: {reason}" => "原因：{reason}",
         "Copied to clipboard" => "已複製到剪貼簿",
+        "Copy shortened for privacy." => "為保護隱私，複製內容已省略部分文字。",
         "Opened link" => "已開啟連結",
         "Link: {url}" => "連結：{url}",
         "Not available" => "無法使用",
