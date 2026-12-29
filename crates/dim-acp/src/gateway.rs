@@ -3858,27 +3858,17 @@ impl Gateway {
                 Some(reply) => reply.respond_with_result(result)?,
                 None => {
                     self.rate_limits.scheduled = false;
-                    let settled = self.protocol != ProtocolVersion::V2
-                        || (self.resumes.is_empty()
-                            && self.sessions.values().all(
-                                |slot| !matches!(slot, Slot::Ready(s) if s.v2.switching.is_some()),
-                            ));
-                    if settled {
-                        if let Ok(snapshot) = &result
-                            && !snapshot.rate_limits.is_empty()
-                        {
-                            self.outbox.notify(
-                                &self.cx,
-                                "_lody/rate_limits/update",
-                                serde_json::to_value(snapshot)
-                                    .map_err(|_| Error::internal_error())?,
-                            )?;
-                        }
-                        if std::mem::take(&mut self.rate_limits.again) {
-                            self.start_rate_limits_read();
-                        }
-                    } else {
-                        self.rate_limits.again = false;
+                    if let Ok(snapshot) = &result
+                        && !snapshot.rate_limits.is_empty()
+                    {
+                        self.outbox.notify(
+                            &self.cx,
+                            "_lody/rate_limits/update",
+                            serde_json::to_value(snapshot).map_err(|_| Error::internal_error())?,
+                        )?;
+                    }
+                    if std::mem::take(&mut self.rate_limits.again) {
+                        self.start_rate_limits_read();
                     }
                 }
             },

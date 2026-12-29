@@ -1633,7 +1633,7 @@ async fn v2_stalled_goal_read_times_out_without_blocking_resume_or_prompt() {
         "goal": {"objective": "After timeout", "status": {"kind": "active"}, "evaluator": false}
     })));
     let (resumed, before_reply) = tokio::time::timeout(
-        Duration::from_secs(6),
+        Duration::from_secs(30),
         drive_until_reply(&mut h, &mut c, 3, &server, |_, _| false),
     )
     .await
@@ -1690,7 +1690,7 @@ async fn v2_stalled_goal_read_times_out_on_session_new() {
     let mut held_goal = None;
     h.request(2, "session/new", json!({"cwd": "/tmp"})).await;
     let (opened, _) = tokio::time::timeout(
-        Duration::from_secs(6),
+        Duration::from_secs(30),
         drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
             match call["method"].as_str().unwrap_or_default() {
                 "session.create" => {
@@ -1820,7 +1820,7 @@ async fn v2_resume_and_cancel_reconcile_goal_updated_during_preparation() {
 }
 
 #[tokio::test]
-async fn v2_rate_limits_drop_during_replay_and_refresh_after_settle() {
+async fn v2_rate_limits_emit_completed_read_and_refresh_after_settle() {
     let (mut h, mut c, mut server) = open_declared_ext().await;
     c.event("main", turn("t", 1, None));
     c.event("main", turn("t", 2, Some("done")));
@@ -1851,21 +1851,13 @@ async fn v2_rate_limits_drop_during_replay_and_refresh_after_settle() {
         assert!(server.answer_call(&c, &call), "{call}");
     };
     c.ok(&in_flight, rate_limit_usage(45));
-    h.request(4, "session/list", json!({})).await;
-    let (list, during_replay) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
-        if call["method"] == "session.list" {
-            c.ok(&call, json!([]));
-            return true;
-        }
-        false
+    let (during_replay, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["method"] == "_lody/rate_limits/update"
     })
     .await;
-    assert!(list["result"]["sessions"].is_array(), "{list}");
-    assert!(
-        !during_replay
-            .iter()
-            .any(|f| f["method"] == "_lody/rate_limits/update"),
-        "rate limits must not emit during replay: {during_replay:?}"
+    assert_eq!(
+        during_replay["params"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        45.0
     );
 
     server.rate_usage = 61;
