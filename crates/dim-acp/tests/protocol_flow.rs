@@ -33,6 +33,7 @@ const FEATURES: &[&str] = &[
     "session.submit.requireDefault",
     "session.stop",
     "session.stop.turnId",
+    "session.stop.submissionId",
     "provider.routes.list",
     "provider.routes.set",
     "provider.routes.disable",

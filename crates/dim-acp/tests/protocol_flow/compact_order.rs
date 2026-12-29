@@ -26,8 +26,7 @@ impl Withdrawal {
         c.event("main", replaced("held", "edited", 13));
         h.barrier(&mut c, 5).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        assert_eq!(withdraw["params"]["inputId"], "edited");
+        let withdraw = c.stop_submission().await;
         c.event("main", terminal("edited", 15, "deleted"));
         h.barrier(&mut c, 6).await;
         Self {
@@ -53,8 +52,7 @@ impl Withdrawal {
     }
 
     async fn release(&mut self) {
-        self.c
-            .ok(&self.withdraw, json!({"status":"deleted","sequence":15}));
+        self.c.ok(&self.withdraw, withdrawn(15));
         assert_eq!(self.h.answer(4).await["error"]["code"], -32800);
     }
 
@@ -255,7 +253,7 @@ async fn disconnect_during_compaction_withdrawal_preserves_a_pending_cancel() {
     c.queued("held", 10).await;
     h.barrier(&mut c, 5).await;
     h.cancel().await;
-    c.call("session.input.withdraw").await;
+    c.stop_submission().await;
     c.frames.send(json!("fixture")).unwrap();
     c.call("session.attach").await;
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
@@ -449,8 +447,8 @@ async fn a_released_input_expires_the_compaction_stop_before_turn_start() {
         let held = c.queued("held", 11).await;
         h.barrier(&mut c, 4).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        c.ok(&withdraw, json!({"status":"notHeld"}));
+        let withdraw = c.stop_submission().await;
+        c.ok(&withdraw, stop_none());
         let lookup = c.call("session.input_lookup").await;
         if notice_first {
             c.event("main", compacted(12, 10, "completed"));
@@ -489,7 +487,7 @@ async fn a_fresh_cancel_after_release_can_stop_the_branch_before_the_turn_appear
     let held = c.queued("held", 10).await;
     h.barrier(&mut c, 5).await;
     h.cancel().await;
-    let withdraw = c.call("session.input.withdraw").await;
+    let withdraw = c.stop_submission().await;
     c.event("main", compacting(11));
     c.event("main", compacted(12, 11, "completed"));
     c.event("main", compacting(14));
@@ -498,7 +496,7 @@ async fn a_fresh_cancel_after_release_can_stop_the_branch_before_the_turn_appear
     h.barrier(&mut c, 7).await;
     c.ok(&compact, json!({"status":"completed","sequence":12}));
     h.barrier(&mut c, 8).await;
-    c.ok(&withdraw, json!({"status":"notHeld"}));
+    c.ok(&withdraw, stop_none());
     c.answer("session.input_lookup", accepted("main", held, "released"))
         .await;
     assert_eq!(h.answer(4).await["result"]["messageId"], "held");
@@ -534,8 +532,7 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         h.prompt(5, "shared").await;
         let lookup = c.call("session.input_lookup").await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        assert_eq!(withdraw["params"]["inputId"], "held");
+        let withdraw = c.stop_submission().await;
         let message = input(&lookup, "shared-msg", sequence);
         if sequence == 12 {
             c.event("main", message.clone());
@@ -545,7 +542,7 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         assert_eq!(reply["id"], 5, "{reply}");
         assert_eq!(reply["result"]["messageId"], "shared-msg");
         assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
-        c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+        c.ok(&withdraw, withdrawn(13));
         assert_eq!(h.answer(3).await["error"]["code"], -32800);
         let stops = collect_stops(&mut h, &mut c, 8).await;
         assert_eq!(

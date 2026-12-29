@@ -1380,9 +1380,8 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         let verify = c.call("session.branches").await;
         h.cancel().await;
         if !disconnected {
-            let withdraw = c.call("session.input.withdraw").await;
-            assert_eq!(withdraw["params"]["branchId"], "main");
-            c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+            let withdraw = c.stop_submission().await;
+            c.ok(&withdraw, withdrawn(13));
             assert_eq!(h.answer(3).await["error"]["code"], -32800);
         }
         h.barrier(&mut c, 5).await;
@@ -2287,6 +2286,13 @@ async fn a_missing_submit_receipt_bounds_close_and_allows_retry() {
         }
         h.request(4, "session/close", json!({"sessionId":"session"}))
             .await;
+        if !released {
+            let stop = c.stop_submission().await;
+            assert_eq!(
+                stop["params"]["submissionId"],
+                submit["params"]["submissionId"]
+            );
+        }
         h.barrier(&mut c, 5).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30)).await;
@@ -2319,6 +2325,12 @@ async fn a_keyed_lookup_after_submit_cannot_prove_shared_ownership() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.ok(&stop, stop_none());
     h.barrier(&mut c, 5).await;
     c.reject(&submit, "operation_interrupted");
     c.answer(
@@ -2512,10 +2524,9 @@ async fn offline_cancel_stops_the_visible_turn_once_after_withdrawal() {
     let read = c.call("session.history").await;
     assert_eq!(read["params"]["after"], 10);
     c.ok(&read, page(12, json!([])));
-    let withdraw = c.call("session.input.withdraw").await;
-    assert_eq!(withdraw["params"]["inputId"], "held");
+    let withdraw = c.stop_submission().await;
     h.barrier(&mut c, 8).await;
-    c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+    c.ok(&withdraw, withdrawn(13));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
     let stop = c.call("session.stop").await;
     assert_eq!(
@@ -2741,6 +2752,11 @@ async fn late_private_receipt_is_counted_by_a_second_shared_close() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
     h.barrier(&mut c, 5).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -3102,6 +3118,11 @@ async fn private_timeout_then_disconnect_recovers_input() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
     h.barrier(&mut c, 5).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -3417,6 +3438,11 @@ async fn replay_recognizes_private_input_after_change_away_and_back() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
     h.barrier(&mut c, 5).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -3624,7 +3650,7 @@ async fn replay_withdrawal_stops_the_turn_visible_at_keypress_before_releasing_u
             let read = begin(&mut h, &mut c, 5).await;
             let withdraw = if before {
                 h.cancel().await;
-                Some(c.call("session.input.withdraw").await)
+                Some(c.stop_submission().await)
             } else {
                 None
             };
@@ -3632,10 +3658,10 @@ async fn replay_withdrawal_stops_the_turn_visible_at_keypress_before_releasing_u
             c.event("main", turn("b", 12, None));
             h.barrier(&mut c, 6).await;
             if let Some(withdraw) = withdraw {
-                c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+                c.ok(&withdraw, withdrawn(13));
             } else {
                 h.cancel().await;
-                let _withdraw = c.call("session.input.withdraw").await;
+                let _withdraw = c.stop_submission().await;
                 c.event("main", terminal("held", 13, "deleted"));
             }
             let stop = c.call("session.stop").await;
@@ -3711,7 +3737,7 @@ async fn replay_cannot_stop_an_unsent_compact() {
 async fn repeat_cancel_during_switch_waits_only_for_inputs_on_the_destination() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "old").await;
-    c.queued("old", 9).await;
+    let old_event = c.queued("old", 9).await;
     h.prompt(4, "first").await;
     let lookup = c.call("session.input_lookup").await;
     c.ok(
@@ -3725,31 +3751,40 @@ async fn repeat_cancel_during_switch_waits_only_for_inputs_on_the_destination() 
     c.event("child", turn("other", 6, None));
     h.barrier(&mut c, 6).await;
     h.cancel().await;
-    let mut first = c.call("session.input.withdraw").await;
-    let mut old = c.call("session.input.withdraw").await;
-    if first["params"]["branchId"] == "main" {
+    let mut first = c.stop_submission().await;
+    let mut old = c.stop_submission().await;
+    if first["params"]["submissionId"] == old_event["data"]["submission_id"] {
         std::mem::swap(&mut first, &mut old);
     }
-    assert_eq!(first["params"]["inputId"], "first");
-    assert_eq!(old["params"]["inputId"], "old");
+    assert_eq!(
+        first["params"]["submissionId"],
+        lookup["params"]["submissionId"]
+    );
+    assert_eq!(
+        old["params"]["submissionId"],
+        old_event["data"]["submission_id"]
+    );
     c.ok(
         &late,
         accepted("child", input(&late, "second", 5), "queued"),
     );
-    let second = c.call("session.input.withdraw").await;
-    assert_eq!(second["params"]["inputId"], "second");
+    let second = c.stop_submission().await;
+    assert_eq!(
+        second["params"]["submissionId"],
+        late["params"]["submissionId"]
+    );
     h.cancel().await;
     h.barrier(&mut c, 7).await;
-    c.ok(&first, json!({"status":"deleted","sequence":7}));
+    c.ok(&first, withdrawn(7));
     assert_eq!(h.answer(4).await["error"]["code"], -32800);
     assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
-    c.ok(&second, json!({"status":"deleted","sequence":8}));
+    c.ok(&second, withdrawn(8));
     assert_eq!(h.answer(5).await["error"]["code"], -32800);
     let stop = c.call("session.stop").await;
     assert_eq!(stop["params"]["branchId"], "child");
     assert_eq!(stop["params"]["turnId"], "other");
     c.ok(&stop, json!({"stopped":false}));
-    c.ok(&old, json!({"status":"deleted","sequence":11}));
+    c.ok(&old, withdrawn(11));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
     c.ok(
         &snapshot,
@@ -4011,8 +4046,7 @@ async fn cancel_while_withdrawing_edited_input(start: bool) -> (Harness, Control
     c.event("main", replaced("held", "edited", 13));
     h.barrier(&mut c, 5).await;
     h.cancel().await;
-    let withdraw = c.call("session.input.withdraw").await;
-    assert_eq!(withdraw["params"]["inputId"], "edited");
+    let withdraw = c.stop_submission().await;
     (h, c, compact, withdraw)
 }
 
@@ -4036,7 +4070,7 @@ async fn replay_blocks_a_stale_stop_before_final_branch_verification() {
         ),
     );
     let verify = c.call("session.branches").await;
-    c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+    c.ok(&withdraw, withdrawn(15));
     assert_eq!(h.answer(4).await["error"]["code"], -32800);
     assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
     c.ok(
@@ -4076,7 +4110,7 @@ async fn failed_replay_observes_manual_ends_before_loading_images_but_not_the_pa
     )
     .await;
     let image_read = c.call("attachment.read").await;
-    c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+    c.ok(&withdraw, withdrawn(15));
     assert_eq!(h.answer(4).await["error"]["code"], -32800);
     assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
     c.reject(&image_read, "storage_failed");
@@ -4106,11 +4140,8 @@ async fn reconnect_stops_the_same_compaction_accepted_before_disconnect() {
             &read,
             page(17, if early { json!([]) } else { json!([start]) }),
         );
-        c.answer(
-            "session.input.withdraw",
-            json!({"status":"deleted","sequence":18}),
-        )
-        .await;
+        let stop = c.stop_submission().await;
+        c.ok(&stop, withdrawn(18));
         assert_eq!(h.answer(4).await["error"]["code"], -32800);
         assert_eq!(collect_stops(&mut h, &mut c, 8).await, ["main"]);
         c.event(
@@ -4175,7 +4206,7 @@ async fn refresh_after_switching_back_never_stops_a_later_compaction() {
         c.ok(&scan, page(23, json!(events)));
         c.directory("main").await;
         h.barrier(&mut c, 9).await;
-        c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+        c.ok(&withdraw, withdrawn(15));
         assert_eq!(h.answer(4).await["error"]["code"], -32800);
         let stops = collect_stops(&mut h, &mut c, 11).await;
         assert!(stops.is_empty());
@@ -4205,7 +4236,7 @@ async fn replay_ends_selected_compaction(visible: bool) {
         h.barrier(&mut c, 7).await;
     }
     h.cancel().await;
-    let withdraw = c.call("session.input.withdraw").await;
+    let withdraw = c.stop_submission().await;
     let end = compacted(12, 11, "completed");
     c.ok(
         &read,
@@ -4217,7 +4248,7 @@ async fn replay_ends_selected_compaction(visible: bool) {
     c.event("main", end);
     c.event("main", compact_command(13));
     h.barrier(&mut c, 8).await;
-    c.ok(&withdraw, json!({"status":"deleted","sequence":14}));
+    c.ok(&withdraw, withdrawn(14));
     assert_eq!(h.answer(4).await["error"]["code"], -32800);
     assert!(collect_stops(&mut h, &mut c, 9).await.is_empty());
     h.cancel().await;
@@ -4270,7 +4301,7 @@ async fn replay_keeps_a_pending_stop_only_if_the_next_compaction_was_cancelled_t
         c.event("main", compacting(11));
         h.barrier(&mut c, 7).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
+        let withdraw = c.stop_submission().await;
         c.event("main", compacted(12, 11, "completed"));
         c.event("main", compacting(14));
         h.barrier(&mut c, 8).await;
@@ -4280,7 +4311,7 @@ async fn replay_keeps_a_pending_stop_only_if_the_next_compaction_was_cancelled_t
         }
         c.ok(&compact, json!({"status":"completed","sequence":12}));
         h.barrier(&mut c, 10).await;
-        c.ok(&withdraw, json!({"status":"deleted","sequence":15}));
+        c.ok(&withdraw, withdrawn(15));
         assert_eq!(h.answer(4).await["error"]["code"], -32800);
         let stops = collect_stops(&mut h, &mut c, 11).await;
         assert_eq!(stops, if cancel_again { vec!["main"] } else { vec![] });
@@ -4312,12 +4343,12 @@ async fn replay_stops_only_a_manual_compaction_still_running_after_withdrawal() 
         c.event("main", compacting(10));
         h.barrier(&mut c, 6).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
+        let withdraw = c.stop_submission().await;
         if ended {
             c.event("main", compacted(11, 10, "completed"));
             h.barrier(&mut c, 7).await;
         }
-        c.ok(&withdraw, json!({"status":"deleted","sequence":12}));
+        c.ok(&withdraw, withdrawn(12));
         assert_eq!(h.answer(3).await["error"]["code"], -32800);
         if !ended {
             let stop = c.call("session.stop").await;
@@ -4357,14 +4388,14 @@ async fn withdrawal_during_a_branch_switch_cannot_stop_the_old_branch_successor(
         c.queued("queued", 10).await;
         h.barrier(&mut c, 5).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
+        let withdraw = c.stop_submission().await;
         c.event("main", changed("child", 11));
         let snapshot = c.call("session.turn.get").await;
         assert_eq!(snapshot["params"]["branchId"], "child");
         c.event("main", compacted(12, 9, "completed"));
         c.event("main", turn("other", 13, None));
         h.barrier(&mut c, 6).await;
-        c.ok(&withdraw, json!({"status":"deleted","sequence":14}));
+        c.ok(&withdraw, withdrawn(14));
         assert_eq!(h.answer(4).await["error"]["code"], -32800);
         assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
         c.ok(
