@@ -1223,7 +1223,6 @@ impl Gateway {
                 let mut sent = Vec::new();
                 let child = session.v2.subagents.ensure_announced(
                     &root,
-                    &ready.approval.branch_id,
                     &descriptor.member.session_id,
                     &descriptor.delegation_id,
                     &mut sent,
