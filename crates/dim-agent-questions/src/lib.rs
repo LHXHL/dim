@@ -309,7 +309,8 @@ impl ToolClaim for Claim {
                         let mut waiters = self.waiters.lock().unwrap();
                         waiters.remove_matching(&self.key, self.id).map(|_| {
                             self.tools.upgrade().map(|tools| {
-                                tools.live_waiting_deferred(
+                                ToolRegistry::live_waiting_deferred(
+                                    &tools,
                                     &self.key.0,
                                     &self.key.1,
                                     &self.key.2,
@@ -344,7 +345,13 @@ impl Drop for Claim {
             let mut waiters = self.waiters.lock().unwrap();
             waiters.remove_matching(&self.key, self.id).map(|_| {
                 self.tools.upgrade().map(|tools| {
-                    tools.live_waiting_deferred(&self.key.0, &self.key.1, &self.key.2, false)
+                    ToolRegistry::live_waiting_deferred(
+                        &tools,
+                        &self.key.0,
+                        &self.key.1,
+                        &self.key.2,
+                        false,
+                    )
                 })
             })
         };
@@ -465,7 +472,13 @@ impl InteractiveQuestionWaiter {
             };
             waiter.published = true;
             self.tools.upgrade().map(|tools| {
-                tools.live_waiting_deferred(&self.key.0, &self.key.1, &self.key.2, true)
+                ToolRegistry::live_waiting_deferred(
+                    &tools,
+                    &self.key.0,
+                    &self.key.1,
+                    &self.key.2,
+                    true,
+                )
             })
         };
         if let Some(update) = update {
@@ -487,7 +500,8 @@ impl InteractiveQuestionWaiter {
                     let mut waiters = self.waiters.lock().unwrap();
                     waiters.remove_matching(&self.key, self.id).map(|_| {
                         self.tools.upgrade().map(|tools| {
-                            tools.live_waiting_deferred(
+                            ToolRegistry::live_waiting_deferred(
+                                &tools,
                                 &self.key.0,
                                 &self.key.1,
                                 &self.key.2,
@@ -549,7 +563,13 @@ impl Drop for InteractiveQuestionWaiter {
             let mut waiters = self.waiters.lock().unwrap();
             waiters.remove_matching(&self.key, self.id).map(|_| {
                 self.tools.upgrade().map(|tools| {
-                    tools.live_waiting_deferred(&self.key.0, &self.key.1, &self.key.2, false)
+                    ToolRegistry::live_waiting_deferred(
+                        &tools,
+                        &self.key.0,
+                        &self.key.1,
+                        &self.key.2,
+                        false,
+                    )
                 })
             })
         };
@@ -710,9 +730,9 @@ impl Questions {
             );
             let update = immediately_published
                 .then(|| {
-                    self.tools
-                        .upgrade()
-                        .map(|tools| tools.live_waiting_deferred(&key.0, &key.1, &key.2, true))
+                    self.tools.upgrade().map(|tools| {
+                        ToolRegistry::live_waiting_deferred(&tools, &key.0, &key.1, &key.2, true)
+                    })
                 })
                 .flatten();
             (id, update)
@@ -737,7 +757,9 @@ impl Questions {
                             };
                             waiter.published = true;
                             tools.upgrade().map(|tools| {
-                                tools.live_waiting_deferred(&key.0, &key.1, &key.2, true)
+                                ToolRegistry::live_waiting_deferred(
+                                    &tools, &key.0, &key.1, &key.2, true,
+                                )
                             })
                         };
                         if let Some(update) = update {
@@ -827,10 +849,9 @@ impl Questions {
                 },
             };
             let waiter = waiters.table.remove(&key).expect("checked entry");
-            let update = self
-                .tools
-                .upgrade()
-                .map(|tools| tools.live_waiting_deferred(&key.0, &key.1, &key.2, false));
+            let update = self.tools.upgrade().map(|tools| {
+                ToolRegistry::live_waiting_deferred(&tools, &key.0, &key.1, &key.2, false)
+            });
             ((waiter, answered), update)
         };
         if let Some(update) = update {
@@ -984,7 +1005,7 @@ impl DynPlugin for QuestionsPlugin {
                     let updates = owner
                         .tools
                         .upgrade()
-                        .map(|tools| tools.clear_live_waiting_deferred(&keys))
+                        .map(|tools| ToolRegistry::clear_live_waiting_deferred(&tools, &keys))
                         .unwrap_or_default();
                     (changed, updates)
                 };

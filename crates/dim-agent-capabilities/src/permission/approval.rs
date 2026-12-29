@@ -7,8 +7,8 @@ use crate::{
         AdmitDecisionRequest, AdmittedTarget, Decision, DecisionError, GrantEligibility,
         Permission, PermissionState, target_changed_reason,
     },
-    tool_registry::McpBindingOwner,
     tool_registry::mcp_names::LegacyAlias,
+    tool_registry::{McpBindingOwner, ToolRegistry},
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
@@ -258,7 +258,28 @@ pub struct Approval {
     metas: Arc<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
+    tools: Option<std::sync::Weak<ToolRegistry>>,
     inner: Mutex<Inner>,
+}
+
+impl Approval {
+    fn set_tool_live_approval(&self, source: &BranchSource, waiting: bool) {
+        if let BranchSource::Tool {
+            request_id,
+            call_id,
+            ..
+        } = source
+            && let Some(tools) = self.tools.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            ToolRegistry::live_batch_approval(
+                &tools,
+                &self.branch_id,
+                request_id,
+                call_id,
+                waiting,
+            );
+        }
+    }
 }
 pub async fn prompt_with_recheck<F>(
     approval: &Approval,
@@ -505,6 +526,7 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("an approval request keeps its kind");
         };
+        self.set_tool_live_approval(&data.source, true);
         let response = async {
             tokio::select! {
                 answer = &mut received => return answer,
@@ -572,6 +594,7 @@ impl Approval {
                     self.cancelled(approval_id, &reason);
                     Err(AdmitError::Denied { reason })
                 } else {
+                    self.set_tool_live_approval(&data.source, false);
                     Ok(())
                 }
             }
@@ -742,6 +765,7 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("an approval request keeps its kind");
         };
+        self.set_tool_live_approval(&data.source, true);
         let response = async {
             tokio::select! {
                 answer = &mut received => return answer,
@@ -900,6 +924,9 @@ impl Approval {
                     if cancel.is_cancelled() {
                         return Err(AdmitError::Cancelled { reason: CANCELLED.into() });
                     }
+                    if result.is_ok() {
+                        self.set_tool_live_approval(&data.source, false);
+                    }
                     return result.map(|()| admitted_target);
                 }
             }
@@ -988,6 +1015,7 @@ impl Approval {
                                 reason: CANCELLED.into(),
                             });
                         }
+                        self.set_tool_live_approval(&data.source, false);
                         Ok(admitted_target)
                     }
                     Err(DecisionError::Closed) => {
@@ -1592,6 +1620,7 @@ pub struct ApprovalPlugin {
     metas: Key<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
+    tools: Option<Key<ToolRegistry>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -1611,6 +1640,10 @@ impl ApprovalPlugin {
                 .registered::<HostPlatform>()
                 .then(|| names.key::<HostPlatform>())
                 .transpose()?,
+            tools: names
+                .registered::<ToolRegistry>()
+                .then(|| names.key::<ToolRegistry>())
+                .transpose()?,
         })
     }
 }
@@ -1619,13 +1652,17 @@ impl DynPlugin for ApprovalPlugin {
         "Approval"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
+        let mut deps = vec![
             self.identity.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.permission.erase(),
             self.policy.erase(),
-        ]
+        ];
+        if let Some(tools) = &self.tools {
+            deps.push(tools.erase());
+        }
+        deps
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -1633,6 +1670,11 @@ impl DynPlugin for ApprovalPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
+            let tools = self
+                .tools
+                .as_ref()
+                .map(|key| ctx.require_at(key).map(|service| Arc::downgrade(&service)))
+                .transpose()?;
             let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
             let identity = ctx.require_at(&self.identity)?.identity();
             let service = Arc::new(Approval {
@@ -1647,6 +1689,7 @@ impl DynPlugin for ApprovalPlugin {
                 metas,
                 grants: self.grants.clone(),
                 platform: self.platform.clone(),
+                tools,
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();

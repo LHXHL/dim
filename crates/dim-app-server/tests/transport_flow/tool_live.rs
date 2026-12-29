@@ -1,9 +1,13 @@
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::host::{
-    ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
+    ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream, ToolConcurrency,
 };
-use dim_agent_types::{ModelRequest, TOOL_LIVE_FEATURE, ToolLiveSnapshot, ToolLiveWaiting};
+use dim_agent_types::{
+    ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE, ToolLiveCall,
+    ToolLivePhase, ToolLiveSnapshot, ToolLiveWaiting,
+};
+use tokio::sync::Notify;
 
 const ASK: &str = r#"tool:ask_user {"questions":[{"header":"Database","question":"Which database?","options":[{"label":"PostgreSQL","description":"managed"},{"label":"SQLite"}]}]}"#;
 
@@ -26,8 +30,8 @@ fn has_feature(client: &Client, feature: &str) -> bool {
 
 fn is_tool_live_notice(notice: &Value) -> bool {
     notice["method"] == "session.notice"
-        && notice["params"]["source"] == "ToolRegistry"
-        && notice["params"]["kind"] == "live"
+        && notice["params"]["source"] == TOOL_LIVE_NOTICE_SOURCE
+        && notice["params"]["kind"] == TOOL_LIVE_NOTICE_KIND
 }
 
 fn parse_live_notice(notice: &Value) -> ToolLiveSnapshot {
@@ -111,7 +115,7 @@ async fn tool_live_questions_respect_opt_in_publication_answer_and_cancel() {
     assert!(!has_feature(&plain, TOOL_LIVE_FEATURE));
     assert!(!has_feature(&v2, TOOL_LIVE_FEATURE));
 
-    let mut params = create(json!(["ask_user"]));
+    let mut params = create(json!(["ask_user", "branch"]));
     params["interactive"] = json!(true);
     let created = opt_in.rpc("session.create", params).await;
     assert_ok(&created);
@@ -406,7 +410,7 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
     let mut client_a = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
     let mut client_b = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
 
-    let mut params = create(json!(["ask_user"]));
+    let mut params = create(json!(["ask_user", "branch"]));
     params["interactive"] = json!(true);
     let created = client_a.rpc("session.create", params).await;
     assert_ok(&created);
@@ -432,7 +436,7 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
     );
 
     let mut both = next_live_notice(&mut client_b).await;
-    while both.waiting.len() < 2 {
+    while both.waiting.len() < 2 || both.batch.is_none() {
         both = next_live_notice(&mut client_b).await;
     }
     let request_id = both.waiting[0].request_id.clone();
@@ -446,6 +450,19 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             ToolLiveWaiting {
                 request_id: request_id.clone(),
                 call_id: "q2".into(),
+            },
+        ]
+    );
+    assert_eq!(
+        both.batch.as_ref().unwrap().calls,
+        vec![
+            ToolLiveCall {
+                call_id: "q1".into(),
+                phase: ToolLivePhase::Pending,
+            },
+            ToolLiveCall {
+                call_id: "q2".into(),
+                phase: ToolLivePhase::Pending,
             },
         ]
     );
@@ -464,16 +481,52 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             )
             .await,
     );
-    let after_first = next_live_notice(&mut client_b).await;
-    assert!(after_first.revision > both.revision);
+    let mut observed = Vec::new();
+    let mut last = both.clone();
+    loop {
+        let next = next_live_notice(&mut client_b).await;
+        assert!(next.revision > last.revision);
+        if let Some(batch) = &next.batch {
+            assert!(
+                batch
+                    .calls
+                    .iter()
+                    .all(|call| call.phase != ToolLivePhase::Active),
+                "ask_user must never become active: {next:?}"
+            );
+        }
+        observed.push(next.clone());
+        last = next;
+        if last.waiting.len() == 1
+            && last
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.calls[0].phase == ToolLivePhase::Ended)
+        {
+            break;
+        }
+    }
     assert_eq!(
-        after_first.waiting,
+        observed[0].waiting,
         vec![ToolLiveWaiting {
             request_id: request_id.clone(),
             call_id: "q2".into(),
         }]
     );
-    assert_eq!(read_live(&mut client_b, &sid, "main").await, after_first);
+    assert_eq!(
+        last.batch.as_ref().unwrap().calls,
+        vec![
+            ToolLiveCall {
+                call_id: "q1".into(),
+                phase: ToolLivePhase::Ended,
+            },
+            ToolLiveCall {
+                call_id: "q2".into(),
+                phase: ToolLivePhase::Pending,
+            },
+        ]
+    );
+    assert_eq!(read_live(&mut client_b, &sid, "main").await, last);
 
     assert_ok(
         &client_b
@@ -489,11 +542,791 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             )
             .await,
     );
-    let after_second = next_live_notice(&mut client_b).await;
-    assert!(after_second.revision > after_first.revision);
-    assert!(after_second.waiting.is_empty());
+    let mut final_snap = last;
+    while !final_snap.waiting.is_empty() || final_snap.batch.is_some() {
+        let next = next_live_notice(&mut client_b).await;
+        assert!(next.revision > final_snap.revision);
+        if let Some(batch) = &next.batch {
+            assert!(
+                batch
+                    .calls
+                    .iter()
+                    .all(|call| call.phase != ToolLivePhase::Active),
+                "ask_user must never become active: {next:?}"
+            );
+        }
+        final_snap = next;
+    }
+    assert_eq!(read_live(&mut client_b, &sid, "main").await, final_snap);
     assert_ok(
         &client_a
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct ScriptedBatchModel {
+    calls: Vec<ToolCall>,
+    requests: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
+}
+
+impl ScriptedBatchModel {
+    fn new(calls: Vec<ToolCall>) -> Self {
+        Self {
+            calls,
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ModelDriver for ScriptedBatchModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        self.requests.lock().unwrap().push(request.clone());
+        let first = dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
+            .is_some_and(|message| message.role == dim_agent_types::Role::User);
+        let calls = if first {
+            self.calls.clone()
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: "scripted".into(),
+            })];
+            if calls.is_empty() {
+                chunks.push(Ok(ModelChunk::Text("done".into())));
+                chunks.push(Ok(ModelChunk::TextEnd));
+                chunks.push(Ok(ModelChunk::MessageStop {
+                    message_id: "scripted".into(),
+                    reason: ModelStopReason::EndTurn,
+                }));
+                return Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream);
+            }
+            for call in calls {
+                chunks.push(Ok(ModelChunk::ToolStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                }));
+                chunks.push(Ok(ModelChunk::ToolUse(call)));
+            }
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id: "scripted".into(),
+                reason: ModelStopReason::ToolUse,
+            }));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+struct BlockingReadTool {
+    entered: Notify,
+    release: Notify,
+}
+
+impl ToolDriver for BlockingReadTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut def = dim_agent_capabilities::tool_registry::definition(
+            "slow_read",
+            "Blocking concurrent read",
+            json!({"type": "object"}),
+        );
+        def.risk = Some("read".into());
+        vec![def]
+    }
+
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Concurrent
+    }
+
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                _ = self.release.notified() => Ok(ToolResult::text("read output")),
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_read_and_question_batch_reports_read_ended_before_batch_result() {
+    let store = Store::new();
+    let read_tool = Arc::new(BlockingReadTool {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let question_input = serde_json::from_value(json!({
+        "questions": [{
+            "question": "Continue?",
+            "options": [{"label": "Yes"}, {"label": "No"}]
+        }]
+    }))
+    .unwrap();
+    let model = Arc::new(ScriptedBatchModel::new(vec![
+        ToolCall {
+            id: "read-1".into(),
+            name: "slow_read".into(),
+            input: Default::default(),
+        },
+        ToolCall {
+            id: "question-1".into(),
+            name: "ask_user".into(),
+            input: question_input,
+        },
+    ]));
+    let server = launch_inner_with_model(
+        read_tool.clone(),
+        Some(model.clone()),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+
+    let mut opt_in = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut plain = Client::new_version_without_features(&server, false, 4).await;
+
+    let created = opt_in
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "interactive": true,
+                "tools": ["slow_read", "ask_user"],
+                "permissionPolicy": {"allowedTools": ["slow_read", "ask_user"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &opt_in
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(&plain.rpc("session.attach", json!({"sessionId": sid})).await);
+
+    assert_ok(
+        &opt_in
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+            )
+            .await,
+    );
+
+    settled("slow_read entered execution", read_tool.entered.notified()).await;
+    let mut running = next_live_notice(&mut opt_in).await;
+    while running.waiting.is_empty() || running.batch.is_none() {
+        running = next_live_notice(&mut opt_in).await;
+    }
+    let request_id = running.waiting[0].request_id.clone();
+    let call_event_id = running.batch.as_ref().unwrap().call_event_id.clone();
+    assert_eq!(
+        running.waiting,
+        vec![ToolLiveWaiting {
+            request_id: request_id.clone(),
+            call_id: "question-1".into(),
+        }]
+    );
+    assert_eq!(
+        running.batch.as_ref().unwrap().calls,
+        vec![
+            ToolLiveCall {
+                call_id: "read-1".into(),
+                phase: ToolLivePhase::Active,
+            },
+            ToolLiveCall {
+                call_id: "question-1".into(),
+                phase: ToolLivePhase::Pending,
+            },
+        ]
+    );
+    assert_eq!(read_live(&mut opt_in, &sid, "main").await, running);
+
+    read_tool.release.notify_one();
+    let read_done = next_live_notice(&mut opt_in).await;
+    assert!(read_done.revision > running.revision);
+    assert_eq!(read_done.waiting, running.waiting);
+    let batch = read_done.batch.as_ref().expect("batch remains open");
+    assert_eq!(batch.request_id, request_id);
+    assert_eq!(batch.call_event_id, call_event_id);
+    assert_eq!(
+        batch.calls,
+        vec![
+            ToolLiveCall {
+                call_id: "read-1".into(),
+                phase: ToolLivePhase::Ended,
+            },
+            ToolLiveCall {
+                call_id: "question-1".into(),
+                phase: ToolLivePhase::Pending,
+            },
+        ]
+    );
+    assert!(
+        opt_in.notices.iter().all(|n| {
+            !(n["method"] == "session.event" && n["params"]["event"]["name"] == "tool-result")
+        }),
+        "read became ended before the batch result was emitted"
+    );
+
+    assert_ok(
+        &opt_in
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "callId": "question-1",
+                    "answers": [{"questionId": "1", "selected": ["Yes"]}]
+                }),
+            )
+            .await,
+    );
+    let mut cleared = read_done;
+    while !cleared.waiting.is_empty() || cleared.batch.is_some() {
+        let next = next_live_notice(&mut opt_in).await;
+        assert!(next.revision > cleared.revision);
+        cleared = next;
+    }
+    let result_event = step(&mut plain, "tool-result").await;
+    let results = result_event["event"]["data"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["call_id"], "read-1");
+    assert_eq!(results[1]["call_id"], "question-1");
+    assert_ok(
+        &opt_in
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(plain.notices.iter().all(|n| !is_tool_live_notice(n)));
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct SegmentedApprovalTools {
+    prepare_a_entered: Notify,
+    prepare_a_release: Notify,
+    run_b_entered: Notify,
+    run_b_release: Notify,
+    run_c_entered: Notify,
+    run_c_release: Notify,
+}
+
+impl ToolDriver for SegmentedApprovalTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut write_a = dim_agent_capabilities::tool_registry::definition(
+            "write_a",
+            "First exclusive write",
+            json!({"type": "object"}),
+        );
+        write_a.risk = Some("write_filesystem".into());
+        let mut write_b = dim_agent_capabilities::tool_registry::definition(
+            "write_b",
+            "Second exclusive write",
+            json!({"type": "object"}),
+        );
+        write_b.risk = Some("write_filesystem".into());
+        let mut read_c = dim_agent_capabilities::tool_registry::definition(
+            "read_c",
+            "Trailing concurrent read",
+            json!({"type": "object"}),
+        );
+        read_c.risk = Some("read".into());
+        vec![write_a, write_b, read_c]
+    }
+
+    fn resolve_write(&self, call: ToolCall, cancel: CancellationToken) -> HostFuture<'_, ToolCall> {
+        Box::pin(async move {
+            if call.name == "write_a" {
+                self.prepare_a_entered.notify_one();
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = self.prepare_a_release.notified() => {}
+                }
+            }
+            Ok(call)
+        })
+    }
+
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
+        if call.name == "read_c" {
+            ToolConcurrency::Concurrent
+        } else {
+            ToolConcurrency::Exclusive
+        }
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            match call.name.as_str() {
+                "write_b" => {
+                    self.run_b_entered.notify_one();
+                    tokio::select! {
+                        _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                        _ = self.run_b_release.notified() => Ok(ToolResult::text("b ok")),
+                    }
+                }
+                "read_c" => {
+                    self.run_c_entered.notify_one();
+                    tokio::select! {
+                        _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                        _ = self.run_c_release.notified() => Ok(ToolResult::text("c ok")),
+                    }
+                }
+                _ => Ok(ToolResult::text("ok")),
+            }
+        })
+    }
+}
+
+async fn next_approval_request(client: &mut Client) -> Value {
+    client.notice("approval.request").await["params"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segmented_batch_approvals_transition_active_to_pending_and_merge_handover() {
+    let store = Store::new();
+    let workspace = temp_dir("tool-live-ws-");
+    let outside = temp_dir("tool-live-outside-");
+    let outside_a = outside.path().join("a.txt").to_string_lossy().into_owned();
+    let outside_b = outside.path().join("b.txt").to_string_lossy().into_owned();
+    let tools = Arc::new(SegmentedApprovalTools {
+        prepare_a_entered: Notify::new(),
+        prepare_a_release: Notify::new(),
+        run_b_entered: Notify::new(),
+        run_b_release: Notify::new(),
+        run_c_entered: Notify::new(),
+        run_c_release: Notify::new(),
+    });
+    let model = Arc::new(ScriptedBatchModel::new(vec![
+        ToolCall {
+            id: "a".into(),
+            name: "write_a".into(),
+            input: serde_json::from_value(json!({"path": outside_a})).unwrap(),
+        },
+        ToolCall {
+            id: "b".into(),
+            name: "write_b".into(),
+            input: serde_json::from_value(json!({"path": outside_b})).unwrap(),
+        },
+        ToolCall {
+            id: "c".into(),
+            name: "read_c".into(),
+            input: Default::default(),
+        },
+    ]));
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": workspace.path(),
+                "interactive": true,
+                "tools": ["write_a", "write_b", "read_c"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["read_c"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+            )
+            .await,
+    );
+
+    settled(
+        "write_a entered write preparation",
+        tools.prepare_a_entered.notified(),
+    )
+    .await;
+    let preparing = next_live_notice(&mut client).await;
+    let phases = |snap: &ToolLiveSnapshot| -> Vec<ToolLivePhase> {
+        snap.batch
+            .as_ref()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|c| c.phase)
+            .collect()
+    };
+    assert_eq!(
+        phases(&preparing),
+        vec![
+            ToolLivePhase::Active,
+            ToolLivePhase::Pending,
+            ToolLivePhase::Pending,
+        ]
+    );
+
+    let approval_b = next_approval_request(&mut client).await;
+    assert_eq!(approval_b["call"]["name"], "write_b");
+    let approval_b_id = approval_b["requestId"].as_str().unwrap().to_owned();
+
+    tools.prepare_a_release.notify_one();
+    let approval_a = next_approval_request(&mut client).await;
+    assert_eq!(approval_a["call"]["name"], "write_a");
+    let approval_a_id = approval_a["requestId"].as_str().unwrap().to_owned();
+
+    let blocked = next_live_notice(&mut client).await;
+    assert!(blocked.revision > preparing.revision);
+    assert_eq!(
+        phases(&blocked),
+        vec![
+            ToolLivePhase::Pending,
+            ToolLivePhase::Pending,
+            ToolLivePhase::Pending,
+        ]
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": approval_b_id,
+                    "decision": "allow"
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        read_live(&mut client, &sid, "main").await,
+        blocked,
+        "approving a call in a later segment keeps it pending with no revision bump"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": approval_a_id,
+                    "decision": "deny"
+                }),
+            )
+            .await,
+    );
+    settled("write_b started executing", tools.run_b_entered.notified()).await;
+    let handed_to_b = next_live_notice(&mut client).await;
+    assert!(handed_to_b.revision > blocked.revision);
+    assert_eq!(
+        phases(&handed_to_b),
+        vec![
+            ToolLivePhase::Ended,
+            ToolLivePhase::Active,
+            ToolLivePhase::Pending,
+        ],
+        "denying segment 0 merges ended + next-segment activation without flashing a active"
+    );
+
+    tools.run_b_release.notify_one();
+    settled("read_c started executing", tools.run_c_entered.notified()).await;
+    let handed_to_c = next_live_notice(&mut client).await;
+    assert!(handed_to_c.revision > handed_to_b.revision);
+    assert_eq!(
+        phases(&handed_to_c),
+        vec![
+            ToolLivePhase::Ended,
+            ToolLivePhase::Ended,
+            ToolLivePhase::Active,
+        ]
+    );
+
+    tools.run_c_release.notify_one();
+    let done = next_live_notice(&mut client).await;
+    assert!(done.revision > handed_to_c.revision);
+    assert!(done.batch.is_none());
+    assert!(done.waiting.is_empty());
+    assert_eq!(read_live(&mut client, &sid, "main").await, done);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_end_and_reload_clean_state_and_keep_revisions_monotonic() {
+    let store = Store::new();
+    let config = store.config();
+    let server = launch_with(
+        Arc::new(MockTools),
+        config.clone(),
+        dim_agent_questions::install,
+    )
+    .await
+    .0;
+
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user", "branch"]));
+    params["interactive"] = json!(true);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    let main_initial = read_live(&mut client, &sid, "main").await;
+    let head = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": sid, "branchId": "main", "after": 0, "limit": 16}),
+        )
+        .await["result"]["through"]
+        .as_u64()
+        .unwrap();
+    let child_created = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": head, "prompt": ASK}),
+        )
+        .await;
+    assert_ok(&child_created);
+    let child = child_created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut child_waiting = next_live_notice(&mut client).await;
+    while child_waiting.branch_id != child || child_waiting.waiting.is_empty() {
+        child_waiting = next_live_notice(&mut client).await;
+    }
+    assert!(child_waiting.revision > main_initial.revision);
+    assert_eq!(read_live(&mut client, &sid, &child).await, child_waiting);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": sid, "branchId": child}),
+            )
+            .await,
+    );
+    let mut child_cleared = next_live_notice(&mut client).await;
+    while child_cleared.branch_id != child || !child_cleared.waiting.is_empty() {
+        child_cleared = next_live_notice(&mut client).await;
+    }
+    assert!(child_cleared.revision > child_waiting.revision);
+    assert!(child_cleared.batch.is_none());
+    assert_eq!(read_live(&mut client, &sid, &child).await, child_cleared);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (restarted, agent) =
+        launch_with(Arc::new(MockTools), config, dim_agent_questions::install).await;
+    assert!(agent.get_session(&sid).is_none());
+    let mut reader = Client::new_version_offering(&restarted, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let restored = read_live(&mut reader, &sid, "main").await;
+    assert!(
+        restored.revision > child_cleared.revision,
+        "a fresh ToolRegistry generation in the same server process mints a larger revision even when empty"
+    );
+    assert!(restored.waiting.is_empty());
+    assert!(restored.batch.is_none());
+
+    drop(reader);
+    drop(agent);
+    restarted.shutdown();
+    restarted.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_buffering_coalesces_live_notices_and_read_waits_for_initial_replay() {
+    let store = Store::new();
+    let server = launch_live(&store).await;
+
+    let mut driver = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user", "branch"]));
+    params["interactive"] = json!(true);
+    let created = driver.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &driver
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    let mut observer = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let publish_hold = server.hold_next_attach_publish().unwrap();
+    let attach_req = observer
+        .send("session.attach", json!({"sessionId": sid}))
+        .await;
+    settled(
+        "observer attach entered publish hold",
+        publish_hold.entered.notified(),
+    )
+    .await;
+
+    assert_ok(
+        &driver
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": ASK}),
+            )
+            .await,
+    );
+    let published = next_live_notice(&mut driver).await;
+    assert_eq!(published.waiting.len(), 1);
+    let waiting = &published.waiting[0];
+    assert_ok(
+        &driver
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": waiting.request_id,
+                    "callId": waiting.call_id,
+                    "answers": [{"questionId": "1", "selected": ["SQLite"]}]
+                }),
+            )
+            .await,
+    );
+    let cleared = next_live_notice(&mut driver).await;
+    assert!(cleared.revision > published.revision);
+    assert!(cleared.waiting.is_empty());
+    assert_ok(
+        &driver
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    publish_hold.release.notify_one();
+    let attach_reply = observer.response(attach_req).await;
+    assert_ok(&attach_reply);
+    let live_after_coalesce = next_live_notice(&mut observer).await;
+    assert_eq!(
+        live_after_coalesce, cleared,
+        "buffering coalesces multiple live notices on the same branch to the highest revision"
+    );
+    let remaining_live: Vec<_> = observer
+        .notices
+        .iter()
+        .filter(|n| is_tool_live_notice(n))
+        .collect();
+    assert!(remaining_live.is_empty());
+
+    let mut replayer = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let replay_hold = server.hold_next_attach_replay().unwrap();
+    let attach_reply = replayer
+        .rpc("session.attach", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&attach_reply);
+    settled(
+        "replayer attach entered post-reply replay hold",
+        replay_hold.entered.notified(),
+    )
+    .await;
+
+    assert_ok(
+        &driver
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": ASK}),
+            )
+            .await,
+    );
+    let waiting_2 = next_live_notice(&mut driver).await;
+    assert_eq!(waiting_2.waiting.len(), 1);
+
+    let read_req = replayer
+        .send(
+            TOOL_LIVE_FEATURE,
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    replay_hold.release.notify_one();
+    let read_reply = replayer.response(read_req).await;
+    assert_ok(&read_reply);
+    let read_snap: ToolLiveSnapshot = serde_json::from_value(read_reply["result"].clone()).unwrap();
+    let noticed_2 = next_live_notice(&mut replayer).await;
+    let best = if read_snap.revision >= noticed_2.revision {
+        read_snap
+    } else {
+        noticed_2
+    };
+    assert_eq!(best, waiting_2);
+
+    assert_ok(
+        &driver
+            .rpc(
+                "session.stop",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &driver
             .rpc(
                 "session.idle",
                 json!({"sessionId": sid, "branchId": "main"}),

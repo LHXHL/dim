@@ -76,8 +76,7 @@ impl DynPlugin for ToolMethodsPlugin {
                         if call.method == TOOL_LIVE_FEATURE {
                             let p: LiveParams = params(call.params)?;
                             tree.line(p.branch_id.clone())?;
-                            let snapshot = registry
-                                .try_live_snapshot(&p.branch_id)
+                            let snapshot = ToolRegistry::try_live_snapshot(&registry, &p.branch_id)
                                 .ok_or_else(RpcError::reloading)?;
                             return Ok(
                                 serde_json::to_value(snapshot).expect("tool live snapshot is JSON")

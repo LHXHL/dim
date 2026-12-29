@@ -25,6 +25,10 @@ pub const SESSION_LAGGED_FEATURE: &str = "session.lagged";
 
 pub const TOOL_LIVE_FEATURE: &str = "session.tool.live";
 
+pub const TOOL_LIVE_NOTICE_SOURCE: &str = "ToolRegistry";
+
+pub const TOOL_LIVE_NOTICE_KIND: &str = "live";
+
 pub const MCP_ELICITATION_FORM_FEATURE: &str = "session.mcp_elicitation.form";
 
 pub const MCP_ELICITATION_URL_FEATURE: &str = "session.mcp_elicitation.url";

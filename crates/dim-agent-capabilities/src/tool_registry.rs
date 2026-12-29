@@ -591,11 +591,64 @@ struct Live {
     sealed: bool,
 }
 
+pub(crate) struct LiveBatchEntry {
+    pub(crate) call_id: String,
+    pub(crate) segment: usize,
+    pub(crate) is_ask_user: bool,
+}
+
+struct LiveBatchCall {
+    call_id: String,
+    segment: usize,
+    is_ask_user: bool,
+    waiting_approval: bool,
+    ended: bool,
+}
+
+struct LiveBatch {
+    request_id: String,
+    call_event_id: String,
+    calls: Vec<LiveBatchCall>,
+}
+
+impl LiveBatch {
+    fn to_snapshot(&self) -> ToolLiveBatch {
+        let head_segment = self
+            .calls
+            .iter()
+            .filter(|call| !call.ended)
+            .map(|call| call.segment)
+            .min()
+            .unwrap_or(usize::MAX);
+        ToolLiveBatch {
+            request_id: self.request_id.clone(),
+            call_event_id: self.call_event_id.clone(),
+            calls: self
+                .calls
+                .iter()
+                .map(|call| ToolLiveCall {
+                    call_id: call.call_id.clone(),
+                    phase: if call.ended {
+                        ToolLivePhase::Ended
+                    } else if call.is_ask_user
+                        || call.segment > head_segment
+                        || call.waiting_approval
+                    {
+                        ToolLivePhase::Pending
+                    } else {
+                        ToolLivePhase::Active
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct LiveBranch {
     revision: u64,
     waiting: BTreeSet<(String, String)>,
-    batch: Option<ToolLiveBatch>,
+    batch: Option<LiveBatch>,
 }
 
 impl LiveBranch {
@@ -615,14 +668,14 @@ impl LiveBranch {
                     call_id: call_id.clone(),
                 })
                 .collect(),
-            batch: self.batch.clone(),
+            batch: self.batch.as_ref().map(LiveBatch::to_snapshot),
         }
     }
 }
 
 impl ToolRegistry {
-    pub fn try_live_snapshot(&self, branch_id: &str) -> Option<ToolLiveSnapshot> {
-        let mut live = self.live.lock().unwrap();
+    pub(crate) fn try_live_snapshot(registry: &Self, branch_id: &str) -> Option<ToolLiveSnapshot> {
+        let mut live = registry.live.lock().unwrap();
         if live.sealed {
             return None;
         }
@@ -645,7 +698,7 @@ impl ToolRegistry {
         })
     }
 
-    pub fn set_live_emitter(&self, emitter: LiveEmitter) {
+    fn set_live_emitter(&self, emitter: LiveEmitter) {
         let mut live = self.live.lock().unwrap();
         if !live.sealed {
             live.emitter = Some(emitter);
@@ -653,14 +706,14 @@ impl ToolRegistry {
     }
 
     pub fn live_waiting_deferred(
-        &self,
+        registry: &Self,
         branch_id: &str,
         request_id: &str,
         call_id: &str,
         waiting: bool,
     ) -> LiveUpdate {
         let key = (request_id.to_owned(), call_id.to_owned());
-        self.change_live_deferred(branch_id, move |branch| {
+        registry.change_live_deferred(branch_id, move |branch| {
             if waiting {
                 branch.waiting.insert(key)
             } else {
@@ -669,13 +722,8 @@ impl ToolRegistry {
         })
     }
 
-    pub fn live_waiting(&self, branch_id: &str, request_id: &str, call_id: &str, waiting: bool) {
-        self.live_waiting_deferred(branch_id, request_id, call_id, waiting)
-            .emit();
-    }
-
     pub fn clear_live_waiting_deferred(
-        &self,
+        registry: &Self,
         keys: &[(String, String, String)],
     ) -> Vec<LiveUpdate> {
         let mut by_branch: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
@@ -687,7 +735,7 @@ impl ToolRegistry {
         }
         let mut updates = Vec::with_capacity(by_branch.len());
         for (branch_id, items) in by_branch {
-            let update = self.change_live_deferred(branch_id, |branch| {
+            let update = registry.change_live_deferred(branch_id, |branch| {
                 let mut changed = false;
                 for (request_id, call_id) in items {
                     changed |= branch
@@ -703,34 +751,160 @@ impl ToolRegistry {
         updates
     }
 
-    pub fn live_batch(&self, branch_id: &str, batch: Option<ToolLiveBatch>) {
-        self.change_live_deferred(branch_id, move |branch| {
-            if branch.batch == batch {
-                return false;
-            }
-            branch.batch = batch;
-            true
-        })
-        .emit();
+    pub(crate) fn start_live_batch(
+        registry: &Self,
+        branch_id: &str,
+        request_id: String,
+        call_event_id: String,
+        entries: Vec<LiveBatchEntry>,
+    ) {
+        if entries.len() < 2 {
+            return;
+        }
+        let batch = LiveBatch {
+            request_id,
+            call_event_id,
+            calls: entries
+                .into_iter()
+                .map(|entry| LiveBatchCall {
+                    call_id: entry.call_id,
+                    segment: entry.segment,
+                    is_ask_user: entry.is_ask_user,
+                    waiting_approval: false,
+                    ended: false,
+                })
+                .collect(),
+        };
+        registry
+            .change_live_deferred(branch_id, move |branch| {
+                branch.batch = Some(batch);
+                true
+            })
+            .emit();
     }
 
-    pub fn clear_live_branch(&self, branch_id: &str) {
-        self.change_live_deferred(branch_id, |branch| {
-            if branch.waiting.is_empty() && branch.batch.is_none() {
-                return false;
-            }
-            branch.waiting.clear();
-            branch.batch = None;
-            true
-        })
-        .emit();
+    pub(crate) fn live_batch_approval(
+        registry: &Self,
+        branch_id: &str,
+        request_id: &str,
+        call_id: &str,
+        waiting: bool,
+    ) {
+        registry
+            .change_live_deferred(branch_id, |branch| {
+                let Some(batch) = branch.batch.as_mut() else {
+                    return false;
+                };
+                if batch.request_id != request_id {
+                    return false;
+                }
+                let before = batch.to_snapshot();
+                let Some(call) = batch.calls.iter_mut().find(|call| call.call_id == call_id) else {
+                    return false;
+                };
+                if call.waiting_approval == waiting {
+                    return false;
+                }
+                call.waiting_approval = waiting;
+                batch.to_snapshot() != before
+            })
+            .emit();
+    }
+
+    pub(crate) fn end_live_batch_call(
+        registry: &Self,
+        branch_id: &str,
+        call_event_id: &str,
+        index: usize,
+    ) {
+        registry
+            .change_live_deferred(branch_id, |branch| {
+                let Some(batch) = branch.batch.as_mut() else {
+                    return false;
+                };
+                if batch.call_event_id != call_event_id {
+                    return false;
+                }
+                let Some(call) = batch.calls.get_mut(index) else {
+                    return false;
+                };
+                if call.ended {
+                    return false;
+                }
+                call.ended = true;
+                if batch.calls.iter().all(|call| call.ended) {
+                    branch.batch = None;
+                }
+                true
+            })
+            .emit();
+    }
+
+    pub(crate) fn finish_live_batch(registry: &Self, branch_id: &str, call_event_id: &str) {
+        registry
+            .change_live_deferred(branch_id, |branch| {
+                if branch
+                    .batch
+                    .as_ref()
+                    .is_some_and(|batch| batch.call_event_id == call_event_id)
+                {
+                    branch.batch = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .emit();
+    }
+
+    pub(crate) fn clear_live_batch(registry: &Self, branch_id: &str) {
+        registry
+            .change_live_deferred(branch_id, |branch| branch.batch.take().is_some())
+            .emit();
+    }
+
+    pub(crate) fn clear_live_branch(registry: &Self, branch_id: &str) {
+        registry
+            .change_live_deferred(branch_id, |branch| {
+                if branch.waiting.is_empty() && branch.batch.is_none() {
+                    return false;
+                }
+                branch.waiting.clear();
+                branch.batch = None;
+                true
+            })
+            .emit();
     }
 
     fn seal_live(&self) {
-        let mut live = self.live.lock().unwrap();
-        live.sealed = true;
-        live.branches.clear();
-        live.emitter = None;
+        let updates: Vec<LiveUpdate> = {
+            let mut live = self.live.lock().unwrap();
+            live.sealed = true;
+            let emitter = live.emitter.take();
+            let branches = std::mem::take(&mut live.branches);
+            let Some(emitter) = emitter else {
+                return;
+            };
+            branches
+                .into_keys()
+                .map(|branch_id| {
+                    let revision = next_live_revision();
+                    live.last_revision = Some(revision);
+                    LiveUpdate(Some((
+                        ToolLiveSnapshot {
+                            branch_id,
+                            revision,
+                            waiting: Vec::new(),
+                            batch: None,
+                        },
+                        emitter.clone(),
+                    )))
+                })
+                .collect()
+        };
+        for update in updates {
+            update.emit();
+        }
     }
 
     fn change_live_deferred(
@@ -2046,8 +2220,8 @@ impl DynPlugin for ToolRegistryPlugin {
                     &live_ctx,
                     &live_session_id,
                     crate::host::session_broadcast::SessionNotice {
-                        source: "ToolRegistry".into(),
-                        kind: "live".into(),
+                        source: TOOL_LIVE_NOTICE_SOURCE.into(),
+                        kind: TOOL_LIVE_NOTICE_KIND.into(),
                         data,
                     },
                 );
@@ -2578,21 +2752,26 @@ mod tests {
             sink.lock().unwrap().push(snapshot);
         }));
 
-        let initial = reg.try_live_snapshot("main").unwrap();
+        let initial = ToolRegistry::try_live_snapshot(&reg, "main").unwrap();
         assert!(initial.revision > 0);
         assert!(initial.waiting.is_empty());
         assert!(initial.batch.is_none());
         assert!(reg.live.lock().unwrap().branches.is_empty());
-        assert_eq!(reg.try_live_snapshot("main").unwrap(), initial);
         assert_eq!(
-            reg.try_live_snapshot("other").unwrap().revision,
+            ToolRegistry::try_live_snapshot(&reg, "main").unwrap(),
+            initial
+        );
+        assert_eq!(
+            ToolRegistry::try_live_snapshot(&reg, "other")
+                .unwrap()
+                .revision,
             initial.revision
         );
         assert!(reg.live.lock().unwrap().branches.is_empty());
 
-        reg.live_waiting("main", "r1", "c1", true);
-        reg.live_waiting("main", "r1", "c1", true);
-        reg.live_waiting("main", "r1", "c2", true);
+        ToolRegistry::live_waiting_deferred(&reg, "main", "r1", "c1", true).emit();
+        ToolRegistry::live_waiting_deferred(&reg, "main", "r1", "c1", true).emit();
+        ToolRegistry::live_waiting_deferred(&reg, "main", "r1", "c2", true).emit();
         let events = emitted.lock().unwrap().clone();
         assert_eq!(events.len(), 2);
         assert!(events[0].revision > initial.revision);
@@ -2610,30 +2789,203 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(reg.try_live_snapshot("main").unwrap(), events[1]);
+        assert_eq!(
+            ToolRegistry::try_live_snapshot(&reg, "main").unwrap(),
+            events[1]
+        );
 
-        reg.live_waiting("main", "r1", "c1", false);
-        reg.live_waiting("main", "r1", "c2", false);
+        ToolRegistry::live_waiting_deferred(&reg, "main", "r1", "c1", false).emit();
+        ToolRegistry::live_waiting_deferred(&reg, "main", "r1", "c2", false).emit();
         let events = emitted.lock().unwrap().clone();
         assert_eq!(events.len(), 4);
         assert!(events[2].revision > events[1].revision);
         assert!(events[3].revision > events[2].revision);
         assert!(events[3].waiting.is_empty());
         assert!(reg.live.lock().unwrap().branches.is_empty());
-        assert_eq!(reg.try_live_snapshot("main").unwrap(), events[3]);
+        assert_eq!(
+            ToolRegistry::try_live_snapshot(&reg, "main").unwrap(),
+            events[3]
+        );
         assert!(reg.live.lock().unwrap().branches.is_empty());
 
         let before_seal = events[3].revision;
         reg.seal_live();
-        assert!(reg.try_live_snapshot("main").is_none());
-        reg.live_waiting("main", "r2", "c3", true);
+        assert!(ToolRegistry::try_live_snapshot(&reg, "main").is_none());
+        ToolRegistry::live_waiting_deferred(&reg, "main", "r2", "c3", true).emit();
         assert_eq!(emitted.lock().unwrap().len(), 4);
 
         let replacement = registry(None, Vec::new());
-        let fresh = replacement.try_live_snapshot("main").unwrap();
+        let fresh = ToolRegistry::try_live_snapshot(&replacement, "main").unwrap();
         assert!(fresh.revision > before_seal);
         assert!(fresh.waiting.is_empty());
         assert!(fresh.batch.is_none());
         assert!(replacement.live.lock().unwrap().branches.is_empty());
+    }
+
+    #[test]
+    fn live_batch_merges_segments_approvals_and_ask_user_into_three_phases() {
+        let reg = registry(None, Vec::new());
+        let emitted = Arc::new(Mutex::new(Vec::<ToolLiveSnapshot>::new()));
+        let sink = emitted.clone();
+        reg.set_live_emitter(Arc::new(move |snapshot| {
+            sink.lock().unwrap().push(snapshot);
+        }));
+
+        ToolRegistry::start_live_batch(
+            &reg,
+            "main",
+            "r1".into(),
+            "e1".into(),
+            vec![
+                LiveBatchEntry {
+                    call_id: "x0".into(),
+                    segment: 0,
+                    is_ask_user: false,
+                },
+                LiveBatchEntry {
+                    call_id: "x1".into(),
+                    segment: 1,
+                    is_ask_user: false,
+                },
+                LiveBatchEntry {
+                    call_id: "c2".into(),
+                    segment: 2,
+                    is_ask_user: false,
+                },
+                LiveBatchEntry {
+                    call_id: "q3".into(),
+                    segment: 2,
+                    is_ask_user: true,
+                },
+            ],
+        );
+        let phases = |snap: &ToolLiveSnapshot| -> Vec<ToolLivePhase> {
+            snap.batch
+                .as_ref()
+                .unwrap()
+                .calls
+                .iter()
+                .map(|c| c.phase)
+                .collect()
+        };
+        assert_eq!(
+            phases(&emitted.lock().unwrap()[0]),
+            vec![
+                ToolLivePhase::Active,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+            ]
+        );
+
+        ToolRegistry::live_batch_approval(&reg, "main", "r1", "x0", true);
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+        assert_eq!(
+            phases(&emitted.lock().unwrap()[1]),
+            vec![
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+            ]
+        );
+
+        ToolRegistry::live_batch_approval(&reg, "main", "r1", "c2", true);
+        ToolRegistry::live_batch_approval(&reg, "main", "r1", "c2", false);
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            2,
+            "approval changes behind the head segment emit no snapshot"
+        );
+
+        ToolRegistry::live_batch_approval(&reg, "main", "r1", "x0", false);
+        assert_eq!(emitted.lock().unwrap().len(), 3);
+        assert_eq!(
+            phases(&emitted.lock().unwrap()[2]),
+            vec![
+                ToolLivePhase::Active,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+            ]
+        );
+
+        ToolRegistry::end_live_batch_call(&reg, "main", "e1", 1);
+        assert_eq!(emitted.lock().unwrap().len(), 4);
+        assert_eq!(
+            phases(&emitted.lock().unwrap()[3]),
+            vec![
+                ToolLivePhase::Active,
+                ToolLivePhase::Ended,
+                ToolLivePhase::Pending,
+                ToolLivePhase::Pending,
+            ]
+        );
+
+        ToolRegistry::end_live_batch_call(&reg, "main", "e1", 0);
+        assert_eq!(emitted.lock().unwrap().len(), 5);
+        assert_eq!(
+            phases(&emitted.lock().unwrap()[4]),
+            vec![
+                ToolLivePhase::Ended,
+                ToolLivePhase::Ended,
+                ToolLivePhase::Active,
+                ToolLivePhase::Pending,
+            ]
+        );
+
+        ToolRegistry::end_live_batch_call(&reg, "main", "e1", 2);
+        assert_eq!(emitted.lock().unwrap().len(), 6);
+        assert_eq!(
+            phases(&emitted.lock().unwrap()[5]),
+            vec![
+                ToolLivePhase::Ended,
+                ToolLivePhase::Ended,
+                ToolLivePhase::Ended,
+                ToolLivePhase::Pending,
+            ]
+        );
+
+        ToolRegistry::end_live_batch_call(&reg, "main", "e1", 3);
+        let events = emitted.lock().unwrap().clone();
+        assert_eq!(events.len(), 7);
+        assert!(events[6].batch.is_none());
+        assert!(reg.live.lock().unwrap().branches.is_empty());
+        assert_eq!(
+            ToolRegistry::try_live_snapshot(&reg, "main").unwrap(),
+            events[6]
+        );
+        for pair in events.windows(2) {
+            assert!(pair[1].revision > pair[0].revision);
+        }
+
+        ToolRegistry::start_live_batch(
+            &reg,
+            "main",
+            "r2".into(),
+            "e2".into(),
+            vec![
+                LiveBatchEntry {
+                    call_id: "a".into(),
+                    segment: 0,
+                    is_ask_user: false,
+                },
+                LiveBatchEntry {
+                    call_id: "b".into(),
+                    segment: 0,
+                    is_ask_user: false,
+                },
+            ],
+        );
+        reg.seal_live();
+        let events = emitted.lock().unwrap().clone();
+        assert_eq!(events.len(), 9);
+        assert!(events[7].batch.is_some());
+        assert!(events[8].batch.is_none());
+        assert!(events[8].waiting.is_empty());
+        assert!(events[8].revision > events[7].revision);
+        assert!(ToolRegistry::try_live_snapshot(&reg, "main").is_none());
+        ToolRegistry::end_live_batch_call(&reg, "main", "e2", 0);
+        assert_eq!(emitted.lock().unwrap().len(), 9);
     }
 }

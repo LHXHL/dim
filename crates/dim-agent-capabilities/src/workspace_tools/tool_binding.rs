@@ -1100,9 +1100,12 @@ impl DynPlugin for ToolBindingPlugin {
                     }
                 }
             });
+            let closing_registry = binding.registry.clone();
+            let closing_branch = binding.branch_id.clone();
             ctx.effect(move || async move {
                 tasks.close();
                 tasks.wait().await;
+                ToolRegistry::clear_live_branch(&closing_registry, &closing_branch);
                 Ok(())
             })?;
             ctx.provide_at(self.binding.clone(), binding)?;

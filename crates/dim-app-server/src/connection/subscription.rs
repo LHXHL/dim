@@ -348,7 +348,8 @@ fn subscription_changed() -> RpcError {
 fn is_tool_live_notice(
     notice: &dim_agent_capabilities::host::session_broadcast::SessionNotice,
 ) -> bool {
-    notice.source == "ToolRegistry" && notice.kind == "live"
+    notice.source == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+        && notice.kind == dim_agent_types::TOOL_LIVE_NOTICE_KIND
 }
 
 fn tool_live_notice_key(event: &SessionBroadcast) -> Option<(&str, u64)> {
@@ -364,18 +365,18 @@ fn tool_live_notice_key(event: &SessionBroadcast) -> Option<(&str, u64)> {
 }
 
 fn buffer_event(buffered: &mut Vec<Arc<SessionBroadcast>>, event: Arc<SessionBroadcast>) {
-    if let Some((branch_id, revision)) = tool_live_notice_key(&event) {
-        if let Some(position) = buffered.iter().position(|existing| {
+    if let Some((branch_id, revision)) = tool_live_notice_key(&event)
+        && let Some(position) = buffered.iter().position(|existing| {
             tool_live_notice_key(existing).is_some_and(|(branch, _)| branch == branch_id)
-        }) {
-            let existing_revision = tool_live_notice_key(&buffered[position])
-                .map(|(_, rev)| rev)
-                .unwrap_or(0);
-            if existing_revision >= revision {
-                return;
-            }
-            buffered.remove(position);
+        })
+    {
+        let existing_revision = tool_live_notice_key(&buffered[position])
+            .map(|(_, rev)| rev)
+            .unwrap_or(0);
+        if existing_revision >= revision {
+            return;
         }
+        buffered.remove(position);
     }
     buffered.push(event);
 }
