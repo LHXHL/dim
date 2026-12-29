@@ -99,6 +99,7 @@ pub(super) async fn stop_submission(
     struct Reply {
         stopped: bool,
         outcome: Outcome,
+        sequence: Option<u64>,
     }
     let args = encode_native(Stop {
         session_id: id,
@@ -113,7 +114,7 @@ pub(super) async fn stop_submission(
                 .is_some_and(|done| !done.is_cancelled());
             let error = match result {
                 Ok(r) if r.stopped && !matches!(r.outcome, Outcome::None) => {
-                    return Ok(Delivery::Removed);
+                    return Ok(Delivery::Removed(r.sequence));
                 }
                 Ok(_) if !live => return Ok(Delivery::Missing),
                 Ok(_) => None,

@@ -3477,6 +3477,36 @@ async fn interrupted_close_restores_stop_retries_on_branch_progress() {
 }
 
 #[tokio::test]
+async fn close_counts_a_withdrawal_and_its_late_deletion_only_once() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.cancel().await;
+    let first = c.stop_submission().await;
+    assert_eq!(first["params"]["submissionId"], sid);
+    c.ok(&first, stop_none());
+    h.unkeyed(4, "new").await;
+    let new = c.queued("new", 11).await;
+    h.barrier(&mut c, 5).await;
+    h.request(6, "session/close", json!({"sessionId":"session"}))
+        .await;
+    let withdraw = c.stop_submission().await;
+    assert_eq!(
+        withdraw["params"]["submissionId"],
+        new["data"]["submission_id"]
+    );
+    c.ok(&withdraw, withdrawn(12));
+    assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], first["params"]);
+    c.event("main", terminal("new", 12, "deleted"));
+    h.barrier(&mut c, 7).await;
+    c.ok(&retry, stop_none());
+    c.close_alone().await;
+    assert_eq!(h.answer(6).await["result"], json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn unconfirmed_stop_retries_on_old_branch_progress_only() {
     let (mut h, mut c) = open(false).await;
     let sid = release_before_start(&mut h, &mut c).await;

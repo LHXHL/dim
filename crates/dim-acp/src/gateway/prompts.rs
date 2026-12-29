@@ -175,6 +175,7 @@ struct Submission {
     input: Option<String>,
     released: bool,
     consumed: bool,
+    progress_through: u64,
     stop: SubmissionStop,
 }
 impl Submission {
@@ -186,6 +187,7 @@ impl Submission {
             input: None,
             released: false,
             consumed: false,
+            progress_through: 0,
             stop: SubmissionStop::Idle,
         }
     }
@@ -268,7 +270,7 @@ pub(crate) enum Delivery {
     Command(String, String),
     Aborted,
     Missing,
-    Removed,
+    Removed(Option<u64>),
     FailedWithdrawal(Error, bool),
 }
 
@@ -595,11 +597,16 @@ impl State {
         state
     }
 
-    fn stop_progress(&mut self, branch: &str, deleted: Option<&str>) {
+    fn stop_progress(&mut self, branch: &str, sequence: u64, deleted: Option<&str>) {
         for r in &mut self.submissions {
-            if r.branch.as_deref() != Some(branch) || r.consumed || r.input.as_deref() == deleted {
+            if r.branch.as_deref() != Some(branch)
+                || r.consumed
+                || r.input.as_deref() == deleted
+                || sequence <= r.progress_through
+            {
                 continue;
             }
+            r.progress_through = sequence;
             match &mut r.stop {
                 SubmissionStop::Unconfirmed if !self.recheck_on_close => {
                     r.stop = SubmissionStop::Wanted
@@ -703,7 +710,7 @@ impl State {
             )?;
         }
         if let EventContent::InputDeleted(d) = &notice.event.content {
-            self.stop_progress(&notice.branch_id, Some(&d.input_id));
+            self.stop_progress(&notice.branch_id, notice.event.sequence, Some(&d.input_id));
         }
         self.observe_submission(&notice.event);
         if matches!(notice.event.content, EventContent::TurnEnd(_)) {
@@ -1531,12 +1538,12 @@ impl Gateway {
                             && matches!(p.stage, Stage::Held | Stage::Retry(_))
                     });
                     result = match result {
-                        Ok(Delivery::Removed | Delivery::Found(_)) => {
+                        Ok(Delivery::Removed(_) | Delivery::Found(_)) => {
                             let stopped = v.submissions.remove(row);
-                            if matches!(result, Ok(Delivery::Removed))
+                            if let Ok(Delivery::Removed(Some(sequence))) = result
                                 && let Some(branch) = stopped.branch
                             {
-                                v.stop_progress(&branch, None);
+                                v.stop_progress(&branch, sequence, None);
                             }
                             result
                         }
@@ -1693,7 +1700,7 @@ impl Gateway {
                             return Ok(());
                         }
                     }
-                    Ok(Delivery::Removed) => v.finish(i, Err(Error::request_cancelled()))?,
+                    Ok(Delivery::Removed(_)) => v.finish(i, Err(Error::request_cancelled()))?,
                     Ok(Delivery::Found(r) | Delivery::Submitted(r)) => {
                         let mid = r.input().to_owned();
                         match r.state {
