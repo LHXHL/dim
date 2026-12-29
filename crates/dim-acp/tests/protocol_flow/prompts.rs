@@ -1502,6 +1502,9 @@ async fn cancelled_delivery_is_checked_once_without_resubmission_after_disconnec
                     h.answer(3).await["error"]["data"]["code"],
                     "submission_unknown"
                 );
+                let retry = c.stop_submission().await;
+                assert_eq!(retry["params"], stop["params"]);
+                c.ok(&retry, stop_none());
             }
             h.request(5, "session/list", json!({})).await;
             c.answer("session.list", json!([])).await;
@@ -1942,6 +1945,9 @@ async fn closing_and_losing_the_daemon_cannot_reverse_a_session_cancellation() {
         result["error"]["data"]["submissionId"],
         first["params"]["submissionId"]
     );
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], stop["params"]);
+    c.ok(&retry, stop_none());
     h.barrier(&mut c, 7).await;
     h.finish().await;
 }
