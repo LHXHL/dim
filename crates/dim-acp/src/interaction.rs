@@ -124,11 +124,49 @@ pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
     )
 }
 
+pub(crate) async fn member_approval_detail(
+    rpc: &crate::rpc::Rpc,
+    approval: &Approval,
+) -> Result<MemberApprovalDetail, agent_client_protocol::Error> {
+    rpc.typed::<MemberApprovalDetail>(
+        MEMBER_APPROVAL_GET,
+        json!({
+            "sessionId": approval.session_id,
+            "branchId": approval.branch_id,
+            "requestId": approval.request_id,
+        }),
+    )
+    .await
+}
+
 pub(crate) async fn approval(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
     pending: &ClientRequest,
     approval: Approval,
+    cwd: String,
+    grantable: bool,
+    rpc: crate::rpc::Rpc,
+) -> Option<Value> {
+    let target = approval.session_id.clone();
+    approval_with_detail(
+        cx, outbox, pending, approval, target, true, None, cwd, grantable, rpc,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the single v1/v2 approval loop with an explicit target session"
+)]
+pub(crate) async fn approval_with_detail(
+    cx: ConnectionTo<Client>,
+    outbox: crate::outbox::Outbox,
+    pending: &ClientRequest,
+    approval: Approval,
+    target_session: String,
+    include_subject: bool,
+    initial_detail: Option<Result<MemberApprovalDetail, agent_client_protocol::Error>>,
     cwd: String,
     grantable: bool,
     rpc: crate::rpc::Rpc,
@@ -146,12 +184,10 @@ pub(crate) async fn approval(
         approval.env.as_deref(),
         rpc.supports("session.create.envs"),
     );
-    let detail_params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id});
-    let mut detail = if member {
-        Some(
-            rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
-                .await,
-        )
+    let mut detail = if let Some(initial) = initial_detail {
+        Some(initial)
+    } else if member {
+        Some(member_approval_detail(&rpc, &approval).await)
     } else {
         None
     };
@@ -278,17 +314,14 @@ pub(crate) async fn approval(
                 ));
             }
             serde_json::to_value(
-                v2::RequestPermissionRequest::new(
-                    approval.session_id.as_str(),
-                    title,
-                    options!(v2),
-                )
-                .description(permission_description(fields))
-                .subject(
-                    approval
-                        .subject_tool()
-                        .map(|(_, call)| v2::RequestPermissionSubject::from(call)),
-                ),
+                v2::RequestPermissionRequest::new(target_session.as_str(), title, options!(v2))
+                    .description(permission_description(fields))
+                    .subject(
+                        include_subject
+                            .then(|| approval.subject_tool())
+                            .flatten()
+                            .map(|(_, call)| v2::RequestPermissionSubject::from(call)),
+                    ),
             )
         } else {
             let mut fields = acp::ToolCallUpdateFields::new()
@@ -361,10 +394,7 @@ pub(crate) async fn approval(
         if !member || decision.0 == "deny" {
             return Some(args(decision.0, decision.1));
         }
-        detail = Some(
-            rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
-                .await,
-        );
+        detail = Some(member_approval_detail(&rpc, &approval).await);
         if matches!(detail, Some(Ok(MemberApprovalDetail::Pending { .. }))) {
             return Some(args("allow", None));
         }

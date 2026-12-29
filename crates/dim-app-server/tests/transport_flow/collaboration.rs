@@ -8840,7 +8840,7 @@ fn agent_message(data: &InputMessageData) -> Option<&str> {
         .strip_suffix("\n</dim-agent-message>")
 }
 
-struct MemberApprovalModel;
+pub(super) struct MemberApprovalModel;
 impl dim_agent_capabilities::host::ModelDriver for MemberApprovalModel {
     fn invoke(
         &self,
@@ -8959,7 +8959,7 @@ impl dim_agent_capabilities::host::ModelDriver for MemberApprovalModel {
     }
 }
 
-struct MemberApprovalTools(Arc<AtomicUsize>);
+pub(super) struct MemberApprovalTools(pub(super) Arc<AtomicUsize>);
 impl ToolDriver for MemberApprovalTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = MockTools.definitions();

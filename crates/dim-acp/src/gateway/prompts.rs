@@ -1,5 +1,6 @@
 mod activity;
 mod receipts;
+pub(super) mod subagents;
 pub(super) mod tools;
 use super::*;
 pub(super) use activity::{ImageRead, InteractionChange};
@@ -18,6 +19,7 @@ pub(super) struct State {
     pub(super) compaction_ended: HashSet<String>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
+    pub(super) subagents: subagents::Subagents,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,

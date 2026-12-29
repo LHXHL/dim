@@ -55,6 +55,7 @@ enum Daemon {
     V2Parity,
     Questions,
     V2Extensions,
+    Subagents,
     Script,
     HoldFirstDetach,
     Missing(&'static str),
@@ -132,6 +133,7 @@ async fn greeted(
             | Daemon::ToolRead
             | Daemon::Questions
             | Daemon::V2Extensions
+            | Daemon::Subagents
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
             | Daemon::Answer
@@ -150,7 +152,8 @@ async fn greeted(
         | Daemon::CloseCommands
         | Daemon::ToolRead
         | Daemon::Questions
-        | Daemon::V2Extensions => {
+        | Daemon::V2Extensions
+        | Daemon::Subagents => {
             features.retain(|name| name.starts_with("session."));
             if matches!(
                 daemon,
@@ -164,6 +167,14 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if daemon == Daemon::Subagents {
+                features.extend([
+                    "session.rename",
+                    "session.model.preview",
+                    "provider.models.query",
+                    "session.model.update",
+                ]);
+            }
             if matches!(
                 daemon,
                 Daemon::ResumeConfig | Daemon::V2Extensions | Daemon::V2Parity
@@ -272,6 +283,7 @@ async fn start_with(
                 | Daemon::ToolRead
                 | Daemon::Questions
                 | Daemon::V2Extensions
+                | Daemon::Subagents
         ) {
             let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
@@ -280,7 +292,7 @@ async fn start_with(
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="provider.models.query" && daemon == Daemon::ResumeConfig {
+                        if frame["method"]=="provider.models.query" && matches!(daemon, Daemon::ResumeConfig | Daemon::Subagents) {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
@@ -315,6 +327,10 @@ async fn start_with(
                         } else if frame["method"]=="session.methods" && daemon == Daemon::Questions {
                             let methods = ["session.question.pending", "session.question.respond"]
                                 .map(|name|json!({"name":name,"mutating":name.ends_with("respond")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::Subagents {
+                            let methods = ["session.collaboration.pending"]
+                                .map(|name|json!({"name":name,"mutating":false}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true},{"name":"session.question.respond","mutating":true}]}})).await;
