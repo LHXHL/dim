@@ -214,10 +214,11 @@ mod native_flow {
             let web = format!(
                 "[Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
                  [Attached file: /tmp/projects]archive/db.session-files/{id}/a.txt]\n\
-                 [Attached file: /tmp/projects [old/db.session-files/{id}/b.txt]"
+                 [Attached file: /tmp/projects [old/db.session-files/{id}/b.txt]\n\
+                 [Attached file: /tmp/work [team]/archive [/backup]/db.session-files/{id}/c.txt]"
             );
-            let labels =
-                "[Attached file: notes.txt]\n[Attached file: a.txt]\n[Attached file: b.txt]";
+            let labels = "[Attached file: notes.txt]\n[Attached file: a.txt]\n\
+                          [Attached file: b.txt]\n[Attached file: c.txt]";
             let typed = format!(
                 "[setup](docs/setup.md) then read .session-files/{id}/notes.txt\n\
                 [typed](./.session-files/{id}/setup.md)\n{comparison}"
