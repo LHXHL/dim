@@ -8,7 +8,7 @@ use dim_app_server::ui::extensions::{
 };
 
 fn manifest() -> Value {
-    json!({"name":"preview","ui":{"version":1,"root":"ui","panels":[{"id":"viewer","title":{"default":"Preview"},"icon":"icon.svg","entry":"panel.js","placement":"session-panel","requires":["session.state","session.history","session.submit","session.stop","resources"],"methods":[]}]}})
+    json!({"name":"preview","ui":{"version":1,"root":"ui","panels":[{"id":"viewer","title":{"default":"Preview"},"icon":"icon.svg","entry":"panel.js","placement":"session-panel","requires":["session.state","session.history","session.submit","session.stop","session.context.usage","resources"],"methods":[]}]}})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -527,7 +527,17 @@ async fn content_and_resources_follow_plugin_session_and_publisher_lifetimes() {
     escaping_icon["ui"]["panels"][0]["icon"] = json!("../secret.svg");
     let mut missing_entry = manifest();
     missing_entry["ui"]["panels"][0]["entry"] = json!("missing.js");
-    for invalid in [unsupported, escaping_icon, missing_entry] {
+    let mut bad_placement = manifest();
+    bad_placement["ui"]["panels"][0]["placement"] = json!("status-line");
+    let mut bad_capability = manifest();
+    bad_capability["ui"]["panels"][0]["requires"] = json!(["resources.url"]);
+    for invalid in [
+        unsupported,
+        escaping_icon,
+        missing_entry,
+        bad_placement,
+        bad_capability,
+    ] {
         std::fs::write(source.join("dim-plugin.json"), invalid.to_string()).unwrap();
         local.rpc("plugin.reload", json!({"name":"preview"})).await;
         let unavailable = browser.rpc("ui.extensions.list", json!({})).await;
@@ -2256,4 +2266,86 @@ async fn node_typescript_drives_ui_extensions_and_observes_changed_events() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn ui_manifest_capabilities_and_placements_follow_strict_contract() {
+    let dir = std::env::temp_dir().join(format!("dim-ui-manifest-{}", uuid::Uuid::new_v4()));
+    let ui_dir = dir.join("ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(
+        ui_dir.join("panel.js"),
+        "export function mount() { return () => {} }",
+    )
+    .unwrap();
+    let dir = dir.canonicalize().unwrap();
+
+    let accepted = Package::read(
+        &dir,
+        json!({
+            "version": 1,
+            "root": "ui",
+            "panels": [{
+                "id": "meter",
+                "title": { "default": "Context Meter" },
+                "entry": "panel.js",
+                "placement": "session-panel",
+                "requires": [
+                    "session.state",
+                    "session.history",
+                    "session.submit",
+                    "session.stop",
+                    "session.context.usage",
+                    "resources"
+                ],
+                "methods": []
+            }]
+        }),
+    )
+    .expect("all documented UI capabilities including session.context.usage must be accepted");
+    assert!(
+        matches!(accepted, Package::Supported { .. }),
+        "{accepted:?}"
+    );
+
+    let bad_capability = Package::read(
+        &dir,
+        json!({
+            "version": 1,
+            "root": "ui",
+            "panels": [{
+                "id": "meter",
+                "title": { "default": "Context Meter" },
+                "entry": "panel.js",
+                "placement": "session-panel",
+                "requires": ["resources.url"],
+                "methods": []
+            }]
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        bad_capability.contains("session.context.usage") && bad_capability.contains("resources"),
+        "{bad_capability}"
+    );
+
+    let bad_placement = Package::read(
+        &dir,
+        json!({
+            "version": 1,
+            "root": "ui",
+            "panels": [{
+                "id": "meter",
+                "title": { "default": "Context Meter" },
+                "entry": "panel.js",
+                "placement": "status-line",
+                "requires": ["session.context.usage"],
+                "methods": []
+            }]
+        }),
+    )
+    .unwrap_err();
+    assert!(bad_placement.contains("session-panel"), "{bad_placement}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

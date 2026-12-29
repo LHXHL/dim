@@ -41,6 +41,22 @@ function optionalString(record: Record<string, unknown>, key: string): string | 
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+function optionalMcpServers(
+  record: Record<string, unknown>,
+  key: string,
+): string | Record<string, unknown> | undefined {
+  const value = record[key]
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (isRecord(value)) {
+    return value
+  }
+  throw new CompatError('invalid_manifest', `${key} must be a string or JSON object`)
+}
+
 export async function detectManifest(
   bundleDir: string,
 ): Promise<{ format: CompatFormat; manifestPath: string } | null> {
@@ -94,7 +110,7 @@ async function readManifestWithWarnings(
   }
   const skills = optionalString(parsed, 'skills')
   const hooks = optionalString(parsed, 'hooks')
-  const mcpServers = optionalString(parsed, 'mcpServers')
+  const mcpServers = optionalMcpServers(parsed, 'mcpServers')
   const warnings: string[] = []
   for (const { key, hint } of UNSUPPORTED_COMPONENTS) {
     const hasField = parsed[key] !== undefined && parsed[key] !== null
@@ -185,7 +201,8 @@ export async function inspectBundleDir(
   }
 
   let mcpPath: string | undefined
-  if (manifest.mcpServers) {
+  let inlineMcpServers: Record<string, unknown> | undefined
+  if (typeof manifest.mcpServers === 'string') {
     try {
       const candidate = await resolveInsideRoot(realRoot, manifest.mcpServers, 'mcpServers')
       if ((await statKind(candidate)) === 'file') {
@@ -196,6 +213,8 @@ export async function inspectBundleDir(
     } catch (error) {
       warnings.push(error instanceof Error ? error.message : String(error))
     }
+  } else if (manifest.mcpServers !== undefined) {
+    inlineMcpServers = manifest.mcpServers
   } else {
     const defaultMcp = path.join(realRoot, '.mcp.json')
     if ((await statKind(defaultMcp)) === 'file') {
@@ -254,6 +273,7 @@ export async function inspectBundleDir(
     manifest,
     skillsDir,
     mcpPath,
+    inlineMcpServers,
     hooksPath,
     binDir,
     provenance,

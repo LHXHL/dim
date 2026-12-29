@@ -1043,9 +1043,42 @@ void [checked, checkErrCode, checkRegErrCode, composedGuide, observedGuide, rout
 `);
   const uiFixture = path.join(directory, 'ui.mts');
   writeFileSync(uiFixture, `
-import type { PanelError, PanelModule, PanelServices, TimelinePage } from 'dimcode/ui';
+import type { ContextUsage, PanelCapability, PanelDeclaration, PanelError, PanelModule, PanelPlacement, PanelServices, TimelinePage } from 'dimcode/ui';
 const isClosedBinding = (error: PanelError): boolean => error.name === 'PanelError' && error.code === 'binding_closed';
-void isClosedBinding;
+const validPlacement: PanelPlacement = 'session-panel';
+// @ts-expect-error PanelPlacement only allows 'session-panel'.
+const invalidPlacement: PanelPlacement = 'status-line';
+const validCapabilities: PanelCapability[] = [
+  'session.state',
+  'session.history',
+  'session.submit',
+  'session.stop',
+  'session.context.usage',
+  'resources',
+];
+// @ts-expect-error PanelCapability uses 'resources', not 'resources.url'.
+const invalidResourceCapability: PanelCapability = 'resources.url';
+// @ts-expect-error PanelCapability rejects arbitrary capability names.
+const invalidCapability: PanelCapability = 'session.admin';
+const validPanelDeclaration: PanelDeclaration = {
+  id: 'meter',
+  title: { default: 'Context Meter' },
+  entry: 'ui/panel.js',
+  placement: 'session-panel',
+  requires: ['session.state', 'session.context.usage', 'resources'],
+  methods: [],
+};
+const invalidPanelDeclarationPlacement: PanelDeclaration = {
+  ...validPanelDeclaration,
+  // @ts-expect-error PanelDeclaration.placement rejects unsupported placements.
+  placement: 'status-line',
+};
+const invalidPanelDeclarationRequires: PanelDeclaration = {
+  ...validPanelDeclaration,
+  // @ts-expect-error PanelDeclaration.requires rejects unsupported capabilities.
+  requires: ['session.state', 'resources.url'],
+};
+void [isClosedBinding, validPlacement, invalidPlacement, validCapabilities, invalidResourceCapability, invalidCapability, validPanelDeclaration, invalidPanelDeclarationPlacement, invalidPanelDeclarationRequires];
 import type {
   UiResources, PublishFile, ResourceRef, ResourceStat, ResourcePage, ResourceErrorThrown,
   UiExtensions, RegisterRequest, Directory, UiExtensionsErrorThrown,
@@ -1100,6 +1133,11 @@ const panel: PanelModule<Required<PanelServices>> = {
     root.append(link);
     void context.services.session.history?.read({ limit: 10 }).then((page: TimelinePage) => page.events[0]?.data);
     void context.services.session.stop?.().then(result => result.sequence);
+    void context.services.session.context?.usage().then((usage: ContextUsage) => usage.estimatedInputTokens / usage.contextWindow);
+    // @ts-expect-error session.context.usage is bound to the panel's sessionId and branchId and accepts no arguments.
+    void context.services.session.context?.usage({ sessionId: 'other' });
+    // @ts-expect-error session.context is read-only and exposes no compact method.
+    void context.services.session.context?.compact();
     // @ts-expect-error panels cannot access a transport or arbitrary RPC.
     context.call('session.close', {});
     // @ts-expect-error panels cannot publish server files.
