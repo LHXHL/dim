@@ -367,7 +367,7 @@ impl Held {
 pub(super) struct Switch {
     reconnect: Option<Reconnect>,
     token: u64,
-    held: Held,
+    pub(super) held: Held,
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,

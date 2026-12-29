@@ -777,6 +777,43 @@ async fn open_waiting_question(h: &mut Harness, c: &mut Controls) -> Value {
 }
 
 #[tokio::test]
+async fn held_withdrawal_prevents_reopening_a_rejected_answer_during_switch() {
+    let (mut h, mut c) = open_live().await;
+    let form = open_waiting_question(&mut h, &mut c).await;
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{"q0":"Yes"}}}),
+    )
+    .await;
+    let answer = c.call("session.question.respond").await;
+    c.event("main", resume::changed("child", 11));
+    let read = c.call("session.turn.get").await;
+    send_live(&c, live_snapshot("main", 2, &[], None));
+    expect_no_frames(&mut h, &mut c, 11).await;
+    c.reject(&answer, "question_not_pending");
+    expect_no_frames(&mut h, &mut c, 12).await;
+    c.ok(&read, json!({"branchId":"child","through":2,"turn":null}));
+    c.answer("session.history", page(2, json!([]))).await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"child","through":2,"batches":[]}),
+    )
+    .await;
+    c.answer(TOOL_LIVE_FEATURE, live_snapshot("child", 0, &[], None))
+        .await;
+    c.directory("child").await;
+    loop {
+        let frame = h.frame().await;
+        assert_ne!(frame["method"], FORM);
+        if frame["params"]["update"]["state"] == "idle" {
+            break;
+        }
+    }
+    expect_no_frames(&mut h, &mut c, 13).await;
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn rejected_v2_question_answer_reopens_form_while_still_waiting() {
     let (mut h, mut c) = open_live().await;
     let first = open_waiting_question(&mut h, &mut c).await;

@@ -5816,7 +5816,15 @@ impl Gateway {
         let calls: Vec<_> = session
             .questions
             .calls()
-            .filter(|call| !live_questions || session.v2.live.is_waiting(call))
+            .filter(|call| {
+                !live_questions
+                    || session.v2.live.is_waiting(call)
+                        && !session
+                            .v2
+                            .switching
+                            .as_ref()
+                            .is_some_and(|sw| sw.held.live.withdraws(&session.v2.live, call))
+            })
             .cloned()
             .collect();
         for call in calls {
