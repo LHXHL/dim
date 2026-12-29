@@ -1975,10 +1975,7 @@ async fn v2_undeclared_client_ignores_goal_control_meta_and_rejects_goal_method(
         }
         assert!(server.answer_call(&c, &call), "unexpected call: {call}");
     };
-    assert_eq!(
-        submit["params"]["user"]["content"][0]["text"],
-        "plain text"
-    );
+    assert_eq!(submit["params"]["user"]["content"][0]["text"], "plain text");
     let ev = input(&submit, "u1", 2);
     c.ok(&submit, inserted(&submit, ev.clone()));
     c.event("main", ev);

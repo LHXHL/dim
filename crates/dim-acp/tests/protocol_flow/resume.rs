@@ -5945,7 +5945,10 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
     let models = json!({"models":[{"providerId":"plain","model":{"id":"beta","name":"Beta"}}]});
 
     let (mut h, mut c, init) = parity_client(false).await;
-    assert!(init["result"]["capabilities"].get("_meta").is_none(), "{init}");
+    assert!(
+        init["result"]["capabilities"].get("_meta").is_none(),
+        "{init}"
+    );
     h.request(
         2,
         "session/fork",
@@ -5963,7 +5966,10 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         turn_read["params"].get("turnId").is_none(),
         "undeclared client must ignore ai.lody/fork_at_turn: {turn_read}"
     );
-    c.ok(&turn_read, json!({"branchId":"main","through":9,"turn":null}));
+    c.ok(
+        &turn_read,
+        json!({"branchId":"main","through":9,"turn":null}),
+    );
     let fork_call = c.call("session.fork").await;
     assert_eq!(fork_call["params"], json!({"sessionId":"src","at":9}));
     c.ok(&fork_call, json!({"sessionId":"fork-undeclared"}));
@@ -6012,7 +6018,10 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
                 "lody": {"forkAtTurn": {"version": 1, "turnId": "t1"}}
             }),
         ),
-        (4, json!({"ai.lody/fork_at_turn": {"version": 1, "turnId": ""}})),
+        (
+            4,
+            json!({"ai.lody/fork_at_turn": {"version": 1, "turnId": ""}}),
+        ),
     ] {
         h.request(
             id,
@@ -6024,7 +6033,11 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
     }
 
     for (id, turn_id, turn_state) in [
-        (5, "t-open", json!({"turnId":"t-open","sequence":4,"ended":false})),
+        (
+            5,
+            "t-open",
+            json!({"turnId":"t-open","sequence":4,"ended":false}),
+        ),
         (6, "t-missing", Value::Null),
     ] {
         h.request(
@@ -6167,7 +6180,7 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         if frame["method"] == "session/update" {
             let u = frame["params"]["update"].clone();
             let done = u["sessionUpdate"] == "compaction_update"
-                && u["compactionId"] == json!(["compaction", 13]).to_string()
+                && u["compactionId"] == r#"["compaction",13]"#
                 && u["status"] == "completed";
             live_updates.push(u);
             if done {
@@ -6196,22 +6209,21 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         "missing message turn_id: {live_updates:?}"
     );
     assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta
-        }),
+        live_updates
+            .iter()
+            .any(|u| { u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta }),
         "missing tool_call_update turn_id: {live_updates:?}"
     );
     assert!(
         live_updates.iter().any(|u| {
             u["sessionUpdate"] == "compaction_update"
-                && u["compactionId"] == json!(["compaction", 10]).to_string()
+                && u["compactionId"] == r#"["compaction",10]"#
                 && u["_meta"] == expected_meta
         }),
         "missing in-turn compaction turn_id: {live_updates:?}"
     );
     for u in live_updates.iter().filter(|u| {
-        u["sessionUpdate"] == "compaction_update"
-            && u["compactionId"] == json!(["compaction", 13]).to_string()
+        u["sessionUpdate"] == "compaction_update" && u["compactionId"] == r#"["compaction",13]"#
     }) {
         assert!(u.get("_meta").is_none(), "manual compaction has meta: {u}");
     }
@@ -6290,16 +6302,19 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
             assert!(
                 replayed.iter().any(|u| {
                     u["sessionUpdate"] == "compaction_update"
-                        && u["compactionId"] == json!(["compaction", 10]).to_string()
+                        && u["compactionId"] == r#"["compaction",10]"#
                         && u["_meta"] == expected_meta
                 }),
                 "missing replayed in-turn compaction turn_id: {replayed:?}"
             );
             for u in replayed.iter().filter(|u| {
                 u["sessionUpdate"] == "compaction_update"
-                    && u["compactionId"] == json!(["compaction", 13]).to_string()
+                    && u["compactionId"] == r#"["compaction",13]"#
             }) {
-                assert!(u.get("_meta").is_none(), "replayed manual compaction has meta: {u}");
+                assert!(
+                    u.get("_meta").is_none(),
+                    "replayed manual compaction has meta: {u}"
+                );
             }
         } else {
             for u in &replayed {
