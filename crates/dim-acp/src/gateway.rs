@@ -1432,7 +1432,7 @@ impl Gateway {
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
-            let declared = self.declarations.lody;
+            let declared = self.declarations.session_title;
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
@@ -1486,7 +1486,7 @@ impl Gateway {
                     if !path.is_absolute() {
                         return reply.respond_with_error(Error::invalid_params());
                     }
-                    let declared = self.declarations.lody;
+                    let declared = self.declarations.model_capabilities;
                     let active = if let Some(id) = args.session_id {
                         let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
                             return reply.respond_with_error(self.missing(id.to_string()));
@@ -1546,7 +1546,7 @@ impl Gateway {
                     return reply.respond_with_error(Error::method_not_found());
                 }
                 "_lody/rate_limits/get"
-                    if self.declarations.lody && self.rate_limits_supported() =>
+                    if self.declarations.rate_limits && self.rate_limits_supported() =>
                 {
                     crate::lody::Controls::default()
                 }
@@ -1886,7 +1886,7 @@ impl Gateway {
                             let response = session.config.response();
                             let meta = self
                                 .declarations
-                                .lody
+                                .model_capabilities
                                 .then(|| {
                                     crate::lody::model_capabilities(
                                         &session.config,
@@ -3267,7 +3267,7 @@ impl Gateway {
                             let meta = crate::lody::model_capabilities_v2(
                                 &session.config,
                                 session.agent_id.as_deref(),
-                                self.declarations.lody,
+                                self.declarations.model_capabilities,
                             );
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
@@ -3281,7 +3281,7 @@ impl Gateway {
                         };
                         let lody = self
                             .declarations
-                            .lody
+                            .model_capabilities
                             .then(|| {
                                 crate::lody::model_capabilities(
                                     &session.config,
@@ -4660,7 +4660,7 @@ impl Gateway {
         revision: u64,
         source: Option<String>,
     ) -> Result<(), Error> {
-        let source = if self.declarations.lody {
+        let source = if self.declarations.session_title {
             crate::lody::title_source(source.as_deref())
         } else {
             None
@@ -4671,7 +4671,7 @@ impl Gateway {
             session.title_revision = Some(revision);
             if self.protocol == ProtocolVersion::V2 {
                 let mut update = v2::SessionInfoUpdate::new().title(title);
-                if self.declarations.lody {
+                if self.declarations.session_title {
                     update = update.meta(crate::lody::title_source_meta(source));
                 }
                 return self.update_v2(id, v2::SessionUpdate::SessionInfoUpdate(update));
@@ -5466,7 +5466,7 @@ impl Gateway {
     }
 
     fn goals(&self) -> bool {
-        self.declarations.lody && self.rpc.supports("session.goal")
+        self.declarations.goal && self.rpc.supports("session.goal")
     }
 
     fn goal_settle(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
@@ -5572,7 +5572,7 @@ impl Gateway {
     }
 
     fn rate_limits_eligible(&self, id: &str) -> bool {
-        if !self.declarations.lody || !self.rate_limits_supported() {
+        if !self.declarations.rate_limits || !self.rate_limits_supported() {
             return false;
         }
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {

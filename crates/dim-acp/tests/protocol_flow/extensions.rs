@@ -402,6 +402,34 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
         &json!({
             "ai.lody/session_title": {"version": 1},
             "ai.lody/usage": {"version": 1},
+            "ai.lody/prompt_suggestions": {"version": 1},
+        })
+    );
+    assert!(meta.get("ai.lody/rate_limits").is_none());
+    assert!(meta.get("ai.lody/goal").is_none());
+    assert!(meta.get("lody").is_none());
+    drop(c);
+    h.finish().await;
+
+    let (h, c, init) = init_ext(
+        Some(json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/model_capabilities": {"version": 1},
+            "ai.lody/rate_limits": {"version": 1},
+            "ai.lody/goal": {"version": 1},
+            "ai.lody/usage": {"version": 1},
+            "ai.lody/prompt_suggestions": {"version": 1},
+        })),
+        false,
+        &server,
+    )
+    .await;
+    let meta = &init["result"]["capabilities"]["_meta"];
+    assert_eq!(
+        meta,
+        &json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/usage": {"version": 1},
             "ai.lody/rate_limits": {"version": 1, "query": true},
             "ai.lody/prompt_suggestions": {"version": 1},
         })
@@ -459,7 +487,26 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     h.finish().await;
 
     let (h, c, init) = init_ext(
-        Some(json!({"ai.lody/usage": null, "ai.lody/prompt_suggestions": {"version": 2}})),
+        Some(json!({"lody": {"sessionTitle": {"version": 2}, "rateLimits": {"version": 2}}})),
+        false,
+        &server,
+    )
+    .await;
+    assert_eq!(
+        init["result"]["capabilities"]["_meta"],
+        json!({"ai.lody/usage": {"version": 1}})
+    );
+    drop(c);
+    h.finish().await;
+
+    let (mut h, c, init) = init_ext(
+        Some(json!({
+            "ai.lody/future_feature": {"version": 1},
+            "ai.lody/subagent_events": {"version": 1},
+            "ai.lody/session_history": {"version": 2},
+            "ai.lody/usage": null,
+            "ai.lody/prompt_suggestions": {"version": 2},
+        })),
         false,
         &server,
     )
@@ -468,6 +515,10 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
         init["result"]["capabilities"].get("_meta").is_none(),
         "{init}"
     );
+    h.request(2, "_lody/rate_limits/get", json!({})).await;
+    let err = h.frame().await;
+    assert_eq!(err["id"], 2);
+    assert_eq!(err["error"]["code"], -32601, "{err}");
     drop(c);
     h.finish().await;
 }
@@ -486,7 +537,7 @@ async fn v2_model_capabilities_keep_duplicate_ids_under_v2_values_only_in_respon
     });
 
     let (mut h, mut c, _) = init_ext(
-        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        Some(json!({"ai.lody/model_capabilities": {"version": 1}})),
         false,
         &server,
     )
@@ -573,7 +624,10 @@ async fn v2_model_capabilities_keep_duplicate_ids_under_v2_values_only_in_respon
 async fn v2_title_source_and_goal_clear_with_null_across_branch_switch_and_reload() {
     let mut server = ExtServer::default();
     let (mut h, mut c, _) = init_ext(
-        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        Some(json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/goal": {"version": 1},
+        })),
         false,
         &server,
     )
@@ -752,7 +806,10 @@ async fn v2_replay_holds_title_goal_and_usage_until_replay_complete() {
         ..Default::default()
     };
     let (mut h, mut c, _) = init_ext(
-        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        Some(json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/goal": {"version": 1},
+        })),
         false,
         &server,
     )
@@ -1682,7 +1739,7 @@ async fn v2_stalled_goal_read_times_out_on_session_new() {
         ..Default::default()
     };
     let (mut h, mut c, _) = init_ext(
-        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        Some(json!({"ai.lody/goal": {"version": 1}})),
         false,
         &server,
     )
@@ -1992,4 +2049,513 @@ async fn v2_steered_input_after_model_start_does_not_claim_foreign_turn_suggesti
     .await;
     assert!(list["result"]["sessions"].is_array(), "{list}");
     h.finish().await;
+}
+
+#[derive(Clone, Copy, Default)]
+struct DeclaredFlags {
+    session_title: bool,
+    model_capabilities: bool,
+    rate_limits: bool,
+    goal: bool,
+    usage: bool,
+    suggestions: bool,
+    elicitation: bool,
+}
+
+async fn verify_declaration_isolation(meta: Value, expected: DeclaredFlags) {
+    let mut server = ExtServer {
+        goal: Some(Ok(json!({
+            "branchId": "main",
+            "through": 0,
+            "goal": null
+        }))),
+        ..Default::default()
+    };
+    let (mut h, mut c, init) = init_ext(Some(meta.clone()), true, &server).await;
+
+    let mut expected_init = serde_json::Map::new();
+    if expected.session_title {
+        expected_init.insert("ai.lody/session_title".into(), json!({"version": 1}));
+    }
+    if expected.usage {
+        expected_init.insert("ai.lody/usage".into(), json!({"version": 1}));
+    }
+    if expected.rate_limits {
+        expected_init.insert(
+            "ai.lody/rate_limits".into(),
+            json!({"version": 1, "query": true}),
+        );
+    }
+    if expected.suggestions {
+        expected_init.insert("ai.lody/prompt_suggestions".into(), json!({"version": 1}));
+    }
+    if expected_init.is_empty() {
+        assert!(
+            init["result"]["capabilities"].get("_meta").is_none(),
+            "meta={meta}: {init}"
+        );
+    } else {
+        assert_eq!(
+            init["result"]["capabilities"]["_meta"],
+            Value::Object(expected_init),
+            "meta={meta}: {init}"
+        );
+    }
+
+    h.request(2, "session/options", json!({"cwd": "/tmp"}))
+        .await;
+    let (opts, _) = drive_until_reply(&mut h, &mut c, 2, &server, |_, _| false).await;
+    assert_eq!(
+        opts["result"]
+            .get("_meta")
+            .and_then(|m| m.get("ai.lody/model_capabilities"))
+            .is_some(),
+        expected.model_capabilities,
+        "options meta={meta}: {opts}"
+    );
+
+    let (opened, _) = open_new_ext(&mut h, &mut c, 3, &server).await;
+    assert_eq!(
+        opened["result"]
+            .get("_meta")
+            .and_then(|m| m.get("ai.lody/model_capabilities"))
+            .is_some(),
+        expected.model_capabilities,
+        "new meta={meta}: {opened}"
+    );
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+
+    h.request(4, "_lody/rate_limits/get", json!({})).await;
+    let (limits, _) = drive_until_reply(&mut h, &mut c, 4, &server, |_, _| false).await;
+    if expected.rate_limits {
+        assert!(limits["result"]["rateLimits"].is_array(), "{limits}");
+    } else {
+        assert_eq!(limits["error"]["code"], -32601, "meta={meta}: {limits}");
+    }
+
+    c.frames
+        .send(title_notice(1, Some("Live Title"), Some("manual")))
+        .unwrap();
+    let (title_frame, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && f["params"]["update"]["title"] == "Live Title"
+    })
+    .await;
+    if expected.session_title {
+        assert_eq!(
+            title_frame["params"]["update"]["_meta"]["ai.lody/title_source"],
+            "explicit"
+        );
+    } else {
+        assert!(
+            title_frame["params"]["update"].get("_meta").is_none(),
+            "meta={meta}: {title_frame}"
+        );
+    }
+
+    h.request(
+        5,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "go"}]}),
+    )
+    .await;
+    let (prompt, _) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        if call["method"] == "session.submit" {
+            let ev = input(&call, "mine-1", 1);
+            c.ok(&call, inserted(&call, ev.clone()));
+            c.event("main", ev);
+            c.event("main", terminal("mine-1", 2, "applied"));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert_eq!(prompt["result"]["messageId"], "mine-1");
+
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 9,
+        "goal": {"objective": "Live Goal", "status": {"kind": "paused", "reason": "user"}, "evaluator": false}
+    })));
+    c.event(
+        "main",
+        goal_input(
+            3,
+            "<dim-goal kind=\"state\" status=\"paused\">Live Goal</dim-goal>",
+        ),
+    );
+    let mut saw_goal_read = false;
+    h.request(6, "session/list", json!({})).await;
+    let (list, mut goal_frames) =
+        drive_until_reply(&mut h, &mut c, 6, &server, |c, call| {
+            match call["method"].as_str().unwrap_or_default() {
+                "session.goal.get" => {
+                    saw_goal_read = true;
+                    false
+                }
+                "session.list" => {
+                    c.ok(&call, json!([]));
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    if expected.goal
+        && !goal_frames.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        })
+    {
+        let (f, extra) = drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        })
+        .await;
+        goal_frames.extend(extra);
+        goal_frames.push(f);
+    }
+    assert_eq!(saw_goal_read, expected.goal, "meta={meta}");
+    assert_eq!(
+        goal_frames.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        }),
+        expected.goal,
+        "meta={meta}: {goal_frames:?}"
+    );
+
+    c.event("main", turn("own", 4, None));
+    c.event("main", consumed_event(5, "mine-1"));
+    c.frames
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "session.event",
+            "params": {
+                "sessionId": "session",
+                "branchId": "main",
+                "event": {
+                    "id": "u6",
+                    "sequence": 6,
+                    "create_at": 1,
+                    "type": "model",
+                    "name": "usage",
+                    "data": {
+                        "turn_id": "own",
+                        "request_id": "r6",
+                        "usage": {
+                            "promptTokens": 11,
+                            "completionTokens": 2,
+                            "totalTokens": 13,
+                            "cacheReadTokens": 1
+                        }
+                    }
+                },
+                "usageSource": {"providerId": "p1", "modelId": "shared", "checked": true}
+            }
+        }))
+        .unwrap();
+    c.event(
+        "main",
+        json!({
+            "id": "e7",
+            "sequence": 7,
+            "create_at": 1,
+            "type": "step",
+            "name": "model-output-end",
+            "data": {
+                "turn_id": "own",
+                "request_id": "r6",
+                "status": "completed",
+                "finish_reason": "end_turn"
+            }
+        }),
+    );
+    c.event("main", turn("own", 8, Some("done")));
+
+    let mut saw_suggestion_req = false;
+    let mut live_frames = Vec::new();
+    let mut saw_end_turn = false;
+    while !saw_end_turn {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.suggestion.request" {
+                    saw_suggestion_req = true;
+                    c.ok(&call, json!({"accepted": true}));
+                    c.frames
+                        .send(suggestion_notice("own", "offer", Some("Next?")))
+                        .unwrap();
+                } else {
+                    assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame["params"]["update"]["sessionUpdate"] == "state_update"
+                    && frame["params"]["update"]["stopReason"] == "end_turn"
+                {
+                    saw_end_turn = true;
+                }
+                live_frames.push(frame);
+            }
+        }
+    }
+    h.request(7, "session/list", json!({})).await;
+    let (list, more_frames) = drive_until_reply(&mut h, &mut c, 7, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.suggestion.request" => {
+                saw_suggestion_req = true;
+                c.ok(&call, json!({"accepted": true}));
+                c.frames
+                    .send(suggestion_notice("own", "offer", Some("Next?")))
+                    .unwrap();
+                true
+            }
+            "session.list" => {
+                c.ok(&call, json!([]));
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    live_frames.extend(more_frames);
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    if expected.rate_limits
+        && !live_frames
+            .iter()
+            .any(|f| f["method"] == "_lody/rate_limits/update")
+    {
+        let (f, extra) = drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["method"] == "_lody/rate_limits/update"
+        })
+        .await;
+        live_frames.extend(extra);
+        live_frames.push(f);
+    }
+    if expected.suggestions
+        && !live_frames
+            .iter()
+            .any(|f| f["method"] == "_lody/session/prompt_suggestion")
+    {
+        let (f, extra) = drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["method"] == "_lody/session/prompt_suggestion"
+        })
+        .await;
+        live_frames.extend(extra);
+        live_frames.push(f);
+    }
+
+    assert_eq!(saw_suggestion_req, expected.suggestions, "meta={meta}");
+    assert_eq!(
+        live_frames
+            .iter()
+            .any(|f| f["method"] == "_lody/session/usage_update"),
+        expected.usage,
+        "meta={meta}: {live_frames:?}"
+    );
+    assert_eq!(
+        live_frames
+            .iter()
+            .any(|f| f["method"] == "_lody/rate_limits/update"),
+        expected.rate_limits,
+        "meta={meta}: {live_frames:?}"
+    );
+    assert_eq!(
+        live_frames
+            .iter()
+            .any(|f| f["method"] == "_lody/session/prompt_suggestion"),
+        expected.suggestions,
+        "meta={meta}: {live_frames:?}"
+    );
+
+    c.event("main", ask_user_event(9, "q1"));
+    let (elicit, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["method"] == "elicitation/create"
+    })
+    .await;
+    assert_eq!(
+        elicit["params"]
+            .get("_meta")
+            .and_then(|m| m.get("ai.lody/elicitation"))
+            .is_some(),
+        expected.elicitation,
+        "meta={meta}: {elicit}"
+    );
+
+    h.request(
+        8,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp", "replayFrom": {"type": "start"}}),
+    )
+    .await;
+    let mut replay_goal_read = false;
+    let (resumed, replay_frames) = drive_until_reply(&mut h, &mut c, 8, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(
+                    &call,
+                    json!({
+                        "sequence": 9,
+                        "title": "Replayed Title",
+                        "titleRevision": 2,
+                        "titleSource": "auto",
+                        "model": {"providerId": "p1", "modelId": "shared"}
+                    }),
+                );
+                true
+            }
+            "session.branches" => {
+                c.ok(&call, single_branch_directory(9));
+                true
+            }
+            "session.history" => {
+                c.ok(&call, page(9, json!([])));
+                true
+            }
+            "session.goal.get" => {
+                replay_goal_read = true;
+                false
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert_eq!(
+        resumed["result"]
+            .get("_meta")
+            .and_then(|m| m.get("ai.lody/model_capabilities"))
+            .is_some(),
+        expected.model_capabilities,
+        "resume meta={meta}: {resumed}"
+    );
+    assert_eq!(replay_goal_read, expected.goal, "replay meta={meta}");
+    let replay_title = replay_frames
+        .iter()
+        .find(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["title"] == "Replayed Title"
+        })
+        .expect("replayed title sent");
+    if expected.session_title {
+        assert_eq!(
+            replay_title["params"]["update"]["_meta"]["ai.lody/title_source"],
+            "generated"
+        );
+    } else {
+        assert!(
+            replay_title["params"]["update"].get("_meta").is_none(),
+            "replay meta={meta}: {replay_title}"
+        );
+    }
+    assert_eq!(
+        replay_frames.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        }),
+        expected.goal,
+        "replay meta={meta}: {replay_frames:?}"
+    );
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_single_key_and_unknown_declarations_isolate_handshake_live_and_replay() {
+    let cases = [
+        (
+            json!({"ai.lody/session_title": {"version": 1}}),
+            DeclaredFlags {
+                session_title: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/model_capabilities": {"version": 1}}),
+            DeclaredFlags {
+                model_capabilities: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/rate_limits": {"version": 1}}),
+            DeclaredFlags {
+                rate_limits: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/goal": {"version": 1}}),
+            DeclaredFlags {
+                goal: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/usage": {"version": 1}}),
+            DeclaredFlags {
+                usage: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/prompt_suggestions": {"version": 1}}),
+            DeclaredFlags {
+                suggestions: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/elicitation": {"version": 1}}),
+            DeclaredFlags {
+                elicitation: true,
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"ai.lody/future_feature": {"version": 1}}),
+            DeclaredFlags::default(),
+        ),
+        (
+            json!({
+                "ai.lody/session_title": {"version": 1},
+                "ai.lody/elicitation": {"version": 1},
+                "lody": {"promptSuggestions": {"version": 1}},
+            }),
+            DeclaredFlags {
+                session_title: true,
+                model_capabilities: true,
+                rate_limits: true,
+                goal: true,
+                usage: true,
+                suggestions: true,
+                elicitation: true,
+            },
+        ),
+        (
+            json!({
+                "ai.lody/session_title": {"version": 2},
+                "lody": {
+                    "sessionTitle": {"version": 1},
+                    "rateLimits": {"version": 2},
+                },
+            }),
+            DeclaredFlags {
+                model_capabilities: true,
+                goal: true,
+                usage: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (meta, expected) in cases {
+        verify_declaration_isolation(meta, expected).await;
+    }
 }

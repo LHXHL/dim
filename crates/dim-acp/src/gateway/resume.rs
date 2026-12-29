@@ -2561,7 +2561,7 @@ impl Gateway {
             .meta(crate::lody::model_capabilities_v2(
                 &s.config,
                 s.agent_id.as_deref(),
-                self.declarations.lody,
+                self.declarations.model_capabilities,
             ));
         if let Some(update) = state {
             self.update_v2(&id, update)?;
