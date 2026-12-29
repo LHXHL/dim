@@ -18,7 +18,10 @@ use dim_agent_types::{
 use futures_util::{StreamExt, future::BoxFuture as Pending, stream::FuturesUnordered};
 use rutis::Disposer;
 use rutis::host::FiberStatusChanged;
-use std::{collections::HashMap, sync::atomic::AtomicBool};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::atomic::AtomicBool,
+};
 use tokio::sync::{mpsc, watch};
 use tokio_util::task::TaskTracker;
 
@@ -352,16 +355,108 @@ fn is_tool_live_notice(
         && notice.kind == dim_agent_types::TOOL_LIVE_NOTICE_KIND
 }
 
-fn tool_live_notice_key(event: &SessionBroadcast) -> Option<(&str, u64)> {
-    let SessionBroadcastEvent::Notice(notice) = &event.record else {
-        return None;
-    };
+fn tool_live_notice_fields(
+    notice: &dim_agent_capabilities::host::session_broadcast::SessionNotice,
+) -> Option<(&str, u64)> {
     if !is_tool_live_notice(notice) {
         return None;
     }
     let branch_id = notice.data.get("branchId").and_then(Value::as_str)?;
     let revision = notice.data.get("revision").and_then(Value::as_u64)?;
     Some((branch_id, revision))
+}
+
+fn tool_live_notice_key(event: &SessionBroadcast) -> Option<(&str, u64)> {
+    let SessionBroadcastEvent::Notice(notice) = &event.record else {
+        return None;
+    };
+    tool_live_notice_fields(notice)
+}
+
+#[derive(Default)]
+struct ToolLivePending {
+    highest_revision: HashMap<String, u64>,
+    pending: HashMap<
+        String,
+        (
+            u64,
+            Arc<dim_agent_capabilities::host::session_broadcast::SessionNotice>,
+        ),
+    >,
+    order: VecDeque<String>,
+}
+
+#[derive(Default)]
+struct ToolLiveQueue {
+    state: Mutex<ToolLivePending>,
+    wake: tokio::sync::Notify,
+}
+
+impl ToolLiveQueue {
+    fn push(
+        &self,
+        branch_id: &str,
+        revision: u64,
+        notice: Arc<dim_agent_capabilities::host::session_broadcast::SessionNotice>,
+    ) {
+        let mut state = self.state.lock().expect("tool live queue");
+        if state
+            .highest_revision
+            .get(branch_id)
+            .is_some_and(|&highest| revision <= highest)
+        {
+            return;
+        }
+        state
+            .highest_revision
+            .insert(branch_id.to_owned(), revision);
+        if let Some(existing) = state.pending.get_mut(branch_id) {
+            *existing = (revision, notice);
+        } else {
+            state
+                .pending
+                .insert(branch_id.to_owned(), (revision, notice));
+            state.order.push_back(branch_id.to_owned());
+        }
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    fn requeue_if_latest(
+        &self,
+        branch_id: String,
+        revision: u64,
+        notice: Arc<dim_agent_capabilities::host::session_broadcast::SessionNotice>,
+    ) {
+        let mut state = self.state.lock().expect("tool live queue");
+        if state
+            .highest_revision
+            .get(&branch_id)
+            .is_some_and(|&highest| revision < highest)
+        {
+            return;
+        }
+        if !state.pending.contains_key(&branch_id) {
+            state.pending.insert(branch_id.clone(), (revision, notice));
+            state.order.push_front(branch_id);
+        }
+    }
+
+    fn pop(
+        &self,
+    ) -> Option<(
+        String,
+        u64,
+        Arc<dim_agent_capabilities::host::session_broadcast::SessionNotice>,
+    )> {
+        let mut state = self.state.lock().expect("tool live queue");
+        while let Some(branch_id) = state.order.pop_front() {
+            if let Some((revision, notice)) = state.pending.remove(&branch_id) {
+                return Some((branch_id, revision, notice));
+            }
+        }
+        None
+    }
 }
 
 fn buffer_event(buffered: &mut Vec<Arc<SessionBroadcast>>, event: Arc<SessionBroadcast>) {
@@ -392,7 +487,7 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
-    tool_live: bool,
+    tool_live: Option<Arc<ToolLiveQueue>>,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -403,7 +498,7 @@ impl Forward {
     async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
         if let SessionBroadcastEvent::Notice(notice) = &event.record
             && is_tool_live_notice(notice)
-            && !self.tool_live
+            && self.tool_live.is_none()
         {
             return Ok(None);
         }
@@ -445,7 +540,13 @@ impl Forward {
                 let _ = self.signals.send(Signal::Closed);
             }
             SessionBroadcastEvent::Notice(notice) => {
-                if is_tool_live_notice(notice) && !self.tool_live {
+                if is_tool_live_notice(notice) {
+                    if !self.ended.load(Ordering::Relaxed)
+                        && let Some(queue) = &self.tool_live
+                        && let Some((branch_id, revision)) = tool_live_notice_fields(notice)
+                    {
+                        queue.push(branch_id, revision, notice.clone());
+                    }
                     return;
                 }
                 if !self.ended.load(Ordering::Relaxed)
@@ -1004,13 +1105,14 @@ impl Connection {
             reached: watch::channel(0).0,
             cancel: cancel.clone(),
         });
+        let tool_live_queue = self.tool_live().then(|| Arc::new(ToolLiveQueue::default()));
         let forward = Arc::new(Forward {
             connection: Arc::downgrade(self),
             session: session.clone(),
             session_id: session_id.clone(),
             generation,
             display: params.display,
-            tool_live: self.tool_live(),
+            tool_live: tool_live_queue.clone(),
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
@@ -1244,6 +1346,15 @@ impl Connection {
             hold.release.notified().await;
         }
         forward.release(pending_notices, &pending_ids).await;
+        if let Some(queue) = tool_live_queue {
+            let this = self.clone();
+            let session_id = session_id.clone();
+            let cancel = cancel.clone();
+            tasks.spawn(async move {
+                this.drain_tool_live(session_id, generation, queue, cancel)
+                    .await;
+            });
+        }
         replayed.send_replace(true);
         if let Some(previous) = previous {
             previous.retire().await;
@@ -1586,6 +1697,81 @@ impl Connection {
             &self.sender,
             notice,
         )
+    }
+
+    fn offer_tool_live(
+        &self,
+        id: &str,
+        generation: u64,
+        notice: Notification,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, Admission> {
+        let attachments = self.attachments.lock().expect("attachments");
+        if !attachments
+            .get(id)
+            .is_some_and(|a| a.generation == generation)
+        {
+            return Err(Admission::Closed);
+        }
+        self.sender.offer_tool_live(Outbound::notice(notice))
+    }
+
+    async fn drain_tool_live(
+        self: Arc<Self>,
+        session_id: String,
+        generation: u64,
+        queue: Arc<ToolLiveQueue>,
+        cancel: CancellationToken,
+    ) {
+        loop {
+            let next = {
+                let notified = queue.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match queue.pop() {
+                    Some(item) => item,
+                    None => {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            _ = self.closed.cancelled() => return,
+                            _ = notified => continue,
+                        }
+                    }
+                }
+            };
+            let (branch_id, revision, notice) = next;
+            let progress_room = self.sender.progress_freed();
+            tokio::pin!(progress_room);
+            progress_room.as_mut().enable();
+            match self.offer_tool_live(
+                &session_id,
+                generation,
+                Notification::Notice(wire::ForwardedNotice {
+                    session_id: session_id.clone(),
+                    notice: notice.clone(),
+                }),
+            ) {
+                Ok(written) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = self.closed.cancelled() => return,
+                        _ = written => {}
+                    }
+                }
+                Err(Admission::Full { .. }) => {
+                    queue.requeue_if_latest(branch_id, revision, notice);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = self.closed.cancelled() => return,
+                        _ = progress_room => {}
+                    }
+                }
+                Err(Admission::TooLarge) => {}
+                Err(Admission::Closed) => return,
+            }
+        }
     }
 }
 

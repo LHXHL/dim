@@ -1,7 +1,7 @@
 use crate::connection::close::{CloseReason, CloseRecorder, OutputChannel};
 use crate::protocol::Outbound;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -55,6 +55,7 @@ pub(crate) struct Sender {
     reliable: Allowance,
     held: Allowance,
     progress: Allowance,
+    progress_freed: Arc<Notify>,
     subscription: Allowance,
     closed: CancellationToken,
     close: CloseRecorder,
@@ -71,6 +72,7 @@ impl Sender {
                 reliable: Allowance::new(MAX_QUEUED_FRAMES, MAX_OUTPUT_BYTES),
                 held: Allowance::new(MAX_QUEUED_FRAMES, MAX_OUTPUT_BYTES),
                 progress: Allowance::new(MAX_PROGRESS_FRAMES, MAX_PROGRESS_BYTES),
+                progress_freed: Arc::new(Notify::new()),
                 subscription: Allowance::new(MAX_SUBSCRIPTION_FRAMES, MAX_SUBSCRIPTION_BYTES),
                 closed,
                 close,
@@ -96,11 +98,26 @@ impl Sender {
         result
     }
     pub fn offer(&self, value: Outbound) -> bool {
-        if let Ok((frame, _)) = self.admit(&self.progress, &value, false) {
+        if let Ok((mut frame, _)) = self.admit(&self.progress, &value, false) {
+            let freed = self.progress_freed.clone();
+            frame.after_write = Some(Box::new(move || freed.notify_waiters()));
             self.push(frame)
         } else {
             false
         }
+    }
+    pub fn offer_tool_live(&self, value: Outbound) -> Result<oneshot::Receiver<()>, Admission> {
+        let (mut frame, written) = self.admit(&self.progress, &value, true)?;
+        let freed = self.progress_freed.clone();
+        frame.after_write = Some(Box::new(move || freed.notify_waiters()));
+        if self.push(frame) {
+            Ok(written.expect("acknowledged live frame"))
+        } else {
+            Err(Admission::Closed)
+        }
+    }
+    pub fn progress_freed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.progress_freed.notified()
     }
     pub fn offer_subscription(&self, value: Outbound) -> Result<(), Admission> {
         if self.closed.is_cancelled() {
@@ -321,5 +338,36 @@ mod tests {
         assert!(!sender.offer(notice()), "a refused offer changes nothing");
         assert!(queue.recv().await.is_some(), "a queued progress frame");
         assert!(sender.offer(notice()), "a written frame frees its slot");
+    }
+
+    #[tokio::test]
+    async fn tool_live_offers_use_progress_allowance_without_closing_when_full() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, mut queue) = Sender::new(closed.clone(), close.clone());
+        let mut acks = Vec::new();
+        for _ in 0..MAX_PROGRESS_FRAMES {
+            acks.push(sender.offer_tool_live(notice()).expect("progress slot"));
+        }
+        assert!(matches!(
+            sender.offer_tool_live(notice()),
+            Err(Admission::Full { .. })
+        ));
+        assert!(!closed.is_cancelled());
+        assert_eq!(close.take(), None);
+        let freed = sender.progress_freed();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        let mut frame = queue.recv().await.expect("queued live frame");
+        if let Some(written) = frame.written.take() {
+            let _ = written.send(());
+        }
+        if let Some(after_write) = frame.after_write.take() {
+            after_write();
+        }
+        drop(frame);
+        freed.await;
+        acks.remove(0).await.expect("write acknowledgement");
+        assert!(sender.offer_tool_live(notice()).is_ok());
     }
 }
