@@ -2448,11 +2448,17 @@ impl AgentIndex {
             .session_store
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("a catalog needs the native store".into()))?;
-        let hosts = self
+        let hosts: Vec<String> = self
             .hosts()
             .into_iter()
             .map(|host| host.agent_id.clone())
             .collect();
+        if hosts.is_empty() {
+            return Ok(crate::protocol::CatalogResult {
+                sessions: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let closed: HashSet<String> = self
             .directory
             .inner

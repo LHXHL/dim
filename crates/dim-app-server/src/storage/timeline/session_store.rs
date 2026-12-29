@@ -477,6 +477,21 @@ impl SessionStore {
             .query(scope, query, page.as_ref())
             .await
     }
+    pub async fn query_at_head(
+        &self,
+        key: &dim_agent_runtime::TimelineKey,
+        query: &dim_agent_runtime::QuerySpec,
+        page: Option<dim_agent_runtime::QueryPage>,
+    ) -> Result<dim_agent_runtime::TimelineQueryReply> {
+        match &self.backend {
+            SessionBackend::Sqlite(timeline) => {
+                timeline.query_at_head(key, query, page.as_ref()).await
+            }
+            SessionBackend::Postgres(timeline) => {
+                timeline.query_at_head(key, query, page.as_ref()).await
+            }
+        }
+    }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
         self.binding.clone()
     }

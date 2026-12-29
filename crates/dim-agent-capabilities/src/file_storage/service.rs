@@ -188,10 +188,63 @@ pub struct AddRoot {
     pub path: String,
 }
 
+pub const WORKSPACE_ROOT: usize = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamedRoot {
+    Workspace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RootId {
+    Index(usize),
+    Named(NamedRoot),
+}
+
+impl RootId {
+    pub const WORKSPACE: Self = Self::Index(WORKSPACE_ROOT);
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Index(index) => index,
+            Self::Named(NamedRoot::Workspace) => WORKSPACE_ROOT,
+        }
+    }
+}
+
+impl From<usize> for RootId {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
+}
+
+impl From<NamedRoot> for RootId {
+    fn from(named: NamedRoot) -> Self {
+        Self::Named(named)
+    }
+}
+
+fn deserialize_root_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    RootId::deserialize(deserializer).map(RootId::index)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RootRef {
+    #[serde(deserialize_with = "deserialize_root_id")]
     pub root: usize,
+}
+
+impl RootRef {
+    pub const fn workspace() -> Self {
+        Self {
+            root: WORKSPACE_ROOT,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -469,7 +522,7 @@ impl FileStorage {
                 }
                 temp.sync_all()?;
                 super::native::replace(&temp, &committing, &name, &parent, &name)?;
-                super::native::sync_replacement(&temp, &committing, &parent)
+                super::sync_replacement_checked(&temp, &committing, &parent, &name)
                     .map_err(FileStorageError::Unsynced)
             })
             .await??;
@@ -495,7 +548,10 @@ impl FileStorage {
         Ok(size)
     }
 
-    pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
+    pub(super) async fn read_with_format(
+        &self,
+        request: ReadRequest,
+    ) -> Result<(ReadReply, Option<super::StoredFormat>), FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let path = self.locate_path(Path::new(&request.path))?;
@@ -504,21 +560,28 @@ impl FileStorage {
             .run(&path, &cancel, move |root, _, _, _| {
                 let (parent, name) = match super::native::parent(root, &relative) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(ReadReply {
-                            data: None,
-                            size: 0,
-                            eof: true,
-                        });
+                        return Ok((
+                            ReadReply {
+                                data: None,
+                                size: 0,
+                                eof: true,
+                            },
+                            None,
+                        ));
                     }
                     result => result?,
                 };
+                let format = super::read_format_marker(&parent, &name)?;
                 let mut file = match super::native::read_user_file(&parent, &name) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(ReadReply {
-                            data: None,
-                            size: 0,
-                            eof: true,
-                        });
+                        return Ok((
+                            ReadReply {
+                                data: None,
+                                size: 0,
+                                eof: true,
+                            },
+                            None,
+                        ));
                     }
                     result => result?,
                 };
@@ -554,14 +617,21 @@ impl FileStorage {
                 let mut data = vec![0; length as usize];
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(&mut data)?;
-                Ok(ReadReply {
-                    data: Some(Bytes::new(data)),
-                    size,
-                    eof: offset + length >= size,
-                })
+                Ok((
+                    ReadReply {
+                        data: Some(Bytes::new(data)),
+                        size,
+                        eof: offset + length >= size,
+                    },
+                    format,
+                ))
             })
             .await?;
         Ok(reply)
+    }
+
+    pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
+        self.read_with_format(request).await.map(|(reply, _)| reply)
     }
 
     async fn add_root_inner(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
@@ -776,6 +846,183 @@ impl FileStorageRoots {
 }
 
 impl FileStorage {
+    pub(super) async fn write_raw_checked_with_cancel<C, F>(
+        storage: &Self,
+        caller: &CancellationToken,
+        request: WriteRequest,
+        check: C,
+        source: F,
+    ) -> Result<Written, FileError>
+    where
+        C: FnOnce(bool, Option<super::StoredFormat>, Option<&[u8]>) -> Result<(), FileError>
+            + Send
+            + 'static,
+        F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        let cancel = storage.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let _caller = caller_token_cancel(&cancel, caller);
+        let path = storage.locate_path(Path::new(&request.path))?;
+        let (_operation, parent, name) = storage.open_parent(&path, &cancel).await?;
+        let held = storage.hold(parent, name, &cancel).await?;
+        let check_owner = storage.owner()?;
+        let check_parent = held.parent.try_clone()?;
+        let check_name = held.name.clone();
+        let check_cancel = cancel.clone();
+        let (exists, format, legacy_bytes) = tokio::task::spawn_blocking(move || {
+            let stat = super::native::file_stat(&check_parent, &check_name)?;
+            let exists = !matches!(stat, FileStat::Missing);
+            let format = if exists {
+                super::read_format_marker(&check_parent, &check_name)?
+            } else {
+                None
+            };
+            let legacy_bytes = if matches!(stat, FileStat::File { size } if size <= WHOLE_LIMIT)
+                && format.is_none()
+            {
+                match super::read(
+                    &check_parent,
+                    &check_name,
+                    &check_owner,
+                    &check_cancel,
+                    WHOLE_LIMIT as usize,
+                ) {
+                    Ok(bytes) => Some(bytes),
+                    Err(FileStorageError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            Ok::<_, FileStorageError>((exists, format, legacy_bytes))
+        })
+        .await??;
+        check(exists, format, legacy_bytes.as_deref())?;
+        let owner = storage.owner()?;
+        let marker_parent = held.parent.try_clone()?;
+        let marker_name = held.name.clone();
+        let marker_cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            super::write_format_marker(
+                &marker_parent,
+                &marker_name,
+                super::StoredFormat::Raw,
+                &owner,
+                &marker_cancel,
+            )
+        })
+        .await??;
+        let source = source;
+        let result = storage
+            .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, FileError::Unsynced { .. }))
+            && !exists
+        {
+            let cleanup_parent = held.parent.try_clone()?;
+            let cleanup_name = held.name.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                super::remove_format_marker(&cleanup_parent, &cleanup_name)
+            })
+            .await;
+        }
+        let size = result?;
+        Ok(Written { size })
+    }
+
+    pub(super) async fn update_versioned_with_cancel<F>(
+        storage: &Self,
+        caller: &CancellationToken,
+        request: UpdateRequest,
+        change: F,
+    ) -> Result<Updated, FileError>
+    where
+        F: Fn(
+            Option<(Bytes, Option<super::StoredFormat>)>,
+        ) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        let cancel = storage.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let _caller = caller_token_cancel(&cancel, caller);
+        let path = storage.locate_path(Path::new(&request.path))?;
+        let (_operation, parent, name) = storage.open_parent(&path, &cancel).await?;
+        let held = storage.hold(parent, name, &cancel).await?;
+        let owner = storage.owner()?;
+        let reading = held.parent.try_clone()?;
+        let reading_name = held.name.clone();
+        let reading_cancel = cancel.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            let format = super::read_format_marker(&reading, &reading_name)?;
+            match super::read(&reading, &reading_name, &owner, &reading_cancel, usize::MAX) {
+                Err(FileStorageError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Ok(None)
+                }
+                result => result.map(|bytes| Some((bytes, format))),
+            }
+        })
+        .await??;
+        let existed = current.is_some();
+        let current = current.map(|(bytes, format)| (Bytes::new(bytes), format));
+        let Some(next) = change(current).await? else {
+            return Ok(Updated { applied: false });
+        };
+        let bytes = next.decode()?;
+        if bytes.len() as u64 > WHOLE_LIMIT {
+            return Err(FileError::too_large("the new content exceeds 16 MiB"));
+        }
+        let owner = storage.owner()?;
+        let parent = held.parent.try_clone()?;
+        let name = held.name.clone();
+        let write_cancel = cancel.clone();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            ReplacementMode::Native(Some(std::fs::Permissions::from_mode(0o600)))
+        };
+        #[cfg(not(unix))]
+        let mode = ReplacementMode::Native(None);
+        tokio::task::spawn_blocking(move || {
+            super::write_format_marker(
+                &parent,
+                &name,
+                super::StoredFormat::VersionedText,
+                &owner,
+                &write_cancel,
+            )?;
+            let result = super::replace_file(
+                &parent,
+                &name,
+                mode,
+                &owner,
+                &write_cancel,
+                |temp, _owner, _cancel| {
+                    for chunk in bytes.chunks(64 * 1024) {
+                        temp.write_all(chunk)?;
+                    }
+                    Ok(())
+                },
+            );
+            if result
+                .as_ref()
+                .is_err_and(|error| !matches!(error, FileStorageError::Unsynced(_)))
+                && !existed
+            {
+                let _ = super::remove_format_marker(&parent, &name);
+            }
+            result
+        })
+        .await??;
+        Ok(Updated { applied: true })
+    }
+
     pub async fn write_with_cancel<F>(
         storage: &Self,
         caller: &CancellationToken,

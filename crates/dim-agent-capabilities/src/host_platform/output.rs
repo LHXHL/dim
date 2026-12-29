@@ -264,6 +264,13 @@ pub(crate) fn decode_page(
     })
 }
 
+#[cfg_attr(
+    not(any(feature = "pty", test)),
+    allow(
+        dead_code,
+        reason = "terminal output regularization is used when PTY support is enabled"
+    )
+)]
 pub fn regularize_output(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::new();

@@ -19,7 +19,7 @@ mod state;
 pub mod testing;
 mod timeline_context;
 mod timeline_query;
-mod timeline_store;
+pub mod timeline_store;
 mod timeline_store_face;
 
 pub use agent::*;

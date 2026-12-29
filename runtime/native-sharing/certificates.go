@@ -61,11 +61,18 @@ func (id identity) lanIssuer() (lanIssuer, error) {
 func lanServerName(pin []byte) string { return hex.EncodeToString(pin) + ".dim.invalid" }
 
 func (ca lanIssuer) issue(pub ed25519.PublicKey) ([]byte, error) {
+	return ca.issueForPeer(pub, "")
+}
+
+func (ca lanIssuer) issueForPeer(pub ed25519.PublicKey, peerID string) ([]byte, error) {
 	now := time.Now()
 	leaf := &x509.Certificate{
-		NotBefore: now.Add(-time.Minute), NotAfter: now.AddDate(1, 0, 0),
-		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Subject:               pkix.Name{CommonName: peerID},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.AddDate(1, 0, 0),
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
 	return x509.CreateCertificate(rand.Reader, leaf, ca.cert, pub, ca.key)
 }
@@ -99,6 +106,28 @@ func enrollmentProof(secret, csr []byte, binding *tcp.ChannelBinding) []byte {
 	return mac.Sum(nil)
 }
 
+func (id identity) issueForCSR(csrDER, issuer []byte, peerID string) (enrollmentReply, error) {
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil || csr.CheckSignature() != nil {
+		return enrollmentReply{Error: "admission-malformed"}, nil
+	}
+	key, ok := csr.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return enrollmentReply{Error: "admission-malformed"}, nil
+	}
+	caCert, err := x509.ParseCertificate(issuer)
+	if err != nil {
+		return enrollmentReply{}, err
+	}
+	signer, err := id.issuerKey()
+	if err != nil {
+		return enrollmentReply{}, err
+	}
+	ca := lanIssuer{cert: caCert, key: signer}
+	leaf, err := ca.issueForPeer(key, peerID)
+	return enrollmentReply{Issuer: ca.cert.Raw, Certificate: leaf}, err
+}
+
 func (id identity) enroll(request enrollmentRequest, issuer []byte, binding *tcp.ChannelBinding) (enrollmentReply, error) {
 	switch request.Operation {
 	case boundEnrollment:
@@ -116,25 +145,7 @@ func (id identity) enroll(request enrollmentRequest, issuer []byte, binding *tcp
 	default:
 		return enrollmentReply{Error: "admission-denied"}, nil
 	}
-	csr, err := x509.ParseCertificateRequest(request.CSR)
-	if err != nil || csr.CheckSignature() != nil {
-		return enrollmentReply{Error: "admission-malformed"}, nil
-	}
-	key, ok := csr.PublicKey.(ed25519.PublicKey)
-	if !ok {
-		return enrollmentReply{Error: "admission-malformed"}, nil
-	}
-	caCert, err := x509.ParseCertificate(issuer)
-	if err != nil {
-		return enrollmentReply{}, err
-	}
-	signer, err := id.issuerKey()
-	if err != nil {
-		return enrollmentReply{}, err
-	}
-	ca := lanIssuer{cert: caCert, key: signer}
-	leaf, err := ca.issue(key)
-	return enrollmentReply{Issuer: ca.cert.Raw, Certificate: leaf}, err
+	return id.issueForCSR(request.CSR, issuer, "")
 }
 
 func (c lanCertificate) validate() error {

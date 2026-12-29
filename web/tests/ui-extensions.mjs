@@ -15,15 +15,16 @@ registerHooks({
     return next(url, context)
   },
 })
-const { createPanelContext, panelTitle, panelUnavailable, resourceUrl } = await import("../src/features/extensions/context.ts")
+const { createPanelContext, panelNeedsSessionMethods, panelTitle, panelUnavailable, resourceUrl } = await import("../src/features/extensions/context.ts")
 const { readExtensions, readNotification } = await import("../src/rpc/read.ts")
 const { RpcError } = await import("../src/rpc/client.ts")
 const panel = {
   id: "preview", entry: "panel.js", title: { default: "Preview", translations: { zh: "预览" } }, placement: "session-panel",
-  requires: ["session.state", "session.history", "session.submit", "session.stop", "resources"],
+  requires: ["session.state", "session.history", "session.submit", "session.stop", "session.context.usage", "resources"],
   methods: [{ name: "session.preview.list", scope: "session" }, { name: "session.preview.open", scope: "branch" }],
 }
 const environment = { sessionId: "session", branchId: "worker", theme: "dark", locale: "en" }
+const contextUsage = { contextWindow: 200000, outputTokens: 8192, thresholdTokens: 160000, estimatedInputTokens: 12345, baselineSource: "estimated" }
 
 test("a panel observes its bound view and calls only declared targets until disposal", async () => {
   const calls = []
@@ -40,7 +41,10 @@ test("a panel observes its bound view and calls only declared targets until disp
     unavailable() { assert.fail("available provider") },
     client: { async call(method, params, read) {
       calls.push({ method, params })
-      return read(method === "session.history" ? { events: [event], through: 1, nextAfter: 1, done: true } : method === "session.submit" ? { event } : { sequence: 1 })
+      if (method === "session.history") return read({ events: [event], through: 1, nextAfter: 1, done: true })
+      if (method === "session.submit") return read({ event })
+      if (method === "session.context.usage") return read(contextUsage)
+      return read({ sequence: 1 })
     } },
   }
   const binding = createPanelContext(panel, host)
@@ -63,9 +67,11 @@ test("a panel observes its bound view and calls only declared targets until disp
   assert.deepEqual((await context.services.session.history.read({ limit: 32 })).events, [event])
   assert.deepEqual(await context.services.session.submit({ user: { content: [{ type: "text", text: "hi" }] }, mode: "queue", submissionId: "input-1" }), { event })
   assert.deepEqual(await context.services.session.stop(), { sequence: 1 })
+  assert.deepEqual(await context.services.session.context.usage(), contextUsage)
   assert.equal(calls[0].params.sessionId, "session")
   assert.equal(calls[0].params.branchId, undefined)
   for (const call of calls.slice(1)) assert.equal(call.params.branchId, "worker")
+  assert.deepEqual(calls.at(-1), { method: "session.context.usage", params: { sessionId: "session", branchId: "worker" } })
   const count = calls.length
   await assert.rejects(context.methods["session.preview.open"]({ sessionId: "other" }), { code: "invalid_binding" })
   await assert.rejects(context.services.session.history.read({ branchId: "other", limit: 32 }), { code: "invalid_binding" })
@@ -79,6 +85,7 @@ test("a panel observes its bound view and calls only declared targets until disp
   assert.equal(environmentListeners.size, 0)
   assert.equal(activityListeners.size, 0)
   await assert.rejects(context.methods["session.preview.list"]({}), { code: "binding_closed" })
+  await assert.rejects(context.services.session.context.usage(), { code: "binding_closed" })
   assert.throws(() => context.services.resources.url({ sessionId: "session", id: "file-id" }), { code: "binding_closed" })
 })
 
@@ -100,13 +107,19 @@ test("late results cannot revive a disposed binding and provider errors retain t
   replacement.dispose()
 })
 
-test("a panel stop refuses a result that arrives after disposal", async () => {
+test("a panel stop and context usage read refuse results that arrive after disposal", async () => {
   let complete
   const binding = createPanelContext(panel, { environment, observeEnvironment() {}, observeActivity() {}, unavailable() {}, client: { call: () => new Promise(resolve => { complete = resolve }) } })
   const pending = binding.context.services.session.stop()
   binding.dispose()
   complete({ sequence: 1 })
   await assert.rejects(pending, { code: "binding_closed" })
+  let completeUsage
+  const usageBinding = createPanelContext(panel, { environment, observeEnvironment() {}, observeActivity() {}, unavailable() {}, client: { call: () => new Promise(resolve => { completeUsage = resolve }) } })
+  const pendingUsage = usageBinding.context.services.session.context.usage()
+  usageBinding.dispose()
+  completeUsage(contextUsage)
+  await assert.rejects(pendingUsage, { code: "binding_closed" })
 })
 
 test("directory parsing, localization and capability selection keep the browser contract finite", () => {
@@ -117,7 +130,11 @@ test("directory parsing, localization and capability selection keep the browser 
   assert.equal(panelTitle(panel, "zh-CN"), "预览")
   assert.equal(panelUnavailable(panel, () => true, panel.methods.map(method => method.name)), undefined)
   const features = new Set(["session.history", "session.submit", "session.stop"])
-  assert.equal(panelUnavailable(panel, method => features.has(method), panel.methods.map(method => method.name)), undefined)
+  assert.equal(panelUnavailable(panel, method => features.has(method), [...panel.methods.map(method => method.name), "session.context.usage"]), undefined)
+  assert.equal(panelUnavailable({ ...panel, requires: ["session.context.usage"], methods: [] }, () => false, ["session.context.usage"]), undefined)
+  assert.equal(panelUnavailable({ ...panel, requires: ["session.context.usage"], methods: [] }, () => false, []), "Unavailable capability: session.context.usage")
+  assert.equal(panelNeedsSessionMethods({ ...panel, requires: ["session.context.usage"], methods: [] }), true)
+  assert.equal(panelNeedsSessionMethods({ ...panel, requires: ["session.state"], methods: [] }), false)
   for (const [capability, method] of [["session.submit", "session.submit"], ["session.stop", "session.stop"]]) {
     assert.equal(panelUnavailable({ ...panel, requires: [capability], methods: [] }, feature => feature !== method, []), `Unavailable capability: ${capability}`)
   }
@@ -130,5 +147,8 @@ test("directory parsing, localization and capability selection keep the browser 
   assert.deepEqual(minimal.context.services, {})
   assert.deepEqual(minimal.context.methods, {})
   minimal.dispose()
+  const stateOnly = createPanelContext({ ...panel, requires: ["session.state"], methods: [] }, { environment, observeEnvironment() {}, observeActivity() {} })
+  assert.equal(stateOnly.context.services.session?.context, undefined)
+  stateOnly.dispose()
   assert.throws(() => createPanelContext({ ...panel, requires: ["host.raw"] }, { environment }), { code: "missing_capability" })
 })

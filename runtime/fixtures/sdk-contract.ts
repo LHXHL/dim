@@ -2,6 +2,7 @@ import { definePlugin } from '@arcships/rutis';
 import type {
   BranchEvent,
   CallChannel,
+  CustomBranchEvent,
   ManagementMethods,
   PartRegistry,
   PluginFiles,
@@ -62,18 +63,19 @@ export const checkpoints = definePlugin({
   async apply(ctx) {
     const dispatcher = ctx.use<Services['dispatcher']>('dispatcher');
     const timeline = ctx.use<Services['timeline']>('timeline');
+    type CheckpointEvent = CustomBranchEvent<'myplugin', 'checkpoint', { step: number | bigint }>;
     let steps = 0n;
-    const fold = (event: BranchEvent) => {
+    const fold = (event: BranchEvent<CheckpointEvent>) => {
       if (event.type === 'myplugin') steps++;
     };
-    const release = async (event: BranchEvent) => {
+    const release = async (event: BranchEvent<CheckpointEvent>) => {
       if (event.type === 'myplugin') {
         fold(event);
       } else {
         await timeline.append({ type: 'myplugin', name: 'checkpoint', data: { step: steps + 1n } });
       }
     };
-    await dispatcher.consume('example-checkpoints', ['myplugin/*', 'turn/end'], async () => {
+    await dispatcher.consume<CheckpointEvent>('example-checkpoints', ['myplugin/*', 'turn/end'], async () => {
       const page = await timeline.query({
         scope: 'branch',
         include_publishing: true,

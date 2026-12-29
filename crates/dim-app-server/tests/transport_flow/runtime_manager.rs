@@ -2327,3 +2327,289 @@ async fn a_watch_streams_a_row_going_down() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_install_persists_auto_start_across_daemon_restarts() {
+    let fixture = FixtureUv::new("0.13.7");
+    let home = std::env::temp_dir().join(format!("drm-install-persist-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(home.join("runtimes")).unwrap();
+    let defaults = write_defaults(
+        &home,
+        r#"{"node": {"source": "download", "auto": false},
+            "python": {"source": "download", "auto": false},
+            "uv": {"source": "system", "auto": false}}"#,
+    );
+
+    let runtimes = load_runtimes(&home, &defaults, Some(environment(fixture.search_path())));
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.clone()),
+            session_typescript: Some(SessionTypeScriptConfig::acquired(&home, runtimes, vec![])),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let initial = client.rpc("runtime.list", json!({})).await;
+    assert_ok(&initial);
+    assert_eq!(initial["result"][2]["auto"], false, "{initial}");
+    assert_eq!(initial["result"][2]["status"], "off", "{initial}");
+
+    assert_ok(&client.rpc("runtime.install", json!({"name": "uv"})).await);
+    let ready = status(&mut client, 2, "ready").await;
+    assert_eq!(ready["auto"], true, "{ready}");
+    let config_file: Value =
+        serde_json::from_slice(&std::fs::read(home.join("runtimes/config.json")).unwrap()).unwrap();
+    assert_eq!(config_file["uv"]["auto"], true, "{config_file}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let reloaded = load_runtimes(&home, &defaults, Some(environment(fixture.search_path())));
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.clone()),
+            session_typescript: Some(SessionTypeScriptConfig::acquired(&home, reloaded, vec![])),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let after_restart = status(&mut client, 2, "ready").await;
+    assert_eq!(after_restart["auto"], true, "{after_restart}");
+
+    let disabled = client
+        .rpc("runtime.configure", json!({"name": "uv", "auto": false}))
+        .await;
+    assert_ok(&disabled);
+    assert_eq!(disabled["result"]["auto"], false, "{disabled}");
+    let config_file: Value =
+        serde_json::from_slice(&std::fs::read(home.join("runtimes/config.json")).unwrap()).unwrap();
+    assert_eq!(config_file["uv"]["auto"], false, "{config_file}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_runtime_install_persists_auto_start_and_surfaces_write_errors() {
+    struct ServiceProbe {
+        service: rutis::host::Key<RuntimeService>,
+        slot: Arc<std::sync::Mutex<Option<Arc<RuntimeService>>>>,
+    }
+    impl rutis::host::DynPlugin for ServiceProbe {
+        fn name(&self) -> &str {
+            "test.runtime-service-probe"
+        }
+        fn injects(&self) -> Vec<rutis::host::TypeKey> {
+            vec![self.service.erase()]
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            Box::pin(async move {
+                let service = ctx.require_at(&self.service)?;
+                *self.slot.lock().unwrap() = Some(service);
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    for fail_persist in [false, true] {
+        let home = std::env::temp_dir().join(format!(
+            "drm-concurrent-persist-{fail_persist}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin = home.join("bin");
+        let started = home.join("uv-started");
+        let release = home.join("uv-release");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(home.join("runtimes")).unwrap();
+        write_script(
+            &bin,
+            "uv",
+            &format!(
+                "echo started > {:?}\nwhile [ ! -f {:?} ]; do sleep 0.02; done\necho \"uv 0.13.7\"",
+                started, release
+            ),
+        );
+        write_script(&bin, "uvx", "exit 0");
+        let defaults = write_defaults(
+            &home,
+            r#"{"node": {"source": "download", "auto": false},
+                "python": {"source": "download", "auto": false},
+                "uv": {"source": "system", "auto": false}}"#,
+        );
+        let runtimes = load_runtimes(&home, &defaults, Some(environment(bin.into_os_string())));
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let (server, _) = launch_with(
+            Arc::new(MockTools),
+            ServerConfig {
+                target_home: Some(home.clone()),
+                session_typescript: Some(SessionTypeScriptConfig::acquired(
+                    &home,
+                    runtimes,
+                    vec![],
+                )),
+                ..Default::default()
+            },
+            {
+                let slot = slot.clone();
+                move |builder| {
+                    builder.plugin(move |names| {
+                        Ok(Box::new(ServiceProbe {
+                            service: names.key()?,
+                            slot: slot.clone(),
+                        })
+                            as Box<dyn rutis::host::DynPlugin>)
+                    });
+                }
+            },
+        )
+        .await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let service = slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("ServiceProbe captured RuntimeService");
+        service.install(Kind::Uv).unwrap();
+        appears(&started).await;
+        let acquiring = status(&mut client, 2, "acquiring").await;
+        assert_eq!(acquiring["auto"], false, "{acquiring}");
+
+        assert_ok(&client.rpc("runtime.install", json!({"name": "uv"})).await);
+        if fail_persist {
+            std::fs::create_dir(home.join("runtimes/config.json")).unwrap();
+        }
+        std::fs::write(&release, "go").unwrap();
+
+        if fail_persist {
+            let ready = status(&mut client, 2, "ready").await;
+            assert!(
+                ready["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("auto-start was not persisted")),
+                "{ready}"
+            );
+            assert_eq!(ready["auto"], false, "{ready}");
+        } else {
+            let ready = status(&mut client, 2, "ready").await;
+            assert_eq!(ready["auto"], true, "{ready}");
+            let config_file: Value =
+                serde_json::from_slice(&std::fs::read(home.join("runtimes/config.json")).unwrap())
+                    .unwrap();
+            assert_eq!(config_file["uv"]["auto"], true, "{config_file}");
+        }
+
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    let home = std::env::temp_dir().join(format!(
+        "drm-concurrent-node-waiter-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let node_root = home.join("fixture-node");
+    let bin = node_root.join("bin");
+    let npm_dir = node_root.join("lib/node_modules/npm/bin");
+    let pkg_dir = home.join("plugin-pkg");
+    let started = home.join("node-started");
+    let release = home.join("node-release");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&npm_dir).unwrap();
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::create_dir_all(home.join("runtimes")).unwrap();
+    write_script(
+        &bin,
+        "node",
+        &format!(
+            "if [ \"$1\" = --version ]; then echo started > {:?}; while [ ! -f {:?} ]; do sleep 0.02; done; echo v22.19.0; exit 0; fi\nexec \"$@\"",
+            started, release
+        ),
+    );
+    write_script(&npm_dir, "npm-cli.js", "exit 0");
+    let defaults = write_defaults(
+        &home,
+        r#"{"node": {"source": "system", "auto": false},
+            "python": {"source": "download", "auto": false},
+            "uv": {"source": "download", "auto": false}}"#,
+    );
+    let runtimes = load_runtimes(&home, &defaults, Some(environment(bin.into_os_string())));
+    std::fs::create_dir_all(
+        runtimes
+            .plan(Kind::Node)
+            .packages
+            .as_ref()
+            .expect("node packages"),
+    )
+    .unwrap();
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let (server, _) = launch_with(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.clone()),
+            session_typescript: Some(SessionTypeScriptConfig::acquired(&home, runtimes, vec![])),
+            ..Default::default()
+        },
+        {
+            let slot = slot.clone();
+            move |builder| {
+                builder.plugin(move |names| {
+                    Ok(Box::new(ServiceProbe {
+                        service: names.key()?,
+                        slot: slot.clone(),
+                    }) as Box<dyn rutis::host::DynPlugin>)
+                });
+            }
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let service = slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("ServiceProbe captured RuntimeService");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let waiter = {
+        let service = service.clone();
+        let pkg_dir = pkg_dir.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { service.install_packages(&pkg_dir, &cancel).await })
+    };
+    appears(&started).await;
+    assert_ok(&client.rpc("runtime.install", json!({"name": "node"})).await);
+    std::fs::create_dir(home.join("runtimes/config.json")).unwrap();
+    std::fs::write(&release, "go").unwrap();
+
+    waiter
+        .await
+        .unwrap()
+        .expect("waiting install_packages consumer must still succeed when persist_auto fails");
+    let listed = client.rpc("runtime.list", json!({})).await;
+    assert_ok(&listed);
+    let node_entry = &listed["result"][0];
+    assert_ne!(node_entry["status"], "failed", "{node_entry}");
+    assert_eq!(node_entry["auto"], false, "{node_entry}");
+    assert!(
+        node_entry["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("auto-start was not persisted")),
+        "{node_entry}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

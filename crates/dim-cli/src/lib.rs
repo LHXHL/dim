@@ -890,6 +890,10 @@ pub fn prepare() -> Result<CliEntry> {
         print!("{}", args::HELP);
         return Ok(CliEntry::Done);
     }
+    if matches!(options.action, Action::AcpHelp) {
+        print!("{}", args::ACP_HELP);
+        return Ok(CliEntry::Done);
+    }
     if matches!(options.action, Action::Version) {
         println!("dimcode {}", dim_agent_capabilities::build::current());
         return Ok(CliEntry::Done);
@@ -1206,6 +1210,11 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         commands::maintenance::migrate(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
+    if let Action::Plugin { method, params } = &options.action
+        && commands::plugin::is_offline(method)
+    {
+        return commands::plugin::run_offline(method, params, options.json);
+    }
     let images = media::images::load(&options.images)?;
     let stop = matches!(options.action, Action::DaemonStop);
     let start = matches!(options.action, Action::DaemonStart);
@@ -1362,7 +1371,13 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             Ok(0)
         }
         Action::Plugin { method, params } => {
-            commands::plugin::run(&mut client, method, params.clone()).await
+            let mut params = params.clone();
+            if options.json
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("__json".into(), serde_json::Value::Bool(true));
+            }
+            commands::plugin::run(&mut client, method, params).await
         }
         Action::Modality(command) => {
             let mut stdout = std::io::stdout();
@@ -1512,6 +1527,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::Migration(_)
         | Action::Import(_)
         | Action::Help
+        | Action::AcpHelp
         | Action::Version
         | Action::Update { .. }
         | Action::DaemonStart

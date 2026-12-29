@@ -208,7 +208,9 @@ impl SchedulerError {
 impl From<PluginFileError> for SchedulerError {
     fn from(error: PluginFileError) -> Self {
         match error {
-            PluginFileError::InvalidData => Self::invalid_data(error.to_string()),
+            PluginFileError::InvalidData
+            | PluginFileError::RawFileNotVersionedText(_)
+            | PluginFileError::VersionedTextNotRaw(_) => Self::invalid_data(error.to_string()),
             PluginFileError::Io(_) => Self::io(error.to_string()),
             PluginFileError::Cancelled => Self::cancelled(error.to_string()),
             PluginFileError::Rejected { reason, message } => Self::from_stored(&reason, message),

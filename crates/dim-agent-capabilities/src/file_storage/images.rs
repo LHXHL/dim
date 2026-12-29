@@ -1,12 +1,16 @@
 use base64::Engine;
 use dim_agent_types::{ImageSource, ImageSourceType, ModelProtocol};
+#[cfg(feature = "media")]
 use image::{
     AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Rgb,
     RgbImage, codecs::jpeg::JpegEncoder, imageops::FilterType, metadata::Orientation,
 };
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+#[cfg(feature = "media")]
 use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
+#[cfg(not(feature = "media"))]
+use std::io::{BufRead, Read, Seek};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Condvar, Mutex};
@@ -137,6 +141,7 @@ pub const MAX_DECODE_BYTES: u64 = MAX_PIXELS * 8;
 pub const DEFAULT_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_SMALL_IMAGE_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 pub const SMALL_IMAGE_MAX_DECODE_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(feature = "media")]
 const JPEG_QUALITY: u8 = 85;
 const SNIFF_BYTES: usize = 16;
 const POLL_WAIT_INTERVAL: Duration = Duration::from_millis(10);
@@ -171,6 +176,7 @@ impl ImageKind {
         }
     }
 
+    #[cfg(feature = "media")]
     fn format(self) -> ImageFormat {
         match self {
             Self::Png => ImageFormat::Png,
@@ -512,6 +518,7 @@ pub fn scale_image_with_budget<R: BufRead + Seek>(
     scale_image_inner(source, Some(budget), cancel)
 }
 
+#[cfg(feature = "media")]
 fn scale_image_inner<R: BufRead + Seek>(
     mut source: R,
     budget: Option<&ImageDecodeBudget>,
@@ -638,12 +645,32 @@ fn scale_image_inner<R: BufRead + Seek>(
     }
 }
 
+#[cfg(not(feature = "media"))]
+fn scale_image_inner<R: BufRead + Seek>(
+    mut source: R,
+    _budget: Option<&ImageDecodeBudget>,
+    cancel: &CancellationToken,
+) -> Result<ScaledImage, ImageRefusal> {
+    if cancel.is_cancelled() {
+        return Err(ImageRefusal::Cancelled);
+    }
+    match sniffed(&mut source)? {
+        Some(Sniffed::Image(_)) => Err(ImageRefusal::UnsupportedFormat(
+            "image decoding requires the `media` feature",
+        )),
+        Some(Sniffed::Unsupported(name)) => Err(ImageRefusal::UnsupportedFormat(name)),
+        None => Err(ImageRefusal::NotAnImage),
+    }
+}
+
+#[cfg(feature = "media")]
 pub fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     limits
 }
 
+#[cfg(feature = "media")]
 pub fn decode_refusal(
     kind: ImageKind,
     stored: ImageSize,
@@ -659,6 +686,7 @@ pub fn decode_refusal(
     invalid(kind, error)
 }
 
+#[cfg(feature = "media")]
 pub fn scale_pixels(image: DynamicImage) -> Result<ScaledImage, ImageRefusal> {
     let stored = size(image.dimensions());
     guard(stored)?;
@@ -685,6 +713,7 @@ fn sniffed<R: BufRead + Seek>(source: &mut R) -> Result<Option<Sniffed>, ImageRe
     Ok(sniff(&prefix[..filled]))
 }
 
+#[cfg(feature = "media")]
 fn read_header<R: BufRead + Seek>(
     source: &mut R,
     kind: ImageKind,
@@ -705,6 +734,7 @@ fn read_header<R: BufRead + Seek>(
     Ok((stored, orientation))
 }
 
+#[cfg(feature = "media")]
 fn check_webp_metadata<R: BufRead + Seek>(
     source: &mut R,
     kind: ImageKind,
@@ -738,6 +768,7 @@ fn check_webp_metadata<R: BufRead + Seek>(
     }
 }
 
+#[cfg(feature = "media")]
 fn first_frame(
     kind: ImageKind,
     stored: ImageSize,
@@ -754,6 +785,7 @@ fn first_frame(
     Ok((DynamicImage::ImageRgba8(first.into_buffer()), animated))
 }
 
+#[cfg(feature = "media")]
 fn unchanged<R: BufRead + Seek>(
     source: &mut R,
     kind: ImageKind,
@@ -792,6 +824,7 @@ fn unchanged<R: BufRead + Seek>(
     }))
 }
 
+#[cfg(feature = "media")]
 fn reencoded(
     kind: ImageKind,
     stored: ImageSize,
@@ -815,6 +848,7 @@ fn reencoded(
     })
 }
 
+#[cfg(feature = "media")]
 fn oriented(stored: ImageSize, orientation: Orientation) -> ImageSize {
     match orientation {
         Orientation::Rotate90
@@ -832,10 +866,12 @@ pub fn base64_len(raw: u64) -> u64 {
     raw.div_ceil(3) * 4
 }
 
+#[cfg(feature = "media")]
 fn fits_base64(raw_bytes: u64) -> bool {
     base64_len(raw_bytes) <= MAX_BASE64_BYTES
 }
 
+#[cfg(feature = "media")]
 fn rewind<R: Seek>(source: &mut R, kind: ImageKind) -> Result<(), ImageRefusal> {
     source
         .seek(SeekFrom::Start(0))
@@ -843,6 +879,7 @@ fn rewind<R: Seek>(source: &mut R, kind: ImageKind) -> Result<(), ImageRefusal> 
         .map_err(|error| invalid(kind, error))
 }
 
+#[cfg(feature = "media")]
 fn encode(
     mut fitted: DynamicImage,
     kind: ImageKind,
@@ -870,6 +907,7 @@ fn encode(
     }
 }
 
+#[cfg(feature = "media")]
 fn fit(image: DynamicImage) -> DynamicImage {
     if image.width() <= MAX_EDGE && image.height() <= MAX_EDGE {
         return image;
@@ -877,12 +915,14 @@ fn fit(image: DynamicImage) -> DynamicImage {
     image.resize(MAX_EDGE, MAX_EDGE, FilterType::Lanczos3)
 }
 
+#[cfg(feature = "media")]
 fn png(image: &DynamicImage) -> image::ImageResult<Vec<u8>> {
     let mut encoded = Cursor::new(Vec::new());
     image.write_to(&mut encoded, ImageFormat::Png)?;
     Ok(encoded.into_inner())
 }
 
+#[cfg(feature = "media")]
 fn jpeg(image: &DynamicImage) -> Result<Vec<u8>, ImageRefusal> {
     let mut encoded = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY);
@@ -895,6 +935,7 @@ fn jpeg(image: &DynamicImage) -> Result<Vec<u8>, ImageRefusal> {
     Ok(encoded)
 }
 
+#[cfg(feature = "media")]
 fn flatten_rgba(rgba: &image::RgbaImage) -> RgbImage {
     let mut rgb = RgbImage::new(rgba.width(), rgba.height());
     for (out, pixel) in rgb.pixels_mut().zip(rgba.pixels()) {
@@ -905,6 +946,7 @@ fn flatten_rgba(rgba: &image::RgbaImage) -> RgbImage {
     rgb
 }
 
+#[cfg(feature = "media")]
 fn guard(stored: ImageSize) -> Result<(), ImageRefusal> {
     if stored.pixels() > MAX_PIXELS {
         return Err(ImageRefusal::TooManyPixels(stored));
@@ -912,10 +954,12 @@ fn guard(stored: ImageSize) -> Result<(), ImageRefusal> {
     Ok(())
 }
 
+#[cfg(feature = "media")]
 fn size((width, height): (u32, u32)) -> ImageSize {
     ImageSize { width, height }
 }
 
+#[cfg(feature = "media")]
 fn invalid(kind: ImageKind, error: impl std::fmt::Display) -> ImageRefusal {
     ImageRefusal::Invalid {
         kind,
@@ -942,21 +986,62 @@ pub fn is_image(path: &Path) -> bool {
 }
 
 pub fn image_header(bytes: &[u8]) -> bool {
-    matches!(
-        image::guess_format(bytes),
-        Ok(image::ImageFormat::Png
-            | image::ImageFormat::Jpeg
-            | image::ImageFormat::WebP
-            | image::ImageFormat::Gif)
-    )
+    #[cfg(feature = "media")]
+    {
+        matches!(
+            image::guess_format(bytes),
+            Ok(image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif)
+        )
+    }
+    #[cfg(not(feature = "media"))]
+    {
+        matches!(sniff(bytes), Some(Sniffed::Image(_)))
+    }
 }
 
 pub fn image_extension(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
-        image::ImageFormat::from_extension(extension).is_some()
-            || extension
-                .to_str()
-                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "svg" | "heic" | "heif"))
+        #[cfg(feature = "media")]
+        {
+            image::ImageFormat::from_extension(extension).is_some()
+                || extension.to_str().is_some_and(|s| {
+                    matches!(s.to_ascii_lowercase().as_str(), "svg" | "heic" | "heif")
+                })
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            extension.to_str().is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "gif"
+                        | "bmp"
+                        | "ico"
+                        | "tiff"
+                        | "tif"
+                        | "svg"
+                        | "heic"
+                        | "heif"
+                        | "avif"
+                        | "qoi"
+                        | "tga"
+                        | "dds"
+                        | "hdr"
+                        | "exr"
+                        | "ff"
+                        | "pbm"
+                        | "pgm"
+                        | "ppm"
+                        | "pnm"
+                )
+            })
+        }
     })
 }
 
@@ -965,12 +1050,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(feature = "media")]
     fn solid_png(width: u32, height: u32) -> Vec<u8> {
         let image =
             DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([40, 120, 200])));
         png(&image).unwrap()
     }
 
+    #[cfg(feature = "media")]
     fn animated_small_gif() -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"GIF89a");
@@ -1022,6 +1109,7 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn concurrent_large_image_decodes_respect_shared_budget() {
         let large = Arc::new(solid_png(2100, 2100));
@@ -1076,6 +1164,7 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
     }
 
+    #[cfg(feature = "media")]
     #[test]
     fn single_image_above_budget_still_succeeds_and_small_images_do_not_wait() {
         let large = solid_png(2100, 2100);

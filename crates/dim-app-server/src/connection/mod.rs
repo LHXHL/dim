@@ -93,6 +93,75 @@ fn rpc_line(
     index.line(session, line).map_err(RpcError::from)
 }
 
+fn map_exec_stop_error(error: TaskError) -> RpcError {
+    match error {
+        TaskError::Unknown => RpcError::app(
+            -32000,
+            "exec_task_unknown",
+            "Command is not a task of this branch",
+        ),
+        TaskError::EnvOffline { .. } => RpcError::app(-32000, "env_offline", error.to_string()),
+        TaskError::Closed => RpcError::reloading(),
+        TaskError::Read(_) => {
+            RpcError::app(-32603, "exec_task_read", "Task facts could not be read")
+        }
+        TaskError::Running => RpcError::app(
+            -32000,
+            "exec_task_running",
+            "The stop was requested; the command is still running and its release is not confirmed",
+        ),
+    }
+}
+
+async fn running_background_task_ids(
+    line: &dim_agent_runtime::Line,
+) -> Result<Vec<String>, RpcError> {
+    let through = line.timeline().committed();
+    if through == 0 {
+        return Ok(Vec::new());
+    }
+    let filter = crate::agents::running_background_filter(None);
+    let mut task_ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let reply = line
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: true,
+                query: dim_agent_runtime::QuerySpec {
+                    filter: Some(filter.clone()),
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: std::num::NonZeroU64::new(128).expect("nonzero page size"),
+                    after: cursor,
+                }),
+            })
+            .await
+            .map_err(RpcError::from)?;
+        let dim_agent_runtime::QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events");
+        };
+        for row in events {
+            if let dim_agent_types::EventKind::ExecStarted(data) = &row.event.kind
+                && seen.insert(data.task_id.clone())
+            {
+                task_ids.push(data.task_id.clone());
+            }
+        }
+        cursor = reply.next;
+        if cursor.is_none() {
+            return Ok(task_ids);
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct CreateModelSelection<'a> {
     provider: &'a Option<String>,
@@ -822,7 +891,12 @@ impl Connection {
             };
             let request = match decode_checked(&frame, bound_writes) {
                 Ok(request) => request,
-                Err((id, error)) => {
+                Err((id, mut error)) => {
+                    sanitize_decode_error(
+                        self.entry,
+                        self.submission_authorization.get().is_some(),
+                        &mut error,
+                    );
                     let _ = self.sender.send(
                         Outbound::Error {
                             jsonrpc: "2.0",
@@ -2193,7 +2267,7 @@ impl Connection {
                 }
                 Some(p.branch_id.as_str())
             }
-            Call::ExecStop(p) => Some(p.branch_id.as_str()),
+            Call::ExecStop(p) => p.branch_id.as_deref(),
             Call::ModelUpdate(p) => p.branch_id.as_deref(),
             _ => None,
         };
@@ -2442,35 +2516,92 @@ impl Connection {
                 })
             }
             Call::ExecStop(p) => {
-                if p.task_id.is_empty() {
-                    return Err(RpcError::invalid("taskId must not be empty"));
+                if p.all {
+                    let targets = match p.branch_id {
+                        Some(branch_id) => {
+                            let _ = session.line(&branch_id)?;
+                            vec![branch_id]
+                        }
+                        None => crate::agents::session_tree::directory(session)?
+                            .lines
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.state == dim_agent_runtime::BranchDirectoryState::Open
+                            })
+                            .map(|entry| entry.info.id)
+                            .collect(),
+                    };
+                    let mut pending = Vec::new();
+                    for branch_id in targets {
+                        let line = match rpc_line(rpc.index.as_ref(), session.id(), &branch_id) {
+                            Ok(line) => line,
+                            Err(error)
+                                if error.data.as_ref().is_some_and(|data| {
+                                    matches!(
+                                        data.app_error.as_str(),
+                                        "branch_ended" | "session_invalid_input"
+                                    )
+                                }) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        for task_id in running_background_task_ids(&line).await? {
+                            pending.push((branch_id.clone(), task_id));
+                        }
+                    }
+                    let stops = pending.into_iter().map(|(branch_id, task_id)| async move {
+                        let exec = match session
+                            .line(&branch_id)
+                            .and_then(|owner| owner.service::<BackgroundExec>())
+                        {
+                            Ok(exec) => exec,
+                            Err(AgentError::UnknownBranch(_) | AgentError::BranchEnded(_)) => {
+                                return BatchStopOutcome::Skipped;
+                            }
+                            Err(error) => {
+                                return BatchStopOutcome::Failed {
+                                    task_id,
+                                    error: RpcError::from(error),
+                                };
+                            }
+                        };
+                        match exec.stop(task_id.clone()).await {
+                            Ok(ended)
+                                if matches!(
+                                    ended.status,
+                                    dim_agent_types::ExecStatus::Cancelled
+                                ) =>
+                            {
+                                BatchStopOutcome::Stopped(task_id)
+                            }
+                            Ok(_) | Err(TaskError::Unknown) => BatchStopOutcome::Skipped,
+                            Err(TaskError::Running) => BatchStopOutcome::Running(task_id),
+                            Err(error) => BatchStopOutcome::Failed {
+                                task_id,
+                                error: map_exec_stop_error(error),
+                            },
+                        }
+                    });
+                    let result =
+                        finalize_batch_exec_stop(futures_util::future::join_all(stops).await)?;
+                    Reply::ExecStoppedAll(result)
+                } else {
+                    let task_id = p.task_id.expect("validated single-task exec stop");
+                    if task_id.is_empty() {
+                        return Err(RpcError::invalid("taskId must not be empty"));
+                    }
+                    let branch_id = match p.branch_id {
+                        Some(branch_id) => branch_id,
+                        None => self.unnamed_branch(session).map_err(RpcError::from)?,
+                    };
+                    let exec = session
+                        .line(&branch_id)
+                        .and_then(|owner| owner.service::<BackgroundExec>())?;
+                    let result = exec.stop(task_id).await.map_err(map_exec_stop_error)?;
+                    Reply::ExecEnded(result)
                 }
-                let exec = session
-                    .line(&p.branch_id)
-                    .and_then(|owner| owner.service::<BackgroundExec>())?;
-                let result = exec
-                    .stop(p.task_id)
-                    .await
-                    .map_err(|error| match error {
-                        TaskError::Unknown => RpcError::app(
-                            -32000,
-                            "exec_task_unknown",
-                            "Command is not a task of this branch",
-                        ),
-                        TaskError::EnvOffline { .. } => {
-                            RpcError::app(-32000, "env_offline", error.to_string())
-                        }
-                        TaskError::Closed => RpcError::reloading(),
-                        TaskError::Read(_) => {
-                            RpcError::app(-32603, "exec_task_read", "Task facts could not be read")
-                        }
-                        TaskError::Running => RpcError::app(
-                            -32000,
-                            "exec_task_running",
-                            "The stop was requested; the command is still running and its release is not confirmed",
-                        ),
-                    })?;
-                Reply::ExecEnded(result)
             }
             Call::SessionSkills(p) => {
                 let skills = session
@@ -4147,5 +4278,177 @@ impl DynPlugin for ConnectionPlugin {
             ctx.provide_at(self.clients.clone(), Arc::new(hub_clients(hub)))?;
             Ok(Effect::Done)
         })
+    }
+}
+
+fn sanitize_decode_error(entry: Entry, bound: bool, error: &mut RpcError) {
+    let allow_param_details = entry == Entry::Local && !bound;
+    if !allow_param_details
+        && error.code == -32602
+        && let Some(data) = &mut error.data
+    {
+        data.details.clear();
+    }
+}
+
+enum BatchStopOutcome {
+    Stopped(String),
+    Skipped,
+    Running(String),
+    Failed { task_id: String, error: RpcError },
+}
+
+fn finalize_batch_exec_stop(
+    outcomes: Vec<BatchStopOutcome>,
+) -> Result<StopExecAllResult, RpcError> {
+    let mut stopped_task_ids = Vec::new();
+    let mut running_task_ids = Vec::new();
+    let mut failed_task_ids = Vec::new();
+    let mut first_error = None;
+    for outcome in outcomes {
+        match outcome {
+            BatchStopOutcome::Stopped(task_id) => stopped_task_ids.push(task_id),
+            BatchStopOutcome::Skipped => {}
+            BatchStopOutcome::Running(task_id) => running_task_ids.push(task_id),
+            BatchStopOutcome::Failed { task_id, error } => {
+                failed_task_ids.push(task_id);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if running_task_ids.is_empty() && first_error.is_none() {
+        return Ok(StopExecAllResult { stopped_task_ids });
+    }
+    let mut error = if !running_task_ids.is_empty() {
+        map_exec_stop_error(TaskError::Running)
+    } else {
+        first_error.expect("batch stop failure present")
+    };
+    if let Some(data) = &mut error.data {
+        data.details
+            .insert("stoppedTaskIds".into(), serde_json::json!(stopped_task_ids));
+        if !running_task_ids.is_empty() {
+            data.details
+                .insert("runningTaskIds".into(), serde_json::json!(running_task_ids));
+        }
+        if !failed_task_ids.is_empty() {
+            data.details
+                .insert("failedTaskIds".into(), serde_json::json!(failed_task_ids));
+        }
+    }
+    Err(error)
+}
+
+#[cfg(test)]
+mod batch_stop_and_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_decode_error_allows_details_only_for_unbound_local_clients() {
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.input_lookup",
+            "params": { "sessionId": "s1", "branchId": "main", "submissionId": 42 }
+        }))
+        .unwrap();
+
+        let (_, mut local_unbound) = decode_checked(&frame, None).unwrap_err();
+        sanitize_decode_error(Entry::Local, false, &mut local_unbound);
+        let local_details = &local_unbound.data.as_ref().unwrap().details;
+        assert_eq!(local_details["method"], "session.input_lookup");
+        assert_eq!(local_details["field"], "submissionId");
+        assert_eq!(local_details["reason"], "invalid_type");
+
+        for (entry, bound) in [
+            (Entry::Local, true),
+            (Entry::Web, false),
+            (Entry::Web, true),
+            (Entry::Bare, false),
+            (Entry::Bare, true),
+        ] {
+            let (_, mut err) = decode_checked(&frame, None).unwrap_err();
+            sanitize_decode_error(entry, bound, &mut err);
+            assert_eq!(err.code, -32602);
+            let data = err.data.as_ref().unwrap();
+            assert_eq!(data.app_error, "invalid_params");
+            assert!(
+                data.details.is_empty(),
+                "expected cleared details for ({entry:?}, bound={bound}), got {:?}",
+                data.details
+            );
+        }
+
+        let mut auth_error = RpcError::app(-32000, "permission_denied", "denied");
+        auth_error
+            .data
+            .as_mut()
+            .unwrap()
+            .details
+            .insert("scope".into(), serde_json::json!("submission"));
+        sanitize_decode_error(Entry::Web, false, &mut auth_error);
+        assert_eq!(
+            auth_error.data.as_ref().unwrap().details["scope"],
+            "submission"
+        );
+    }
+
+    #[test]
+    fn finalize_batch_exec_stop_preserves_confirmed_stops_on_partial_timeout_and_failure() {
+        let all_ok = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t1".into()),
+            BatchStopOutcome::Skipped,
+            BatchStopOutcome::Stopped("t2".into()),
+        ])
+        .unwrap();
+        assert_eq!(all_ok.stopped_task_ids, vec!["t1", "t2"]);
+
+        let partial_running = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t-local".into()),
+            BatchStopOutcome::Running("t-remote".into()),
+            BatchStopOutcome::Skipped,
+        ])
+        .unwrap_err();
+        assert_eq!(partial_running.code, -32000);
+        let data = serde_json::to_value(partial_running.data.unwrap()).unwrap();
+        assert_eq!(data["appError"], "exec_task_running");
+        assert_eq!(data["stoppedTaskIds"], serde_json::json!(["t-local"]));
+        assert_eq!(data["runningTaskIds"], serde_json::json!(["t-remote"]));
+        assert!(data.get("failedTaskIds").is_none());
+
+        let mixed = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t-local".into()),
+            BatchStopOutcome::Failed {
+                task_id: "t-offline".into(),
+                error: map_exec_stop_error(TaskError::EnvOffline {
+                    target: "ssh-1".into(),
+                }),
+            },
+            BatchStopOutcome::Running("t-remote".into()),
+        ])
+        .unwrap_err();
+        let data = serde_json::to_value(mixed.data.unwrap()).unwrap();
+        assert_eq!(data["appError"], "exec_task_running");
+        assert_eq!(data["stoppedTaskIds"], serde_json::json!(["t-local"]));
+        assert_eq!(data["runningTaskIds"], serde_json::json!(["t-remote"]));
+        assert_eq!(data["failedTaskIds"], serde_json::json!(["t-offline"]));
+
+        let failed_only = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t-local".into()),
+            BatchStopOutcome::Failed {
+                task_id: "t-offline".into(),
+                error: map_exec_stop_error(TaskError::EnvOffline {
+                    target: "ssh-1".into(),
+                }),
+            },
+        ])
+        .unwrap_err();
+        let data = serde_json::to_value(failed_only.data.unwrap()).unwrap();
+        assert_eq!(data["appError"], "env_offline");
+        assert_eq!(data["stoppedTaskIds"], serde_json::json!(["t-local"]));
+        assert_eq!(data["failedTaskIds"], serde_json::json!(["t-offline"]));
+        assert!(data.get("runningTaskIds").is_none());
     }
 }

@@ -96,6 +96,16 @@ pub struct StoredBranch {
 
 pub type PublishCallback = Box<dyn FnOnce(Result<()>) + Send + 'static>;
 
+pub fn evaluate_store_query<S: AsRef<[StoredEvent]>>(
+    segments: &[S],
+    scope: &TimelineReadScope,
+    query: &crate::QuerySpec,
+    page: Option<&crate::QueryPage>,
+) -> Result<crate::QueryResult> {
+    let slices: Vec<&[StoredEvent]> = segments.iter().map(AsRef::as_ref).collect();
+    crate::evaluate_timeline_query(&slices, scope, query, page)
+}
+
 pub fn validate_branch_title_update(branch_id: &str, title: &str) -> Result<()> {
     if branch_id.is_empty() {
         return Err(crate::AgentError::InvalidInput(

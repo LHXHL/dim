@@ -177,10 +177,31 @@ export type StopParams = {
 }
 
 /** Params for `session.exec.stop`. */
-export type ExecStopParams = {
-  sessionId: string
-  branchId: string
-  taskId: string
+export type ExecStopParams =
+  | {
+      sessionId: string
+      branchId?: string
+      taskId: string
+      all?: false
+    }
+  | {
+      sessionId: string
+      branchId?: string
+      all: true
+      taskId?: never
+    }
+
+/** Result for `session.exec.stop` when `all: true`. */
+export type ExecStopAllResult = {
+  stoppedTaskIds: string[]
+}
+
+/** Structured `error.data` for `session.exec.stop` (`all: true`) when one or more tasks fail or remain unconfirmed. */
+export type ExecStopAllPartialErrorData = {
+  appError: string
+  stoppedTaskIds: string[]
+  runningTaskIds?: string[]
+  failedTaskIds?: string[]
 }
 
 /** Params for `session.branch_create`. */

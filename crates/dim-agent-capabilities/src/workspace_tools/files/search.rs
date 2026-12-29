@@ -330,32 +330,11 @@ fn resolve_unbounded(absolute: &Path, cwd: &Path, home: &Path) -> Result<Scope, 
     Ok(Scope::Directory(absolute.to_owned()))
 }
 
-fn scope_code(error: &std::io::Error) -> &'static str {
-    match error.kind() {
-        std::io::ErrorKind::NotFound => "file_not_found",
-        std::io::ErrorKind::PermissionDenied => "permission_denied",
-        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename => "invalid_input",
-        _ => "read_error",
-    }
-}
-
 fn scope_failure(error: &std::io::Error, path: &Path, cwd: &Path) -> SearchError {
-    SearchError::Search(scope_code(error), scope_failure_text(error, path, cwd))
-}
-
-pub(crate) fn scope_failure_text(error: &std::io::Error, path: &Path, cwd: &Path) -> String {
-    let message = match scope_code(error) {
-        "file_not_found" => format!("Search path not found: {}", display_path(path)),
-        "permission_denied" => {
-            format!("Search path permission denied: {}", display_path(path))
-        }
-        "invalid_input" => format!(
-            "Search path is not a valid path: {}: {error}",
-            display_path(path)
-        ),
-        _ => format!("Search path is unreadable: {}: {error}", display_path(path)),
-    };
-    format!("{message}\nSearched from: {}", display_path(cwd))
+    SearchError::Search(
+        super::scope_code(error),
+        super::scope_failure_text(error, path, cwd),
+    )
 }
 
 fn relative(root: &Path, path: &Path) -> String {

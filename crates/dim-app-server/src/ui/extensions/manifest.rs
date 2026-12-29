@@ -78,6 +78,7 @@ const SUPPORTED_CAPABILITIES: &[&str] = &[
     "session.history",
     "session.submit",
     "session.stop",
+    "session.context.usage",
     "resources",
 ];
 
@@ -128,7 +129,7 @@ pub(super) fn validate_panels(panels: &[Panel]) -> Result<(), String> {
             .any(|name| !SUPPORTED_CAPABILITIES.contains(&name.as_str()))
         {
             return Err(
-                "Unsupported UI panel capability; expected session.state, session.history, session.submit, session.stop, or resources"
+                "Unsupported UI panel capability; expected session.state, session.history, session.submit, session.stop, session.context.usage, or resources"
                     .into(),
             );
         }
