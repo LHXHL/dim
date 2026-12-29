@@ -44,14 +44,14 @@ impl Approval {
         }
     }
 
-    fn subject(&self) -> Option<v2::RequestPermissionSubject> {
-        let (_, id) = self.source_tool()?;
-        Some(
+    pub(crate) fn subject_tool(&self) -> Option<(&str, v2::ToolCallUpdate)> {
+        let (turn, id) = self.source_tool()?;
+        Some((
+            turn,
             v2::ToolCallUpdate::new(id)
                 .name(self.call.name.clone())
-                .raw_input(Value::Object(self.call.input.clone()))
-                .into(),
-        )
+                .raw_input(Value::Object(self.call.input.clone())),
+        ))
     }
 }
 
@@ -284,7 +284,11 @@ pub(crate) async fn approval(
                     options!(v2),
                 )
                 .description(permission_description(fields))
-                .subject(approval.subject()),
+                .subject(
+                    approval
+                        .subject_tool()
+                        .map(|(_, call)| v2::RequestPermissionSubject::from(call)),
+                ),
             )
         } else {
             let mut fields = acp::ToolCallUpdateFields::new()

@@ -88,19 +88,40 @@ async fn snapshot(c: &mut Controls, pending: Option<&str>) -> Value {
     c.call("session.branches").await
 }
 
-async fn finish_switch(h: &mut Harness, c: &mut Controls, verify: &Value, expected: &str) {
+async fn finish_switch(
+    h: &mut Harness,
+    c: &mut Controls,
+    verify: &Value,
+    expected: &str,
+    pending: Option<&str>,
+) {
     c.ok(verify, json!({"defaultBranchId":"child","branches":[]}));
+    if let Some(id) = pending {
+        let tool = update(h, "tool_call_update").await;
+        assert_eq!(tool["toolCallId"], json!(["child", id, id]).to_string());
+        assert_eq!(tool["name"], "ask_user");
+    }
     tokio::select! {
         state=update(h,"state_update")=>assert_eq!(state["state"],expected),
         call=c.native.recv()=>panic!("unexpected reread {call:?}"),
     }
 }
 
-async fn popup(h: &mut Harness, id: &str) -> Value {
+async fn tool(h: &mut Harness, branch: &str, id: &str, status: &str) {
+    let u = update(h, "tool_call_update").await;
+    assert_eq!(u["toolCallId"], json!([branch, id, id]).to_string());
+    assert_eq!(u["status"], status);
+}
+
+async fn popup(h: &mut Harness, branch: &str, id: &str) -> Value {
     let f = tokio::time::timeout(Duration::from_secs(3), h.frame())
         .await
         .unwrap();
     assert_eq!(f["method"], "elicitation/create", "{f}");
+    assert_eq!(
+        f["params"]["toolCallId"],
+        json!([branch, id, id]).to_string()
+    );
     assert_eq!(
         f["params"]["requestedSchema"]["properties"]["q0"]["title"],
         id
@@ -161,10 +182,16 @@ async fn resume_without_replay_ignores_tools_and_questions_in_the_last_ended_tur
     )
     .await;
     c.directory("main").await;
-    h.state("idle").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
     let reply = h.frame().await;
     assert_eq!(reply["id"], 2, "{reply}");
     assert!(reply["result"].is_object());
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.close_alone().await;
+    let closed = h.frame().await;
+    assert_eq!(closed["id"], 3, "{closed}");
+    assert!(closed["result"].is_object());
     no_popup(h, c).await;
 }
 
@@ -201,6 +228,15 @@ async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
     );
     c.ok(&verify, json!({"defaultBranchId":"child","branches":[]}));
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    for i in 0..10 {
+        let call = update(&mut h, "tool_call_update").await;
+        let result = update(&mut h, "tool_call_update").await;
+        let id = format!("call-{i}");
+        assert_eq!(call["toolCallId"], json!(["child", id, id]).to_string());
+        assert_eq!(call["name"], "read");
+        assert_eq!(result["toolCallId"], call["toolCallId"]);
+        assert_eq!(result["status"], "completed");
+    }
     h.barrier(&mut c, 5).await;
     h.cancel().await;
     h.unkeyed(3, "queued").await;
@@ -228,10 +264,11 @@ async fn answered_during_switch_is_not_reopened_by_an_older_snapshot() {
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, Some("live")).await;
     c.event("child", asked("live", 2, "ask_user"));
-    let id = popup(&mut h, "live").await;
+    let id = popup(&mut h, "child", "live").await;
     c.event("child", answered("live", 3));
     dismissed(&mut h, id).await;
-    finish_switch(&mut h, &mut c, &verify, "running").await;
+    finish_switch(&mut h, &mut c, &verify, "running", Some("live")).await;
+    tool(&mut h, "child", "live", "completed").await;
     no_popup(h, c).await;
 }
 
@@ -240,12 +277,13 @@ async fn switching_to_a_pending_question_opens_it_once() {
     let (mut h, mut c) = questions().await;
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, Some("pending")).await;
-    finish_switch(&mut h, &mut c, &verify, "requires_action").await;
-    let id = popup(&mut h, "pending").await;
+    finish_switch(&mut h, &mut c, &verify, "requires_action", Some("pending")).await;
+    let id = popup(&mut h, "child", "pending").await;
     c.event("child", asked("pending", 2, "ask_user"));
     c.event("child", answered("pending", 3));
     dismissed(&mut h, id).await;
     h.state("running").await;
+    tool(&mut h, "child", "pending", "completed").await;
     no_popup(h, c).await;
 }
 
@@ -253,10 +291,10 @@ async fn switching_to_a_pending_question_opens_it_once() {
 async fn another_branch_can_dismiss_its_question_after_a_switch() {
     let (mut h, mut c) = questions().await;
     c.event("member", asked("member", 1, "ask_user"));
-    let id = popup(&mut h, "member").await;
+    let id = popup(&mut h, "member", "member").await;
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, None).await;
-    finish_switch(&mut h, &mut c, &verify, "running").await;
+    finish_switch(&mut h, &mut c, &verify, "running", None).await;
     c.event("member", answered("member", 2));
     dismissed(&mut h, id).await;
     no_popup(h, c).await;
@@ -266,7 +304,8 @@ async fn another_branch_can_dismiss_its_question_after_a_switch() {
 async fn offline_answer_is_not_reopened_when_the_default_moves() {
     let (mut h, mut c) = questions().await;
     c.event("main", asked("old", 9, "ask_user"));
-    let id = popup(&mut h, "old").await;
+    tool(&mut h, "main", "old", "pending").await;
+    let id = popup(&mut h, "main", "old").await;
     c.frames.send(json!("fixture")).unwrap();
     dismissed(&mut h, id).await;
     c.answer("session.attach", json!({"sequence":11})).await;
@@ -274,7 +313,7 @@ async fn offline_answer_is_not_reopened_when_the_default_moves() {
     pending_on(&mut c, "child", 2, None).await;
     update(&mut h, "session_info_update").await;
     let verify = snapshot(&mut c, None).await;
-    finish_switch(&mut h, &mut c, &verify, "running").await;
+    finish_switch(&mut h, &mut c, &verify, "running", None).await;
     no_popup(h, c).await;
 }
 
@@ -282,7 +321,8 @@ async fn offline_answer_is_not_reopened_when_the_default_moves() {
 async fn an_answer_already_in_the_resume_snapshot_closes_the_live_question() {
     let (mut h, mut c) = questions().await;
     c.event("main", asked("live", 9, "ask_user"));
-    let id = popup(&mut h, "live").await;
+    tool(&mut h, "main", "live", "pending").await;
+    let id = popup(&mut h, "main", "live").await;
     let first = begin(&mut h, &mut c, 3).await;
     let answer = answered("live", 10);
     c.event("main", answer.clone());
@@ -297,6 +337,9 @@ async fn an_answer_already_in_the_resume_snapshot_closes_the_live_question() {
     )
     .await;
     c.directory("main").await;
+    let replayed = update(&mut h, "tool_call_update").await;
+    assert_eq!(replayed["name"], "ask_user");
+    assert_eq!(replayed["status"], "completed");
     update(&mut h, "replay_complete").await;
     update(&mut h, "state_update").await;
     assert_eq!(h.frame().await["id"], 3);
@@ -326,9 +369,9 @@ async fn resume_reads_questions_on_other_open_branches_without_blocking_the_defa
         {"eventId":"pending","sequence":2,"requestId":"pending","calls":[call("pending","ask_user")]}]}));
     c.answer("session.branches", tree).await;
     update(&mut h, "replay_complete").await;
-    h.state("idle").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
     assert_eq!(h.frame().await["id"], 2);
-    let id = popup(&mut h, "pending").await;
+    let id = popup(&mut h, "member", "pending").await;
     c.event("member", answered("pending", 4));
     dismissed(&mut h, id).await;
     no_popup(h, c).await;
@@ -340,13 +383,16 @@ async fn switching_with_a_live_tool_keeps_the_new_branch_running_until_it_finish
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, Some("pending")).await;
     c.event("child", asked("read", 3, "read"));
-    finish_switch(&mut h, &mut c, &verify, "running").await;
-    let id = popup(&mut h, "pending").await;
+    finish_switch(&mut h, &mut c, &verify, "running", Some("pending")).await;
+    tool(&mut h, "child", "read", "pending").await;
+    let id = popup(&mut h, "child", "pending").await;
     c.event("child", answered("read", 4));
     h.state("requires_action").await;
+    tool(&mut h, "child", "read", "completed").await;
     c.event("child", answered("pending", 5));
     dismissed(&mut h, id).await;
     h.state("running").await;
+    tool(&mut h, "child", "pending", "completed").await;
     no_popup(h, c).await;
 }
 
@@ -365,6 +411,7 @@ async fn a_new_question_waits_for_the_replay_marker_or_error_on_a_live_session()
             let error = h.frame().await;
             assert_eq!(error["id"], 3);
             assert_eq!(error["error"]["code"], -32001);
+            tool(&mut h, "main", "live", "pending").await;
         } else {
             c.ok(&read, page(10, json!([start, question])));
             c.answer(
@@ -375,16 +422,18 @@ async fn a_new_question_waits_for_the_replay_marker_or_error_on_a_live_session()
             )
             .await;
             c.directory("main").await;
+            tool(&mut h, "main", "live", "pending").await;
             update(&mut h, "replay_complete").await;
         }
         h.state("requires_action").await;
         if !fail {
             assert_eq!(h.frame().await["id"], 3);
         }
-        let id = popup(&mut h, "live").await;
+        let id = popup(&mut h, "main", "live").await;
         c.event("main", answered("live", 11));
         dismissed(&mut h, id).await;
         h.state("running").await;
+        tool(&mut h, "main", "live", "completed").await;
         no_popup(h, c).await;
     }
 }
@@ -414,8 +463,9 @@ async fn reconnect_across_turns_keeps_the_new_question_until_it_is_answered() {
         );
         h.state("idle").await;
         h.state("running").await;
+        tool(&mut h, "main", "new", "pending").await;
         h.state("requires_action").await;
-        let id = popup(&mut h, "new").await;
+        let id = popup(&mut h, "main", "new").await;
         send(
             &mut h.writer,
             json!({"jsonrpc":"2.0","id":id,"result":{
@@ -431,6 +481,7 @@ async fn reconnect_across_turns_keeps_the_new_question_until_it_is_answered() {
         c.ok(&answer, json!({}));
         c.event("main", answered("new", 13));
         h.state("running").await;
+        tool(&mut h, "main", "new", "completed").await;
         no_popup(h, c).await;
     }
 }
@@ -464,10 +515,11 @@ async fn reconnect_to_a_new_default_keeps_questions_newer_than_a_buffered_turn_e
         {"eventId":"new","sequence":12,"requestId":"new","calls":[call("new","ask_user")]}]}),
     );
     let verify = c.call("session.branches").await;
-    finish_switch(&mut h, &mut c, &verify, "requires_action").await;
-    let id = popup(&mut h, "new").await;
+    finish_switch(&mut h, &mut c, &verify, "requires_action", Some("new")).await;
+    let id = popup(&mut h, "child", "new").await;
     c.event("child", turn("busy", 13, Some("cancelled")));
     dismissed(&mut h, id).await;
+    tool(&mut h, "child", "new", "cancelled").await;
     h.state("idle").await;
     no_popup(h, c).await;
 }
@@ -479,7 +531,8 @@ async fn reconnect_keeps_an_open_question_on_the_previous_default_branch() {
     h.state("running").await;
     c.event("main", asked("still-open", 10, "ask_user"));
     h.state("requires_action").await;
-    let original = popup(&mut h, "still-open").await;
+    tool(&mut h, "main", "still-open", "pending").await;
+    let original = popup(&mut h, "main", "still-open").await;
     c.frames.send(json!("fixture")).unwrap();
     dismissed(&mut h, original.clone()).await;
     c.answer("session.attach", json!({"sequence":11})).await;
@@ -492,7 +545,7 @@ async fn reconnect_keeps_an_open_question_on_the_previous_default_branch() {
     c.ok(&verify, tree);
     h.state("idle").await;
     h.state("running").await;
-    let id = popup(&mut h, "still-open").await;
+    let id = popup(&mut h, "main", "still-open").await;
     assert_ne!(original, id);
     send(
         &mut h.writer,
@@ -510,7 +563,7 @@ async fn reconnect_replaces_other_branch_questions_with_the_pending_pages() {
     let (mut h, mut c) = questions().await;
     c.event("child", turn("busy", 1, None));
     c.event("child", asked("answered-offline", 2, "ask_user"));
-    let original = popup(&mut h, "answered-offline").await;
+    let original = popup(&mut h, "child", "answered-offline").await;
     c.frames.send(json!("fixture")).unwrap();
     dismissed(&mut h, original).await;
     c.answer("session.attach", json!({"sequence":8})).await;
@@ -538,7 +591,7 @@ async fn reconnect_replaces_other_branch_questions_with_the_pending_pages() {
     c.ok(&history, page(8, json!([])));
     update(&mut h, "session_info_update").await;
     update(&mut h, "config_option_update").await;
-    let id = popup(&mut h, "asked-offline").await;
+    let id = popup(&mut h, "child", "asked-offline").await;
     c.event("child", answered("asked-offline", 5));
     dismissed(&mut h, id).await;
     c.event("main", turn("barrier", 9, None));
@@ -551,7 +604,7 @@ async fn switching_back_before_adopting_a_snapshot_keeps_the_other_branch_questi
     let (mut h, mut c) = questions().await;
     c.event("child", turn("busy", 1, None));
     c.event("child", asked("waiting", 2, "ask_user"));
-    let original = popup(&mut h, "waiting").await;
+    let original = popup(&mut h, "child", "waiting").await;
     c.frames.send(json!("fixture")).unwrap();
     dismissed(&mut h, original.clone()).await;
     c.answer("session.attach", json!({"sequence":9})).await;
@@ -578,7 +631,7 @@ async fn switching_back_before_adopting_a_snapshot_keeps_the_other_branch_questi
     .await;
     c.answer("session.branches", open_branches("main", 10, 2))
         .await;
-    let retry = popup(&mut h, "waiting").await;
+    let retry = popup(&mut h, "child", "waiting").await;
     assert_ne!(retry, original);
     c.event("main", turn("barrier", 11, None));
     h.state("running").await;
@@ -640,7 +693,7 @@ async fn reconnect_overflow_refreshes_other_branches_and_retires_only_old_compac
             assert_eq!(h.state("idle").await["stopReason"], "cancelled");
         }
         update(&mut h, "config_option_update").await;
-        let id = popup(&mut h, "missed").await;
+        let id = popup(&mut h, "child", "missed").await;
         c.event("child", answered("missed", 3));
         dismissed(&mut h, id).await;
         if !during_attach {

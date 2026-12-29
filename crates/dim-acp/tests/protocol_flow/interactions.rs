@@ -85,9 +85,13 @@ impl Controls {
     }
 
     fn resolve(&self, request: &str, decision: &str) {
+        self.resolve_on("main", request, decision);
+    }
+
+    fn resolve_on(&self, branch: &str, request: &str, decision: &str) {
         self.notice(
             "approval.resolved",
-            json!({"sessionId":"session","branchId":"main",
+            json!({"sessionId":"session","branchId":branch,
             "requestId":request,"decision":decision}),
         );
     }
@@ -110,6 +114,15 @@ impl Harness {
                 return f;
             }
         }
+    }
+
+    async fn tool_status(&mut self, branch: &str, call: &str, status: &str) {
+        let frame = self.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let u = &frame["params"]["update"];
+        assert_eq!(u["sessionUpdate"], "tool_call_update", "{frame}");
+        assert_eq!(u["toolCallId"], json!([branch, "model", call]).to_string());
+        assert_eq!(u["status"], status, "{frame}");
     }
 
     async fn withdrawn(&mut self, request: &Value) {
@@ -371,6 +384,8 @@ async fn waiting_pair() -> (Harness, Controls, Value, Value) {
             json!([ask("ask"),{"id":"call","name":"confirm","input":{}}]),
         ),
     );
+    h.tool_status("main", "ask", "pending").await;
+    h.tool_status("main", "call", "pending").await;
     let form = h.frame().await;
     assert_eq!(form["method"], FORM);
     assert_eq!(
@@ -399,10 +414,12 @@ async fn only_the_last_settlement_resumes_a_blocked_turn_and_content_follows_run
     c.ok(&denial, json!({}));
     c.resolve("approval-call", "deny");
     c.event("main", result(13, "call"));
+    h.tool_status("main", "call", "completed").await;
     h.respond(&form, accepted_form()).await;
     c.answer("session.question.respond", json!({})).await;
     c.event("main", result(14, "ask"));
     assert_eq!(h.frame().await["params"]["update"]["state"], "running");
+    h.tool_status("main", "ask", "completed").await;
     c.event("main", step(15, "text", json!({"delta":"continued"})));
     assert_eq!(
         h.frame().await["params"]["update"]["content"]["text"],
@@ -451,7 +468,14 @@ async fn overlapping_compaction_stops_leave_permissions_and_questions_answerable
     c.event("main", turn("turn", 14, None));
     h.state("running").await;
     c.event("main", batch(15, json!([ask("ask")])));
-    let form = h.blocked(FORM).await;
+    assert_eq!(h.state("requires_action").await["background"], json!([]));
+    h.tool_status("main", "ask", "pending").await;
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM);
+    assert_eq!(
+        form["params"]["toolCallId"],
+        json!(["main", "model", "ask"]).to_string()
+    );
     c.reject(&second, "connection_busy");
     c.ok(&first, json!({}));
     assert!(updates_until_list(&mut h, &mut c).await.is_empty());
@@ -467,6 +491,7 @@ async fn overlapping_compaction_stops_leave_permissions_and_questions_answerable
     completed["data"]["call_event_id"] = json!("step-15");
     c.event("main", completed);
     h.state("running").await;
+    h.tool_status("main", "ask", "completed").await;
     c.event("main", turn("turn", 17, Some("done")));
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     h.finish().await;
@@ -493,6 +518,8 @@ async fn discarding_a_compaction_stop_keeps_the_next_turns_permission_and_questi
             json!([ask("ask"),{"id":"call","name":"confirm","input":{}}]),
         ),
     );
+    h.tool_status("main", "ask", "pending").await;
+    h.tool_status("main", "call", "pending").await;
     let form = h.frame().await;
     assert_eq!(form["method"], FORM);
     c.notice("approval.request", approval("call", "confirm", json!({})));
@@ -517,7 +544,9 @@ async fn discarding_a_compaction_stop_keeps_the_next_turns_permission_and_questi
         completed["data"]["call_event_id"] = json!("step-12");
         c.event("main", completed);
     }
+    h.tool_status("main", "call", "completed").await;
     h.state("running").await;
+    h.tool_status("main", "ask", "completed").await;
     c.event("main", turn("turn", 15, Some("done")));
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
@@ -549,7 +578,12 @@ async fn cancel_and_close_withdraw_both_requests_before_idle_and_ignore_late_ans
                 .unwrap();
             ids.remove(i);
         }
-        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.tool_status("main", "ask", if close { "cancelled" } else { "completed" })
+            .await;
+        h.tool_status("main", "call", "cancelled").await;
+        let idle = h.frame().await;
+        assert_eq!(idle["params"]["update"]["state"], "idle");
+        assert_eq!(idle["params"]["update"]["stopReason"], "cancelled");
         if close {
             assert_eq!(h.frame().await["id"], 3);
         }
@@ -596,6 +630,7 @@ async fn cancelling_the_visible_turn_only_withdraws_its_foreground_permission() 
     assert_eq!(late["method"], PERMISSION);
     assert!(late["params"].get("subject").is_none(), "{late}");
     c.event("main", turn("turn", 11, Some("cancelled")));
+    h.tool_status("main", "call", "cancelled").await;
     assert_eq!(
         h.frame().await["params"]["update"]["stopReason"],
         "cancelled"
@@ -777,6 +812,7 @@ async fn only_a_current_turn_approval_can_resume_the_turn_once() {
     c.event("main", result(11, "call"));
     h.state("running").await;
     h.state("requires_action").await;
+    h.tool_status("main", "call", "completed").await;
     c.event("main", result(12, "ask"));
     h.withdrawn(&form).await;
     h.state("running").await;
@@ -940,6 +976,15 @@ async fn attach_waits_for_unfinished_tools_in_the_current_history_window() {
         true,
     )
     .await;
+    for (id, status) in [
+        ("old", "cancelled"),
+        ("finished", "completed"),
+        ("busy", "pending"),
+        ("call", "pending"),
+        ("completed", "in_progress"),
+    ] {
+        h.tool_status("main", id, status).await;
+    }
     assert_eq!(
         h.frame().await["params"]["update"]["sessionUpdate"],
         "replay_complete"
@@ -1265,6 +1310,7 @@ async fn replay_withdraws_settled_permissions_before_the_marker_and_discards_hel
         h.withdrawn(&request).await;
         c.ok(&read, page(10, json!(events)));
         c.directory("main").await;
+        h.tool_status("main", "call", "pending").await;
         assert_eq!(
             h.frame().await["params"]["update"]["sessionUpdate"],
             "replay_complete"
@@ -1310,6 +1356,7 @@ async fn resume_reports_a_blocked_turn_before_replying_and_replay_precedes_the_p
         ));
         c.ok(&read, page(10, json!(events)));
         c.directory("main").await;
+        h.tool_status("main", "call", "pending").await;
         if replay {
             assert_eq!(
                 h.frame().await["params"]["update"]["sessionUpdate"],
@@ -1632,6 +1679,11 @@ async fn a_late_stop_reply_releases_the_next_turns_question_once() {
         calls["data"]["request_id"] = json!("new-model");
         c.event("main", calls);
         h.state("requires_action").await;
+        let tool = h.frame().await;
+        let update = &tool["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "tool_call_update");
+        assert_eq!(update["status"], "pending");
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
         if let Some(reply) = reply {
             c.ok(&stop, reply);
         } else {
@@ -1642,6 +1694,7 @@ async fn a_late_stop_reply_releases_the_next_turns_question_once() {
             form["params"]["toolCallId"],
             json!(["main", "new-model", "next"]).to_string()
         );
+        assert_eq!(form["params"]["toolCallId"], update["toolCallId"]);
         assert!(updates_until_list(&mut h, &mut c).await.is_empty());
         h.respond(&form, accepted_form()).await;
         let answer = c.call("session.question.respond").await;
@@ -1678,4 +1731,143 @@ async fn a_late_stop_reply_leaves_the_next_turns_permission_answerable() {
         c.ok(&answer, json!({}));
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn a_permission_on_another_branch_gets_one_outcome_for_its_subject() {
+    for (choice, decision, status) in [
+        ("allow_once", "allow", "completed"),
+        ("reject_once", "deny", "failed"),
+    ] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        let mut request = approval("call", "confirm", json!({}));
+        request["branchId"] = json!("other");
+        c.notice("approval.request", request);
+        let shown = h.frame().await;
+        assert_eq!(shown["method"], PERMISSION);
+        assert_eq!(
+            shown["params"]["subject"]["toolCall"]["toolCallId"],
+            json!(["other", "model", "call"]).to_string()
+        );
+        h.respond(&shown, selected(choice)).await;
+        let reply = c.call("approval.respond").await;
+        assert_eq!(reply["params"]["decision"], decision);
+        c.ok(&reply, json!({}));
+        c.resolve_on("other", "approval-call", decision);
+        let mut end = result(12, "call");
+        end["data"]["results"][0]["result"]["isError"] = json!(decision == "deny");
+        c.event("other", end.clone());
+        h.tool_status("other", "call", status).await;
+        c.event("other", end);
+        c.event("other", turn("turn", 13, Some("done")));
+        h.request(3, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 3);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_permission_before_the_switch_snapshot_joins_the_same_tool_afterwards() {
+    let (mut h, mut c) = client(true, json!({})).await;
+    c.event(
+        "main",
+        json!({"id":"change","sequence":9,"create_at":1,"type":"branch","name":"default",
+        "data":{"branch":"child","source":{"kind":"user","operation_id":"op"}}}),
+    );
+    let read = c.call("session.turn.get").await;
+    let call = batch(2, json!([{"id":"call","name":"confirm","input":{}}]));
+    c.event("child", call.clone());
+    let mut request = approval("call", "confirm", json!({}));
+    request["branchId"] = json!("child");
+    c.notice("approval.request", request);
+    let shown = h.frame().await;
+    assert_eq!(shown["method"], PERMISSION);
+    assert_eq!(
+        shown["params"]["subject"]["toolCall"]["toolCallId"],
+        json!(["child", "model", "call"]).to_string()
+    );
+    c.ok(
+        &read,
+        json!({"branchId":"child","through":2,"turn":{"sequence":1,"turnId":"turn","ended":false}}),
+    );
+    c.answer("session.history", page(2, json!([call]))).await;
+    c.directory("child").await;
+    h.tool_status("child", "call", "pending").await;
+    h.state("requires_action").await;
+    h.respond(&shown, selected("allow_once")).await;
+    c.answer("approval.respond", json!({})).await;
+    c.resolve_on("child", "approval-call", "allow");
+    h.state("running").await;
+    c.event("child", result(3, "call"));
+    h.tool_status("child", "call", "completed").await;
+    c.event("child", turn("turn", 4, Some("done")));
+    assert_eq!(h.frame().await["params"]["update"]["state"], "idle");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_replay_withdraws_the_form_before_releasing_a_held_result() {
+    for close in [true, false] {
+        let (mut h, mut c, form, permission) = waiting_pair().await;
+        c.resolve("approval-call", "allow");
+        h.withdrawn(&permission).await;
+        h.state("running").await;
+        let _history = resume::begin(&mut h, &mut c, 3).await;
+        c.event("main", result(11, "call"));
+        if close {
+            c.notice("session.closed", json!({"sessionId":"session"}));
+        } else {
+            c.frames.send(json!("fixture")).unwrap();
+        }
+        let error = h.frame().await;
+        assert_eq!(error["id"], 3, "{error}");
+        assert!(error["error"].is_object());
+        h.withdrawn(&form).await;
+        h.tool_status("main", "call", "completed").await;
+        if close {
+            h.tool_status("main", "ask", "cancelled").await;
+            assert_eq!(h.frame().await["params"]["update"]["state"], "idle");
+        } else {
+            assert_eq!(c.next_method().await, "reconnected");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_other_branch_resolves_before_permission_is_sent() {
+    let (mut h, mut c) = client(true, json!({})).await;
+    c.event("other", turn("turn", 9, None));
+    c.event(
+        "other",
+        batch(
+            10,
+            json!([{
+                "id":"call","name":"member_approval_allow","input":{"approvalId":"route"}
+            }]),
+        ),
+    );
+    let mut request = approval(
+        "call",
+        "member_approval_allow",
+        json!({"approvalId":"route"}),
+    );
+    request["branchId"] = json!("other");
+    c.notice("approval.request", request);
+    let detail = c.call(DETAIL).await;
+    c.resolve_on("other", "approval-call", "deny");
+    c.ok(&detail, json!({"state":"ended"}));
+    let mut end = result(14, "call");
+    end["data"]["results"][0]["result"] = json!({"content":"denied","isError":true});
+    c.event("other", end);
+    c.event("other", turn("turn", 15, Some("done")));
+    h.request(90, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let first = h.frame().await;
+    h.finish().await;
+    assert_eq!(
+        first["id"], 90,
+        "No subject was ever sent on this connection: {first}"
+    );
 }

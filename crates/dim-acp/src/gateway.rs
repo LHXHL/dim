@@ -1049,7 +1049,7 @@ impl Gateway {
         &mut self,
         mut approval: crate::interaction::Approval,
     ) -> Option<impl Future<Output = Work> + use<>> {
-        let Some(Slot::Ready(session)) = self.sessions.get(&approval.session_id) else {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&approval.session_id) else {
             return None;
         };
         if session.removal == Some(Removal::Closed) {
@@ -1093,6 +1093,9 @@ impl Gateway {
         if withdraw {
             token.cancel();
             return None;
+        }
+        if self.protocol == ProtocolVersion::V2 {
+            session.v2.tools.approval(&token, &approval);
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         Some(async move {
@@ -2183,9 +2186,7 @@ impl Gateway {
                         }
                         session.removal = Some(Removal::Requested);
                         session.v2.close();
-                        for interaction in self.interactions.values().filter(|i| i.session == id) {
-                            interaction.token.cancel();
-                        }
+                        self.withdraw_interactions(&id);
                     }
                     if let Some(pending) = self.resumes.get(&id) {
                         pending.interrupt();
@@ -3492,7 +3493,9 @@ impl Gateway {
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
                         if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
-                            s.closed_v2()?;
+                            for update in s.closed_v2()? {
+                                self.update_v2(&id, update)?;
+                            }
                             self.sessions.remove(&id);
                             self.mcp.forget(&id);
                         }
@@ -3508,12 +3511,12 @@ impl Gateway {
                 if let Some(close) = self.closing.get_mut(&id) {
                     close.stage = CloseStage::Acknowledged;
                     if close.method == "session.close" && result.is_ok() {
-                        if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id)
-                            && let Some(idle) = s.closed_v2()?
-                        {
-                            self.update_v2(&id, idle)?;
-                        }
                         self.release_interactions(&id);
+                        if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id) {
+                            for update in s.closed_v2()? {
+                                self.update_v2(&id, update)?;
+                            }
+                        }
                     }
                     if result.is_err() || !self.sessions.contains_key(&id) {
                         self.finish_close(&id, result.map(|_| ()))?;
@@ -4188,10 +4191,10 @@ impl Gateway {
         self.mcp.forget(&id);
         match self.sessions.remove(&id) {
             Some(Slot::Ready(mut session)) => {
-                if self.protocol == ProtocolVersion::V2
-                    && let Some(idle) = session.closed_v2()?
-                {
-                    self.update_v2(&id, idle)?;
+                if self.protocol == ProtocolVersion::V2 {
+                    for update in session.closed_v2()? {
+                        self.update_v2(&id, update)?;
+                    }
                 }
                 session.cancel_pending(reason)?;
                 if let Some((method, reply)) = session.pending_remove.take() {
@@ -4262,9 +4265,13 @@ impl Gateway {
                 pending.held.settle(&params)?;
                 return self.dispatch_notice(method, params).await;
             }
+            let mut images = Vec::new();
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-                && pending.live(s, &mut self.interactions, &method, &params)?
+                && pending.live(s, &mut self.interactions, &method, &params, &mut images)?
             {
+                for (input, read) in images {
+                    self.load_image(id.clone(), input, read);
+                }
                 self.check_resume_buffer(&id).await?;
                 return self.drive_v2(id);
             }
@@ -4300,7 +4307,7 @@ impl Gateway {
                 buffered.push((method, params));
                 return Ok(());
             }
-            if let Some(switch) = session.v2.switching.as_ref().filter(|sw| !sw.closed())
+            if let Some(sw) = session.v2.switching.as_ref().filter(|sw| !sw.closed())
                 && matches!(method.as_str(), "session.event" | "session.display")
             {
                 let notice = resume::decode_event(&method, &params)?;
@@ -4310,7 +4317,8 @@ impl Gateway {
                     self.outbox
                         .notify(&self.cx, "_lody/session/usage_update", update)?;
                 }
-                if !switch.reconnecting()
+                let recovering = sw.reconnecting();
+                if !recovering
                     && matches!(
                         notice.event.content,
                         EventContent::ToolCall(_)
@@ -4320,8 +4328,24 @@ impl Gateway {
                 {
                     Self::observe_interactions(session, &mut self.interactions, &notice, true);
                 }
+                let view = if !recovering {
+                    prompts::tools::View::Switching(&notice.branch_id)
+                } else if notice.branch_id == session.projection.branch {
+                    prompts::tools::View::Recovering
+                } else {
+                    prompts::tools::View::Tracked(&notice.branch_id)
+                };
+                let mut images = Vec::new();
+                for update in session.tool_updates(&notice.event, view, &mut images) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
+                for (input, read) in images {
+                    self.load_image(notice.session_id.clone(), input, read);
+                }
             }
-            if session.v2.hold_switch(&method, &params)? {
+            if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                && s.v2.hold_switch(&method, &params)?
+            {
                 self.questions(id);
                 return Ok(());
             }
@@ -4561,6 +4585,12 @@ impl Gateway {
         Ok(())
     }
 
+    fn withdraw_interactions(&self, id: &str) {
+        for interaction in self.interactions.values().filter(|i| i.session == id) {
+            interaction.token.cancel();
+        }
+    }
+
     fn release_interactions(&mut self, id: &str) {
         self.interactions.retain(|_, interaction| {
             if interaction.session == id {
@@ -4780,6 +4810,7 @@ impl Gateway {
 
     async fn event_notice(&mut self, notice: EventNotice) -> Result<(), Error> {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&notice.session_id)
+            && s.v2.switching.is_none()
             && let Some(scope) = &mut s.usage_scope
             && let Some(update) = scope.event(&notice)
         {
@@ -4924,6 +4955,17 @@ impl Gateway {
                 || notice.event.sequence <= session.projection.through)
         {
             session.v2.event(&notice)?;
+            let mut images = Vec::new();
+            for update in session.tool_updates(
+                &notice.event,
+                prompts::tools::View::Tracked(&notice.branch_id),
+                &mut images,
+            ) {
+                session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+            }
+            for (input, read) in images {
+                self.load_image(notice.session_id.clone(), input, read);
+            }
             return self.drive_v2(notice.session_id);
         }
         if notice.branch_id != session.projection.branch {
@@ -5040,8 +5082,8 @@ impl Gateway {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
         );
         if self.protocol == ProtocolVersion::V2 {
-            let image = session.live_image(&notice.event);
-            let updates = session.project_v2(&notice.event);
+            let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
+            let updates = session.project_v2(&notice.event, &mut images);
             let state = session.interaction_update(
                 &notice.session_id,
                 &self.interactions,
@@ -5053,8 +5095,8 @@ impl Gateway {
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;
             self.questions(&notice.session_id);
-            if let Some((input, user)) = image {
-                self.load_image(notice.session_id.clone(), input, user);
+            for (input, read) in images {
+                self.load_image(notice.session_id.clone(), input, read);
             }
             return self.drive_prompts_v2(notice.session_id);
         }

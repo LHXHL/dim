@@ -1,7 +1,8 @@
 mod activity;
 mod receipts;
+pub(super) mod tools;
 use super::*;
-pub(super) use activity::{InteractionChange, loaded_message};
+pub(super) use activity::{ImageRead, InteractionChange};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -14,6 +15,7 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
+    pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
@@ -741,7 +743,16 @@ impl Session {
         });
     }
 
-    pub(super) fn closed_v2(&mut self) -> Result<Option<v2::SessionUpdate>, Error> {
+    pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
+        let mut updates = self.v2.tools.calls(true);
+        let background = self.v2.tools.release();
+        let announced = !background.is_empty();
+        updates.extend(background);
+        updates.extend(
+            self.v2
+                .tools
+                .finish_foreground(None, v2::ToolCallStatus::Cancelled),
+        );
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()
@@ -750,13 +761,14 @@ impl Session {
         self.projection.turn = None;
         self.v2.activity.compacting.clear();
         self.v2.activity.pending_manual = None;
-        Ok(if running {
+        updates.extend(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
-        } else if report == Some(CloseReport::BackgroundChanged) {
+        } else if announced || report == Some(CloseReport::BackgroundChanged) {
             self.snapshot(None)
         } else {
             None
-        })
+        });
+        Ok(updates)
     }
 
     pub(super) fn reopen_v2(&mut self) -> Option<v2::SessionUpdate> {
@@ -770,6 +782,7 @@ impl Session {
             .commands
             .front()
             .map(|local| self.v2.command_cancelled(local, closing));
+        std::mem::take(&mut self.images.connection).cancel();
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled
@@ -1217,6 +1230,19 @@ impl Gateway {
                     .map(|r| r.keyed)
                     .or_else(|| sending.map(|p| p.key.is_some()));
                 if let Some(keyed) = keyed {
+                    if let Ok(Delivery::Submitted(r)) = &result
+                        && r.inserted
+                    {
+                        for warning in &r.warnings {
+                            notify(v2::SessionUpdate::Notice(
+                                v2::Notice::new(
+                                    v2::NoticeSeverity::Warning,
+                                    "Message submitted with a warning",
+                                )
+                                .description(warning.message.clone()),
+                            ))?;
+                        }
+                    }
                     match &result {
                         Ok(Delivery::Submitted(r) | Delivery::Found(r)) if r.inserted || !keyed => {
                             let input = early

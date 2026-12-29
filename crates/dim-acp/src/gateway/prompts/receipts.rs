@@ -13,6 +13,8 @@ pub(crate) struct Receipt {
     pub(super) branch_id: String,
     pub(super) event: Box<Event>,
     pub(super) inserted: bool,
+    #[serde(default)]
+    pub(super) warnings: Vec<dim_agent_types::SubmitWarning>,
     pub(super) replaced_by: Option<String>,
     pub(super) state: Option<Disposition>,
 }

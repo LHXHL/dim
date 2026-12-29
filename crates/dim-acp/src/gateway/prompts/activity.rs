@@ -1,10 +1,9 @@
 use super::*;
 use crate::{interaction::Approval, projection::tool_id};
 use dim_agent_types::{
-    ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
+    ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, markup,
 };
-use std::collections::BTreeMap;
-use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
+use v2::{SessionUpdate as Update, StopReason as Reason};
 
 pub(in crate::gateway) enum InteractionChange<'a> {
     Refresh,
@@ -22,7 +21,6 @@ pub(in crate::gateway) struct Activity {
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, Option<u64>>,
     retire_through: Option<u64>,
-    background: BTreeMap<String, String>,
     tools: HashSet<String>,
     requires_action: bool,
     model: LastModel,
@@ -99,15 +97,6 @@ fn external(user: UserInput) -> Vec<Block> {
             }),
         })
         .collect()
-}
-
-fn started(id: String, title: String) -> Update {
-    Update::ToolCallUpdate(
-        v2::ToolCallUpdate::new(id)
-            .title(title)
-            .kind(v2::ToolKind::Execute)
-            .status(Status::InProgress),
-    )
 }
 
 impl Gateway {
@@ -279,18 +268,29 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
     Ok(())
 }
 
-pub(in crate::gateway) async fn loaded_message(
-    rpc: &Rpc,
-    id: &str,
-    input: String,
-    mut user: UserInput,
-) -> Update {
-    let _ = load_images(rpc, id, &mut user, false).await;
-    Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+#[derive(Clone)]
+pub(in crate::gateway) enum ImageRead {
+    User(UserInput),
+    Tool(
+        Box<v2::ToolCallUpdate>,
+        Vec<dim_agent_types::ToolContentBlock>,
+    ),
+}
+
+impl ImageRead {
+    pub(in crate::gateway) async fn load(self, rpc: &Rpc, id: &str, input: String) -> Update {
+        match self {
+            Self::User(mut user) => {
+                let _ = load_images(rpc, id, &mut user, false).await;
+                Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+            }
+            Self::Tool(call, result) => tools::loaded_result(rpc, id, *call, result).await,
+        }
+    }
 }
 
 impl Session {
-    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, UserInput)> {
+    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, ImageRead)> {
         let input = image_input(event)?;
         let user = self.projection.inputs.get(input)?;
         if self.v2.activity.echoed.contains(input)
@@ -305,7 +305,7 @@ impl Session {
         user.content
             .iter()
             .any(stored_image)
-            .then(|| (input.to_owned(), user.clone()))
+            .then(|| (input.to_owned(), ImageRead::User(user.clone())))
     }
 
     pub(in crate::gateway) async fn hydrate_v2(
@@ -368,6 +368,11 @@ impl Session {
                 self.v2.activity.model.failure(id, outcome) == Some(FailureReason::AuthRejected),
             ),
         };
+        updates.extend(
+            self.v2
+                .tools
+                .finish_turn(&self.projection.branch, id, outcome),
+        );
         updates.extend(self.settle_v2(reason));
         updates
     }
@@ -386,39 +391,8 @@ impl Session {
         self.settle_v2(Reason::Cancelled)
     }
 
-    pub(in crate::gateway) fn sync_v2(
-        &mut self,
-        tasks: &[dim_agent_types::PendingExec],
-        turn: Option<String>,
-    ) -> Vec<Update> {
-        let active = self.active_v2();
-        if self.projection.turn != turn {
-            self.v2.activity.tools.clear();
-            self.v2.activity.requires_action = false;
-            self.v2.activity.interrupted = false;
-            self.projection.turn = turn;
-        }
-        let mut updates = Vec::new();
-        let mut current = BTreeMap::new();
-        for task in tasks {
-            let id = json!(["background", task.task_id]).to_string();
-            if !self.v2.activity.background.contains_key(&id) {
-                updates.push(started(id.clone(), task.description.clone()));
-            }
-            current.insert(id, task.description.clone());
-        }
-        if self.v2.activity.background != current || active != self.active_v2() {
-            self.v2.activity.background = current;
-            if active && !self.active_v2() {
-                let reason = self.v2.activity.deferred.take();
-                updates.extend(self.snapshot(reason));
-            } else {
-                updates.extend(self.snapshot(None));
-            }
-        }
-        updates
-    }
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+        self.images.leave_branch();
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
@@ -442,14 +416,6 @@ impl Session {
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(in crate::gateway) fn current_background(&self) -> Vec<Update> {
-        self.v2
-            .activity
-            .background
-            .iter()
-            .map(|(id, title)| started(id.clone(), title.clone()))
-            .collect()
-    }
     fn background_changed(&mut self) -> Option<Update> {
         if self.v2.close_report == Some(CloseReport::Idle) {
             self.v2.close_report = Some(CloseReport::BackgroundChanged);
@@ -464,13 +430,7 @@ impl Session {
             }
             *reported = CloseReport::Idle;
         }
-        let background: Vec<_> = self
-            .v2
-            .activity
-            .background
-            .keys()
-            .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
-            .collect();
+        let background = self.v2.tools.background();
         Some(Update::StateUpdate(
             if running && self.v2.activity.requires_action {
                 v2::StateUpdate::RequiresAction(
@@ -487,17 +447,34 @@ impl Session {
             },
         ))
     }
-    pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
-        std::mem::take(&mut self.v2.activity)
-            .background
-            .into_keys()
-            .map(|id| Update::ToolCallUpdate(v2::ToolCallUpdate::new(id).status(Status::Cancelled)))
-            .collect()
+    pub(in crate::gateway) fn tool_updates(
+        &mut self,
+        event: &Event,
+        view: tools::View<'_>,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Vec<Update> {
+        let before = self.v2.tools.background();
+        let mut updates = self.v2.tools.event(
+            &self.projection.branch,
+            &self.cwd,
+            &event.content,
+            event.sequence,
+            view,
+            images,
+        );
+        if before != self.v2.tools.background() {
+            updates.extend(self.background_changed());
+        }
+        updates
     }
 
-    pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
+    pub(in crate::gateway) fn project_v2(
+        &mut self,
+        event: &Event,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Vec<Update> {
         let mut updates = self.content_v2(event);
-        updates.extend(self.activity_v2(event));
+        updates.extend(self.activity_v2(event, images));
         updates
     }
 
@@ -564,7 +541,11 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn activity_v2(&mut self, event: &Event) -> Vec<Update> {
+    pub(in crate::gateway) fn activity_v2(
+        &mut self,
+        event: &Event,
+        images: &mut Vec<(String, ImageRead)>,
+    ) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
         let mut settled = None;
@@ -617,36 +598,9 @@ impl Session {
                     .finish_compaction(d.start, None)
                     .then_some(Reason::EndTurn);
             }
-            EventContent::ExecStarted(d) => {
-                let id = json!(["background", d.task_id]).to_string();
-                if activity
-                    .background
-                    .insert(id.clone(), d.description.clone())
-                    .is_none()
-                {
-                    updates.push(started(id, d.description.clone()));
-                    updates.extend(self.background_changed());
-                }
+            _ => {
+                return self.tool_updates(event, tools::View::Current, images);
             }
-            EventContent::ExecEnded(d) => {
-                let id = json!(["background", d.task_id]).to_string();
-                if activity.background.remove(&id).is_some() {
-                    let status = match d.status {
-                        ExecStatus::Completed => Status::Completed,
-                        ExecStatus::Failed => Status::Failed,
-                        ExecStatus::Cancelled => Status::Cancelled,
-                    };
-                    let content =
-                        v2::Content::new(text(crate::projection::preview(&d.result.content)));
-                    updates.push(Update::ToolCallUpdate(
-                        v2::ToolCallUpdate::new(id)
-                            .status(status)
-                            .content(vec![v2::ToolCallContent::Content(Box::new(content))]),
-                    ));
-                    updates.extend(self.background_changed());
-                }
-            }
-            _ => {}
         }
         if let Some(reason) = settled {
             updates.extend(self.settle_v2(reason));

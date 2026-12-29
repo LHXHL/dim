@@ -1048,6 +1048,23 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     let task =
         native.rpc("session.exec.pending", target.clone()).await["result"]["tasks"][0]["taskId"]
             .clone();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let (started, command) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ExecStarted(data) if task == data.task_id => Some((event.sequence, data)),
+            _ => None,
+        })
+        .unwrap();
+    let detached = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::ToolResult(data)
+            if data.request_id == command.request_id
+                && data.results.iter().any(|item| item.call_id == command.call_id))
+        })
+        .unwrap();
+    assert!(started < detached.sequence);
     assert!(task.is_string());
     let gate = shell.work.join("gate");
     settled("the command created its FIFO", async {
@@ -1084,11 +1101,22 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     };
     assert_eq!(tool["sessionUpdate"], "tool_call_update");
     assert_eq!(tool["status"], "in_progress");
+    assert_eq!(tool["name"], "exec");
+    assert_eq!(tool["rawInput"]["runInBackground"], true);
     assert_eq!(state["sessionUpdate"], "state_update");
     assert_eq!(state["state"], "running");
     assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);
+    let tool_id = tool["toolCallId"].clone();
     reader.finish().await;
     peer.ok("session/resume", replay.clone()).await;
+    assert_eq!(
+        history(&peer.updates)
+            .iter()
+            .filter(|u| u["toolCallId"] == tool_id)
+            .filter_map(|u| u["status"].as_str())
+            .next_back(),
+        Some("in_progress")
+    );
     assert!(
         history(&peer.updates)
             .iter()
@@ -1117,7 +1145,11 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     peer.ok("session/resume", replay.clone()).await;
     peer.updates.clear();
     peer.ok("session/close", id.clone()).await;
-    assert!(peer.updates.iter().any(|u| u["status"] == "cancelled"));
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["toolCallId"] == tool_id && u["status"] == "cancelled")
+    );
     assert!(
         peer.updates
             .iter()
@@ -2003,6 +2035,56 @@ async fn idle_cancel_after_append_preserves_the_next_model_error() {
     assert_eq!(idle["stopReason"], "error", "{idle}");
     assert_eq!(idle["error"]["message"], "unexpected real error");
     f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_calls_keep_their_name_input_and_result_on_replay() {
+    let store = super::super::deletion::Store::new();
+    let mut config = store.config();
+    config.session_defaults.tools = Some(vec!["echo".into()]);
+    config.session_defaults.permission_policy.allowed_tools = vec!["echo".into()];
+    let (server, _) = launch_with_agent(Arc::new(MockTools), config).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let opened = peer.ok("session/new", json!({"cwd":store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let mut request = prompt(id, "tool");
+    request["prompt"][0]["text"] = json!(r#"tool:echo {"text":"hello"}"#);
+    peer.ok("session/prompt", request).await;
+    peer.ended(1).await;
+    let tools = |updates: &[Value]| {
+        updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let live = tools(&peer.updates);
+    let first = live.first().unwrap();
+    assert_eq!(first["name"], "echo");
+    assert_eq!(first["title"], "echo");
+    assert!(live.iter().all(|u| u["toolCallId"] == first["toolCallId"]));
+    assert!(
+        live.iter()
+            .any(|u| u["rawInput"] == json!({"text":"hello"}))
+    );
+    let last = live.last().unwrap();
+    assert_eq!(last["status"], "completed");
+    assert_eq!(last["content"][0]["content"]["text"], "hello");
+    peer.updates.clear();
+    let replay = json!({"sessionId":id,"cwd":store.0,"replayFrom":{"type":"start"}});
+    peer.ok("session/resume", replay).await;
+    let mut merged = first.clone();
+    for patch in &live[1..] {
+        merged
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+    }
+    assert_eq!(tools(history(&peer.updates)), [merged]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 impl Peer {

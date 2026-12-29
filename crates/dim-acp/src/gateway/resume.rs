@@ -4,6 +4,7 @@ use prompts::InteractionChange;
 use std::{collections::VecDeque, time::Duration};
 use v2::SessionUpdate as Update;
 
+pub(super) const UPDATE_OVERHEAD_BYTES: usize = 128;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(PartialEq)]
@@ -80,6 +81,7 @@ impl Pending {
         interactions: &mut HashMap<String, Interaction>,
         method: &str,
         params: &Value,
+        images: &mut Vec<(String, prompts::ImageRead)>,
     ) -> Result<bool, Error> {
         if !matches!(method, "session.event" | "session.display") {
             return Ok(false);
@@ -110,20 +112,33 @@ impl Pending {
         }
         Gateway::observe_interactions(s, interactions, &notice, true);
         s.v2.event(&notice)?;
-        if notice.branch_id != s.projection.branch || seq <= s.received_through() {
-            return Ok(true);
-        }
-        s.v2.delivery.through = Some(seq);
-        self.held.bytes += size(params)?;
-        let updates = s.activity_v2(&notice.event);
-        let state = s.interaction_update(
-            &notice.session_id,
-            interactions,
-            InteractionChange::Event(&notice.event.content),
-        );
+        let current = notice.branch_id == s.projection.branch && seq > s.received_through();
+        let updates = if current {
+            s.v2.delivery.through = Some(seq);
+            s.activity_v2(&notice.event, images)
+        } else {
+            s.tool_updates(
+                &notice.event,
+                prompts::tools::View::Tracked(&notice.branch_id),
+                images,
+            )
+        };
+        let state = if current {
+            s.interaction_update(
+                &notice.session_id,
+                interactions,
+                InteractionChange::Event(&notice.event.content),
+            )
+        } else {
+            None
+        };
         for update in state.into_iter().chain(updates) {
             self.update(update, Some(seq))?;
         }
+        if !current {
+            return Ok(true);
+        }
+        self.held.bytes += size(params)?;
         if matches!(
             notice.event.content,
             EventContent::Input(_)
@@ -238,7 +253,8 @@ pub(crate) enum SyncResult {
 
 #[derive(Default)]
 pub(super) struct Delivery {
-    frames: VecDeque<(usize, Value)>,
+    frames: VecDeque<Encoded>,
+    last: Option<v2::StateUpdate>,
     through: Option<u64>,
 }
 
@@ -257,18 +273,14 @@ impl Session {
         if matches!(&update, Update::StateUpdate(_)) {
             self.v2.activity.reported = true;
         }
-        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
-        if self.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
-            let size = serde_json::to_vec(&params)
-                .map_err(|_| Error::internal_error())?
-                .len()
-                + 128;
-            if !self.v2.delivery.frames.is_empty() || !outbox.replay_fits(size) {
-                self.v2.delivery.frames.push_back((size, params));
-                return Ok(());
-            }
+        let data = Encoded::new(id, update)?;
+        if self.v2.switching.as_ref().is_some_and(Switch::reconnecting)
+            && (!self.v2.delivery.frames.is_empty() || !outbox.replay_fits(data.size))
+        {
+            self.v2.delivery.frames.push_back(data);
+            return Ok(());
         }
-        outbox.notify(cx, "session/update", params)
+        data.publish(cx, outbox, Some(self))
     }
 
     fn flush_delivery(
@@ -276,14 +288,18 @@ impl Session {
         cx: &ConnectionTo<Client>,
         outbox: &Outbox,
     ) -> Result<bool, Error> {
-        let delivery = &mut self.v2.delivery;
-        while let Some((size, _)) = delivery.frames.front() {
-            if !outbox.replay_fits(*size) {
+        while let Some(data) = self.v2.delivery.frames.front() {
+            if !outbox.replay_fits(data.size) {
                 return Ok(false);
             }
-            let (_, params) = delivery.frames.pop_front().unwrap();
-            outbox.notify(cx, "session/update", params)?;
+            self.v2
+                .delivery
+                .frames
+                .pop_front()
+                .unwrap()
+                .publish(cx, outbox, Some(self))?;
         }
+        let delivery = &mut self.v2.delivery;
         if let Some(through) = delivery.through.take() {
             self.projection.through = through;
         }
@@ -393,7 +409,7 @@ pub(crate) struct Snapshot {
     default: Option<String>,
 }
 
-fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
+pub(super) fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
     match method {
         "session.event" => &params["event"],
         "session.display" => &params["item"],
@@ -425,7 +441,6 @@ impl Session {
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
-        self.images = session.images;
         self.config = session.config;
         self.model_through = session.model_through;
         self.merge_questions(questions);
@@ -523,6 +538,7 @@ impl<'a> Read<'a> {
         &mut self,
         rpc: &Rpc,
         s: &mut Session,
+        replaying: bool,
     ) -> Result<(Vec<Update>, Vec<PendingQuestions>), Error> {
         let tasks = if s.config.methods.contains("session.exec.pending") {
             Some(self.tasks(rpc).await?)
@@ -545,20 +561,52 @@ impl<'a> Read<'a> {
             self.questions(rpc, &mut questions).await?;
         }
         let updates = if let Some(tasks) = tasks {
-            s.sync_v2(&tasks, s.projection.turn.clone())
+            if !replaying && s.config.methods.contains("session.tool.get") {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Lookup<'a> {
+                    #[serde(flatten)]
+                    read: &'a Read<'a>,
+                    request_id: &'a str,
+                    call_id: &'a str,
+                }
+                for task in &tasks {
+                    if s.v2.tools.has_input(self.branch_id, task) {
+                        continue;
+                    }
+                    let params = encode_native(Lookup {
+                        read: self,
+                        request_id: &task.request_id,
+                        call_id: &task.call_id,
+                    })?;
+                    if let Ok(result) =
+                        step(rpc.typed::<dim_agent_types::ToolRead>("session.tool.get", params))
+                            .await
+                        && let Some(call) = result.call
+                        && result.branch_id == self.branch_id
+                        && Some(result.through) == self.through
+                        && call.request_id == task.request_id
+                        && call.call.id == task.call_id
+                    {
+                        s.v2.tools.event(
+                            self.branch_id,
+                            &s.cwd,
+                            &EventContent::ToolUse(call),
+                            0,
+                            prompts::tools::View::Current,
+                            &mut Vec::new(),
+                        );
+                    }
+                }
+            }
+            s.v2.tools.sync(&s.projection.branch, &tasks)
         } else {
             Vec::new()
         };
         for input in inputs {
             s.projection.pending_input(input);
         }
-        Ok((
-            updates
-                .into_iter()
-                .filter(|u| !matches!(u, Update::StateUpdate(_)))
-                .collect(),
-            questions,
-        ))
+        Ok((updates, questions))
     }
 
     async fn current(&mut self, rpc: &Rpc, s: &mut Session) -> Result<(), Error> {
@@ -611,7 +659,16 @@ impl<'a> Read<'a> {
                         _ => false,
                     };
                     if relevant {
-                        let _ = s.project_v2(&event);
+                        let _ = s.project_v2(&event, &mut Vec::new());
+                    } else if current {
+                        s.v2.tools.event(
+                            branch,
+                            &s.cwd,
+                            &event.content,
+                            event.sequence,
+                            prompts::tools::View::Current,
+                            &mut Vec::new(),
+                        );
                     }
                     false
                 })
@@ -995,6 +1052,7 @@ async fn snapshot(
         before: None,
     });
     let mut read = Read::new(id, branch);
+    let replaying = replay.is_some();
     let states = if let Some(replay) = replay {
         let states = replay.history(rpc, id, &mut session).await?;
         read.through = Some(session.projection.through);
@@ -1006,7 +1064,10 @@ async fn snapshot(
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
     session.model_through = cut;
-    let (updates, mut questions) = read.pending(rpc, &mut session).await?;
+    let (mut updates, mut questions) = read.pending(rpc, &mut session, replaying).await?;
+    if !replaying {
+        updates = session.v2.tools.calls(false);
+    }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
     }
@@ -1043,15 +1104,78 @@ pub(crate) struct Frame {
 }
 
 struct Encoded {
-    params: Value,
+    notification: Box<v2::UpdateSessionNotification>,
     size: usize,
-    input: Option<String>,
+    open: Option<(Box<prompts::tools::Record>, bool)>,
+    fact: Option<u64>,
+}
+
+impl Encoded {
+    fn new(id: &str, update: Update) -> Result<Self, Error> {
+        let notification = Box::new(v2::UpdateSessionNotification::new(id, update));
+        let size = size(&notification)? + UPDATE_OVERHEAD_BYTES;
+        if size > crate::FRAME_LIMIT {
+            return Err(Error::new(
+                -32001,
+                "Session update exceeds the output frame limit",
+            ));
+        }
+        Ok(Self {
+            notification,
+            size,
+            open: None,
+            fact: None,
+        })
+    }
+
+    fn publish(
+        mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        mut session: Option<&mut Session>,
+    ) -> Result<(), Error> {
+        if let Some((open, ancestor)) = &mut self.open {
+            let call = if let Some(s) = &mut session {
+                s.v2.tools.historical(open, *ancestor)
+            } else {
+                open.call.clone().status(v2::ToolCallStatus::Completed)
+            };
+            if session.is_some() || *ancestor {
+                self.notification.update = Update::ToolCallUpdate(call);
+            }
+        }
+        outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
+        if let Some(s) = session {
+            match self.notification.update {
+                Update::ToolCallUpdate(call) => {
+                    if prompts::tools::terminal(&call) {
+                        s.images.reads.remove(call.tool_call_id.0.as_ref());
+                    }
+                    s.v2.tools.delivered(&call, self.open.map(|(r, _)| *r));
+                }
+                Update::UserMessage(message) => {
+                    s.images.reads.remove(message.message_id.0.as_ref());
+                }
+                Update::StateUpdate(state) => s.v2.delivery.last = Some(state),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Images {
-    reads: HashMap<String, (UserInput, tokio_util::sync::DropGuard)>,
+    pub(super) connection: CancellationToken,
+    reads: HashMap<String, (prompts::ImageRead, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Images {
+    pub(super) fn leave_branch(&mut self) {
+        self.reads
+            .retain(|_, (read, _)| matches!(read, prompts::ImageRead::Tool(..)));
+    }
 }
 
 fn replacement(request: &str, thought: bool, content: Vec<v2::ContentBlock>) -> Update {
@@ -1139,31 +1263,7 @@ impl Publisher {
         update: Update,
         position: Option<OutputPosition>,
     ) -> Result<(), Error> {
-        let input = match &update {
-            Update::UserMessage(message) => Some(message.message_id.to_string()),
-            _ => None,
-        };
-        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
-        let size = serde_json::to_vec(&params)
-            .map_err(|_| Error::internal_error())?
-            .len()
-            + 128;
-        if size > crate::FRAME_LIMIT {
-            return Err(Error::new(
-                -32001,
-                "Session update exceeds the output frame limit",
-            ));
-        }
-        self.send(
-            id,
-            Encoded {
-                params,
-                size,
-                input,
-            },
-            position,
-        )
-        .await
+        self.send(id, Encoded::new(id, update)?, position).await
     }
 
     async fn send(
@@ -1193,7 +1293,7 @@ impl Publisher {
             data = retry;
             match &self.source {
                 Source::Replay(_) => step(self.outbox.drained()).await?,
-                Source::Image(_) => self.outbox.drained().await?,
+                Source::Image(_) => self.outbox.wait_for_capacity(data.size).await?,
             }
         }
     }
@@ -1258,6 +1358,7 @@ impl Replay {
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
+            s.v2.tools.begin_replay();
             let mut after = 0;
             let mut through = chain.cut(index).or(head);
             loop {
@@ -1281,7 +1382,29 @@ impl Replay {
                         continue;
                     }
                     step(s.hydrate_v2(rpc, id, &event)).await?;
-                    for update in s.project_v2(&event) {
+                    let mut images = Vec::new();
+                    let mut updates = s.project_v2(&event, &mut images);
+                    for update in updates
+                        .iter()
+                        .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
+                        .cloned()
+                        .chain(
+                            images
+                                .iter()
+                                .filter_map(|(_, read)| read.clone().interrupted()),
+                        )
+                    {
+                        if let Update::ToolCallUpdate(call) = &update {
+                            s.v2.tools.delivered(call, None);
+                        }
+                        let mut data = Encoded::new(id, update)?;
+                        data.fact = Some(event.sequence);
+                        publisher.send(id, data, None).await?;
+                    }
+                    for (input, read) in images {
+                        updates.push(step(async { Ok(read.load(rpc, id, input).await) }).await?);
+                    }
+                    for update in updates {
                         if matches!(update, Update::StateUpdate(_)) {
                             if index == chain.current()
                                 && delivered.is_some_and(|seq| event.sequence > seq)
@@ -1313,10 +1436,15 @@ impl Replay {
                 after = cursor;
             }
             publisher.flush(id, &s.projection, &mut queue, true).await?;
-            if index != chain.current() {
-                for update in s.leave_ancestor() {
-                    publisher.emit(id, update, None).await?;
-                }
+            let ancestor = index != chain.current();
+            for record in s.v2.tools.finish_replay() {
+                let mut data = Encoded::new(id, Update::ToolCallUpdate(record.call.clone()))?;
+                data.open = Some((Box::new(record), ancestor));
+                publisher.send(id, data, None).await?;
+            }
+            if ancestor {
+                s.v2.activity = Default::default();
+                s.v2.tools = Default::default();
             }
         }
         if !publisher.outbox.replay_fits(HELD_BYTES) {
@@ -1339,9 +1467,19 @@ impl Gateway {
     pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
         match &frame.source {
             Source::Replay(token) => {
-                let Some(pending) = self.resumes.get(id).filter(|p| p.preparing(*token)) else {
+                let Some(pending) = self.resumes.get_mut(id).filter(|p| p.preparing(*token)) else {
                     return Ok(());
                 };
+                if let Some(seq) = frame.data.fact {
+                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                        && let Update::ToolCallUpdate(call) = frame.data.notification.update
+                        && s.v2.tools.remember(&call)
+                    {
+                        pending.update(Update::ToolCallUpdate(call), Some(seq))?;
+                    }
+                    let _ = frame.ack.send(Ok(None));
+                    return self.check_resume_buffer(id).await;
+                }
                 if pending.cancelled() || self.closing.contains_key(id) {
                     let _ = frame.ack.send(Err(Error::request_cancelled()));
                     return Ok(());
@@ -1372,13 +1510,11 @@ impl Gateway {
             }
         }
         let retry = if self.outbox.replay_fits(frame.data.size) {
-            self.outbox
-                .notify(&self.cx, "session/update", frame.data.params)?;
-            if let Some(input) = frame.data.input
-                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-            {
-                s.images.reads.remove(&input);
-            }
+            let session = match self.sessions.get_mut(id) {
+                Some(Slot::Ready(s)) => Some(s.as_mut()),
+                _ => None,
+            };
+            frame.data.publish(&self.cx, &self.outbox, session)?;
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && position.branch == s.projection.branch
@@ -1397,20 +1533,7 @@ impl Gateway {
         Ok(())
     }
 
-    fn release_image(&self, id: &str, stop: CancellationToken, data: Encoded) {
-        let id = id.to_owned();
-        let publisher = self.publisher(Source::Image(stop.clone()));
-        let shutdown = self.work_stop.clone();
-        self.tasks.spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => {},
-                () = stop.cancelled() => {},
-                _ = publisher.send(&id, data, None) => {},
-            }
-        });
-    }
-
-    pub(super) fn load_image(&mut self, id: String, input: String, user: UserInput) {
+    pub(super) fn load_image(&mut self, id: String, input: String, read: prompts::ImageRead) {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -1423,7 +1546,7 @@ impl Gateway {
             .retain(|_, (_, read)| !read.token().is_cancelled());
         s.images
             .reads
-            .insert(input.clone(), (user.clone(), stop.clone().drop_guard()));
+            .insert(input.clone(), (read.clone(), stop.clone().drop_guard()));
         if s.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
             return;
         }
@@ -1441,7 +1564,7 @@ impl Gateway {
                     if publisher.generation != rpc.generation() {
                         return;
                     }
-                    let update=prompts::loaded_message(&rpc,&id,input,user).await;
+                    let update=read.load(&rpc,&id,input).await;
                     if publisher.emit(&id,update,None).await.is_err()
                         && publisher.generation==rpc.generation()
                     {
@@ -1547,7 +1670,7 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
-        let size = s.v2.delivery.frames[0].0;
+        let size = s.v2.delivery.frames[0].size;
         s.v2.switching.as_mut().unwrap().deferred = Some(Box::new(result));
         let outbox = self.outbox.clone();
         self.spawn(async move {
@@ -1690,6 +1813,9 @@ impl Gateway {
                         self.sync(id, None, false);
                         return Ok(());
                     }
+                    for update in s.v2.tools.release() {
+                        s.send_update(&self.cx, &self.outbox, &id, update)?;
+                    }
                     if let Some(idle) = s.retire_compactions() {
                         self.update_v2(&id, idle)?;
                     }
@@ -1704,23 +1830,30 @@ impl Gateway {
                         return Ok(());
                     }
                     let moved = s.projection.branch != snapshot.session.projection.branch;
-                    if moved || switch.refresh {
-                        let Snapshot {
-                            session,
-                            updates,
-                            questions,
-                            ..
-                        } = snapshot;
-                        let snapshot_is_current = switch.held.output.iter().all(|item| {
-                            matches!(item, Output::Notice(method, params)
+                    let refresh = switch.refresh;
+                    let Snapshot {
+                        mut session,
+                        mut updates,
+                        questions,
+                        ..
+                    } = snapshot;
+                    let snapshot_is_current = switch.held.output.iter().all(|item| {
+                        matches!(item, Output::Notice(method, params)
                                 if params["branchId"] == session.projection.branch
                                     && notice_event(method, params)["sequence"].as_u64()
                                         .is_some_and(|seq| seq <= session.projection.through))
-                        });
+                    });
+                    let before = s.snapshot(None);
+                    for update in s.v2.tools.release() {
+                        s.send_update(&self.cx, &self.outbox, &id, update)?;
+                    }
+                    if moved || refresh {
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
-                        let before = s.snapshot(None);
+
                         let old = if moved { s.switch_v2() } else { None };
+                        s.v2.tools
+                            .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                         s.adopt(*session, questions);
                         if snapshot_is_current {
                             s.interaction_update(
@@ -1736,11 +1869,15 @@ impl Gateway {
                             (reopening || before != current).then_some(current)
                         };
                         for update in old.into_iter().chain(updates).chain(current.flatten()) {
-                            self.update_v2(&id, update)?;
+                            s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         if configured {
                             self.update_configured(&id).await?;
                         }
+                    } else if let Some(current) =
+                        s.snapshot(None).filter(|u| Some(u) != before.as_ref())
+                    {
+                        s.send_update(&self.cx, &self.outbox, &id, current)?;
                     }
                 }
             }
@@ -1772,9 +1909,9 @@ impl Gateway {
             {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
-            if finished.reconnecting() {
-                for (input, (user, _)) in std::mem::take(&mut s.images.reads) {
-                    self.load_image(id.clone(), input, user);
+            if finished.reconnecting() || finished.refresh {
+                for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
+                    self.load_image(id.clone(), input, read);
                 }
             }
         }
@@ -1890,6 +2027,7 @@ impl Gateway {
             pending.stop.cancel();
             pending.reply.respond_with_error(rpc::unavailable())?;
             if self.sessions.contains_key(id) {
+                self.withdraw_interactions(id);
                 self.release_held(id, pending.held).await?;
             }
         }
@@ -1932,6 +2070,7 @@ impl Gateway {
         held: Held,
     ) -> Result<Vec<impl Future<Output = Work> + use<>>, Error> {
         let mut requests = Vec::new();
+        let mut waiting = Vec::new();
         for output in held.output {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
                 return Ok(requests);
@@ -1942,13 +2081,14 @@ impl Gateway {
                 }
                 Output::Notice(method, params) => self.deliver_notice(method, params).await?,
                 Output::Image(stop, data) => {
-                    if !stop.is_cancelled() {
-                        if s.removal == Some(Removal::Closed) {
-                            self.outbox
-                                .notify(&self.cx, "session/update", data.params)?;
-                        } else {
-                            self.release_image(id, stop, data);
-                        }
+                    if stop.is_cancelled() {
+                        continue;
+                    }
+                    if waiting.is_empty() && self.outbox.replay_fits(data.size) {
+                        data.publish(&self.cx, &self.outbox, Some(s))?;
+                    } else {
+                        let publisher = self.publisher(Source::Image(stop.clone()));
+                        waiting.push((publisher, stop, data));
                     }
                 }
                 Output::Usage(update) => {
@@ -1956,15 +2096,32 @@ impl Gateway {
                         .notify(&self.cx, "_lody/session/usage_update", update)?
                 }
                 Output::Tool(sequence, tool) => {
-                    if sequence > s.projection.through {
-                        self.update_v2(id, Update::ToolCallUpdate(*tool))?;
+                    if !s.v2.tools.covered(tool.tool_call_id.0.as_ref(), sequence) {
+                        s.send_update(&self.cx, &self.outbox, id, Update::ToolCallUpdate(*tool))?;
                     }
                 }
-                Output::Update(update) => {
-                    if matches!(&*update, Update::StateUpdate(_)) {
+                Output::Update(mut update) => {
+                    if let Update::StateUpdate(state) = &mut *update {
+                        let list = match state {
+                            v2::StateUpdate::Running(r) => &mut r.background,
+                            v2::StateUpdate::Idle(r) => &mut r.background,
+                            v2::StateUpdate::RequiresAction(r) => &mut r.background,
+                            _ => unreachable!(),
+                        };
+                        if let Some(list) = list {
+                            list.retain(|item| match item {
+                                v2::BackgroundWork::ToolCall(t) => {
+                                    !s.v2.tools.covered(t.tool_call_id.0.as_ref(), u64::MAX)
+                                }
+                                _ => true,
+                            });
+                        }
+                        if s.v2.activity.reported && s.v2.delivery.last.as_ref() == Some(state) {
+                            continue;
+                        }
                         s.v2.activity.reported = true;
                     }
-                    self.update_v2(id, *update)?;
+                    s.send_update(&self.cx, &self.outbox, id, *update)?;
                 }
                 Output::Content(event) => {
                     if event.sequence <= s.projection.through {
@@ -1981,6 +2138,22 @@ impl Gateway {
             }
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            if !waiting.is_empty() {
+                let connection = s.images.connection.clone();
+                let shutdown = self.work_stop.clone();
+                let id = id.to_owned();
+                self.tasks.spawn(async move {
+                    for (publisher, stop, data) in waiting {
+                        tokio::select! {
+                            biased;
+                            ()=connection.cancelled()=>return,
+                            ()=shutdown.cancelled()=>return,
+                            ()=stop.cancelled()=>continue,
+                            _=publisher.send(&id,data,None)=>{}
+                        }
+                    }
+                });
+            }
             if let Some(through) = s.v2.delivery.through.take() {
                 s.projection.through = s.projection.through.max(through);
             }
@@ -2001,6 +2174,7 @@ impl Gateway {
         pending.reply.respond_with_error(self.missing(id.into()))?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             s.removal = Some(Removal::Closed);
+            self.withdraw_interactions(id);
             self.release_held(id, pending.held).await?;
         }
         Ok(())
@@ -2172,11 +2346,11 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.title_revision = None;
-                s.current_background()
+                s.v2.tools.calls(false)
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,
-                updates,
+                mut updates,
                 questions,
                 ..
             }) => {
@@ -2201,9 +2375,18 @@ impl Gateway {
                         );
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
+                    if !pending.replay {
+                        previous
+                            .v2
+                            .tools
+                            .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                    }
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
+                    if !pending.replay {
+                        session.v2.tools.discard_snapshot_results();
+                    }
                     session.usage_scope =
                         self.declarations.usage.then(crate::lody::UsageScope::new);
                     session.merge_questions(questions);
@@ -2213,8 +2396,10 @@ impl Gateway {
                 updates
             }
         };
-        for update in resets.into_iter().chain(moved_idle).chain(updates) {
-            self.update_v2(&id, update)?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            for update in resets.into_iter().chain(moved_idle).chain(updates) {
+                s.send_update(&self.cx, &self.outbox, &id, update)?;
+            }
         }
         requests.extend(self.drain_held(&id, pending.held).await?);
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
