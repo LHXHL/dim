@@ -1873,11 +1873,16 @@ async fn lost_stop_retries_after_reconnect_lookup_error_and_cancels_the_model() 
         .await;
     let reply = f.peer.reply(req).await;
     assert_eq!(reply["error"]["data"]["code"], "submission_unknown");
-    settled("cancelled model call", call.closed()).await;
+    tokio::time::timeout(Duration::from_secs(30), call.closed())
+        .await
+        .expect("the retried stop must cancel the model call");
     f.peer.ended(1).await;
     assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
     f.finish().await;
-    let (sid, stops) = settled("relay shutdown", forward).await.unwrap();
+    let (sid, stops) = tokio::time::timeout(Duration::from_secs(30), forward)
+        .await
+        .expect("relay shutdown")
+        .unwrap();
     assert_eq!(reply["error"]["data"]["submissionId"], sid);
     assert_eq!(stops, [false, true]);
 }
