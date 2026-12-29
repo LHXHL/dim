@@ -7,10 +7,11 @@ use dim_agent_capabilities::prompt::sources;
 use dim_agent_capabilities::tool_registry::definition;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, BoxFuture, CreateSessionOptions, EmbeddedHost, MemoryTimelineStore,
-    PromptSourceTarget, PublishCallback, QueryComparison, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryResult, QuerySelect, QuerySpec, Result as RuntimeResult, SessionConfig,
-    StoredBranch, StoredEvent, TimelineKey, TimelineQueryScope, TimelineReadScope,
-    TimelineReadSegment, TimelineStore, TimelineStoreBinding, TimelineTrace, TypedQuery,
+    NonEmptyGroups, PromptSourceTarget, PublishCallback, QueryComparison, QueryFilter,
+    QueryOperand, QueryOutput, QueryPage, QueryResult, QuerySpec, Result as RuntimeResult,
+    RowQuerySpec, SessionConfig, StoredBranch, StoredEvent, TimelineKey, TimelineQueryScope,
+    TimelineReadScope, TimelineReadSegment, TimelineStore, TimelineStoreBinding, TimelineTrace,
+    TypedQuery,
 };
 use dim_agent_types::{
     AgentEvent, EventKind, InputMessageData, InputMode, JsonObject, PromptDelivery, PromptEntry,
@@ -340,10 +341,8 @@ async fn headless_embedder_runs_session_and_queries_memory_timeline() {
             .query_rows(
                 &session_scope,
                 TypedQuery::rows(
-                    QuerySpec {
+                    RowQuerySpec::Events {
                         filter: None,
-                        select: QuerySelect::Events,
-                        group_by: Vec::new(),
                         pick: None,
                         order_by: Vec::new(),
                     },
@@ -357,6 +356,24 @@ async fn headless_embedder_runs_session_and_queries_memory_timeline() {
             .unwrap();
         assert!(matches!(row_reply.result, QueryOutput::Events { ref events } if events.len() == 2));
         assert!(row_reply.next.is_some());
+
+        let grouped_reply = host
+            .agent()
+            .query_rows(
+                &session_scope,
+                TypedQuery::grouped_count(
+                    NonEmptyGroups::one("kind"),
+                    None,
+                    Vec::new(),
+                    QueryPage {
+                        limit: NonZeroU64::new(32).unwrap(),
+                        after: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(grouped_reply.result, QueryOutput::Rows { ref rows } if !rows.is_empty()));
 
         let stored = vec![
             StoredEvent {

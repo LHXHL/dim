@@ -3403,7 +3403,7 @@ mod queued_boundary_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "search"))]
 mod bounded_search_tests {
     use super::*;
     use crate::host_platform::FileToolBoundary;
@@ -3437,7 +3437,6 @@ mod bounded_search_tests {
             .unwrap()
     }
 
-    #[cfg(feature = "search")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_bounded_grep_reads_no_file_outside_the_roots() {
         let root = std::env::temp_dir().join(format!("dim-search-{}", uuid::Uuid::new_v4()));

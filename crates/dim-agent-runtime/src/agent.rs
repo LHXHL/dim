@@ -25,7 +25,7 @@ pub struct EmbeddedHost {
     loader: Loader,
     #[cfg(feature = "testing")]
     rows: Value,
-    closed: bool,
+    closing: Arc<CloseOnce>,
 }
 
 impl EmbeddedHost {
@@ -48,7 +48,7 @@ impl EmbeddedHost {
                 loader,
                 #[cfg(feature = "testing")]
                 rows: _rows,
-                closed: false,
+                closing: Arc::new(CloseOnce::default()),
             }),
             Err(error) => Err(match root.shutdown().await {
                 Ok(()) => error,
@@ -96,12 +96,19 @@ impl EmbeddedHost {
         Ok(())
     }
 
-    pub async fn close(mut self) -> Result<()> {
-        self.closed = true;
-        let mut errors = vec![];
-        errors.extend(self.agent.close().await.err());
-        errors.extend(self.root.shutdown().await.err().map(AgentError::from));
-        AgentError::aggregate(errors)
+    fn start_close(&self) -> RutisFuture<'static, Result<()>> {
+        let agent = self.agent.clone();
+        let root = self.root.clone();
+        self.closing.start(self.root.handle(), async move {
+            let mut errors = vec![];
+            errors.extend(agent.close().await.err());
+            errors.extend(root.shutdown().await.err().map(AgentError::from));
+            AgentError::aggregate(errors)
+        })
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.start_close().await
     }
 }
 
@@ -114,14 +121,7 @@ impl std::ops::Deref for EmbeddedHost {
 
 impl Drop for EmbeddedHost {
     fn drop(&mut self) {
-        if self.closed {
-            return;
-        }
-        let (close, root) = (self.agent.close(), self.root.clone());
-        self.root.handle().clone().spawn(async move {
-            let _ = close.await;
-            let _ = root.shutdown().await;
-        });
+        drop(self.start_close());
     }
 }
 
@@ -1200,10 +1200,8 @@ mod tests {
             .query_rows(
                 &scope,
                 TypedQuery::rows(
-                    QuerySpec {
+                    RowQuerySpec::Events {
                         filter: None,
-                        select: QuerySelect::Events,
-                        group_by: Vec::new(),
                         pick: None,
                         order_by: Vec::new(),
                     },
@@ -1224,21 +1222,43 @@ mod tests {
         }
         assert!(rows.next.is_some());
 
-        let invalid_scalar = host
+        let grouped_counts = host
             .agent()
-            .query_scalar(
+            .query_rows(
                 &scope,
-                TypedQuery::scalar(QuerySpec {
-                    filter: None,
-                    select: QuerySelect::Events,
-                    group_by: Vec::new(),
-                    pick: None,
-                    order_by: Vec::new(),
-                }),
+                TypedQuery::grouped_count(
+                    NonEmptyGroups::one("kind"),
+                    None,
+                    vec![GroupedCountOrder {
+                        key: GroupedCountOrderKey::Count,
+                        direction: TimelineQueryDirection::Descending,
+                    }],
+                    QueryPage {
+                        limit: std::num::NonZeroU64::new(10).unwrap(),
+                        after: None,
+                    },
+                ),
             )
             .await
-            .unwrap_err();
-        assert!(matches!(invalid_scalar, AgentError::InvalidInput(_)));
+            .unwrap();
+        match grouped_counts.result {
+            QueryOutput::Rows { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].group,
+                    vec![QueryValue::Value {
+                        value: serde_json::json!("input/message"),
+                    }]
+                );
+                assert_eq!(
+                    rows[0].values,
+                    vec![QueryValue::Value {
+                        value: serde_json::json!(2),
+                    }]
+                );
+            }
+            other => panic!("expected grouped count rows, got {other:?}"),
+        }
 
         let owned_segments = vec![records];
         let evaluated = crate::timeline_store::evaluate_store_query(
@@ -1251,5 +1271,32 @@ mod tests {
         assert!(matches!(evaluated.result, QueryOutput::Count { count: 2 }));
 
         host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_host_finishes_root_shutdown_when_close_wait_is_cancelled() {
+        let builder = AgentBuilder::new(AgentConfig::default());
+        let host = EmbeddedHost::start(&builder).await.unwrap();
+        let closed_signal = Arc::new(tokio::sync::Notify::new());
+        let notify = closed_signal.clone();
+        host.root()
+            .effect(move || {
+                let notify = notify.clone();
+                async move {
+                    notify.notify_one();
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let closing = host.closing.clone();
+        let mut close_future = Box::pin(host.close());
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, &mut close_future).await;
+        drop(close_future);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            closing.wait().await.unwrap();
+            closed_signal.notified().await;
+        })
+        .await
+        .expect("root shutdown completed after close future was cancelled");
     }
 }

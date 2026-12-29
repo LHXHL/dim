@@ -13,10 +13,23 @@ path = "src/bin/dim_windows_sandbox_helper.rs"
 [[test]]
 name = "capabilities_flow"
 path = "tests/capabilities_flow.rs"
+required-features = ["pty", "media", "search"]
 
 [[test]]
 name = "headless_embed_flow"
 path = "tests/headless_embed_flow.rs"
+
+[[example]]
+name = "host_platform_bubblewrap_spike"
+required-features = ["pty"]
+
+[[example]]
+name = "host_platform_isolation_spike"
+required-features = ["pty"]
+
+[[example]]
+name = "host_platform_landlock_spike"
+required-features = ["pty"]
 
 [dependencies]
 dim-agent-types.workspace = true
