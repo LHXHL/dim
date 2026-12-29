@@ -21,6 +21,46 @@ async fn launch_live(store: &Store) -> RunningServer {
     .0
 }
 
+struct CaptureToolLive {
+    live: rutis::host::Key<dim_agent_capabilities::tool_registry::live::ToolLive>,
+    slot: Arc<std::sync::Mutex<Option<Arc<dim_agent_capabilities::tool_registry::live::ToolLive>>>>,
+}
+
+impl rutis::host::DynPlugin for CaptureToolLive {
+    fn name(&self) -> &str {
+        "CaptureToolLive"
+    }
+
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.live.erase()]
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            *self.slot.lock().unwrap() = Some(ctx.require_at(&self.live)?);
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+fn install_capture_tool_live(
+    builder: &mut dim_agent_runtime::AgentBuilder,
+    slot: Arc<std::sync::Mutex<Option<Arc<dim_agent_capabilities::tool_registry::live::ToolLive>>>>,
+) {
+    builder.require_feature(dim_agent_runtime::Feature::new("CaptureToolLive").session(
+        "CaptureToolLive",
+        move |names| {
+            Ok(Box::new(CaptureToolLive {
+                live: names.key()?,
+                slot: slot.clone(),
+            }))
+        },
+    ));
+}
+
 fn has_feature(client: &Client, feature: &str) -> bool {
     client
         .features
@@ -44,6 +84,15 @@ async fn next_live_notice(client: &mut Client) -> ToolLiveSnapshot {
         let notice = client.notice("session.notice").await;
         if is_tool_live_notice(&notice) {
             return parse_live_notice(&notice);
+        }
+    }
+}
+
+async fn next_live_notice_newer(client: &mut Client, min_revision: u64) -> ToolLiveSnapshot {
+    loop {
+        let snap = next_live_notice(client).await;
+        if snap.revision > min_revision {
+            return snap;
         }
     }
 }
@@ -437,7 +486,7 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
 
     let mut both = next_live_notice(&mut client_b).await;
     while both.waiting.len() < 2 || both.batch.is_none() {
-        both = next_live_notice(&mut client_b).await;
+        both = next_live_notice_newer(&mut client_b, both.revision).await;
     }
     let request_id = both.waiting[0].request_id.clone();
     assert_eq!(
@@ -484,7 +533,7 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
     let mut observed = Vec::new();
     let mut last = both.clone();
     loop {
-        let next = next_live_notice(&mut client_b).await;
+        let next = next_live_notice_newer(&mut client_b, last.revision).await;
         assert!(next.revision > last.revision);
         if let Some(batch) = &next.batch {
             assert!(
@@ -736,7 +785,7 @@ async fn concurrent_read_and_question_batch_reports_read_ended_before_batch_resu
     settled("slow_read entered execution", read_tool.entered.notified()).await;
     let mut running = next_live_notice(&mut opt_in).await;
     while running.waiting.is_empty() || running.batch.is_none() {
-        running = next_live_notice(&mut opt_in).await;
+        running = next_live_notice_newer(&mut opt_in, running.revision).await;
     }
     let request_id = running.waiting[0].request_id.clone();
     let call_event_id = running.batch.as_ref().unwrap().call_event_id.clone();
@@ -763,7 +812,7 @@ async fn concurrent_read_and_question_batch_reports_read_ended_before_batch_resu
     assert_eq!(read_live(&mut opt_in, &sid, "main").await, running);
 
     read_tool.release.notify_one();
-    let read_done = next_live_notice(&mut opt_in).await;
+    let read_done = next_live_notice_newer(&mut opt_in, running.revision).await;
     assert!(read_done.revision > running.revision);
     assert_eq!(read_done.waiting, running.waiting);
     let batch = read_done.batch.as_ref().expect("batch remains open");
@@ -945,11 +994,16 @@ async fn segmented_batch_approvals_transition_active_to_pending_and_merge_handov
             input: Default::default(),
         },
     ]));
+    let captured_live = Arc::new(std::sync::Mutex::new(None));
+    let capture_slot = captured_live.clone();
     let server = launch_inner_with_model(
         tools.clone(),
         Some(model),
         store.config(),
-        dim_app_server::collaboration::install,
+        move |builder| {
+            dim_app_server::collaboration::install(builder);
+            install_capture_tool_live(builder, capture_slot.clone());
+        },
         |_| {},
     )
     .await
@@ -1041,6 +1095,13 @@ async fn segmented_batch_approvals_transition_active_to_pending_and_merge_handov
             )
             .await,
     );
+    let live = captured_live.lock().unwrap().clone().unwrap();
+    settled("write_b finished post-approval recheck", async {
+        while live.is_call_waiting_approval("main", "b") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     assert_eq!(
         read_live(&mut client, &sid, "main").await,
         blocked,
@@ -1336,4 +1397,489 @@ async fn attach_buffering_coalesces_live_notices_and_read_waits_for_initial_repl
 
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
+    let store = Store::new();
+    let calls = (0..360)
+        .map(|i| ToolCall {
+            id: format!("call_{i:03}"),
+            name: "echo".into(),
+            input: serde_json::from_value(json!({"text": "ok"})).unwrap(),
+        })
+        .collect();
+    let model = Arc::new(ScriptedBatchModel::new(calls));
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(model.clone()),
+        store.config(),
+        dim_app_server::collaboration::install,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let mut driver = Client::new_version_without_features(&server, false, 4).await;
+    let mut slow = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut plain = Client::new_version_without_features(&server, false, 4).await;
+    let created = driver.rpc("session.create", create(json!(["echo"]))).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    for client in [&mut slow, &mut plain, &mut driver] {
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId": sid}))
+                .await,
+        );
+    }
+    assert_ok(
+        &driver
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &driver
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let result = step(&mut driver, "tool-result").await;
+    assert_eq!(
+        result["event"]["data"]["results"].as_array().unwrap().len(),
+        360
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    let try_ping = |mut client: Client| async move {
+        let Transport::Unix(stream) = &mut client.transport else {
+            unreachable!()
+        };
+        let req = b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"daemon.ping\",\"params\":{}}\n";
+        stream.get_mut().write_all(req).await?;
+        let mut live_snapshots = Vec::new();
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await? == 0 {
+                return Err(std::io::Error::other("unexpected EOF before ping reply"));
+            }
+            let item: Value = serde_json::from_str(&line).unwrap();
+            if is_tool_live_notice(&item) {
+                live_snapshots.push(parse_live_notice(&item));
+            }
+            if item["id"] == 99 {
+                return Ok((client, live_snapshots));
+            }
+        }
+    };
+    let plain_result = tokio::time::timeout(Duration::from_secs(20), try_ping(plain))
+        .await
+        .unwrap();
+    let live_result = tokio::time::timeout(Duration::from_secs(20), try_ping(slow))
+        .await
+        .unwrap();
+    assert!(
+        plain_result.is_ok(),
+        "plain client failed: {:?}",
+        plain_result.err()
+    );
+    let (mut slow, live_snapshots) = live_result.expect("slow live observer must not disconnect");
+    for pair in live_snapshots.windows(2) {
+        assert!(
+            pair[1].revision > pair[0].revision,
+            "live observer revisions must strictly increase"
+        );
+    }
+    let settled_live = read_live(&mut slow, &sid, "main").await;
+    assert!(settled_live.batch.is_none());
+    assert!(settled_live.waiting.is_empty());
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_question_survives_tool_binding_reload() {
+    let store = Store::new();
+    let server = launch_live(&store).await;
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user"]));
+    params["interactive"] = json!(true);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let questions = session
+        .session_service::<dim_agent_questions::Questions>()
+        .unwrap();
+    let q = questions.clone();
+    let answer = tokio::spawn(async move {
+        q.ask_interactive(
+            serde_json::from_value(json!({
+                "branchId": "main",
+                "requestId": "r1",
+                "callId": "q1",
+                "questions": [{
+                    "question": "Proceed?",
+                    "options": [{"label": "Yes"}, {"label": "No"}]
+                }]
+            }))
+            .unwrap(),
+            Arc::new(|| Box::pin(std::future::pending())),
+        )
+        .await
+    });
+    let first = tokio::time::timeout(Duration::from_secs(10), next_live_notice(&mut client))
+        .await
+        .unwrap();
+    assert_eq!(first.waiting.len(), 1);
+
+    let binding = session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|p| p.name == "ToolBinding")
+        .unwrap()
+        .id;
+    server
+        .root()
+        .view(binding)
+        .unwrap()
+        .restart()
+        .await
+        .unwrap();
+    let after = read_live(&mut client, &sid, "main").await;
+    assert_eq!(after.waiting, first.waiting);
+
+    let reply = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": "r1",
+                "callId": "q1",
+                "declined": true
+            }),
+        )
+        .await;
+    assert_ok(&reply);
+    assert!(answer.await.unwrap().unwrap().declined);
+    let cleared = next_live_notice_newer(&mut client, after.revision).await;
+    assert!(cleared.waiting.is_empty());
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn questions_plugin_unload_clears_waiting_before_waking_waiter() {
+    let store = Store::new();
+    let captured_live = Arc::new(std::sync::Mutex::new(None));
+    let capture_slot = captured_live.clone();
+    let server = launch_with(Arc::new(MockTools), store.config(), move |builder| {
+        dim_agent_questions::install(builder);
+        install_capture_tool_live(builder, capture_slot.clone());
+    })
+    .await
+    .0;
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user"]));
+    params["interactive"] = json!(true);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let live = captured_live.lock().unwrap().clone().unwrap();
+    let questions = session
+        .session_service::<dim_agent_questions::Questions>()
+        .unwrap();
+    let q = questions.clone();
+    let live_for_waiter = live.clone();
+    let answer = tokio::spawn(async move {
+        let outcome = q
+            .ask_interactive(
+                serde_json::from_value(json!({
+                    "branchId": "main",
+                    "requestId": "r-unload",
+                    "callId": "q-unload",
+                    "questions": [{
+                        "question": "Proceed?",
+                        "options": [{"label": "Yes"}, {"label": "No"}]
+                    }]
+                }))
+                .unwrap(),
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await;
+        let snapshot_on_wake = live_for_waiter.try_snapshot("main").unwrap();
+        (outcome, snapshot_on_wake)
+    });
+    let first = next_live_notice(&mut client).await;
+    assert_eq!(first.waiting.len(), 1);
+
+    let questions_plugin = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|p| p.name == "Questions")
+        .unwrap()
+        .id;
+    server
+        .root()
+        .view(questions_plugin)
+        .unwrap()
+        .restart()
+        .await
+        .unwrap();
+    let (outcome, snapshot_on_wake) = answer.await.unwrap();
+    assert!(matches!(
+        outcome,
+        Err(dim_agent_questions::AskQuestionsError::Closed { .. })
+    ));
+    assert!(
+        snapshot_on_wake.waiting.is_empty(),
+        "live waiting must be cleared before waiter is woken on plugin unload: {snapshot_on_wake:?}"
+    );
+    let cleared = next_live_notice_newer(&mut client, first.revision).await;
+    assert!(cleared.waiting.is_empty());
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[test]
+fn delayed_approval_recheck_keeps_next_segment_pending_without_flashing_denied_call() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = Store::new();
+            let workspace = temp_dir("tool-live-ws-");
+            let outside = temp_dir("tool-live-outside-");
+            let outside_a = outside.path().join("a.txt").to_string_lossy().into_owned();
+            let outside_b = outside.path().join("b.txt").to_string_lossy().into_owned();
+            let tools = Arc::new(SegmentedApprovalTools {
+                prepare_a_entered: Notify::new(),
+                prepare_a_release: Notify::new(),
+                run_b_entered: Notify::new(),
+                run_b_release: Notify::new(),
+                run_c_entered: Notify::new(),
+                run_c_release: Notify::new(),
+            });
+            let model = Arc::new(ScriptedBatchModel::new(vec![
+                ToolCall {
+                    id: "a".into(),
+                    name: "write_a".into(),
+                    input: serde_json::from_value(json!({"path": outside_a})).unwrap(),
+                },
+                ToolCall {
+                    id: "b".into(),
+                    name: "write_b".into(),
+                    input: serde_json::from_value(json!({"path": outside_b})).unwrap(),
+                },
+                ToolCall {
+                    id: "c".into(),
+                    name: "read_c".into(),
+                    input: Default::default(),
+                },
+            ]));
+            let server = launch_inner_with_model(
+                tools.clone(),
+                Some(model),
+                store.config(),
+                dim_app_server::collaboration::install,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+            let mut client =
+                Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+            let created = client
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": workspace.path(),
+                        "interactive": true,
+                        "tools": ["write_a", "write_b", "read_c"],
+                        "permissionPolicy": {
+                            "preset": "workspace-write",
+                            "allowedTools": ["read_c"]
+                        }
+                    }),
+                )
+                .await;
+            assert_ok(&created);
+            let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            assert_ok(
+                &client
+                    .rpc("session.attach", json!({"sessionId": sid}))
+                    .await,
+            );
+            assert_ok(
+                &client
+                    .rpc(
+                        "session.submit",
+                        json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+                    )
+                    .await,
+            );
+
+            settled(
+                "write_a entered write preparation",
+                tools.prepare_a_entered.notified(),
+            )
+            .await;
+            let preparing = next_live_notice(&mut client).await;
+            let phases = |snap: &ToolLiveSnapshot| -> Vec<ToolLivePhase> {
+                snap.batch
+                    .as_ref()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .map(|c| c.phase)
+                    .collect()
+            };
+            assert_eq!(
+                phases(&preparing),
+                vec![
+                    ToolLivePhase::Active,
+                    ToolLivePhase::Pending,
+                    ToolLivePhase::Pending,
+                ]
+            );
+
+            let approval_b = next_approval_request(&mut client).await;
+            assert_eq!(approval_b["call"]["name"], "write_b");
+            let approval_b_id = approval_b["requestId"].as_str().unwrap().to_owned();
+
+            tools.prepare_a_release.notify_one();
+            let approval_a = next_approval_request(&mut client).await;
+            assert_eq!(approval_a["call"]["name"], "write_a");
+            let approval_a_id = approval_a["requestId"].as_str().unwrap().to_owned();
+
+            let blocked = next_live_notice_newer(&mut client, preparing.revision).await;
+            assert_eq!(
+                phases(&blocked),
+                vec![
+                    ToolLivePhase::Pending,
+                    ToolLivePhase::Pending,
+                    ToolLivePhase::Pending,
+                ]
+            );
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(8)).is_ok()
+            });
+            ready.await.unwrap();
+
+            assert_ok(
+                &client
+                    .rpc(
+                        "approval.respond",
+                        json!({
+                            "sessionId": sid,
+                            "branchId": "main",
+                            "requestId": approval_b_id,
+                            "decision": "allow"
+                        }),
+                    )
+                    .await,
+            );
+            assert_eq!(
+                read_live(&mut client, &sid, "main").await,
+                blocked,
+                "approving a call in a later segment keeps it pending with no revision bump"
+            );
+
+            assert_ok(
+                &client
+                    .rpc(
+                        "approval.respond",
+                        json!({
+                            "sessionId": sid,
+                            "branchId": "main",
+                            "requestId": approval_a_id,
+                            "decision": "deny"
+                        }),
+                    )
+                    .await,
+            );
+            let a_ended_b_rechecking = next_live_notice_newer(&mut client, blocked.revision).await;
+            assert_eq!(
+                phases(&a_ended_b_rechecking),
+                vec![
+                    ToolLivePhase::Ended,
+                    ToolLivePhase::Pending,
+                    ToolLivePhase::Pending,
+                ],
+                "denying a never flashes a active while b is still rechecking"
+            );
+
+            let _ = release.send(());
+            assert!(worker.await.unwrap());
+            settled("write_b started executing", tools.run_b_entered.notified()).await;
+            let handed_to_b =
+                next_live_notice_newer(&mut client, a_ended_b_rechecking.revision).await;
+            assert_eq!(
+                phases(&handed_to_b),
+                vec![
+                    ToolLivePhase::Ended,
+                    ToolLivePhase::Active,
+                    ToolLivePhase::Pending,
+                ]
+            );
+
+            tools.run_b_release.notify_one();
+            settled("read_c started executing", tools.run_c_entered.notified()).await;
+            let handed_to_c = next_live_notice_newer(&mut client, handed_to_b.revision).await;
+            assert_eq!(
+                phases(&handed_to_c),
+                vec![
+                    ToolLivePhase::Ended,
+                    ToolLivePhase::Ended,
+                    ToolLivePhase::Active,
+                ]
+            );
+
+            tools.run_c_release.notify_one();
+            let done = next_live_notice_newer(&mut client, handed_to_c.revision).await;
+            assert!(done.batch.is_none());
+            assert!(done.waiting.is_empty());
+            assert_eq!(read_live(&mut client, &sid, "main").await, done);
+
+            assert_ok(
+                &client
+                    .rpc(
+                        "session.idle",
+                        json!({"sessionId": sid, "branchId": "main"}),
+                    )
+                    .await,
+            );
+            server.shutdown();
+            server.join().await.unwrap();
+        });
 }
