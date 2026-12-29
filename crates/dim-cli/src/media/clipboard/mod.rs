@@ -1,4 +1,5 @@
 mod copy;
+pub(crate) mod message;
 pub mod terminal;
 pub use copy::{copy_local, native_writer, osc52, write_native};
 
@@ -206,6 +207,35 @@ mod native_flow {
             assert!(
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
+            let mut message = message::Message::new(
+                "Compare [Image #1] with the note".into(),
+                vec![("note".into(), paths[1].clone())],
+            );
+            message.images.push(("public.png", png.into_inner()));
+            assert!(message.write(&board));
+            let items = board.pasteboardItems().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(
+                items
+                    .objectAtIndex(0)
+                    .stringForType(&NSString::from_str("public.utf8-plain-text"))
+                    .unwrap()
+                    .to_string(),
+                message.text
+            );
+            assert_eq!(
+                items
+                    .objectAtIndex(0)
+                    .dataForType(&NSString::from_str("public.png"))
+                    .unwrap()
+                    .to_vec(),
+                std::fs::read(&paths[0]).unwrap()
+            );
+            let file = items
+                .objectAtIndex(1)
+                .stringForType(&NSString::from_str("public.file-url"))
+                .unwrap();
+            assert_eq!(file_url(&file.to_string()).unwrap(), paths[1]);
             board.clearContents();
         });
     }

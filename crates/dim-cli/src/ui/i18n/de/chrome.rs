@@ -300,6 +300,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} nimmt nur Text; entferne {label} zum Senden"
         }
         "e edit · b branch · f fork" => "e bearbeiten · b Zweig · f Fork",
+        "[Copy]" => "[Kopieren]",
         "e edit" => "e bearbeiten",
         "Fork the session before “{message}”?" => "Sitzung vor „{message}“ forken?",
         "Fork the session after the last turn?" => "Sitzung nach dem letzten Zug forken?",

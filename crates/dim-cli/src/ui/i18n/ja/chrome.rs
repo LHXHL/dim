@@ -290,6 +290,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} はテキストのみです。{label} を削除してから送信してください"
         }
         "e edit · b branch · f fork" => "e 編集 · b ブランチ · f フォーク",
+        "[Copy]" => "[コピー]",
         "e edit" => "e 編集",
         "Fork the session before “{message}”?" => {
             "「{message}」の前でセッションをフォークしますか？"

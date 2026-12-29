@@ -40,6 +40,7 @@ pub trait Document {
     fn rows(&self, index: usize, cols: usize) -> Vec<String>;
     fn estimate(&self, index: usize, cols: usize) -> usize;
     fn message(&self, index: usize) -> Option<&str>;
+    fn copy_message(&self, index: usize) -> Option<&str>;
     fn cut(&self, index: usize) -> Option<u64>;
     fn branch(&self, _index: usize) -> Option<&str> {
         None
@@ -76,6 +77,7 @@ pub enum MouseOutcome {
     Redraw,
     Earlier,
     Copy(String),
+    CopyMessage { block: usize, text: String },
     Overlay(isize),
     OverlayPick { row: usize, id: String },
     Open(String),
@@ -762,7 +764,38 @@ impl FullScreen {
         self.pin(next);
     }
 
-    fn dock_action(&self, column: usize, row: usize) -> Option<MouseOutcome> {
+    fn copy_button<'a>(
+        &self,
+        index: usize,
+        doc: &'a dyn Document,
+    ) -> Option<(usize, &'static str, usize, &'a str)> {
+        if self
+            .focus_rows()
+            .is_some_and(|(start, end)| (start..=end).contains(&index))
+        {
+            return None;
+        }
+        let block = self.starts.binary_search(&index).ok()?;
+        if block >= doc.len() {
+            return None;
+        }
+        let text = doc.copy_message(block).filter(|text| !text.is_empty())?;
+        let label = crate::ui::i18n::t("[Copy]");
+        let left = self.layout_cols.checked_sub(display_width(label) + 2)?;
+        Some((left, label, block, text))
+    }
+
+    fn button_action(&self, column: usize, row: usize, doc: &dyn Document) -> Option<MouseOutcome> {
+        if row < self.view_rows
+            && let Some(index) = self.at(row)
+            && let Some((left, label, block, text)) = self.copy_button(index, doc)
+            && (left..left + display_width(label)).contains(&column)
+        {
+            return Some(MouseOutcome::CopyMessage {
+                block,
+                text: text.to_owned(),
+            });
+        }
         if self
             .model_label
             .as_ref()
@@ -896,7 +929,7 @@ impl FullScreen {
                     || hovered
                     || self.press.as_ref().is_some_and(|p| p.target.is_some());
                 self.press = None;
-                if let Some(spot) = self.dock_action(column, row) {
+                if let Some(spot) = self.button_action(column, row, doc) {
                     self.clicks = None;
                     self.press = Some(Press {
                         spot,
@@ -1054,7 +1087,7 @@ impl FullScreen {
                 let press = self.press.take();
                 if let Some(press) = &press
                     && press.cell == (column, row)
-                    && let Some(action) = self.dock_action(column, row)
+                    && let Some(action) = self.button_action(column, row, doc)
                     && action == press.spot
                 {
                     return action;
@@ -1267,9 +1300,11 @@ impl FullScreen {
             let (column, row) = press.cell;
             if matches!(
                 press.spot,
-                MouseOutcome::Activity(_) | MouseOutcome::Composer { .. }
+                MouseOutcome::Activity(_)
+                    | MouseOutcome::Composer { .. }
+                    | MouseOutcome::CopyMessage { .. }
             ) {
-                return self.dock_action(column, row).as_ref() != Some(&press.spot);
+                return self.button_action(column, row, doc).as_ref() != Some(&press.spot);
             }
             if let MouseOutcome::Thought { key, body } = &press.spot {
                 return self.thought_rows.get(&row).is_none_or(|thought| {
@@ -1370,6 +1405,9 @@ impl FullScreen {
                         }
                         _ if card.is_some_and(|(start, end)| (start..end).contains(&index)) => {
                             card_focus_row(row, width, palette)
+                        }
+                        _ if let Some((left, label, ..)) = self.copy_button(index, doc) => {
+                            format!("{}{}", " ".repeat(left), fg(label, &palette.muted))
                         }
                         _ => match self
                             .selection
@@ -2479,6 +2517,9 @@ mod tests {
         fn message(&self, index: usize) -> Option<&str> {
             let (user, rows) = &self.blocks[index];
             user.then(|| rows[0].trim_start_matches(" › "))
+        }
+        fn copy_message(&self, index: usize) -> Option<&str> {
+            self.message(index)
         }
         fn cut(&self, index: usize) -> Option<u64> {
             self.blocks[index].0.then_some(index as u64)

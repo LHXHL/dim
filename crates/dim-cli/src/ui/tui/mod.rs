@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::commands::management::{self, editor};
+use crate::media::clipboard::message::{Message as CopiedMessage, revision as clipboard_revision};
 use crate::model::session::submission::{Delivery, PreparedDraft, SubmissionKey};
 use crate::model::session::{
     Area, Command, CompactReply, CompactionSetting, ContextReading, DIM_OAUTH_ID, DeleteOutcome,
@@ -355,6 +356,8 @@ struct App {
     send_now: Option<SendNow>,
     unsent_send_now: VecDeque<SavedDraft>,
     clipboard: Option<ClipboardRead>,
+    copying: Option<tokio::sync::oneshot::Receiver<CopiedMessage>>,
+    copied: Option<CopiedMessage>,
     image_read: Option<ImageRead>,
     terminal_clipboard: bool,
     clipboard_reads: u64,
@@ -562,6 +565,8 @@ impl App {
             git_checked: Instant::now(),
             shell: None,
             clipboard: None,
+            copying: None,
+            copied: None,
             image_read: None,
             terminal_clipboard: false,
             clipboard_reads: 0,
@@ -1249,6 +1254,21 @@ impl App {
         if self.composer.mention_tick() {
             changed = true;
         }
+        if let Some(copying) = &mut self.copying {
+            match copying.try_recv() {
+                Ok(message) => {
+                    self.copying = None;
+                    self.finish_copy(message);
+                    changed = true;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.copying = None;
+                    self.set_notice(t("Could not copy: clipboard unavailable."));
+                    changed = true;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
         let finished = match &self.clipboard {
             Some(ClipboardRead::Native(read)) => read.try_recv().ok(),
             Some(ClipboardRead::Terminal(read)) if read.expired(now) => {
@@ -1596,6 +1616,13 @@ impl Document for App {
         }
         match &self.history[index] {
             Block::User { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    fn copy_message(&self, index: usize) -> Option<&str> {
+        match &self.active_history()[index] {
+            Block::User { text, display, .. } => Some(display.as_deref().unwrap_or(text)),
             _ => None,
         }
     }

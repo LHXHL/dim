@@ -268,6 +268,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} 只接受文字；移除 {label} 後再傳送"
         }
         "e edit · b branch · f fork" => "e 編輯 · b 分支 · f 派生",
+        "[Copy]" => "[複製]",
         "e edit" => "e 編輯",
         "Fork the session before “{message}”?" => "在「{message}」之前派生會話？",
         "Fork the session after the last turn?" => "在最近一個回合之後派生會話？",

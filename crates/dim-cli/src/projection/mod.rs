@@ -3099,7 +3099,7 @@ fn loaded_skill(index: usize, block: &ContentBlock) -> Option<String> {
     })
 }
 
-fn user_display(blocks: &[ContentBlock]) -> Option<String> {
+pub(crate) fn user_display(blocks: &[ContentBlock]) -> Option<String> {
     let mut images = 0;
     let mut lines = Vec::new();
     for (index, block) in blocks.iter().enumerate() {

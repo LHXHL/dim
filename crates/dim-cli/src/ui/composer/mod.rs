@@ -241,6 +241,7 @@ pub struct Composer {
     pub(super) skill_draft: bool,
     tokens: Vec<Token>,
     history: Vec<String>,
+    pub(super) sent_files: std::collections::HashMap<String, Vec<(String, std::path::PathBuf)>>,
     history_index: Option<usize>,
     saved_draft: String,
     shell: Option<Shell>,
@@ -265,6 +266,7 @@ impl Composer {
             skill_draft: false,
             tokens: Vec::new(),
             history,
+            sent_files: Default::default(),
             history_index: None,
             saved_draft: String::new(),
             shell: None,
@@ -469,6 +471,16 @@ impl Composer {
         if !self.area.text().trim().is_empty() {
             self.area.insert_str("\n");
         }
+        self.insert_message(input, &[]);
+    }
+
+    pub(super) fn insert_message(
+        &mut self,
+        input: dim_agent_types::UserInput,
+        files: &[(String, std::path::PathBuf)],
+    ) {
+        self.skill_query_start = None;
+        let mut files = files.iter().peekable();
         let mut previous_text = false;
         for (index, block) in input.content.into_iter().enumerate() {
             match block {
@@ -479,7 +491,26 @@ impl Composer {
                     if previous_text {
                         self.area.insert_str("\n");
                     }
-                    self.area.insert_str(&text);
+                    let mut rest = text.as_str();
+                    while let Some((link, path)) = files.peek()
+                        && let Some((before, after)) = rest.split_once(link)
+                    {
+                        self.area.insert_str(before);
+                        let label = format!(
+                            "[{}]",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        self.insert_token(
+                            label,
+                            link.clone(),
+                            None,
+                            Some(path.clone()),
+                            String::new(),
+                        );
+                        rest = after;
+                        files.next();
+                    }
+                    self.area.insert_str(rest);
                     previous_text = true;
                 }
                 block => {
@@ -1272,6 +1303,35 @@ impl Composer {
             Ok(parts) => parts,
             Err(reason) => return Outcome::Rejected(reason),
         };
+        if self.remote.is_none() && self.tokens.iter().any(|token| token.file.is_some()) {
+            let mut files: Vec<_> = self
+                .area
+                .elements()
+                .iter()
+                .filter_map(|element| {
+                    let token = self.tokens.iter().find(|token| token.id == element.id)?;
+                    let path = token.file.as_ref()?;
+                    (!self.is_image(token) && !token.content.is_empty() && path.is_file())
+                        .then(|| (element.range.start, (token.content.clone(), path.clone())))
+                })
+                .collect();
+            if !files.is_empty() {
+                files.sort_by_key(|(at, _)| *at);
+                let key = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        DraftPart::Text(text) => Some(text.as_str()),
+                        DraftPart::Block(block) => block.text(),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.sent_files.insert(
+                    key.trim().to_owned(),
+                    files.into_iter().map(|(_, file)| file).collect(),
+                );
+            }
+        }
         self.clear();
         if parts.iter().any(|part| !matches!(part, DraftPart::Text(_))) {
             return Outcome::SubmitDraft {
@@ -1441,7 +1501,7 @@ impl Composer {
         Ok(())
     }
 
-    fn image_count(&self) -> usize {
+    pub(super) fn image_count(&self) -> usize {
         self.tokens
             .iter()
             .filter(|t| {

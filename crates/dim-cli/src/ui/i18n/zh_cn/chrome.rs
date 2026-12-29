@@ -264,6 +264,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} 只接受文字；移除 {label} 后再发送"
         }
         "e edit · b branch · f fork" => "e 编辑 · b 分支 · f 派生",
+        "[Copy]" => "[复制]",
         "e edit" => "e 编辑",
         "Fork the session before “{message}”?" => "在“{message}”之前派生会话？",
         "Fork the session after the last turn?" => "在最近一个回合之后派生会话？",

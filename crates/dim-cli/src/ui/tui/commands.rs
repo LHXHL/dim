@@ -453,6 +453,8 @@ impl App {
             }
             "copy" => {
                 if args.trim().is_empty() {
+                    self.copying = None;
+                    self.copied = None;
                     self.host.send(Command::Copy {
                         line: self.target_line(),
                         session: self.target_session(),

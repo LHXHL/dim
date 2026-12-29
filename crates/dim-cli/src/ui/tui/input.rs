@@ -783,6 +783,70 @@ impl App {
         }
     }
 
+    pub(super) fn copy_user_message(&mut self, index: usize, text: String) {
+        self.copying = None;
+        self.copied = None;
+        let Some(Block::User {
+            text: original,
+            display,
+            cut,
+            branch,
+            ..
+        }) = self.active_history().get(index)
+        else {
+            return;
+        };
+        let files = self
+            .composer
+            .sent_files
+            .get(original.trim())
+            .cloned()
+            .unwrap_or_default();
+        let mut message = CopiedMessage::new(text, files);
+        if let (Some(target), Some(cut)) = (&self.target, cut)
+            && !self.shows_member()
+            && (display.is_some() || original.contains("](") || original.contains("[Pasted text:"))
+        {
+            let session = self.session_id.clone();
+            let branch = branch.clone().unwrap_or_else(|| self.target_line());
+            let sequence = cut + 1;
+            let config = target.config.clone();
+            let instance = target.instance.clone();
+            let (mut send, receive) = tokio::sync::oneshot::channel();
+            target.runtime.spawn(async move {
+                tokio::select! {
+                    _ = send.closed() => return,
+                    _ = tokio::time::timeout(Duration::from_secs(5), message.load(&config, &instance, &session, &branch, sequence)) => {}
+                }
+                let _ = send.send(message);
+            });
+            self.copying = Some(receive);
+        } else {
+            self.finish_copy(message);
+        }
+    }
+
+    pub(super) fn finish_copy(&mut self, message: CopiedMessage) {
+        if message.revision != clipboard_revision() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let mut message = message;
+        #[cfg(target_os = "macos")]
+        if message.revision.is_some()
+            && objc2::rc::autoreleasepool(|_| {
+                message.write(&objc2_app_kit::NSPasteboard::generalPasteboard())
+            })
+        {
+            self.copied = Some(message);
+            self.set_notice(t("Copied to clipboard"));
+            return;
+        }
+        self.terminal_requests
+            .push(TerminalRequest::Copy(message.text.clone()));
+        self.copied = Some(message);
+    }
+
     pub(super) fn paste(&mut self, text: String) {
         self.dismiss_suggestion();
         if self.line_title_focused() {
@@ -796,6 +860,31 @@ impl App {
 
     pub(super) fn paste_into_composer(&mut self, text: String) {
         self.dismiss_suggestion();
+        if let Some(message) = &self.copied {
+            if message.revision != clipboard_revision()
+                || message.text != text.replace("\r\n", "\n").replace('\r', "\n")
+            {
+                self.copied = None;
+            } else if self.composer.shell().is_none()
+                && !self.command_entry_open()
+                && !self.composer.command_entry()
+                && !self.opening_line()
+                && let Some(input) = &message.input
+            {
+                let images = input
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, dim_agent_types::ContentBlock::Image { .. }))
+                    .count();
+                if self.composer.image_count() + images > crate::media::attachments::MAX_IMAGES {
+                    self.set_notice(t("A submission accepts at most 20 images"));
+                    return;
+                }
+                self.composer.insert_message(input.clone(), &message.files);
+                self.leave_send_now_composer();
+                return;
+            }
+        }
         let base = self
             .target
             .as_ref()
@@ -902,6 +991,13 @@ impl App {
             self.set_notice(t(
                 "An image is still being inserted; paste again when it is in",
             ));
+            return;
+        }
+        if let Some(message) = &self.copied
+            && message.revision.is_some()
+            && message.revision == clipboard_revision()
+        {
+            self.paste_into_composer(message.text.clone());
             return;
         }
         if self.terminal_clipboard {

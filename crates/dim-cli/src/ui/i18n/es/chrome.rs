@@ -296,6 +296,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} solo admite texto; quita {label} para enviar"
         }
         "e edit · b branch · f fork" => "e editar · b rama · f bifurcar",
+        "[Copy]" => "[Copiar]",
         "e edit" => "e editar",
         "Fork the session before “{message}”?" => "¿Bifurcar la sesión antes de «{message}»?",
         "Fork the session after the last turn?" => "¿Bifurcar la sesión tras el último turno?",

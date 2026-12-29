@@ -463,7 +463,13 @@ pub(super) fn run_terminal(
                         app.pick_overlay(row, &id);
                         dirty = true;
                     }
+                    MouseOutcome::CopyMessage { block, text } => {
+                        app.copy_user_message(block, text);
+                        dirty = true;
+                    }
                     MouseOutcome::Copy(text) => {
+                        app.copying = None;
+                        app.copied = None;
                         crate::media::clipboard::copy_local(&text);
                         if terminal
                             .write(&crate::media::clipboard::osc52(
