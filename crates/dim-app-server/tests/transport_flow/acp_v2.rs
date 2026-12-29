@@ -865,6 +865,22 @@ async fn temporary_stdio_capability_follows_server_policy_before_creation() {
         let init = peer.initialize().await;
         let mcp = &init["capabilities"]["session"]["mcp"];
         assert_eq!(mcp["http"], json!({}), "{init}");
+        assert!(mcp.get("sse").is_none(), "{init}");
+        peer.error(
+            "session/new",
+            json!({
+                "cwd":home.path(),
+                "mcpServers":[{"type":"sse","name":"events","url":"http://127.0.0.1:9/sse","headers":[]}]
+            }),
+            -32602,
+        )
+        .await;
+        assert_eq!(
+            native
+                .rpc("session.summaries", json!({"includeClosed":true}))
+                .await["result"],
+            json!([])
+        );
         if disabled {
             peer.error(
                 "session/new",
