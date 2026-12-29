@@ -399,7 +399,7 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
     std::fs::write(&invalid, bytes).unwrap();
     assert_eq!(
         client.rpc("files.invalid", json!({})).await["result"],
-        json!({"ok":true,"value":{"ok":false,"error":"invalid_data"}})
+        json!({"ok":true,"value":{"ok":false,"error":"raw_file_not_versioned_text"}})
     );
     assert_eq!(std::fs::read(invalid).unwrap(), bytes);
 
@@ -453,7 +453,7 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
     );
     assert_eq!(
         client.rpc("files.envelope", json!({})).await["result"],
-        json!({"ok":true,"value":{"ok":true,"value":"{\"version\":1,\"text\":\"public process text\"}"}})
+        json!({"ok":false,"error":"versioned_text_not_raw"})
     );
     assert_eq!(
         client.rpc("files.list", json!({})).await["result"],
