@@ -5501,7 +5501,9 @@ impl Gateway {
                 && self.protocol == ProtocolVersion::V2
                 && (session.v2.switching.is_some()
                     || self.resumes.contains_key(id)
-                    || session.config_delivery != resume::ConfigDelivery::Live))
+                    || session.config_delivery != resume::ConfigDelivery::Live
+                    || session.removal.is_some()
+                    || self.closing.contains_key(id)))
         {
             return Ok(());
         }
@@ -5571,7 +5573,9 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2
             && (session.v2.switching.is_some()
                 || self.resumes.contains_key(id)
-                || session.config_delivery != resume::ConfigDelivery::Live)
+                || session.config_delivery != resume::ConfigDelivery::Live
+                || session.removal.is_some()
+                || self.closing.contains_key(id))
         {
             return false;
         }
@@ -5615,7 +5619,9 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2
             && (session.v2.switching.is_some()
                 || self.resumes.contains_key(id)
-                || session.config_delivery != resume::ConfigDelivery::Live)
+                || session.config_delivery != resume::ConfigDelivery::Live
+                || session.removal.is_some()
+                || self.closing.contains_key(id))
         {
             return;
         }
@@ -5656,7 +5662,10 @@ impl Gateway {
         session.usage_pending = false;
         let again = std::mem::take(&mut session.usage_again);
         let current = session.projection.branch == branch;
-        let settled = session.v2.switching.is_none() && !self.resumes.contains_key(id);
+        let settled = session.v2.switching.is_none()
+            && !self.resumes.contains_key(id)
+            && session.removal.is_none()
+            && !self.closing.contains_key(id);
         let sent = session.usage_sent;
         if current && settled {
             match result {
