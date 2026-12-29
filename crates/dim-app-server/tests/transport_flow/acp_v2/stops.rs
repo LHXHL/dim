@@ -123,7 +123,10 @@ async fn delayed_withdrawal_still_targets_the_original_turn() {
     f.peer
         .notify("session/cancel", json!({"sessionId":f.id}))
         .await;
-    let (_, resume) = relay.next("session.input.withdraw").await;
+    let (params, resume) = relay.next("session.stop").await;
+    assert!(params["submissionId"].is_string(), "{params}");
+    assert!(params.get("branchId").is_none(), "{params}");
+    assert!(params.get("turnId").is_none(), "{params}");
     first.send(Ok(())).unwrap();
     let next = f.call().await;
     f.peer.ended(1).await;
@@ -613,6 +616,479 @@ async fn resume_after_compaction_skips_an_oversized_previous_turn() {
         .filter_map(|u| u["state"].as_str())
         .collect();
     assert_eq!(states, ["idle"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct OrderedRelay {
+    _dir: tempfile::TempDir,
+    forward: tokio::task::JoinHandle<()>,
+    calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<()>)>,
+    responses: mpsc::UnboundedReceiver<Value>,
+}
+
+impl OrderedRelay {
+    async fn connect(f: &mut Fixture) -> Self {
+        let dir = private_temp_dir("acp-ordered-stop-");
+        let endpoint = dir.path().join("relay");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (send, calls) = mpsc::unbounded_channel();
+        let (resp_tx, responses) = mpsc::unbounded_channel();
+        let server = f.server.unix_path.clone().unwrap();
+        let forward = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut native = UnixStream::connect(server).await.unwrap();
+            let (read, mut replies) = client.split();
+            let (responses_in, mut write) = native.split();
+            let (to_upstream, mut upstream_rx) = mpsc::unbounded_channel::<String>();
+            let requests = async {
+                let mut lines = BufReader::new(read).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if matches!(
+                        frame["method"].as_str(),
+                        Some("session.submit" | "session.stop")
+                    ) {
+                        let (resume, wait) = oneshot::channel();
+                        send.send((frame, resume)).unwrap();
+                        let to_upstream = to_upstream.clone();
+                        tokio::spawn(async move {
+                            if wait.await.is_ok() {
+                                let _ = to_upstream.send(line);
+                            }
+                        });
+                    } else {
+                        let _ = to_upstream.send(line);
+                    }
+                }
+            };
+            let writer = async {
+                while let Some(line) = upstream_rx.recv().await {
+                    if write
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let downstream = async {
+                let mut lines = BufReader::new(responses_in).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if frame.get("id").is_some() {
+                        let _ = resp_tx.send(frame);
+                    }
+                    if replies
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = requests => {},
+                _ = writer => {},
+                _ = downstream => {},
+            }
+        });
+        let mut peer = Peer::connect_to(endpoint, None).await;
+        peer.initialize().await;
+        std::mem::swap(&mut f.peer, &mut peer);
+        peer.finish().await;
+        f.attach().await;
+        f.peer.updates.clear();
+        Self {
+            _dir: dir,
+            forward,
+            calls,
+            responses,
+        }
+    }
+
+    async fn next(&mut self, method: &str) -> (Value, oneshot::Sender<()>) {
+        let (frame, resume) = tokio::time::timeout(Duration::from_secs(30), self.calls.recv())
+            .await
+            .unwrap_or_else(|_| panic!("missing {method}"))
+            .unwrap();
+        assert_eq!(frame["method"], method, "{frame}");
+        (frame, resume)
+    }
+
+    async fn response_for(&mut self, id: &Value) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = self.responses.recv().await.unwrap();
+                if &frame["id"] == id {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing response for {id}"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_cancel_when_stop_arrives_first_and_same_key_resends() {
+    let mut f = Fixture::start().await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let from = f.session().sequence("main").unwrap();
+    let req = f.send("reuse-key").await;
+    let (submit, release_submit) = relay.next("session.submit").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (stop, release_stop) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":f.id,"submissionId":submit["params"]["submissionId"]})
+    );
+    release_stop.send(()).unwrap();
+    let stop_reply = relay.response_for(&stop["id"]).await;
+    assert_eq!(
+        stop_reply["result"],
+        json!({"stopped":true,"outcome":"refused"})
+    );
+    release_submit.send(()).unwrap();
+    let submit_reply = relay.response_for(&submit["id"]).await;
+    assert_eq!(
+        submit_reply["error"]["data"]["appError"],
+        "submission_cancelled"
+    );
+    assert_eq!(f.peer.reply(req).await["error"]["code"], -32800);
+    assert!(f.calls.try_recv().is_err());
+    assert!(
+        !branch_events(&f.session(), "main", from + 1..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::InputMessage(_)))
+    );
+
+    let resend = f.send("reuse-key").await;
+    let (stale, release_stale) = relay.next("session.submit").await;
+    assert_eq!(
+        stale["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    release_stale.send(()).unwrap();
+    let stale_reply = relay.response_for(&stale["id"]).await;
+    assert_eq!(
+        stale_reply["error"]["data"]["appError"],
+        "submission_cancelled"
+    );
+    let (fresh, release_fresh) = relay.next("session.submit").await;
+    assert_ne!(
+        fresh["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    release_fresh.send(()).unwrap();
+    let mid = f.peer.accepted(resend).await;
+    assert!(!mid.is_empty());
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_cancel_when_submit_arrives_first() {
+    let mut f = Fixture::start().await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let req = f.send("submit-first").await;
+    let (submit, release_submit) = relay.next("session.submit").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (stop, release_stop) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":f.id,"submissionId":submit["params"]["submissionId"]})
+    );
+    release_submit.send(()).unwrap();
+    let mut call = f.call().await;
+    release_stop.send(()).unwrap();
+    let stop_reply = relay.response_for(&stop["id"]).await;
+    assert_eq!(stop_reply["result"]["stopped"], true, "{stop_reply}");
+    assert_eq!(stop_reply["result"]["outcome"], "turnStopped");
+    settled("cancelled model call", call.closed()).await;
+    assert!(f.peer.reply(req).await["result"]["messageId"].is_string());
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_clients_cancelling_own_message_in_every_stage_spares_other_turn() {
+    for stage in ["submitting", "queued", "steered"] {
+        let mut f = Fixture::start().await;
+        let mut other = Client::new_version(&f.server, false, 3).await;
+        assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+        let mut relay = OrderedRelay::connect(&mut f).await;
+        assert_ok(
+            &other
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":f.id,"branchId":"main","text":"other-turn"}),
+                )
+                .await,
+        );
+        let other_call = f.call().await;
+        f.peer.wait_update(|u| u["state"] == "running").await;
+
+        let req = f.send(stage).await;
+        let (submit, release_submit) = relay.next("session.submit").await;
+        match stage {
+            "submitting" => {
+                f.peer
+                    .notify("$/cancel_request", json!({"requestId":req}))
+                    .await;
+                let (stop, release_stop) = relay.next("session.stop").await;
+                assert_eq!(
+                    stop["params"]["submissionId"],
+                    submit["params"]["submissionId"]
+                );
+                release_stop.send(()).unwrap();
+                let stop_reply = relay.response_for(&stop["id"]).await;
+                assert_eq!(stop_reply["result"]["outcome"], "refused");
+                release_submit.send(()).unwrap();
+                assert_eq!(f.peer.reply(req).await["error"]["code"], -32800);
+                other_call
+                    .send(Ok(()))
+                    .expect("other client's turn must stay running");
+            }
+            "queued" => {
+                release_submit.send(()).unwrap();
+                let _ = relay.response_for(&submit["id"]).await;
+                f.peer.ok("session/list", json!({})).await;
+                f.peer
+                    .notify("$/cancel_request", json!({"requestId":req}))
+                    .await;
+                let (stop, release_stop) = relay.next("session.stop").await;
+                assert_eq!(
+                    stop["params"]["submissionId"],
+                    submit["params"]["submissionId"]
+                );
+                release_stop.send(()).unwrap();
+                let stop_reply = relay.response_for(&stop["id"]).await;
+                assert_eq!(stop_reply["result"]["outcome"], "withdrawn");
+                assert_eq!(f.peer.reply(req).await["error"]["code"], -32800);
+                other_call
+                    .send(Ok(()))
+                    .expect("other client's turn must stay running");
+            }
+            "steered" => {
+                release_submit.send(()).unwrap();
+                let submit_reply = relay.response_for(&submit["id"]).await;
+                let input_id = submit_reply["result"]["event"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                f.peer.ok("session/list", json!({})).await;
+                f.peer
+                    .notify("$/cancel_request", json!({"requestId":req}))
+                    .await;
+                let (stop, release_stop) = relay.next("session.stop").await;
+                assert_eq!(
+                    stop["params"]["submissionId"],
+                    submit["params"]["submissionId"]
+                );
+                let steered = other
+                    .rpc(
+                        "session.input.withdraw",
+                        json!({
+                            "sessionId":f.id,"branchId":"main","inputId":input_id,
+                            "steer":{"content":[{"type":"text","text":"steered"}]}
+                        }),
+                    )
+                    .await;
+                assert_ok(&steered);
+                release_stop.send(()).unwrap();
+                let stop_reply = relay.response_for(&stop["id"]).await;
+                assert_eq!(
+                    stop_reply["result"],
+                    json!({"stopped":false,"outcome":"none"})
+                );
+                assert_eq!(
+                    f.peer.accepted(req).await,
+                    steered["result"]["steer"]["inputId"]
+                );
+                other_call
+                    .send(Ok(()))
+                    .expect("other client's turn must stay running");
+                f.call()
+                    .await
+                    .send(Ok(()))
+                    .expect("steered turn must finish normally");
+            }
+            _ => unreachable!(),
+        }
+        f.peer.ended(1).await;
+        assert_eq!(
+            f.peer.updates.last().unwrap()["stopReason"],
+            "end_turn",
+            "stage={stage}"
+        );
+        assert!(
+            !branch_events(&f.session(), "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+        );
+        f.finish().await;
+        relay.forward.await.unwrap();
+    }
+
+    let mut f = Fixture::start().await;
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let mut gate =
+        dim_app_server::storage::timeline_testing::hold_publication(&f.id, "main", "turn/start");
+    let req = f.send("mine-released").await;
+    let (submit, release_submit) = relay.next("session.submit").await;
+    release_submit.send(()).unwrap();
+    assert!(!f.peer.accepted(req).await.is_empty());
+    settled("turn start held", gate.arrived()).await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (stop, release_stop) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":f.id,"submissionId":submit["params"]["submissionId"]})
+    );
+    gate.release();
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    assert_ok(
+        &other
+            .rpc(
+                "session.submit",
+                json!({"sessionId":f.id,"branchId":"main","text":"other-after-release"}),
+            )
+            .await,
+    );
+    let other_call = f.call().await;
+    release_stop.send(()).unwrap();
+    let stop_reply = relay.response_for(&stop["id"]).await;
+    assert_eq!(
+        stop_reply["result"],
+        json!({"stopped":false,"outcome":"none"})
+    );
+    other_call
+        .send(Ok(()))
+        .expect("late opening submission stop must not cancel another client's turn");
+    f.peer.ended(2).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    assert!(
+        !branch_events(&f.session(), "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_after_release_before_turn_start_stops_opened_turn() {
+    let mut f = Fixture::start().await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let mut gate =
+        dim_app_server::storage::timeline_testing::hold_publication(&f.id, "main", "turn/start");
+    let req = f.send("prestart").await;
+    let (submit, release_submit) = relay.next("session.submit").await;
+    release_submit.send(()).unwrap();
+    assert!(!f.peer.accepted(req).await.is_empty());
+    settled("turn start held", gate.arrived()).await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (stop, release_stop) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":f.id,"submissionId":submit["params"]["submissionId"]})
+    );
+    gate.release();
+    release_stop.send(()).unwrap();
+    let stop_reply = relay.response_for(&stop["id"]).await;
+    assert_eq!(stop_reply["result"]["stopped"], true, "{stop_reply}");
+    assert_eq!(stop_reply["result"]["outcome"], "turnStopped");
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_queued_prompt_during_manual_compaction_keeps_compaction_running() {
+    use super::super::super::branch_context::{CompactionGate, launch_context};
+
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-cancel-msg-");
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    for n in 1..=3 {
+        peer.ok(
+            "session/prompt",
+            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
+        )
+        .await;
+        peer.ended(n).await;
+    }
+    peer.updates.clear();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let from = session.sequence("main").unwrap();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("compaction started", gate.ready.notified()).await;
+    let waiting = peer
+        .send("session/prompt", prompt(id, "cancel-during-compact"))
+        .await;
+    let mut dispatched = session.dispatch_watch("main").unwrap();
+    settled("waiting input queued", async {
+        loop {
+            if branch_events(&session, "main", from + 1..)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::InputMessage(_)))
+            {
+                break;
+            }
+            dispatched.changed().await.unwrap();
+        }
+    })
+    .await;
+    peer.ok("session/list", json!({})).await;
+    peer.notify("$/cancel_request", json!({"requestId":waiting}))
+        .await;
+    assert_eq!(peer.reply(waiting).await["error"]["code"], -32800);
+    gate.proceed.notify_one();
+    peer.ended(1).await;
+    assert_eq!(peer.updates.last().unwrap()["stopReason"], "end_turn");
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", from + 1..).await.unwrap();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e.kind,
+            EventKind::StopInterrupt(_) | EventKind::TurnStart(_)
+        )),
+        "cancelled message must not stop compaction or open a turn: {events:?}"
+    );
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();

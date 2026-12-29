@@ -27,18 +27,20 @@ fn intercept(
 ) -> Option<String> {
     let frame: Value = serde_json::from_str(&line).unwrap();
     let event = &frame["params"]["event"];
-    let wait = match frame["result"]["status"].as_str() {
-        Some("deleted") => Some("withdraw"),
-        Some("completed") => Some("reply"),
-        _ if frame["params"]["item"]["name"] == "compaction" => Some("end"),
-        _ if order == Order::CancelAfterReply && *starts == 1 && event["name"] == "compact" => {
-            Some("accepted")
-        }
-        _ if event["name"] == "compaction-start" => {
-            *starts += 1;
-            (*starts == 2).then_some("start")
-        }
-        _ => None,
+    let wait = match frame["result"]["outcome"].as_str() {
+        Some("withdrawn") => Some("withdraw"),
+        _ => match frame["result"]["status"].as_str() {
+            Some("completed") => Some("reply"),
+            _ if frame["params"]["item"]["name"] == "compaction" => Some("end"),
+            _ if order == Order::CancelAfterReply && *starts == 1 && event["name"] == "compact" => {
+                Some("accepted")
+            }
+            _ if event["name"] == "compaction-start" => {
+                *starts += 1;
+                (*starts == 2).then_some("start")
+            }
+            _ => None,
+        },
     };
     if let Some(key) = wait {
         send.send((key, line)).unwrap();
@@ -73,7 +75,9 @@ impl Relay {
                 let mut lines = BufReader::new(requests).lines();
                 while let Some(line) = lines.next_line().await.unwrap() {
                     let request: Value = serde_json::from_str(&line).unwrap();
-                    if request["method"] == "session.stop" {
+                    if request["method"] == "session.stop"
+                        && request["params"].get("submissionId").is_none()
+                    {
                         let (resume, wait) = oneshot::channel();
                         stops.send(resume).unwrap();
                         if order == Order::StopAfterCompletion {
