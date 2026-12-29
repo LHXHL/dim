@@ -10,13 +10,26 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Mutex;
 
 #[derive(Default)]
-struct SubmitGate {
+pub(super) struct SubmitGate {
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl SubmitGate {
-    fn hold(
+    pub(super) fn install(self: &Arc<Self>, builder: &mut AgentBuilder) {
+        let gate = self.clone();
+        builder.require_feature(Feature::new("StopSubmissionGate").session(
+            "StopSubmissionGate",
+            move |names: &Names<'_>| {
+                Ok(Box::new(SubmitGatePart {
+                    checks: names.key()?,
+                    gate: gate.clone(),
+                }))
+            },
+        ));
+    }
+
+    pub(super) fn hold(
         &self,
     ) -> (
         tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -29,7 +42,7 @@ impl SubmitGate {
         (started, gate)
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         *self.entered.lock().unwrap() = None;
         *self.gate.lock().unwrap() = None;
     }
@@ -89,15 +102,7 @@ async fn launch_with_gate(gate: Arc<SubmitGate>) -> (RunningServer, dim_agent_ru
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    builder.require_feature(Feature::new("StopSubmissionGate").session(
-        "StopSubmissionGate",
-        move |names: &Names<'_>| {
-            Ok(Box::new(SubmitGatePart {
-                checks: names.key()?,
-                gate: gate.clone(),
-            }))
-        },
-    ));
+    gate.install(&mut builder);
     let socket_dir = private_temp_dir("dim-stop-sub-");
     let server = serve(
         builder,

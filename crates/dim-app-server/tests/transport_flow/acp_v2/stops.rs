@@ -1153,7 +1153,8 @@ async fn refusal_after_disconnect_blocks_only_the_live_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_in_flight_cancellations_deduplicate_after_unload() {
-    let mut f = Fixture::start().await;
+    let gate = Arc::new(super::super::super::stop_submission::SubmitGate::default());
+    let mut f = Fixture::start_with(|builder| gate.install(builder)).await;
     let mut relay = OrderedRelay::connect(&mut f).await;
     let first = f.send("first").await;
     relay.next("session.submit").await.1.send(()).unwrap();
@@ -1161,8 +1162,14 @@ async fn repeated_in_flight_cancellations_deduplicate_after_unload() {
     let held = f.call().await;
     let mut deleted = Vec::new();
     for _ in 0..2 {
+        let (mut entered, proceed) = gate.hold();
         let req = f.send("one-key").await;
         let (submit, send) = relay.next("session.submit").await;
+        send.send(()).unwrap();
+        settled("submit check started", entered.recv())
+            .await
+            .unwrap();
+        gate.clear();
         let sid = submit["params"]["submissionId"].clone();
         assert!(!deleted.contains(&sid));
         f.peer
@@ -1170,7 +1177,7 @@ async fn repeated_in_flight_cancellations_deduplicate_after_unload() {
             .await;
         f.peer.ok("session/list", json!({})).await;
         assert!(relay.calls.try_recv().is_err());
-        send.send(()).unwrap();
+        proceed.add_permits(1);
         let (stop, release) = relay.next("session.stop").await;
         assert_eq!(stop["params"]["submissionId"], sid);
         release.send(()).unwrap();
