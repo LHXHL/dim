@@ -627,7 +627,7 @@ pub(crate) struct Snapshot {
     updates: Vec<Update>,
     questions: Vec<PendingQuestions>,
     replayed_children: HashMap<String, Option<String>>,
-    checked_subagent_branches: HashSet<String>,
+    checked_subagent_branches: HashMap<String, u64>,
     default: Option<String>,
 }
 
@@ -818,7 +818,7 @@ impl<'a> Read<'a> {
         if s.config.methods.contains("session.collaboration.pending") {
             let delegations = self.delegations(rpc).await?;
             s.v2.subagents
-                .sync_pending(self.session_id, self.branch_id, &delegations, false);
+                .sync_pending(self.session_id, self.branch_id, &delegations);
         }
         let updates = if let Some(tasks) = tasks {
             if !replaying && s.config.methods.contains("session.tool.get") {
@@ -1405,7 +1405,7 @@ async fn open_delegations(
     tree: Option<&BranchDirectory>,
     skip: &str,
     subagents: &mut prompts::subagents::Subagents,
-    checked: &mut HashSet<String>,
+    checked: &mut HashMap<String, u64>,
 ) -> Result<(), Error> {
     let Some(tree) = tree else { return Ok(()) };
     for branch in tree
@@ -1413,11 +1413,10 @@ async fn open_delegations(
         .iter()
         .filter(|b| b.branch_id != skip && b.state != "ended")
     {
-        let delegations = Read::new(session_id, &branch.branch_id)
-            .delegations(rpc)
-            .await?;
-        subagents.sync_pending(session_id, &branch.branch_id, &delegations, true);
-        checked.insert(branch.branch_id.clone());
+        let mut read = Read::new(session_id, &branch.branch_id);
+        let delegations = read.delegations(rpc).await?;
+        subagents.sync_pending(session_id, &branch.branch_id, &delegations);
+        checked.insert(branch.branch_id.clone(), read.through.unwrap());
     }
     Ok(())
 }
@@ -1483,10 +1482,7 @@ async fn snapshot(
         updates = session.v2.tools.calls(false);
         updates.extend(session.active_compactions(None, None));
     }
-    let mut checked_subagent_branches = HashSet::new();
-    if replaying {
-        checked_subagent_branches.insert(branch.to_owned());
-    }
+    let mut checked_subagent_branches = HashMap::new();
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
     }
@@ -1505,12 +1501,14 @@ async fn snapshot(
         )
         .await?;
     }
-    if session
+    let reads_delegations = session
         .config
         .methods
-        .contains("session.collaboration.pending")
-    {
-        checked_subagent_branches.insert(branch.to_owned());
+        .contains("session.collaboration.pending");
+    if replaying || reads_delegations {
+        checked_subagent_branches.insert(branch.to_owned(), session.projection.through);
+    }
+    if reads_delegations {
         open_delegations(
             rpc,
             id,

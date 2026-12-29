@@ -58,7 +58,7 @@ struct Member {
     state: Option<StateUpdate>,
     state_op: Option<String>,
     current: Option<String>,
-    branch: Option<String>,
+    position: Option<(String, u64)>,
 }
 
 impl Member {
@@ -75,6 +75,7 @@ impl Member {
 pub(in crate::gateway) struct Subagents {
     pending: HashMap<String, Option<String>>,
     ops: HashMap<String, String>,
+    ended: HashSet<String>,
     members: BTreeMap<String, Member>,
 }
 
@@ -117,7 +118,7 @@ impl Subagents {
             return member.session.clone();
         }
         let title = self.pending.remove(delegation_id).flatten();
-        self.register(root, branch, session_id, delegation_id, title);
+        self.register(root, branch, 0, session_id, delegation_id, title);
         self.announce_if_needed(session_id, sent);
         self.members[session_id].session.clone()
     }
@@ -186,8 +187,14 @@ impl Subagents {
                     } else {
                         return;
                     };
-                    let title_update =
-                        self.register(root, branch, session_id, &data.op_event_id, title);
+                    let title_update = self.register(
+                        root,
+                        branch,
+                        event.sequence,
+                        session_id,
+                        &data.op_event_id,
+                        title,
+                    );
                     self.emit_announce(session_id, title_update.as_deref(), sink);
                     if let Some(member) = self.members.get_mut(session_id) {
                         member.state_op = Some(data.op_event_id.clone());
@@ -209,6 +216,7 @@ impl Subagents {
                 }
             },
             EventContent::CollaborationResult(data) => {
+                self.ended.insert(data.request_event_id.clone());
                 let (session_id, title_update) =
                     if let Some(member_id) = self.ops.get(&data.request_event_id) {
                         (member_id.clone(), None)
@@ -216,6 +224,7 @@ impl Subagents {
                         let title_update = self.register(
                             root,
                             branch,
+                            event.sequence,
                             &data.session_id,
                             &data.request_event_id,
                             title,
@@ -235,7 +244,7 @@ impl Subagents {
                 let state = outcome_state(&data.outcome);
                 if let Some(member) = self.members.get_mut(&session_id) {
                     member.current = None;
-                    member.branch = None;
+                    member.position = None;
                     member.state_op = Some(data.request_event_id.clone());
                 }
                 match sink {
@@ -255,7 +264,7 @@ impl Subagents {
         for member in self.members.values_mut() {
             if member.current.is_some() {
                 member.current = None;
-                member.branch = None;
+                member.position = None;
                 member.state = None;
                 member.state_op = None;
             }
@@ -268,25 +277,14 @@ impl Subagents {
         root: &str,
         branch: &str,
         delegations: &[dim_agent_types::PendingDelegation],
-        preserve_existing: bool,
     ) {
         for delegation in delegations {
             match &delegation.delivery {
                 Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) => {
-                    if preserve_existing
-                        && self
-                            .members
-                            .get(session_id)
-                            .is_some_and(|member| member.current.is_some())
-                    {
-                        self.ops
-                            .entry(delegation.event_id.clone())
-                            .or_insert_with(|| session_id.clone());
-                        continue;
-                    }
                     self.register(
                         root,
                         branch,
+                        delegation.sequence,
                         session_id,
                         &delegation.event_id,
                         delegation.request.title.clone(),
@@ -328,7 +326,7 @@ impl Subagents {
     pub(in crate::gateway) fn adopt(
         &mut self,
         mut snapshot: Self,
-        checked_branches: &HashSet<String>,
+        checked_branches: &HashMap<String, u64>,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
         let existing_ids: Vec<String> = self.members.keys().cloned().collect();
@@ -338,16 +336,17 @@ impl Subagents {
                 let existing = self.members.get_mut(&member_id).unwrap();
                 match next {
                     Some(next)
-                        if next.current.as_deref().is_some_and(|op| {
-                            self.ops.contains_key(op) && existing.current.as_deref() != Some(op)
-                        }) =>
+                        if next
+                            .current
+                            .as_deref()
+                            .is_some_and(|op| self.ended.contains(op)) =>
                     {
                         (None, None)
                     }
                     Some(next) if next.current.is_some() => {
                         let same_op = existing.current == next.current;
                         existing.current = next.current;
-                        existing.branch = next.branch;
+                        existing.position = next.position;
                         let title = existing.set_title(next.title);
                         let state = (!same_op || existing.state.is_none())
                             .then_some(next.state)
@@ -362,18 +361,20 @@ impl Subagents {
                             existing.current.as_deref().or(existing.state_op.as_deref());
                         let snapshot_has_latest =
                             latest_op.is_none_or(|op| snapshot.ops.contains_key(op));
-                        let ended_offline = existing.current.is_some()
-                            && existing
-                                .branch
-                                .as_deref()
-                                .is_some_and(|branch| checked_branches.contains(branch))
-                            && existing
-                                .current
-                                .as_deref()
-                                .is_some_and(|op| !snapshot.pending.contains_key(op));
+                        let ended_offline = matches!(
+                            (&existing.current, &existing.position),
+                            (Some(op), Some((branch, sequence)))
+                                if checked_branches.get(branch)
+                                    .is_some_and(|through| sequence <= through)
+                                    && !snapshot.pending.contains_key(op)
+                        );
                         if ended_offline {
-                            existing.state_op = existing.current.take();
-                            existing.branch = None;
+                            let op = existing.current.take();
+                            if let Some(op) = &op {
+                                self.ended.insert(op.clone());
+                            }
+                            existing.state_op = op;
+                            existing.position = None;
                         }
                         if !ended_offline && existing.current.is_some() {
                             (None, None)
@@ -424,10 +425,15 @@ impl Subagents {
             }
         }
         for (op, member_id) in snapshot.ops {
+            self.pending.remove(&op);
             self.ops.entry(op).or_insert(member_id);
         }
+        for op in snapshot.ended {
+            self.pending.remove(&op);
+            self.ended.insert(op);
+        }
         for (op, title) in snapshot.pending {
-            if !self.ops.contains_key(&op) {
+            if !self.ops.contains_key(&op) && !self.ended.contains(&op) {
                 self.pending.entry(op).or_insert(title);
             }
         }
@@ -531,15 +537,17 @@ impl Subagents {
         &mut self,
         root: &str,
         branch: &str,
+        sequence: u64,
         session_id: &str,
         op_event_id: &str,
         title: Option<String>,
     ) -> Option<String> {
+        self.pending.remove(op_event_id);
         self.ops
             .insert(op_event_id.to_owned(), session_id.to_owned());
         if let Some(member) = self.members.get_mut(session_id) {
             member.current = Some(op_event_id.to_owned());
-            member.branch = Some(branch.to_owned());
+            member.position = Some((branch.to_owned(), sequence));
             let announced = member.announced;
             return member.set_title(title).filter(|_| announced);
         }
@@ -552,7 +560,7 @@ impl Subagents {
                 state: None,
                 state_op: None,
                 current: Some(op_event_id.to_owned()),
-                branch: Some(branch.to_owned()),
+                position: Some((branch.to_owned(), sequence)),
             },
         );
         None
