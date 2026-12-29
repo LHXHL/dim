@@ -5361,8 +5361,11 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
     .await;
     c.answer("session.mcp_temporary.renew", json!({})).await;
     let catchup_history = c.call("session.history").await;
-    assert_eq!(catchup_history["params"]["after"], 6);
-    c.ok(&catchup_history, page(6, json!([])));
+    assert_eq!(catchup_history["params"]["after"], 5);
+    c.ok(
+        &catchup_history,
+        page(6, json!([configured_event(6, "plain", "beta")])),
+    );
 
     let title = h.frame().await;
     assert_eq!(title["method"], "session/update", "{title}");
