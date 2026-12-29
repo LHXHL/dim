@@ -157,7 +157,7 @@ async fn greeted(
             features.retain(|name| name.starts_with("session."));
             if matches!(
                 daemon,
-                Daemon::Script | Daemon::V2Extensions | Daemon::V2Parity
+                Daemon::Script | Daemon::V2Parity | Daemon::V2Extensions
             ) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
@@ -177,7 +177,7 @@ async fn greeted(
             }
             if matches!(
                 daemon,
-                Daemon::ResumeConfig | Daemon::V2Extensions | Daemon::V2Parity
+                Daemon::ResumeConfig | Daemon::V2Parity | Daemon::V2Extensions
             ) {
                 features.extend([
                     "session.permission.get",
@@ -185,17 +185,6 @@ async fn greeted(
                     "session.model.preview",
                     "provider.models.query",
                     "session.model.update",
-                ]);
-            }
-            if daemon == Daemon::V2Extensions {
-                features.extend([
-                    "settings.read",
-                    "session.fork",
-                    "session.goal",
-                    "session.rename",
-                    "account.providers",
-                    "account.status",
-                    "account.usage",
                 ]);
             }
             if daemon == Daemon::V2Parity {
@@ -206,6 +195,17 @@ async fn greeted(
                     "session.model.update.requireExpiredRoute",
                     "mcp.temporary.stdio",
                     "account.providers",
+                    "account.usage",
+                ]);
+            }
+            if daemon == Daemon::V2Extensions {
+                features.extend([
+                    "settings.read",
+                    "session.fork",
+                    "session.goal",
+                    "session.rename",
+                    "account.providers",
+                    "account.status",
                     "account.usage",
                 ]);
             }

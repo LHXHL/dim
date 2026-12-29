@@ -364,8 +364,8 @@ pub(super) struct Switch {
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
-    moved: bool,
     quiet_config: bool,
+    moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -509,6 +509,9 @@ impl Switch {
     pub(super) fn reconnecting(&self) -> bool {
         self.reconnect.is_some()
     }
+    pub(super) fn post_fork(&self) -> bool {
+        self.quiet_config
+    }
 }
 
 impl prompts::State {
@@ -643,6 +646,7 @@ fn default_changed(method: &str, params: &Value) -> bool {
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
         if self.projection.branch != session.projection.branch {
+            self.v2.after_fork_configuring = false;
             self.goal.dirty = 0;
         }
         if self.projection.branch != session.projection.branch
@@ -2128,7 +2132,16 @@ impl Gateway {
             return Ok(());
         } else {
             match result {
-                Err(_) => {
+                Err(error) => {
+                    if switch.post_fork()
+                        && self.rpc.ready()
+                        && error
+                            .data
+                            .as_ref()
+                            .is_none_or(|data| data["code"] != "daemon_unavailable")
+                    {
+                        s.v2.fail_after_fork(error)?;
+                    }
                     self.sync(id, None, true);
                     return Ok(());
                 }
@@ -2401,7 +2414,33 @@ impl Gateway {
             self.dispatch_member_approval(ready)?;
         }
         self.questions(&id);
+        self.drain_post_fork(&id)?;
         self.drive_prompts_v2(id)
+    }
+
+    fn drain_post_fork(&mut self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if s.v2.switching.is_some() || s.v2.after_fork.is_empty() {
+            return Ok(());
+        }
+        let queued = std::mem::take(&mut s.v2.after_fork);
+        for (request, reply) in queued {
+            if reply.cancellation().is_cancelled() {
+                reply.respond_with_error(Error::request_cancelled())?;
+                continue;
+            }
+            let configure = request.method == "session/set_config_option";
+            self.request(request, reply)?;
+            if configure
+                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                && s.configuring
+            {
+                s.v2.after_fork_configuring = true;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn resume_v2(

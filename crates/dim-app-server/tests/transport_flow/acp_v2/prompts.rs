@@ -2866,6 +2866,45 @@ async fn fork_copies_history_accepts_prompt_and_replays_on_real_server() {
     f.finish().await;
 }
 
+#[tokio::test]
+async fn fork_immediately_resumes_with_replay_on_same_connection() {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    f.peer
+        .ok("session/prompt", prompt(&f.id, "before fork"))
+        .await;
+    f.peer.ended(1).await;
+
+    let cwd = f.store.0.canonicalize().unwrap();
+    let forked = f
+        .peer
+        .ok("session/fork", json!({"sessionId": f.id, "cwd": cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, f.id);
+
+    f.peer.updates.clear();
+    f.peer
+        .ok(
+            "session/resume",
+            json!({"sessionId": fork_id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let replay_pos = f
+        .peer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let user_texts: Vec<_> = f.peer.updates[..replay_pos]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .filter_map(|u| u["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(user_texts, ["before fork"]);
+    f.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_real_server() {
     let gate = Arc::new(super::super::branch_context::CompactionGate::default());
