@@ -4454,7 +4454,7 @@ async fn metered_session(new: bool) -> (Harness, Controls) {
         )
         .await;
     assert_eq!(
-        init["result"]["capabilities"]["_meta"]["lody"]["usage"]["version"],
+        init["result"]["capabilities"]["_meta"]["ai.lody/usage"]["version"],
         1
     );
     if new {
@@ -4494,7 +4494,7 @@ async fn usage_scope(h: &mut Harness, count: u64) -> String {
         json!({"inputTokens":6*count,
         "outputTokens":2*count,"cacheReadInputTokens":count})
     );
-    params["_meta"]["lody"]["usageScopeId"]
+    params["_meta"]["ai.lody/usage_scope_id"]
         .as_str()
         .unwrap()
         .to_owned()

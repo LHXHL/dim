@@ -21,6 +21,8 @@ pub(super) struct State {
     pub(super) default_through: u64,
     pub(super) destination: Option<resume::Destination>,
     pub(super) submitted: HashSet<String>,
+    pub(super) turn_inputs: Vec<String>,
+    pub(super) turn_opening: bool,
     awaiting_receipt: HashMap<Uuid, Outstanding>,
     known_through: HashMap<String, Arc<AtomicU64>>,
     commands: std::collections::VecDeque<Local>,
@@ -400,8 +402,18 @@ impl State {
         ))
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn reset_turn(&mut self) {
+        self.turn_inputs.clear();
+        self.turn_opening = false;
+    }
+
     fn lost(&mut self) {
         self.switching = None;
+        self.reset_turn();
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {
@@ -812,6 +824,9 @@ impl Gateway {
         let key = r.idempotency_key;
         if let Some(mid) = key.as_ref().and_then(|key| s.v2.done.get(key)) {
             return reply.respond(v2::PromptResponse::new(mid.clone()));
+        }
+        if let Some(turn) = s.suggestion.clear() {
+            self.outbox.suggestion(&self.cx, &id, &turn, None)?;
         }
         let cancel = reply.cancellation();
         let mut previous =

@@ -1,5 +1,6 @@
 use self::{State::*, Update::*};
 use super::{Error, Gateway, Slot, Work, encode_native};
+use agent_client_protocol::schema::ProtocolVersion;
 use dim_agent_types::GoalViewStatus;
 use serde::Serialize;
 
@@ -37,6 +38,16 @@ impl State {
 }
 
 impl Gateway {
+    pub(super) fn clear_suggestion(&mut self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if let Some(turn) = session.suggestion.clear() {
+            self.outbox.suggestion(&self.cx, id, &turn, None)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn suggest(&mut self, id: &str, turn: String, generation: u64) -> Result<(), Error> {
         let goals = self.goals();
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
@@ -50,6 +61,12 @@ impl Gateway {
             || session.removal.is_some()
             || session.questions.calls().next().is_some()
             || self.interactions.values().any(|i| i.session == id)
+            || (self.protocol == ProtocolVersion::V2
+                && (session.active_v2()
+                    || session.v2.has_pending()
+                    || session.v2.switching.is_some()
+                    || self.resumes.contains_key(id)
+                    || session.config_delivery != super::resume::ConfigDelivery::Live))
         {
             return Ok(());
         }
@@ -86,6 +103,13 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
+        if self.protocol == ProtocolVersion::V2
+            && (session.v2.switching.is_some()
+                || self.resumes.contains_key(id)
+                || session.config_delivery != super::resume::ConfigDelivery::Live)
+        {
+            return Ok(());
+        }
         let state = &mut session.suggestion;
         let text = match (&mut *state, update) {
             (Asking(t, pending), Offer(text)) if t == turn => {
