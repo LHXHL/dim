@@ -1196,7 +1196,16 @@ async fn shared_close_during_concurrent_keyed_submit_preserves_other_clients_tur
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disarmed_promoted_submission_does_not_hide_next_opening_cancel() {
-    use super::super::super::branch_context::{CompactionGate, launch_context};
+    check_promoted_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
+    check_promoted_stop(true).await;
+}
+
+async fn check_promoted_stop(restart: bool) {
+    use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
 
     let store = super::super::super::deletion::Store::new();
     let (tx, calls) = mpsc::unbounded_channel();
@@ -1205,7 +1214,7 @@ async fn disarmed_promoted_submission_does_not_hide_next_opening_cancel() {
         model: Some(model.clone()),
         ..Default::default()
     });
-    let server = launch_context(Some(gate.clone())).await;
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
     let mut peer = Peer::connect(&server).await;
     peer.initialize().await;
     let opened = peer.ok("session/new", json!({"cwd":store.0})).await;
@@ -1229,6 +1238,7 @@ async fn disarmed_promoted_submission_does_not_hide_next_opening_cancel() {
     let compact = f.send("/compact").await;
     f.peer.accepted(compact).await;
     settled("manual compaction started", gate.ready.notified()).await;
+    let from = f.session().sequence("main").unwrap();
     let req = f.send("first").await;
     let (first, send_first) = relay.next("session.submit").await;
     send_first.send(()).unwrap();
@@ -1264,6 +1274,34 @@ async fn disarmed_promoted_submission_does_not_hide_next_opening_cancel() {
     f.peer.ended(1).await;
     assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
 
+    if restart {
+        drop(other);
+        f.peer.finish().await;
+        relay.forward.await.unwrap();
+        f.server.shutdown();
+        f.server.join().await.unwrap();
+        f.server = launch_context_with_store(None, f.store.config()).await;
+        f.peer = Peer::connect(&f.server).await;
+        f.peer.initialize().await;
+        f.attach().await;
+        let session = f.session();
+        session.idle("main").await.unwrap();
+        let events = branch_events(&session, "main", from + 1..).await.unwrap();
+        let released = promoted["result"]["steer"]["inputId"].as_str().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.kind, EventKind::InputApplied(d) if d.input_id == released
+        )));
+        assert!(events.iter().any(|e| matches!(
+            &e.kind, EventKind::InputDeleted(d) if d.input_id == released
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::TurnStart(_) | EventKind::ModelStart(_)))
+        );
+        f.finish().await;
+        return;
+    }
     f.model.1.store(true, Ordering::SeqCst);
     let mut start =
         dim_app_server::storage::timeline_testing::hold_publication(&f.id, "main", "turn/start");
