@@ -5340,13 +5340,6 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
         .collect();
     assert!(commands.contains(&"compact"));
     assert!(!commands.contains(&"usage"));
-    let title = h.frame().await;
-    assert_eq!(title["method"], "session/update", "{title}");
-    assert_eq!(title["params"]["sessionId"], "forked");
-    assert_eq!(
-        title["params"]["update"],
-        json!({"sessionUpdate":"session_info_update","title":"Copied title","_meta":{"ai.lody/title_source":null}})
-    );
 
     let catchup_attach = c.call("session.attach").await;
     assert_eq!(catchup_attach["params"]["sessionId"], "forked");
@@ -5368,6 +5361,14 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
     let catchup_history = c.call("session.history").await;
     assert_eq!(catchup_history["params"]["after"], 6);
     c.ok(&catchup_history, page(6, json!([])));
+
+    let title = h.frame().await;
+    assert_eq!(title["method"], "session/update", "{title}");
+    assert_eq!(title["params"]["sessionId"], "forked");
+    assert_eq!(
+        title["params"]["update"],
+        json!({"sessionUpdate":"session_info_update","title":"Copied title","_meta":{"ai.lody/title_source":null}})
+    );
 
     c.frames
         .send(json!({"jsonrpc":"2.0","method":"session.event","params":{

@@ -2437,10 +2437,15 @@ async fn v2_steered_input_after_model_start_does_not_claim_foreign_turn_suggesti
 }
 
 #[tokio::test]
-async fn v2_fork_stalled_goal_read_times_out_and_refreshes_once_without_duplicates() {
+async fn v2_fork_catchup_delivers_final_goal_title_and_usage_without_duplicates() {
     let cwd = std::fs::canonicalize("/tmp").unwrap();
+
     let mut server = ExtServer {
-        goal: None,
+        goal: Some(Ok(json!({
+            "branchId": "main",
+            "through": 4,
+            "goal": {"objective": "Untouched goal", "status": {"kind": "active"}, "evaluator": false}
+        }))),
         ..Default::default()
     };
     let (mut h, mut c, _) = init_ext(
@@ -2450,80 +2455,13 @@ async fn v2_fork_stalled_goal_read_times_out_and_refreshes_once_without_duplicat
     )
     .await;
 
-    let mut held_goal = None;
     h.request(2, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
         .await;
-    let (forked, before_reply) = tokio::time::timeout(
-        Duration::from_secs(30),
-        drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
-            match call["method"].as_str().unwrap_or_default() {
-                "session.summaries" | "session.list" => {
-                    c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
-                    true
-                }
-                "session.turn.get" => {
-                    c.ok(
-                        &call,
-                        json!({"branchId": "main", "through": 4, "turn": null}),
-                    );
-                    true
-                }
-                "session.fork" => {
-                    c.ok(&call, json!({"sessionId": "fork-stalled"}));
-                    true
-                }
-                "session.attach" => {
-                    c.ok(
-                        &call,
-                        json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
-                    );
-                    true
-                }
-                "session.branches" => {
-                    c.ok(&call, single_branch_directory(4));
-                    true
-                }
-                "session.goal.get" if held_goal.is_none() => {
-                    held_goal = Some(call);
-                    true
-                }
-                _ => false,
-            }
-        }),
-    )
-    .await
-    .expect("session/fork must finish once optional goal read times out");
-    assert_eq!(forked["result"]["sessionId"], "fork-stalled", "{forked}");
-    assert!(held_goal.is_some());
-    assert!(
-        !before_reply.iter().any(|f| {
-            f["params"]["update"]["sessionUpdate"] == "session_info_update"
-                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
-        }),
-        "timed-out fork goal read must not emit before reply: {before_reply:?}"
-    );
-
-    server.goal = Some(Ok(json!({
-        "branchId": "main",
-        "through": 4,
-        "goal": {"objective": "Forked after timeout", "status": {"kind": "active"}, "evaluator": false}
-    })));
-    let (refreshed, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
-        f["params"]["update"]["sessionUpdate"] == "session_info_update"
-            && f["params"]["update"]["_meta"]["ai.lody/goal"]["objective"] == "Forked after timeout"
-    })
-    .await;
-    assert_eq!(refreshed["params"]["sessionId"], "fork-stalled");
-    drop(held_goal);
-
-    server.goal = Some(Ok(json!({
-        "branchId": "main",
-        "through": 4,
-        "goal": {"objective": "Forked immediate", "status": {"kind": "active"}, "evaluator": false}
-    })));
-    h.request(3, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
-        .await;
-    let (forked_ok, _) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+    let (forked, before_reply) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.goal.get",
+            "fork must not block on pre-catchup goal read: {call}"
+        );
         match call["method"].as_str().unwrap_or_default() {
             "session.summaries" | "session.list" => {
                 c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
@@ -2537,13 +2475,19 @@ async fn v2_fork_stalled_goal_read_times_out_and_refreshes_once_without_duplicat
                 true
             }
             "session.fork" => {
-                c.ok(&call, json!({"sessionId": "fork-immediate"}));
+                c.ok(&call, json!({"sessionId": "fork-untouched"}));
                 true
             }
             "session.attach" => {
                 c.ok(
                     &call,
-                    json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
+                    json!({
+                        "sequence": 4,
+                        "title": "Copied Title",
+                        "titleRevision": 1,
+                        "titleSource": "manual",
+                        "model": {"providerId": "p1", "modelId": "shared"}
+                    }),
                 );
                 true
             }
@@ -2556,16 +2500,54 @@ async fn v2_fork_stalled_goal_read_times_out_and_refreshes_once_without_duplicat
     })
     .await;
     assert_eq!(
-        forked_ok["result"]["sessionId"], "fork-immediate",
-        "{forked_ok}"
+        forked["result"]["sessionId"], "fork-untouched",
+        "{forked}"
     );
-    let (_, initial_updates) = drive_until_frame(&mut h, &mut c, &server, |f| {
-        f["params"]["sessionId"] == "fork-immediate"
-            && f["params"]["update"]["sessionUpdate"] == "usage_update"
-    })
-    .await;
-    h.request(4, "session/list", json!({})).await;
-    let (list, trailing) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+    assert!(before_reply.is_empty(), "{before_reply:?}");
+
+    let mut seen = Vec::new();
+    let mut saw_goal = false;
+    let mut saw_title = false;
+    let mut saw_usage = false;
+    while !saw_goal || !saw_title || !saw_usage {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.attach" => c.ok(
+                        &call,
+                        json!({
+                            "sequence": 4,
+                            "title": "Copied Title",
+                            "titleRevision": 1,
+                            "titleSource": "manual",
+                            "model": {"providerId": "p1", "modelId": "shared"}
+                        }),
+                    ),
+                    "session.branches" => c.ok(&call, single_branch_directory(4)),
+                    "session.history" => c.ok(&call, page(4, json!([]))),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                let u = &frame["params"]["update"];
+                if u["sessionUpdate"] == "session_info_update"
+                    && u["_meta"].get("ai.lody/goal").is_some()
+                {
+                    saw_goal = true;
+                }
+                if u["sessionUpdate"] == "session_info_update" && u.get("title").is_some() {
+                    saw_title = true;
+                }
+                if u["sessionUpdate"] == "usage_update" {
+                    saw_usage = true;
+                }
+                seen.push(frame);
+            }
+        }
+    }
+    h.request(3, "session/list", json!({})).await;
+    let (list, trailing) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
         if call["method"] == "session.list" {
             c.ok(&call, json!([]));
             return true;
@@ -2574,23 +2556,330 @@ async fn v2_fork_stalled_goal_read_times_out_and_refreshes_once_without_duplicat
     })
     .await;
     assert!(list["result"]["sessions"].is_array(), "{list}");
-    let goal_updates: Vec<_> = initial_updates
-        .into_iter()
-        .chain(trailing)
+    seen.extend(trailing);
+
+    let goals: Vec<_> = seen
+        .iter()
         .filter(|f| {
-            f["params"]["sessionId"] == "fork-immediate"
+            f["params"]["sessionId"] == "fork-untouched"
                 && f["params"]["update"]["sessionUpdate"] == "session_info_update"
                 && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
         })
         .collect();
+    assert_eq!(goals.len(), 1, "{seen:?}");
     assert_eq!(
-        goal_updates.len(),
-        1,
-        "fork with goal must emit once without duplicates: {goal_updates:?}"
+        goals[0]["params"]["update"]["_meta"]["ai.lody/goal"]["objective"],
+        "Untouched goal"
     );
+    let titles: Vec<_> = seen
+        .iter()
+        .filter(|f| {
+            f["params"]["sessionId"] == "fork-untouched"
+                && f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"].get("title").is_some()
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "{seen:?}");
+    assert_eq!(titles[0]["params"]["update"]["title"], "Copied Title");
     assert_eq!(
-        goal_updates[0]["params"]["update"]["_meta"]["ai.lody/goal"]["objective"],
-        "Forked immediate"
+        titles[0]["params"]["update"]["_meta"]["ai.lody/title_source"],
+        "explicit"
+    );
+    let usages: Vec<_> = seen
+        .iter()
+        .filter(|f| {
+            f["params"]["sessionId"] == "fork-untouched"
+                && f["params"]["update"]["sessionUpdate"] == "usage_update"
+        })
+        .collect();
+    assert_eq!(usages.len(), 1, "{seen:?}");
+    assert!(
+        !seen.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "config_option_update"
+                || f["method"] == "_lody/rate_limits/update"
+        }),
+        "untouched fork must not emit extra config or rate-limit updates: {seen:?}"
+    );
+
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 5,
+        "goal": {"objective": "Updated during fork", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    h.request(4, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
+        .await;
+    let (forked_changed, before_changed) =
+        drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+            assert_ne!(
+                call["method"], "session.goal.get",
+                "fork must not read stale pre-catchup goal: {call}"
+            );
+            match call["method"].as_str().unwrap_or_default() {
+                "session.summaries" | "session.list" => {
+                    c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 4, "turn": null}),
+                    );
+                    true
+                }
+                "session.fork" => {
+                    c.ok(&call, json!({"sessionId": "fork-changed"}));
+                    true
+                }
+                "session.attach" => {
+                    c.ok(
+                        &call,
+                        json!({
+                            "sequence": 4,
+                            "title": "Stale Title",
+                            "titleRevision": 1,
+                            "titleSource": "manual",
+                            "model": {"providerId": "p1", "modelId": "shared"}
+                        }),
+                    );
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(4));
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert_eq!(
+        forked_changed["result"]["sessionId"], "fork-changed",
+        "{forked_changed}"
+    );
+    assert!(before_changed.is_empty(), "{before_changed:?}");
+
+    let mut changed_seen = Vec::new();
+    let mut saw_goal = false;
+    let mut saw_title = false;
+    let mut saw_usage = false;
+    while !saw_goal || !saw_title || !saw_usage {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.attach" => c.ok(
+                        &call,
+                        json!({
+                            "sequence": 5,
+                            "title": "Fresh Title",
+                            "titleRevision": 2,
+                            "titleSource": "auto",
+                            "model": {"providerId": "p1", "modelId": "shared"}
+                        }),
+                    ),
+                    "session.branches" => c.ok(&call, single_branch_directory(5)),
+                    "session.history" => c.ok(
+                        &call,
+                        page(
+                            5,
+                            json!([goal_input(
+                                5,
+                                "<dim-goal kind=\"state\" status=\"active\">Updated during fork</dim-goal>"
+                            )]),
+                        ),
+                    ),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                let u = &frame["params"]["update"];
+                if u["sessionUpdate"] == "session_info_update"
+                    && u["_meta"].get("ai.lody/goal").is_some()
+                {
+                    saw_goal = true;
+                }
+                if u["sessionUpdate"] == "session_info_update" && u.get("title").is_some() {
+                    saw_title = true;
+                }
+                if u["sessionUpdate"] == "usage_update" {
+                    saw_usage = true;
+                }
+                changed_seen.push(frame);
+            }
+        }
+    }
+    h.request(5, "session/list", json!({})).await;
+    let (list, trailing) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    changed_seen.extend(trailing);
+
+    let goals: Vec<_> = changed_seen
+        .iter()
+        .filter(|f| {
+            f["params"]["sessionId"] == "fork-changed"
+                && f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        })
+        .collect();
+    assert_eq!(goals.len(), 1, "{changed_seen:?}");
+    assert_eq!(
+        goals[0]["params"]["update"]["_meta"]["ai.lody/goal"]["objective"],
+        "Updated during fork"
+    );
+    let titles: Vec<_> = changed_seen
+        .iter()
+        .filter(|f| {
+            f["params"]["sessionId"] == "fork-changed"
+                && f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"].get("title").is_some()
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "{changed_seen:?}");
+    assert_eq!(titles[0]["params"]["update"]["title"], "Fresh Title");
+    assert_eq!(
+        titles[0]["params"]["update"]["_meta"]["ai.lody/title_source"],
+        "generated"
+    );
+    let usages: Vec<_> = changed_seen
+        .iter()
+        .filter(|f| {
+            f["params"]["sessionId"] == "fork-changed"
+                && f["params"]["update"]["sessionUpdate"] == "usage_update"
+        })
+        .collect();
+    assert_eq!(usages.len(), 1, "{changed_seen:?}");
+    assert!(
+        !changed_seen
+            .iter()
+            .any(|f| f["params"]["update"]["sessionUpdate"] == "config_option_update"),
+        "{changed_seen:?}"
+    );
+    h.finish().await;
+
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    h.request(2, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
+        .await;
+    let (forked_plain, before_plain) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+        assert_ne!(call["method"], "session.goal.get", "{call}");
+        match call["method"].as_str().unwrap_or_default() {
+            "session.summaries" | "session.list" => {
+                c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+                true
+            }
+            "session.turn.get" => {
+                c.ok(
+                    &call,
+                    json!({"branchId": "main", "through": 4, "turn": null}),
+                );
+                true
+            }
+            "session.fork" => {
+                c.ok(&call, json!({"sessionId": "fork-plain"}));
+                true
+            }
+            "session.attach" => {
+                c.ok(
+                    &call,
+                    json!({
+                        "sequence": 4,
+                        "title": "Plain Title",
+                        "titleRevision": 1,
+                        "titleSource": "manual",
+                        "model": {"providerId": "p1", "modelId": "shared"}
+                    }),
+                );
+                true
+            }
+            "session.branches" => {
+                c.ok(&call, single_branch_directory(4));
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert_eq!(forked_plain["result"]["sessionId"], "fork-plain");
+    assert!(before_plain.is_empty(), "{before_plain:?}");
+
+    let mut plain_seen = Vec::new();
+    let mut saw_title = false;
+    let mut saw_usage = false;
+    while !saw_title || !saw_usage {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert_ne!(call["method"], "session.goal.get", "{call}");
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.attach" => c.ok(
+                        &call,
+                        json!({
+                            "sequence": 4,
+                            "title": "Plain Title",
+                            "titleRevision": 1,
+                            "titleSource": "manual",
+                            "model": {"providerId": "p1", "modelId": "shared"}
+                        }),
+                    ),
+                    "session.branches" => c.ok(&call, single_branch_directory(4)),
+                    "session.history" => c.ok(&call, page(4, json!([]))),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                let u = &frame["params"]["update"];
+                if u["sessionUpdate"] == "session_info_update" && u.get("title").is_some() {
+                    saw_title = true;
+                }
+                if u["sessionUpdate"] == "usage_update" {
+                    saw_usage = true;
+                }
+                plain_seen.push(frame);
+            }
+        }
+    }
+    h.request(3, "session/list", json!({})).await;
+    let (list, trailing) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        assert_ne!(call["method"], "session.goal.get", "{call}");
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    plain_seen.extend(trailing);
+
+    let titles: Vec<_> = plain_seen
+        .iter()
+        .filter(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"].get("title").is_some()
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "{plain_seen:?}");
+    assert_eq!(titles[0]["params"]["update"]["title"], "Plain Title");
+    assert!(titles[0]["params"]["update"].get("_meta").is_none());
+    let usages: Vec<_> = plain_seen
+        .iter()
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .collect();
+    assert_eq!(usages.len(), 1, "{plain_seen:?}");
+    assert!(
+        !plain_seen.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "config_option_update"
+                || f["params"]["update"]["_meta"]
+                    .get("ai.lody/goal")
+                    .is_some()
+        }),
+        "{plain_seen:?}"
     );
     h.finish().await;
 }

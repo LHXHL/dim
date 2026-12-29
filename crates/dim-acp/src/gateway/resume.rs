@@ -2153,10 +2153,12 @@ impl Gateway {
             self.dispatch_notice(method, params).await?;
         }
         let mut branch_moved = false;
+        let mut quiet_config = false;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
             branch_moved = finished.moved;
+            quiet_config = finished.quiet_config;
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -2177,7 +2179,9 @@ impl Gateway {
         }
         self.goal_settle(&id, None)?;
         self.usage(&id);
-        self.rate_limits_refresh(&id);
+        if !quiet_config || branch_moved {
+            self.rate_limits_refresh(&id);
+        }
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
@@ -2797,7 +2801,6 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let admission = self.provider_route_admission.clone();
         let mcp = self.mcp.clone();
-        let goals = self.goals();
         let turn_ids = self.declarations.lody;
         let source = args.session_id.to_string();
         let path = args.cwd.into_inner();
@@ -2925,11 +2928,6 @@ impl Gateway {
                             tokio::time::timeout(Duration::from_secs(5), staged.release(&id)).await;
                         return Err(error);
                     }
-                    let goal = if goals && config.methods.contains("session.goal.get") {
-                        super::read_goal_optional(&rpc, &id, &branch, cut).await
-                    } else {
-                        None
-                    };
                     let mut session = Box::new(Session {
                         v2: prompts::State::default(),
                         turn_ids,
@@ -2954,7 +2952,7 @@ impl Gateway {
                         usage_again: false,
                         usage_sent: false,
                         usage_scope: None,
-                        title_revision: None,
+                        title_revision: Some(0),
                         subagents: Default::default(),
                         stopping: false,
                         removal: None,
@@ -2973,10 +2971,6 @@ impl Gateway {
                         session,
                         mcp: staged,
                         tree,
-                        goal,
-                        title: attached.title,
-                        title_revision: attached.title_revision,
-                        title_source: attached.title_source,
                     })
                 }
                 .await;
@@ -3000,7 +2994,7 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) async fn finish_fork_v2(
+    pub(super) fn finish_fork_v2(
         &mut self,
         reply: Responder,
         created: Option<String>,
@@ -3012,15 +3006,18 @@ impl Gateway {
                 mut session,
                 mcp,
                 tree,
-                goal,
-                title,
-                title_revision,
-                title_source,
             }) => {
                 let retired = self.mcp.replace(&id, mcp);
                 self.tasks.spawn(retired);
                 self.next_preparation += 1;
                 session.goal = goal::State::new(self.next_preparation);
+                if self.goals() {
+                    session.goal.read = Some(GoalRead {
+                        branch_id: session.projection.branch.clone(),
+                        through: 0,
+                        goal: None,
+                    });
+                }
                 if self.declarations.usage {
                     let mut scope = crate::lody::UsageScope::new(true);
                     scope.resume(tree, &session.projection.branch, session.projection.through);
@@ -3039,19 +3036,6 @@ impl Gateway {
                     .meta(meta);
                 self.sessions.insert(id.clone(), Slot::Ready(session));
                 reply.respond(response)?;
-                if let Some(read) = goal {
-                    if read.goal.is_some() {
-                        self.goal_read(&id, Some(read))?;
-                    } else if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                        session.goal.adopt(read);
-                    }
-                } else {
-                    self.goal_settle(&id, None)?;
-                }
-                if title_revision > 0 {
-                    self.title(&id, title, title_revision, title_source).await?;
-                }
-                self.usage(&id);
                 self.reconnect(id.clone(), true);
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
                     && let Some(switch) = &mut session.v2.switching
@@ -3079,8 +3063,4 @@ pub(crate) struct Forked {
     session: Box<Session>,
     mcp: crate::mcp::Bindings,
     tree: Option<BranchDirectory>,
-    goal: Option<GoalRead>,
-    title: Option<String>,
-    title_revision: u64,
-    title_source: Option<String>,
 }

@@ -2882,9 +2882,7 @@ impl Gateway {
                 }
                 Work::Forked { reply, created, .. } => {
                     self.creating -= 1;
-                    return self
-                        .finish_fork_v2(reply, created, Err(rpc::unavailable()))
-                        .await;
+                    return self.finish_fork_v2(reply, created, Err(rpc::unavailable()));
                 }
                 Work::Initialized { reply, .. } => {
                     self.initializing = false;
@@ -3045,7 +3043,7 @@ impl Gateway {
                 result,
             } => {
                 self.creating -= 1;
-                self.finish_fork_v2(reply, created, result).await?;
+                self.finish_fork_v2(reply, created, result)?;
             }
             Work::History {
                 id,
