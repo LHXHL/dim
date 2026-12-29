@@ -5660,6 +5660,22 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
         "{msg}"
     );
 
+    let after_unicode_ident_division = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const 件数 = 24, path = 'a/b';\nconst rate = 件数 / path.split(\"/\").length;\nawait tools.write({path:'out.txt', content:String(rate)});",
+    )
+    .await;
+    let msg = text(&after_unicode_ident_division);
+    assert_eq!(after_unicode_ident_division.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:3:"), "{msg}");
+
     let unrelated_call = run_one(
         &fixture,
         vec!["run_js"],

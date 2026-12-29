@@ -1090,7 +1090,8 @@ fn format_exception(exception: &Exception<'_>, code: &str) -> String {
     if name == "TypeError"
         && message == "not a function"
         && let Some(location) = primary
-        && let Some(tool_name) = direct_tools_call_name(code, &lines, location)
+        && let Some(tool_name) =
+            direct_tools_call_name(exception.as_object().ctx(), code, &lines, location)
     {
         let quoted = serde_json::to_string(&tool_name).expect("string serializes");
         message = format!(
@@ -1326,31 +1327,13 @@ fn excerpt_line(line: &str, col: Option<usize>, max_chars: usize) -> String {
     format!("{prefix}{}{suffix}", &line[slice_start..slice_end])
 }
 
-struct DirectToolsCallSpan {
-    start: usize,
-    end: usize,
-    name: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParenKind {
-    Expression,
-    ControlHeader,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BraceKind {
-    Block,
-    Object,
-    Template,
-}
-
-enum TemplateAdvance {
-    Closed(usize),
-    Interpolation(usize),
-}
-
-fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) -> Option<String> {
+fn direct_tools_call_name(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    lines: &[&str],
+    location: UserLocation,
+) -> Option<String> {
+    compile_program_probe(ctx, code).ok()?;
     let source_line = *lines.get(location.line.saturating_sub(1))?;
     let line_start = source_line.as_ptr() as usize - code.as_ptr() as usize;
     let (target_start, target_end) = match location.col {
@@ -1361,245 +1344,137 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
         None => (line_start, line_start + source_line.len()),
     };
 
-    let bytes = code.as_bytes();
-    let mut index = 0;
-    if bytes.starts_with(b"#!") {
-        index = skip_js_line_comment(bytes, 2);
-    }
-    let mut paren_stack: Vec<ParenKind> = Vec::new();
-    let mut brace_stack: Vec<BraceKind> = Vec::new();
-    let mut open_calls: Vec<(usize, usize)> = Vec::new();
-    let mut spans: Vec<DirectToolsCallSpan> = Vec::new();
-    let mut await_start: Option<usize> = None;
-    let mut member_access = false;
-    let mut slash_is_regex = true;
-    let mut control_paren_pending = false;
-    let mut object_brace_allowed = false;
-
-    while index < bytes.len() {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
+    let mut matched = None;
+    for (tools_pos, _) in code.match_indices("tools") {
+        let Some((name, open_paren)) = parse_direct_tools_callee(ctx, code, tools_pos) else {
+            continue;
+        };
+        if !is_standalone_token_in_program(ctx, code, tools_pos, tools_pos + 5) {
             continue;
         }
-        if bytes[index..].starts_with("\u{2028}".as_bytes())
-            || bytes[index..].starts_with("\u{2029}".as_bytes())
+        let start = preceding_await_start(ctx, code, tools_pos).unwrap_or(tools_pos);
+        if start > target_end {
+            continue;
+        }
+        let Some(end) = matching_call_close_paren(ctx, code, lines, open_paren) else {
+            continue;
+        };
+        if target_start <= end {
+            matched = Some(name);
+        }
+    }
+
+    matched
+}
+
+fn compile_program_probe(
+    ctx: &rquickjs::Ctx<'_>,
+    candidate: &str,
+) -> Result<(), Option<UserLocation>> {
+    if candidate.as_bytes().contains(&0) {
+        return Err(None);
+    }
+    match ctx.eval_with_options::<Function<'_>, _>(
+        format!("{PROGRAM_PREFIX}{candidate}{PROGRAM_SUFFIX}"),
+        eval_options(PROGRAM_FILENAME),
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let location = match CaughtError::from_error(ctx, error) {
+                CaughtError::Exception(exception) => {
+                    let probe_lines = split_source_lines(candidate);
+                    let stack = exception.stack().unwrap_or_default();
+                    normalize_stack(&stack, &probe_lines)
+                        .iter()
+                        .find_map(StackFrame::user_location)
+                }
+                _ => None,
+            };
+            Err(location)
+        }
+    }
+}
+
+fn is_standalone_token_in_program(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    start: usize,
+    end: usize,
+) -> bool {
+    let mut probe = String::with_capacity(code.len());
+    probe.push_str(&code[..start]);
+    probe.push_str("while");
+    probe.push_str(&code[end..]);
+    compile_program_probe(ctx, &probe).is_err()
+}
+
+fn preceding_await_start(ctx: &rquickjs::Ctx<'_>, code: &str, tools_pos: usize) -> Option<usize> {
+    let mut earliest = None;
+    let mut target = tools_pos;
+    for (await_pos, _) in code[..tools_pos].rmatch_indices("await") {
+        if await_pos + 5 <= target
+            && skip_js_trivia(code, await_pos + 5) == target
+            && is_standalone_token_in_program(ctx, code, await_pos, await_pos + 5)
         {
-            index += 3;
-            continue;
-        }
-        if bytes[index..].starts_with(b"//") {
-            index = skip_js_line_comment(bytes, index + 2);
-            continue;
-        }
-        if bytes[index..].starts_with(b"/*") {
-            index = skip_js_block_comment(bytes, index + 2);
-            continue;
-        }
-        if !member_access && is_js_keyword_at(bytes, index, b"await") {
-            await_start.get_or_insert(index);
-            slash_is_regex = true;
-            control_paren_pending = false;
-            object_brace_allowed = true;
-            index += 5;
-            continue;
-        }
-        let span_prefix_start = await_start.take();
-        let is_member_access = member_access;
-        let is_control_paren = control_paren_pending;
-        let is_object_brace = object_brace_allowed;
-        member_access = false;
-        control_paren_pending = false;
-        object_brace_allowed = false;
-
-        if bytes[index..].starts_with(b"...") {
-            slash_is_regex = true;
-            object_brace_allowed = true;
-            index += 3;
-            continue;
-        }
-        if bytes[index..].starts_with(b"++") || bytes[index..].starts_with(b"--") {
-            slash_is_regex = false;
-            index += 2;
-            continue;
-        }
-        if bytes[index..].starts_with(b"=>") {
-            slash_is_regex = true;
-            index += 2;
-            continue;
-        }
-
-        match bytes[index] {
-            b'.' => {
-                if bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
-                    index = skip_js_number(bytes, index);
-                } else {
-                    member_access = true;
-                    index += 1;
-                }
-                slash_is_regex = false;
-            }
-            b'0'..=b'9' => {
-                index = skip_js_number(bytes, index);
-                slash_is_regex = false;
-            }
-            b'#' if bytes.get(index + 1).is_some_and(|b| is_js_ident_start(*b)) => {
-                index = skip_js_ident(bytes, index + 1);
-                slash_is_regex = false;
-            }
-            b'\'' | b'"' => {
-                index = skip_quoted_js_string(bytes, index);
-                slash_is_regex = false;
-            }
-            b'`' => match advance_template_static(bytes, index + 1) {
-                TemplateAdvance::Closed(next) => {
-                    index = next;
-                    slash_is_regex = false;
-                }
-                TemplateAdvance::Interpolation(next) => {
-                    brace_stack.push(BraceKind::Template);
-                    index = next;
-                    slash_is_regex = true;
-                    object_brace_allowed = true;
-                }
-            },
-            b'{' => {
-                let kind = if is_object_brace {
-                    BraceKind::Object
-                } else {
-                    BraceKind::Block
-                };
-                brace_stack.push(kind);
-                slash_is_regex = true;
-                index += 1;
-            }
-            b'}' => match brace_stack.pop() {
-                Some(BraceKind::Template) => match advance_template_static(bytes, index + 1) {
-                    TemplateAdvance::Closed(next) => {
-                        index = next;
-                        slash_is_regex = false;
-                    }
-                    TemplateAdvance::Interpolation(next) => {
-                        brace_stack.push(BraceKind::Template);
-                        index = next;
-                        slash_is_regex = true;
-                        object_brace_allowed = true;
-                    }
-                },
-                Some(BraceKind::Object) => {
-                    slash_is_regex = false;
-                    index += 1;
-                }
-                Some(BraceKind::Block) | None => {
-                    slash_is_regex = true;
-                    index += 1;
-                }
-            },
-            b'(' => {
-                let kind = if is_control_paren {
-                    ParenKind::ControlHeader
-                } else {
-                    ParenKind::Expression
-                };
-                paren_stack.push(kind);
-                slash_is_regex = true;
-                object_brace_allowed = true;
-                index += 1;
-            }
-            b')' => {
-                if let Some(&(span_idx, open_depth)) = open_calls.last()
-                    && open_depth == paren_stack.len()
-                {
-                    spans[span_idx].end = index;
-                    open_calls.pop();
-                }
-                let kind = paren_stack.pop().unwrap_or(ParenKind::Expression);
-                slash_is_regex = kind == ParenKind::ControlHeader;
-                index += 1;
-            }
-            b'[' => {
-                slash_is_regex = true;
-                object_brace_allowed = true;
-                index += 1;
-            }
-            b']' => {
-                slash_is_regex = false;
-                index += 1;
-            }
-            b';' => {
-                slash_is_regex = true;
-                index += 1;
-            }
-            b'/' => {
-                if slash_is_regex && let Some(next) = try_skip_js_regex_literal(bytes, index) {
-                    index = next;
-                    slash_is_regex = false;
-                } else {
-                    index += 1;
-                    slash_is_regex = true;
-                    object_brace_allowed = true;
-                }
-            }
-            byte if is_js_ident_start(byte) => {
-                let end = skip_js_ident(bytes, index);
-                let ident = &bytes[index..end];
-                if !is_member_access
-                    && ident == b"tools"
-                    && let Some((name, open_paren)) = parse_direct_tools_callee(bytes, index)
-                {
-                    paren_stack.push(ParenKind::Expression);
-                    let span_idx = spans.len();
-                    spans.push(DirectToolsCallSpan {
-                        start: span_prefix_start.unwrap_or(index),
-                        end: bytes.len().saturating_sub(1),
-                        name,
-                    });
-                    open_calls.push((span_idx, paren_stack.len()));
-                    slash_is_regex = true;
-                    object_brace_allowed = true;
-                    index = open_paren + 1;
-                } else if is_member_access {
-                    slash_is_regex = false;
-                    index = end;
-                } else {
-                    control_paren_pending =
-                        matches!(ident, b"if" | b"while" | b"for" | b"with" | b"catch");
-                    let in_control_header = paren_stack.last() == Some(&ParenKind::ControlHeader);
-                    slash_is_regex =
-                        is_js_regex_prefix_keyword(ident) || (ident == b"of" && in_control_header);
-                    object_brace_allowed =
-                        is_js_object_prefix_keyword(ident) || (ident == b"of" && in_control_header);
-                    index = end;
-                }
-            }
-            _ => {
-                slash_is_regex = true;
-                object_brace_allowed = true;
-                index += 1;
-            }
+            earliest = Some(await_pos);
+            target = await_pos;
         }
     }
+    earliest
+}
 
-    spans
-        .into_iter()
-        .rev()
-        .find(|span| span.start <= target_end && target_start <= span.end)
-        .map(|span| span.name)
+fn matching_call_close_paren(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    lines: &[&str],
+    open_paren: usize,
+) -> Option<usize> {
+    let open_line = line_number_at_offset(code, lines, open_paren)?;
+    let mut unclosed = String::with_capacity(code.len() + 1);
+    unclosed.push_str(&code[..=open_paren]);
+    unclosed.push('[');
+    unclosed.push_str(&code[open_paren + 1..]);
+    let Err(Some(err_loc)) = compile_program_probe(ctx, &unclosed) else {
+        return None;
+    };
+    let err_col = err_loc.col?;
+    let err_line = *lines.get(err_loc.line.saturating_sub(1))?;
+    let err_line_start = err_line.as_ptr() as usize - code.as_ptr() as usize;
+    let close_col_offset = if err_loc.line == open_line {
+        err_col.checked_sub(2)?
+    } else {
+        err_col.checked_sub(1)?
+    };
+    let close_paren = err_line_start + close_col_offset;
+    if close_paren < open_paren || code.as_bytes().get(close_paren) != Some(&b')') {
+        return None;
+    }
+    let mut closed = String::with_capacity(code.len() + 3);
+    closed.push_str(&code[..=open_paren]);
+    closed.push('[');
+    closed.push_str(&code[open_paren + 1..close_paren]);
+    closed.push_str("\n]");
+    closed.push_str(&code[close_paren..]);
+    compile_program_probe(ctx, &closed)
+        .is_ok()
+        .then_some(close_paren)
+}
+
+fn line_number_at_offset(code: &str, lines: &[&str], offset: usize) -> Option<usize> {
+    let base = code.as_ptr() as usize;
+    lines
+        .iter()
+        .position(|line| {
+            let start = line.as_ptr() as usize - base;
+            start <= offset && offset <= start + line.len()
+        })
+        .map(|idx| idx + 1)
 }
 
 fn is_js_line_terminator(bytes: &[u8], index: usize) -> bool {
     matches!(bytes[index], b'\n' | b'\r')
         || bytes[index..].starts_with("\u{2028}".as_bytes())
         || bytes[index..].starts_with("\u{2029}".as_bytes())
-}
-
-fn utf8_char_width(first_byte: u8) -> usize {
-    match first_byte {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xFF => 4,
-        0x80..=0xBF => 1,
-    }
 }
 
 fn skip_js_line_comment(bytes: &[u8], mut index: usize) -> usize {
@@ -1619,14 +1494,17 @@ fn skip_js_block_comment(bytes: &[u8], mut index: usize) -> usize {
     bytes.len()
 }
 
-fn skip_js_trivia(bytes: &[u8], mut index: usize) -> usize {
+fn skip_js_trivia(code: &str, mut index: usize) -> usize {
+    let bytes = code.as_bytes();
     while index < bytes.len() {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
-        } else if bytes[index..].starts_with(b"//") {
+        if bytes[index..].starts_with(b"//") {
             index = skip_js_line_comment(bytes, index + 2);
         } else if bytes[index..].starts_with(b"/*") {
             index = skip_js_block_comment(bytes, index + 2);
+        } else if let Some(ch) = code[index..].chars().next()
+            && ch.is_whitespace()
+        {
+            index += ch.len_utf8();
         } else {
             break;
         }
@@ -1634,211 +1512,107 @@ fn skip_js_trivia(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
-fn skip_js_ident(bytes: &[u8], start: usize) -> usize {
-    let mut index = start;
-    while index < bytes.len() && is_js_ident_continue(bytes[index]) {
-        index += 1;
-    }
-    index
-}
-
-fn skip_js_number(bytes: &[u8], start: usize) -> usize {
-    let mut index = start;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-    }
-    index = skip_js_ident(bytes, index);
-    if bytes.get(index) == Some(&b'.') && bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
-        index = skip_js_ident(bytes, index + 1);
-    }
-    index
-}
-
-fn try_skip_js_regex_literal(bytes: &[u8], slash_index: usize) -> Option<usize> {
-    let mut index = slash_index + 1;
-    let mut in_class = false;
+fn skip_quoted_js_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let quote = bytes[start];
+    let mut index = start + 1;
     while index < bytes.len() {
         if is_js_line_terminator(bytes, index) {
             return None;
         }
         match bytes[index] {
-            b'\\' => {
-                index += 1;
-                if index >= bytes.len() || is_js_line_terminator(bytes, index) {
-                    return None;
-                }
-                index += utf8_char_width(bytes[index]).min(bytes.len() - index);
-            }
-            b'[' => {
-                in_class = true;
-                index += 1;
-            }
-            b']' => {
-                in_class = false;
-                index += 1;
-            }
-            b'/' if !in_class => {
-                return Some(skip_js_ident(bytes, index + 1));
-            }
-            byte => {
-                index += utf8_char_width(byte).min(bytes.len() - index);
-            }
+            b'\\' => index = (index + 2).min(bytes.len()),
+            byte if byte == quote => return Some(index + 1),
+            _ => index += 1,
         }
     }
     None
 }
 
-fn skip_quoted_js_string(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
-    let mut index = start + 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index = (index + 2).min(bytes.len()),
-            byte if byte == quote => return index + 1,
-            _ => index += 1,
-        }
-    }
-    bytes.len()
-}
-
-fn advance_template_static(bytes: &[u8], mut index: usize) -> TemplateAdvance {
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index = (index + 2).min(bytes.len()),
-            b'`' => return TemplateAdvance::Closed(index + 1),
-            b'$' if bytes.get(index + 1) == Some(&b'{') => {
-                return TemplateAdvance::Interpolation(index + 2);
-            }
-            _ => index += 1,
-        }
-    }
-    TemplateAdvance::Closed(bytes.len())
-}
-
-fn is_js_regex_prefix_keyword(ident: &[u8]) -> bool {
-    matches!(
-        ident,
-        b"return"
-            | b"throw"
-            | b"case"
-            | b"delete"
-            | b"void"
-            | b"typeof"
-            | b"new"
-            | b"in"
-            | b"instanceof"
-            | b"do"
-            | b"else"
-            | b"yield"
-            | b"await"
-            | b"default"
-            | b"extends"
-            | b"break"
-            | b"continue"
-    )
-}
-
-fn is_js_object_prefix_keyword(ident: &[u8]) -> bool {
-    matches!(
-        ident,
-        b"return"
-            | b"throw"
-            | b"case"
-            | b"delete"
-            | b"void"
-            | b"typeof"
-            | b"new"
-            | b"in"
-            | b"instanceof"
-            | b"yield"
-            | b"await"
-            | b"default"
-    )
-}
-
-fn is_js_keyword_at(bytes: &[u8], index: usize, keyword: &[u8]) -> bool {
-    bytes[index..].starts_with(keyword)
-        && (index == 0 || !is_js_ident_continue(bytes[index - 1]))
-        && !bytes
-            .get(index + keyword.len())
-            .is_some_and(|b| is_js_ident_continue(*b))
-}
-
-fn parse_direct_tools_callee(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if start > 0 {
-        let prev = bytes[start - 1];
-        if is_js_ident_continue(prev) || prev == b'.' {
-            return None;
-        }
+fn parse_direct_tools_callee(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    start: usize,
+) -> Option<(String, usize)> {
+    let bytes = code.as_bytes();
+    if start > 0 && (is_js_ascii_ident_continue(bytes[start - 1]) || bytes[start - 1] == b'.') {
+        return None;
     }
     if bytes
         .get(start + 5)
-        .is_some_and(|b| is_js_ident_continue(*b))
+        .is_some_and(|b| is_js_ascii_ident_continue(*b))
     {
         return None;
     }
-    let cursor = skip_js_trivia(bytes, start + 5);
+    let cursor = skip_js_trivia(code, start + 5);
     let (name, after_prop) = match bytes.get(cursor) {
         Some(&b'.') => {
-            let name_start = skip_js_trivia(bytes, cursor + 1);
-            if !bytes.get(name_start).is_some_and(|b| is_js_ident_start(*b)) {
+            let name_start = skip_js_trivia(code, cursor + 1);
+            let mut chars = code[name_start..].char_indices();
+            let (_, first) = chars.next()?;
+            if !is_js_prop_char(first, true) {
                 return None;
             }
-            let mut name_end = name_start + 1;
-            while bytes
-                .get(name_end)
-                .is_some_and(|b| is_js_ident_continue(*b))
-            {
-                name_end += 1;
-            }
-            let name = std::str::from_utf8(&bytes[name_start..name_end]).ok()?;
-            (name, name_end)
-        }
-        Some(&b'[') => {
-            let quote_pos = skip_js_trivia(bytes, cursor + 1);
-            let Some(&quote @ (b'"' | b'\'')) = bytes.get(quote_pos) else {
-                return None;
-            };
-            let name_start = quote_pos + 1;
-            let mut name_end = name_start;
-            while let Some(&byte) = bytes.get(name_end) {
-                if byte == quote || byte == b'\\' {
+            let mut name_end = name_start + first.len_utf8();
+            for (rel, ch) in chars {
+                if is_js_prop_char(ch, false) {
+                    name_end = name_start + rel + ch.len_utf8();
+                } else {
                     break;
                 }
-                name_end += 1;
             }
-            if bytes.get(name_end) != Some(&quote) {
+            (code[name_start..name_end].to_owned(), name_end)
+        }
+        Some(&b'[') => {
+            let quote_pos = skip_js_trivia(code, cursor + 1);
+            if !matches!(bytes.get(quote_pos), Some(b'"' | b'\'')) {
                 return None;
             }
-            let close_bracket = skip_js_trivia(bytes, name_end + 1);
+            let after_quote = skip_quoted_js_string(bytes, quote_pos)?;
+            let close_bracket = skip_js_trivia(code, after_quote);
             if bytes.get(close_bracket) != Some(&b']') {
                 return None;
             }
-            let name = std::str::from_utf8(&bytes[name_start..name_end]).ok()?;
+            let name = match ctx.eval::<String, _>(&code[quote_pos..after_quote]) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ = ctx.catch();
+                    return None;
+                }
+            };
             (name, close_bracket + 1)
         }
         _ => return None,
     };
     if name.is_empty()
         || matches!(
-            name,
+            name.as_str(),
             "list" | "search" | "schema" | "call" | "then" | "toJSON"
         )
     {
         return None;
     }
-    let open_paren = skip_js_trivia(bytes, after_prop);
+    let open_paren = skip_js_trivia(code, after_prop);
     if bytes.get(open_paren) != Some(&b'(') {
         return None;
     }
-    Some((name.to_owned(), open_paren))
+    Some((name, open_paren))
 }
 
-fn is_js_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+fn is_js_prop_char(ch: char, is_start: bool) -> bool {
+    if ch.is_ascii() {
+        ch == '_'
+            || ch == '$'
+            || if is_start {
+                ch.is_ascii_alphabetic()
+            } else {
+                ch.is_ascii_alphanumeric()
+            }
+    } else {
+        !ch.is_whitespace() && (ch == '\u{200c}' || ch == '\u{200d}' || ch.is_alphanumeric())
+    }
 }
 
-fn is_js_ident_continue(byte: u8) -> bool {
+fn is_js_ascii_ident_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
@@ -1890,19 +1664,22 @@ fn error_json(code: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{UserLocation, direct_tools_call_name, split_source_lines};
+    use rquickjs::{Context, Runtime};
+
+    fn lookup(code: &str, location: UserLocation) -> Option<String> {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        let lines = split_source_lines(code);
+        context.with(|ctx| direct_tools_call_name(&ctx, code, &lines, location))
+    }
 
     #[test]
     fn direct_tools_call_span_does_not_bleed_into_previous_line_without_await() {
         let code = "bad();\ntools.write({});";
-        let lines = split_source_lines(code);
+        assert_eq!(lookup(code, UserLocation { line: 1, col: None }), None);
         assert_eq!(
-            direct_tools_call_name(code, &lines, UserLocation { line: 1, col: None }),
-            None
-        );
-        assert_eq!(
-            direct_tools_call_name(
+            lookup(
                 code,
-                &lines,
                 UserLocation {
                     line: 1,
                     col: Some(7),
@@ -1911,49 +1688,34 @@ mod tests {
             None
         );
         assert_eq!(
-            direct_tools_call_name(code, &lines, UserLocation { line: 2, col: None }),
+            lookup(code, UserLocation { line: 2, col: None }),
             Some("write".into())
         );
 
-        let commented_await = "bad(); // await\ntools.write({});";
-        let commented_lines = split_source_lines(commented_await);
         assert_eq!(
-            direct_tools_call_name(
-                commented_await,
-                &commented_lines,
+            lookup(
+                "bad(); // await\ntools.write({});",
                 UserLocation { line: 1, col: None },
             ),
             None
         );
-
-        let member_await = "obj.await\ntools.write({});";
-        let member_lines = split_source_lines(member_await);
         assert_eq!(
-            direct_tools_call_name(
-                member_await,
-                &member_lines,
+            lookup(
+                "obj.await\ntools.write({});",
                 UserLocation { line: 1, col: None },
             ),
             None
         );
-
-        let next_line_await = "bad();\nawait tools.write({});";
-        let next_line_await_lines = split_source_lines(next_line_await);
         assert_eq!(
-            direct_tools_call_name(
-                next_line_await,
-                &next_line_await_lines,
+            lookup(
+                "bad();\nawait tools.write({});",
                 UserLocation { line: 1, col: None },
             ),
             None
         );
-
-        let multiline_await = "await\n  tools[\"echo\"]({ text: \"hi\" });";
-        let multiline_await_lines = split_source_lines(multiline_await);
         assert_eq!(
-            direct_tools_call_name(
-                multiline_await,
-                &multiline_await_lines,
+            lookup(
+                "await\n  tools[\"echo\"]({ text: \"hi\" });",
                 UserLocation { line: 1, col: None },
             ),
             Some("echo".into())
@@ -1961,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_tools_call_distinguishes_regex_literals_from_division() {
+    fn direct_tools_call_uses_quickjs_parser_for_regex_division_and_unicode_identifiers() {
         for (code, target_line, expected) in [
             (
                 "const quote = /\"/g;\nawait tools.read({path: 'a.txt'});",
@@ -1989,16 +1751,30 @@ mod tests {
                 Some("read"),
             ),
             (
+                "const 件数 = 24, path = 'a/b';\nconst rate = 件数 / path.split(\"/\").length;\nawait tools.write({path:'out.txt', content:String(rate)});",
+                3,
+                Some("write"),
+            ),
+            (
+                "const \\u4ef6\\u6570 = 24, path = 'a/b';\nconst rate = \\u4ef6\\u6570 / path.split(\"/\").length;\nawait tools.write({path:'out.txt', content:String(rate)});",
+                3,
+                Some("write"),
+            ),
+            (
+                "const 好tools = { write() {} };\n好tools.write({});\nbad();",
+                2,
+                None,
+            ),
+            ("if (cond) foo(); tools[\"write\"]({});", 1, Some("write")),
+            (
                 "const ratio = a / \"tools.write({})\".length;\nbad();",
                 1,
                 None,
             ),
         ] {
-            let lines = split_source_lines(code);
             assert_eq!(
-                direct_tools_call_name(
+                lookup(
                     code,
-                    &lines,
                     UserLocation {
                         line: target_line,
                         col: None,
