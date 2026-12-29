@@ -1691,7 +1691,10 @@ async fn a_stream_silent_for_the_idle_allowance_fails_as_a_network_failure() {
     let mut waiting = Box::pin(stream.next());
     let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
     assert!(waiting.as_mut().poll(&mut context).is_pending());
-    tokio::time::advance(IDLE_ALLOWANCE).await;
+    tokio::time::advance(IDLE_ALLOWANCE / 2).await;
+    feed.push(vec![Ok(StreamPart::Ping)]);
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    tokio::time::advance(IDLE_ALLOWANCE / 2).await;
     let (message, facts) = idle_failure(waiting.as_mut().poll(&mut context));
     assert_eq!(
         facts.reason.as_deref(),

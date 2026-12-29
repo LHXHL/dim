@@ -70,7 +70,9 @@ pub(crate) fn convert_on_route(
     deepseek_web_search: bool,
 ) -> ModelStream {
     let StreamStops { cancel, abort } = stops;
-    let StreamResult { mut stream, .. } = result;
+    let mut stream = result
+        .stream
+        .filter(|part| std::future::ready(!matches!(part, Ok(StreamPart::Ping))));
     Box::pin(async_stream::stream! {
         let lease = lease;
         let message_id = uuid::Uuid::new_v4().to_string();
@@ -476,6 +478,11 @@ pub(crate) fn convert_on_route(
                                 "the provider reported a generation error",
                             )));
                         }
+                        FinishReasonUnified::Interrupted => {
+                            break Some(Err(error(AiMuxError::invalid_response_data(
+                                "Strict stream: the stream ended without a finish_reason",
+                            ), &cancel)));
+                        }
                         FinishReasonUnified::Other => {
                             break Some(Err(reply_failure(
                                 ModelFailureKind::Unknown,
@@ -558,7 +565,7 @@ pub(crate) fn convert_on_route(
                     answered = true;
                     yield Ok(ModelChunk::Source(source));
                 }
-                StreamPart::ResponseMetadata(_)
+                StreamPart::Ping | StreamPart::ResponseMetadata(_)
                 | StreamPart::Raw { .. }
                 | StreamPart::Custom { .. } => {}
             }
