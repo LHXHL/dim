@@ -2505,13 +2505,17 @@ async fn cancel_offline_during_replay(h: &mut Harness, c: &mut Controls, active:
 async fn offline_cancel_stops_the_visible_turn_once_after_withdrawal() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "held").await;
-    c.queued("held", 9).await;
+    let held = c.queued("held", 9).await;
     h.barrier(&mut c, 4).await;
     cancel_offline_during_replay(&mut h, &mut c, turn("active", 10, None)).await;
     let read = c.call("session.history").await;
     assert_eq!(read["params"]["after"], 10);
     c.ok(&read, page(12, json!([])));
     let withdraw = c.stop_submission().await;
+    assert_eq!(
+        withdraw["params"]["submissionId"],
+        held["data"]["submission_id"]
+    );
     h.barrier(&mut c, 8).await;
     c.ok(&withdraw, withdrawn(13));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);

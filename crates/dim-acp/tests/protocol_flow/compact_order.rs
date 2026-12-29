@@ -531,12 +531,16 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         c.event("main", compacting(10));
         h.state("running").await;
         h.unkeyed(3, "held").await;
-        c.queued("held", 11).await;
+        let held = c.queued("held", 11).await;
         h.barrier(&mut c, 4).await;
         h.prompt(5, "shared").await;
         let lookup = c.call("session.input_lookup").await;
         h.cancel().await;
         let withdraw = c.stop_submission().await;
+        assert_eq!(
+            withdraw["params"]["submissionId"],
+            held["data"]["submission_id"]
+        );
         let message = input(&lookup, "shared-msg", sequence);
         if sequence == 12 {
             c.event("main", message.clone());

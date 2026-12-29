@@ -4428,15 +4428,25 @@ async fn two_prewrite_refusals_advance_keyed_retry_on_same_connection() {
 }
 
 #[tokio::test]
-async fn lost_stop_reply_unblocks_next_prompt_on_submission_cancelled_or_timeout() {
+async fn lost_stop_reply_unblocks_next_prompt_after_timeout() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "first").await;
     let submit = c.call("session.submit").await;
     h.cancel().await;
-    let _lost_stop = c.stop_submission().await;
+    let lost_stop = c.stop_submission().await;
+    assert_eq!(
+        lost_stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
     c.reject(&submit, "submission_cancelled");
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
     h.unkeyed(4, "next").await;
+    h.barrier(&mut c, 5).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    h.deadline = Instant::now() + Duration::from_secs(3);
+    c.deadline = h.deadline;
     let next = c.call("session.submit").await;
     c.ok(&next, receipt("main", input(&next, "next", 9), "released"));
     assert_eq!(h.answer(4).await["result"]["messageId"], "next");
@@ -4453,6 +4463,7 @@ async fn lost_stop_reply_unblocks_next_prompt_on_submission_cancelled_or_timeout
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
     h.deadline = Instant::now() + Duration::from_secs(3);
+    c.deadline = h.deadline;
     let next = c.call("session.submit").await;
     c.ok(
         &next,
@@ -4483,6 +4494,7 @@ async fn close_timeout_unblocks_held_prompt_with_hung_stop_reply() {
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
     h.deadline = Instant::now() + Duration::from_secs(3);
+    c.deadline = h.deadline;
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
     c.event("main", terminal("held", 10, "deleted"));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
@@ -4638,6 +4650,102 @@ async fn lost_released_stop_reply_retries_once_after_reconnect_and_settles_on_no
     let next = c.call("session.submit").await;
     c.ok(&next, receipt("main", input(&next, "next", 11), "released"));
     assert_eq!(h.answer(5).await["result"]["messageId"], "next");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn wanted_released_submission_survives_consumed_until_queued_stop_replies() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.unkeyed(4, "later").await;
+    let later = c.queued("b", 11).await;
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    let stop_b = c.stop_submission().await;
+    assert_eq!(
+        stop_b["params"]["submissionId"],
+        later["data"]["submission_id"]
+    );
+    c.event("main", turn("a", 12, None));
+    h.state("running").await;
+    c.event("main", terminal("one", 13, "consumed"));
+    assert!(collect_stops(&mut h, &mut c, 10).await.is_empty());
+    c.event("main", terminal("b", 14, "deleted"));
+    c.ok(&stop_b, withdrawn(14));
+    assert_eq!(h.answer(4).await["error"]["code"], -32800);
+    let stop_a = c.stop_submission().await;
+    assert_eq!(
+        stop_a["params"],
+        json!({"sessionId":"session","submissionId":sid})
+    );
+    c.ok(&stop_a, turn_stopped(15));
+    c.event("main", turn("a", 15, Some("cancelled")));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn none_after_in_flight_binding_recovers_on_disconnect_and_repeat_cancel() {
+    for state in ["deleted", "queued"] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "queued").await;
+        let submit = c.call("session.submit").await;
+        let sid = submit["params"]["submissionId"].clone();
+        h.cancel_request(3).await;
+        let stop = c.stop_submission().await;
+        assert_eq!(stop["params"]["submissionId"], sid);
+        let item = input(&submit, "held", 9);
+        c.event("main", item.clone());
+        c.ok(&submit, inserted(&submit, item.clone()));
+        h.barrier(&mut c, 4).await;
+        c.ok(&stop, stop_none());
+        let read = c.call("session.input_lookup").await;
+        assert_eq!(read["params"]["submissionId"], sid);
+        c.frames.send(json!("fixture")).unwrap();
+        c.attach("other").await;
+        let again = c.call("session.input_lookup").await;
+        assert_eq!(again["params"]["submissionId"], sid);
+        c.ok(&again, accepted("main", item, state));
+        if state == "queued" {
+            let retry = c.stop_submission().await;
+            assert_eq!(retry["params"], json!({"sessionId":"session","submissionId":sid}));
+            c.ok(&retry, withdrawn(10));
+        }
+        assert_eq!(h.answer(3).await["error"]["code"], -32800);
+        h.finish().await;
+    }
+
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("active", 9, None));
+    h.state("running").await;
+    h.unkeyed(3, "queued").await;
+    let submit = c.call("session.submit").await;
+    let sid = submit["params"]["submissionId"].clone();
+    h.cancel_request(3).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(stop["params"]["submissionId"], sid);
+    let queued = input(&submit, "held", 10);
+    c.event("main", queued.clone());
+    c.ok(&submit, inserted(&submit, queued.clone()));
+    h.barrier(&mut c, 4).await;
+    c.ok(&stop, stop_none());
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    h.barrier(&mut c, 6).await;
+    c.event("main", terminal("held", 11, "deleted"));
+    let lookup = c.call("session.input_lookup").await;
+    assert_eq!(lookup["params"]["submissionId"], sid);
+    c.ok(&lookup, accepted("main", queued, "deleted"));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    let turn_stop = c.call("session.stop").await;
+    assert_eq!(
+        turn_stop["params"],
+        json!({"sessionId":"session","branchId":"main","turnId":"active"})
+    );
+    c.ok(&turn_stop, json!({"stopped":true,"sequence":12}));
+    c.event("main", turn("active", 12, Some("cancelled")));
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
 
