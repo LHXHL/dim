@@ -225,6 +225,19 @@ pub fn call(id: &str, input: Value) -> ToolCall {
     }
 }
 
+pub async fn wait_for_process_holds_to_clear(server: &RunningServer) {
+    let activity = server
+        .service::<dim_app_server::ProcessActivity>()
+        .expect("App Server provides processActivity");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while activity.holds() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("process holds are released before idle shutdown");
+}
+
 pub async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
         while !check() {

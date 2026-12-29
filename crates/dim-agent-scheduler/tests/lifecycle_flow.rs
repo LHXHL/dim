@@ -56,6 +56,7 @@ async fn an_accepted_launch_survives_idle_shutdown_before_its_session_exists() {
         .await
         .unwrap();
     retention(home.path(), retained + 2).await;
+    wait_for_process_holds_to_clear(&server).await;
     client
         .rpc("daemon.shutdown", json!({"ifIdle": true}))
         .await
