@@ -5698,36 +5698,37 @@ async fn v2_fork_queues_immediate_direct_goal_control_during_catchup() {
 
     h.request(2, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
         .await;
-    let (forked, _) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
-        match call["method"].as_str().unwrap_or_default() {
-            "session.summaries" | "session.list" => {
-                c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
-                true
-            }
-            "session.turn.get" => {
-                c.ok(
-                    &call,
-                    json!({"branchId": "main", "through": 4, "turn": null}),
-                );
-                true
-            }
-            "session.fork" => {
-                c.ok(&call, json!({"sessionId": "fork-goal"}));
-                true
-            }
-            "session.attach" => {
-                c.ok(
-                    &call,
-                    json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
-                );
-                true
-            }
-            "session.branches" => {
-                c.ok(&call, single_branch_directory(4));
-                true
-            }
-            _ => false,
+    let (forked, _) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| match call["method"]
+        .as_str()
+        .unwrap_or_default()
+    {
+        "session.summaries" | "session.list" => {
+            c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+            true
         }
+        "session.turn.get" => {
+            c.ok(
+                &call,
+                json!({"branchId": "main", "through": 4, "turn": null}),
+            );
+            true
+        }
+        "session.fork" => {
+            c.ok(&call, json!({"sessionId": "fork-goal"}));
+            true
+        }
+        "session.attach" => {
+            c.ok(
+                &call,
+                json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
+            );
+            true
+        }
+        "session.branches" => {
+            c.ok(&call, single_branch_directory(4));
+            true
+        }
+        _ => false,
     })
     .await;
     assert_eq!(forked["result"]["sessionId"], "fork-goal", "{forked}");
