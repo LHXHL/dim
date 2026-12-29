@@ -264,9 +264,36 @@ pub struct Code {
     pub isolated: bool,
 }
 
+const MANIFEST_FIELDS: [&str; 10] = [
+    "$schema",
+    "name",
+    "version",
+    "description",
+    "dependencies",
+    "code",
+    "skills",
+    "mcp",
+    "hooks",
+    "ui",
+];
+const CODE_FIELDS: [&str; 6] = [
+    "entry",
+    "inject",
+    "provides",
+    "instanceNames",
+    "config",
+    "isolated",
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestFile {
+    #[serde(rename = "$schema", default)]
+    #[expect(
+        dead_code,
+        reason = "the manifest's `$schema` is accepted and not read"
+    )]
+    schema: Option<String>,
     name: String,
     version: Option<String>,
     #[serde(default)]
@@ -303,12 +330,33 @@ fn invalid(field: &str, reason: impl std::fmt::Display) -> PluginError {
     PluginError::new("invalid_manifest", format!("{field}: {reason}"))
 }
 
+fn has_unknown_manifest_field(bytes: &[u8]) -> bool {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    if root
+        .keys()
+        .any(|key| !MANIFEST_FIELDS.contains(&key.as_str()))
+    {
+        return true;
+    }
+    root.get("code")
+        .and_then(Value::as_object)
+        .is_some_and(|code| code.keys().any(|key| !CODE_FIELDS.contains(&key.as_str())))
+}
+
 impl Manifest {
     pub fn read(dir: &Path) -> Result<Self, PluginError> {
-        let path = inside(dir, MANIFEST, MANIFEST)?;
+        let dir = std::fs::canonicalize(dir).map_err(|error| invalid(MANIFEST, error))?;
+        let path = inside(&dir, MANIFEST, MANIFEST)?;
         let bytes = std::fs::read(&path).map_err(|error| invalid(MANIFEST, error))?;
-        let file: ManifestFile =
-            serde_json::from_slice(&bytes).map_err(|error| invalid(MANIFEST, error))?;
+        let file: ManifestFile = serde_json::from_slice(&bytes).map_err(|error| {
+            if has_unknown_manifest_field(&bytes) {
+                PluginError::new("unknown_manifest_field", format!("{MANIFEST}: {error}"))
+            } else {
+                invalid(MANIFEST, error)
+            }
+        })?;
         if file.name.is_empty() || file.name.chars().any(char::is_control) {
             return Err(invalid("name", "must be a non-empty name"));
         }
@@ -329,7 +377,7 @@ impl Manifest {
                 if !dir.join(name).is_file() {
                     return Err(invalid("dependencies", format!("the plugin has no {name}")));
                 }
-                inside(dir, name, "dependencies")?;
+                inside(&dir, name, "dependencies")?;
             }
         }
         let code = file
@@ -343,7 +391,7 @@ impl Manifest {
                         ));
                     }
                 }
-                let entry = inside(dir, &code.entry, "code.entry")?;
+                let entry = inside(&dir, &code.entry, "code.entry")?;
                 if !entry.is_file() {
                     return Err(invalid("code.entry", "is not a file"));
                 }
@@ -364,21 +412,37 @@ impl Manifest {
             })
             .transpose()?;
         let path = |value: Option<String>, field| {
-            value.map(|value| inside(dir, &value, field)).transpose()
+            value.map(|value| inside(&dir, &value, field)).transpose()
         };
+        let skills = path(file.skills, "skills")?;
+        if let Some(skills_dir) = skills.as_deref().filter(|path| path.is_dir()) {
+            super::acquire::check_links(&dir, skills_dir)?;
+        }
+        let ui = file
+            .ui
+            .map(|value| {
+                if let Some(root) = value.get("root").and_then(Value::as_str)
+                    && let Ok(ui_root) = inside(&dir, root, "ui.root")
+                    && ui_root.is_dir()
+                {
+                    super::acquire::check_links(&dir, &ui_root)?;
+                }
+                Ok::<_, PluginError>(
+                    crate::ui::extensions::manifest::Package::read(&dir, value).unwrap_or_else(
+                        |message| crate::ui::extensions::manifest::Package::Rejected { message },
+                    ),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             name: file.name,
             version,
             dependencies: file.dependencies,
             code,
-            skills: path(file.skills, "skills")?,
+            skills,
             mcp: path(file.mcp, "mcp")?,
             hooks: path(file.hooks, "hooks")?,
-            ui: file.ui.map(|value| {
-                crate::ui::extensions::manifest::Package::read(dir, value).unwrap_or_else(
-                    |message| crate::ui::extensions::manifest::Package::Rejected { message },
-                )
-            }),
+            ui,
         })
     }
 

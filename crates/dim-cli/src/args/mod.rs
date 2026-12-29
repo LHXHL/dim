@@ -221,9 +221,14 @@ Commands:
 
   plugin list                     List plugins by name, the one in use
                                   and its status
-  plugin install PATH|GIT_URL [--ref R] [--id ID] [--no-enable]
+  plugin slots [--json]           List replaceable built-in and default slots
+  plugin init DIR [--template tool|slot|ui|pack] [--slot SLOT] [--force]
+                                  Generate a zero-build TypeScript scaffold
+  plugin check [DIR] [--json]     Validate a local plugin directory offline
+  plugin install PATH|GIT_URL [--ref R] [--id ID] [--replace SLOT]
+                 [--overwrite] [--no-enable]
                                   Install a plugin and turn it on
-  plugin install --optional NAME [--id ID] [--no-enable]
+  plugin install --optional NAME [--id ID] [--overwrite] [--no-enable]
                                   Install an optional plugin the release ships
   plugin enable NAME [--use ID|builtin|default]
   plugin disable NAME
@@ -231,7 +236,11 @@ Commands:
   plugin update ID                Load the latest commit of a Git plugin
   plugin remove ID
   runtime list                    List the plugin runtimes and their state
-  runtime install node|python|uv  Turn a plugin runtime on and acquire it
+  runtime install node|python|uv  Acquire a plugin runtime and persist auto=on
+  runtime enable NAME             Enable auto-start for a runtime (alias for
+                                  runtime config NAME --auto on)
+  runtime disable NAME            Disable auto-start for a runtime (alias for
+                                  runtime config NAME --auto off)
   runtime config NAME             Set a runtime's --source or --auto
                                   and apply it
 
@@ -1312,6 +1321,16 @@ impl Options {
                     options.action = match value(&mut args)?.as_str() {
                         "list" => Action::RuntimeList,
                         "install" => Action::RuntimeInstall(value(&mut args)?),
+                        "enable" => Action::RuntimeConfig {
+                            name: value(&mut args)?,
+                            source: None,
+                            auto: Some(true),
+                        },
+                        "disable" => Action::RuntimeConfig {
+                            name: value(&mut args)?,
+                            source: None,
+                            auto: Some(false),
+                        },
                         "config" => {
                             let name = value(&mut args)?;
                             let (mut source, mut auto) = (None, None);
@@ -1352,7 +1371,7 @@ impl Options {
                         }
                         _ => {
                             return Err(
-                                "Use runtime list, runtime install or runtime config".into()
+                                "Use runtime list, runtime install, runtime enable, runtime disable or runtime config".into(),
                             );
                         }
                     };
@@ -2251,12 +2270,17 @@ impl Options {
         }
         if options.json
             && !matches!(
-                options.action,
+                &options.action,
                 Action::Exec
                     | Action::Migration(_)
                     | Action::Modality(_)
                     | Action::Worktree(_)
                     | Action::Env(_)
+            )
+            && !matches!(
+                &options.action,
+                Action::Plugin { method, .. }
+                    if matches!(method.as_str(), "plugin.slots" | "plugin.check")
             )
         {
             return Err(
@@ -3565,5 +3589,51 @@ mod worktree_tests {
             crate::commands::env::normalize_link_plugin_name("go:link-tailscale"),
             "go:link-tailscale"
         );
+    }
+
+    #[test]
+    fn runtime_enable_disable_and_plugin_json_flags_parse() {
+        let enabled = parse(&["runtime", "enable", "node"]).unwrap();
+        assert!(matches!(
+            enabled.action,
+            Action::RuntimeConfig {
+                ref name,
+                source: None,
+                auto: Some(true),
+            } if name == "node"
+        ));
+
+        let disabled = parse(&["runtime", "disable", "python"]).unwrap();
+        assert!(matches!(
+            disabled.action,
+            Action::RuntimeConfig {
+                ref name,
+                source: None,
+                auto: Some(false),
+            } if name == "python"
+        ));
+
+        let slots_prefix_json = parse(&["--json", "plugin", "slots"]).unwrap();
+        assert!(slots_prefix_json.json);
+        assert!(matches!(
+            slots_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.slots"
+        ));
+
+        let slots_suffix_json = parse(&["plugin", "slots", "--json"]).unwrap();
+        assert!(matches!(
+            slots_suffix_json.action,
+            Action::Plugin { ref method, ref params }
+                if method == "plugin.slots" && params["__json"] == true
+        ));
+
+        let check_prefix_json = parse(&["--json", "plugin", "check", "./demo"]).unwrap();
+        assert!(check_prefix_json.json);
+        assert!(matches!(
+            check_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.check"
+        ));
+
+        assert!(parse(&["--json", "plugin", "list"]).is_err());
     }
 }

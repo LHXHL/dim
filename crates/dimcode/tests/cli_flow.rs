@@ -20,6 +20,8 @@ mod lines;
 mod mcp;
 #[path = "cli_flow/permission.rs"]
 mod permission;
+#[path = "cli_flow/plugin.rs"]
+mod plugin;
 #[path = "cli_flow/settings.rs"]
 mod settings;
 #[path = "cli_flow/staged_update.rs"]

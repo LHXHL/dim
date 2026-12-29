@@ -5520,3 +5520,531 @@ export default Object.freeze({{
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_error_codes_and_schema_manifest_preserve_redaction() {
+    let home = home();
+    let (server, _, _) = start(config(&home)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let schema_dir = home.join("schema-plugin");
+    std::fs::create_dir_all(schema_dir.join("skills")).unwrap();
+    std::fs::write(
+        schema_dir.join("dim-plugin.json"),
+        json!({
+            "$schema": "./node_modules/dimcode/schemas/dim-plugin.schema.json",
+            "name": "schema-plugin",
+            "skills": "skills"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": schema_dir}}),
+    )
+    .await;
+    assert_ok(&installed);
+
+    let unknown_dir = home.join("unknown-field-plugin");
+    std::fs::create_dir_all(&unknown_dir).unwrap();
+    std::fs::write(
+        unknown_dir.join("dim-plugin.json"),
+        json!({
+            "name": "unknown-field-plugin",
+            "secretExtraKey": "leaked-value-123"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": unknown_dir}}),
+    )
+    .await;
+    assert_eq!(app_error(&refused), "unknown_manifest_field", "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["errorCode"], "unknown_manifest_field",
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field"),
+        "{refused}"
+    );
+    for secret in ["secretExtraKey", "leaked-value-123"] {
+        assert!(!refused.to_string().contains(secret), "{refused}");
+    }
+
+    #[cfg(unix)]
+    {
+        let escape_dir = home.join("ui-escape-plugin");
+        let outside = home.join("outside-ui-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.js"), "export default {}\n").unwrap();
+        std::fs::create_dir_all(escape_dir.join("ui")).unwrap();
+        std::os::unix::fs::symlink(&outside, escape_dir.join("ui/leak")).unwrap();
+        std::fs::write(
+            escape_dir.join("dim-plugin.json"),
+            json!({
+                "name": "ui-escape-plugin",
+                "ui": {
+                    "version": 1,
+                    "root": "ui",
+                    "panels": [{
+                        "id": "demo",
+                        "title": {"default": "Demo"},
+                        "entry": "leak/secret.js",
+                        "placement": "session-panel",
+                        "requires": [],
+                        "methods": []
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let escaped = call(
+            &mut client,
+            "plugin.install",
+            json!({"source": {"path": escape_dir}}),
+        )
+        .await;
+        assert_eq!(app_error(&escaped), "invalid_manifest", "{escaped}");
+        assert!(
+            !escaped.to_string().contains("outside-ui-secret"),
+            "{escaped}"
+        );
+    }
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_install_replace_and_overwrite_with_id_on_native_plugins() {
+    let home = home();
+    std::fs::create_dir_all(&home).unwrap();
+    let shipped = plugin_dir(&home.join("shipped"), "helper");
+    let defaults = home.join("defaults.json");
+    std::fs::write(
+        &defaults,
+        json!({
+            "plugins": {"helper": shipped},
+            "locked": ["PluginManager", "Rpc", "Transport"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cfg = ServerConfig {
+        product_home: Some(home.clone()),
+        target_home: Some(home.join("rust")),
+        plugin_defaults: Some(defaults),
+        ..Default::default()
+    };
+    let (server, _, _) = start(cfg).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let alt_helper = plugin_dir(&home.join("src"), "alt-helper");
+    std::fs::create_dir_all(alt_helper.join("skills/alt-helper-skill")).unwrap();
+    std::fs::write(
+        alt_helper.join("skills/alt-helper-skill/SKILL.md"),
+        "---\nname: alt-helper-skill\ndescription: alt\n---\nbody\n",
+    )
+    .unwrap();
+
+    let unknown_slot = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": alt_helper}, "replace": "DoesNotExist"}),
+    )
+    .await;
+    assert_eq!(app_error(&unknown_slot), "slot_not_found", "{unknown_slot}");
+
+    let locked_slot = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": alt_helper}, "replace": "PluginManager"}),
+    )
+    .await;
+    assert_eq!(app_error(&locked_slot), "plugin_locked", "{locked_slot}");
+
+    let replaced = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": alt_helper}, "replace": "helper"}),
+    )
+    .await;
+    assert_ok(&replaced);
+    assert_eq!(replaced["result"]["name"], "helper", "{replaced}");
+    assert_eq!(replaced["result"]["id"], "alt-helper", "{replaced}");
+    assert_eq!(replaced["result"]["enabled"], true, "{replaced}");
+
+    let listed = call(&mut client, "plugin.list", json!({})).await;
+    assert_ok(&listed);
+    let helper_row = item(&listed, "helper");
+    assert_eq!(helper_row["use"], "alt-helper", "{helper_row}");
+    let reloaded = call(&mut client, "plugin.reload", json!({"name": "helper"})).await;
+    assert_ok(&reloaded);
+
+    let has_provides = listed["result"].as_array().unwrap().iter().any(|entry| {
+        entry["locked"] == false
+            && entry
+                .get("provides")
+                .and_then(Value::as_array)
+                .is_some_and(|services| !services.is_empty())
+    });
+    assert!(
+        has_provides,
+        "unlocked builtin slots should surface live provides in plugin.list: {listed}"
+    );
+
+    let v1 = plugin_dir(&home.join("native-v1"), "native-demo");
+    std::fs::create_dir_all(v1.join("skills/native-v1-skill")).unwrap();
+    std::fs::write(
+        v1.join("skills/native-v1-skill/SKILL.md"),
+        "---\nname: native-v1-skill\ndescription: v1\n---\nbody\n",
+    )
+    .unwrap();
+    let v2 = plugin_dir(&home.join("native-v2"), "native-demo");
+    std::fs::create_dir_all(v2.join("skills/native-v2-skill")).unwrap();
+    std::fs::write(
+        v2.join("skills/native-v2-skill/SKILL.md"),
+        "---\nname: native-v2-skill\ndescription: v2\n---\nbody\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &call(
+            &mut client,
+            "plugin.install",
+            json!({"source": {"path": v1}, "id": "my-native"}),
+        )
+        .await,
+    );
+    let duplicate = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": v2}, "id": "my-native"}),
+    )
+    .await;
+    assert_eq!(app_error(&duplicate), "plugin_exists", "{duplicate}");
+
+    let overwritten = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": v2}, "id": "my-native", "overwrite": true}),
+    )
+    .await;
+    assert_ok(&overwritten);
+    assert_eq!(overwritten["result"]["id"], "my-native", "{overwritten}");
+
+    let skills = call(&mut client, "skills.catalog", json!({})).await;
+    let skill_names: Vec<&str> = skills["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(skill_names.contains(&"native-v2-skill"), "{skills}");
+    assert!(!skill_names.contains(&"native-v1-skill"), "{skills}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pack_guard_allows_tool_call_and_failed_overwrite_preserves_active_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = home();
+    let mut cfg = config(&home);
+    let db_path = home.join("dim.sqlite");
+    cfg.target_home = None;
+    cfg.database_path = Some(db_path.clone());
+    cfg.unix_path = Some(home.join("ipc/server.sock"));
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let guard_ran = home.join("guard-ran");
+
+    let server = serve(hooks_builder(&home), cfg).await.unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    select_fixture_model(&mut client).await;
+
+    let pack_v1 = home.join("src/my pack v1");
+    std::fs::create_dir_all(pack_v1.join("skills/pack-v1-skill")).unwrap();
+    std::fs::create_dir_all(pack_v1.join("hooks")).unwrap();
+    std::fs::create_dir_all(pack_v1.join("scripts")).unwrap();
+    std::fs::write(
+        pack_v1.join("dim-plugin.json"),
+        json!({
+            "name": "pack-guard",
+            "skills": "skills",
+            "hooks": "hooks/hooks.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pack_v1.join("skills/pack-v1-skill/SKILL.md"),
+        "---\nname: pack-v1-skill\ndescription: v1\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_v1.join("hooks/hooks.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"",
+                        "onFailure": "block"
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let guard = pack_v1.join("scripts/guard.sh");
+    std::fs::write(
+        &guard,
+        format!("#!/bin/sh\nprintf 'ran\\n' >> {:?}\nexit 0\n", guard_ran),
+    )
+    .unwrap();
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": pack_v1}, "id": "pack-guard"}),
+    )
+    .await;
+    assert_ok(&installed);
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": work,
+                "permissionPolicy": {"allowedTools": ["wait"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    submit(&mut client, &session, r#"tool:wait {"timeoutMs":1}"#).await;
+    let tool_text = last_tool_text(&server, &session).await;
+    assert!(
+        tool_text.contains("wait ended: timeout"),
+        "PreToolUse pack guard must not block tool calls: {tool_text}"
+    );
+    assert_eq!(lines(&guard_ran), ["ran"]);
+
+    let pack_v2 = home.join("src/pack-v2");
+    std::fs::create_dir_all(pack_v2.join("skills/pack-v2-skill")).unwrap();
+    std::fs::write(
+        pack_v2.join("dim-plugin.json"),
+        json!({"name": "pack-guard", "skills": "skills"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pack_v2.join("skills/pack-v2-skill/SKILL.md"),
+        "---\nname: pack-v2-skill\ndescription: v2\n---\nbody\n",
+    )
+    .unwrap();
+
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let record_backup = if std::fs::File::create(home.join(".probe-write")).is_ok() {
+        let _ = std::fs::remove_file(home.join(".probe-write"));
+        let original = std::fs::read(home.join("plugins.json")).unwrap();
+        std::fs::write(home.join("plugins.json"), r#"{"version":999}"#).unwrap();
+        Some(original)
+    } else {
+        None
+    };
+
+    let failed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": pack_v2}, "id": "pack-guard", "overwrite": true}),
+    )
+    .await;
+    assert!(
+        failed.get("error").is_some(),
+        "overwrite must fail when plugins.json cannot be replaced: {failed}"
+    );
+
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(original) = record_backup {
+        std::fs::write(home.join("plugins.json"), original).unwrap();
+    }
+
+    let listed = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&listed, "pack-guard")["use"], "pack-guard", "{listed}");
+
+    let skills = call(&mut client, "skills.catalog", json!({})).await;
+    let skill_names: Vec<&str> = skills["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(
+        skill_names.contains(&"pack-v1-skill"),
+        "active skills must remain registered after failed overwrite: {skills}"
+    );
+
+    let hooks = when_served(&mut client, "hooks.catalog", json!({})).await;
+    let hook_sources: Vec<&Value> = hooks["result"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| &source["source"])
+        .collect();
+    assert!(
+        hook_sources.contains(&&json!("plugin:pack-guard")),
+        "active hooks must remain registered after failed overwrite: {hooks}"
+    );
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER block_hooks_plugins_write \
+         BEFORE UPDATE ON settings_documents \
+         WHEN NEW.source = 'user/hooks-plugins' \
+         BEGIN SELECT RAISE(ABORT, 'settings_readonly'); END;",
+    )
+    .unwrap();
+    let partial = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": pack_v2}, "id": "pack-guard", "overwrite": true}),
+    )
+    .await;
+    assert_ok(&partial);
+    assert!(
+        partial["result"]["refused"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "hooks")),
+        "overwrite must surface hook withdrawal failure in refused: {partial}"
+    );
+    let listed = call(&mut client, "plugin.list", json!({})).await;
+    assert!(
+        item(&listed, "pack-guard")["refused"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "hooks")),
+        "plugin.list must surface unresolved hook withdrawal refusal: {listed}"
+    );
+
+    db.execute_batch("DROP TRIGGER block_hooks_plugins_write;")
+        .unwrap();
+    drop(db);
+    let recovered = call(&mut client, "plugin.reload", json!({"name": "pack-guard"})).await;
+    assert_ok(&recovered);
+    assert!(
+        recovered["result"].get("refused").is_none(),
+        "reload must recover cleanly once hooks storage is writable: {recovered}"
+    );
+    let hooks_after = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        hooks_after["result"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["source"] != json!("plugin:pack-guard")),
+        "reloaded pack without hooks must withdraw stale hooks: {hooks_after}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_plugin_installed_with_replace_updates_and_still_rejects_manifest_rename() {
+    ssh_stand_in();
+    let home = home();
+    let config = config(&home);
+    let (server, _, _) = start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let repo = home.join("replace-repo");
+    std::fs::create_dir_all(repo.join("skills")).unwrap();
+    std::fs::write(
+        repo.join("dim-plugin.json"),
+        r#"{"name":"custom-reviewer","skills":"skills"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("skills/one.md"),
+        "---\nname: review-v1\ndescription: v1\n---\n\nv1\n",
+    )
+    .unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "v1"]);
+
+    let url = format!("ssh://fixture{}", repo.display());
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"git": url}, "replace": "AutoReview"}),
+    )
+    .await;
+    assert_eq!(installed["result"]["name"], "AutoReview", "{installed}");
+    assert_eq!(installed["result"]["id"], "custom-reviewer", "{installed}");
+    assert_eq!(installed["result"]["enabled"], true, "{installed}");
+
+    std::fs::write(
+        repo.join("skills/two.md"),
+        "---\nname: review-v2\ndescription: v2\n---\n\nv2\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "v2"]);
+    let second = git(&repo, &["rev-parse", "HEAD"]);
+
+    let updated = call(
+        &mut client,
+        "plugin.update",
+        json!({"id": "custom-reviewer"}),
+    )
+    .await;
+    assert_eq!(updated["result"]["commit"], second.as_str(), "{updated}");
+    assert!(
+        recorded_dir(&home, "custom-reviewer")
+            .join("skills/two.md")
+            .is_file()
+    );
+
+    std::fs::write(
+        repo.join("dim-plugin.json"),
+        r#"{"name":"other-reviewer","skills":"skills"}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "rename"]);
+
+    let renamed = call(
+        &mut client,
+        "plugin.update",
+        json!({"id": "custom-reviewer"}),
+    )
+    .await;
+    assert_eq!(app_error(&renamed), "name_changed", "{renamed}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

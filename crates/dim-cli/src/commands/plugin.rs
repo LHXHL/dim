@@ -1,3 +1,4 @@
+use crate::commands::plugin_dev;
 use crate::model::session::PluginAction;
 use crate::{
     Result,
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Use plugin list | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
+const USAGE: &str = "Use plugin list | slots [--json] | init <dir> [--template tool|slot|ui|pack] [--slot <SLOT>] [--force] | check [dir] [--json] | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--overwrite] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
 const MARKETPLACE_USAGE: &str = "Use plugin marketplace add <path|git-url|owner/repo> [--name N] [--ref R] | list | upgrade [name] | remove <name> | items [marketplace] [--query Q] [--category C] | info <item@marketplace> | install <item@marketplace> [--skill S ...] [--overwrite] [--no-enable]";
 
 const COMPAT_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,6 +80,9 @@ pub(crate) fn parse(
     let rest: Vec<String> = args.collect();
     match command.as_str() {
         "list" if rest.is_empty() => Ok(("plugin.list".into(), json!({}))),
+        "slots" => plugin_dev::parse_slots(rest),
+        "init" => plugin_dev::parse_init(rest),
+        "check" => plugin_dev::parse_check(rest),
         "install" => parse_install(rest),
         "enable" => parse_enable(rest),
         "disable" | "reload" => parse_named_toggle(&command, rest),
@@ -101,6 +105,7 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
     let mut optional = None;
     let mut reference = None;
     let mut id = None;
+    let mut replace = None;
     let mut enable = true;
     let mut overwrite = false;
     let mut format: Option<String> = None;
@@ -110,6 +115,7 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
         match arg.as_str() {
             "--ref" => reference = Some(iter.next().ok_or(USAGE)?),
             "--id" => id = Some(iter.next().ok_or(USAGE)?),
+            "--replace" => replace = Some(iter.next().ok_or(USAGE)?),
             "--optional" => optional = Some(iter.next().ok_or(USAGE)?),
             "--no-enable" => enable = false,
             "--overwrite" => overwrite = true,
@@ -129,7 +135,7 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
     if let Some(opt_name) = optional {
         if source.is_some()
             || !skills.is_empty()
-            || overwrite
+            || replace.is_some()
             || format.as_deref() == Some("compat")
         {
             return Err(USAGE.into());
@@ -141,6 +147,9 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
         if let Some(id) = id {
             params["id"] = json!(id);
         }
+        if overwrite {
+            params["overwrite"] = json!(true);
+        }
         return Ok(("plugin.install".into(), strip_nulls(params)));
     }
 
@@ -149,7 +158,11 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
     };
 
     if is_marketplace_target(&target) {
-        if format.as_deref() == Some("native") || id.is_some() || reference.is_some() {
+        if format.as_deref() == Some("native")
+            || id.is_some()
+            || replace.is_some()
+            || reference.is_some()
+        {
             return Err(USAGE.into());
         }
         let mut params = json!({
@@ -163,9 +176,12 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
         return Ok(("compat_marketplace.install".into(), strip_nulls(params)));
     }
 
-    let compat_requested = format.as_deref() == Some("compat") || !skills.is_empty() || overwrite;
+    let compat_requested = format.as_deref() == Some("compat") || !skills.is_empty();
     if compat_requested && id.is_some() {
         return Err("--id applies only to native Dim plugins".into());
+    }
+    if compat_requested && replace.is_some() {
+        return Err("--replace applies only to native Dim plugins".into());
     }
 
     if target.contains("://") {
@@ -188,6 +204,13 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
         if let Some(id) = id {
             params["id"] = json!(id);
         }
+        if let Some(slot) = replace {
+            params["replace"] = json!(slot);
+            params["__format"] = json!("native");
+        }
+        if overwrite {
+            params["overwrite"] = json!(true);
+        }
         if format.as_deref() == Some("native") {
             params["__format"] = json!("native");
         }
@@ -195,7 +218,7 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
     }
 
     if target.starts_with("git@") {
-        if format.as_deref() == Some("native") {
+        if format.as_deref() == Some("native") || id.is_some() || replace.is_some() {
             return Err("native Git installs require https:// or ssh:// URLs".into());
         }
         let mut params = json!({
@@ -219,6 +242,7 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
         && is_github_shorthand(&target)
         && format.as_deref() != Some("native")
         && id.is_none()
+        && replace.is_none()
     {
         let mut params = json!({
             "source": target,
@@ -249,7 +273,9 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
         );
     }
 
-    if compat_requested || (format.is_none() && has_compat && !has_native) {
+    if compat_requested
+        || (format.is_none() && id.is_none() && replace.is_none() && has_compat && !has_native)
+    {
         let mut params = json!({
             "source": local_path,
             "enable": enable,
@@ -264,6 +290,12 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
     let mut params = json!({"source": {"path": local_path}, "enable": enable});
     if let Some(id) = id {
         params["id"] = json!(id);
+    }
+    if let Some(slot) = replace {
+        params["replace"] = json!(slot);
+    }
+    if overwrite {
+        params["overwrite"] = json!(true);
     }
     Ok(("plugin.install".into(), strip_nulls(params)))
 }
@@ -688,6 +720,22 @@ fn compat_owns(compat_list: &Value, target: &str) -> bool {
         .any(|item| item["name"].as_str() == Some(target))
 }
 
+pub(crate) fn is_offline(method: &str) -> bool {
+    matches!(method, "plugin.init" | "plugin.check")
+}
+
+pub(crate) fn run_offline(method: &str, params: &Value, json_flag: bool) -> Result<i32> {
+    let mut params = params.clone();
+    if json_flag && let Some(obj) = params.as_object_mut() {
+        obj.insert("__json".into(), Value::Bool(true));
+    }
+    match method {
+        "plugin.init" => plugin_dev::run_init(&params),
+        "plugin.check" => plugin_dev::run_check(&params),
+        _ => Err(USAGE.into()),
+    }
+}
+
 pub(crate) async fn run(client: &mut Client, method: &str, mut params: Value) -> Result<i32> {
     let force_native = params
         .as_object_mut()
@@ -698,6 +746,16 @@ pub(crate) async fn run(client: &mut Client, method: &str, mut params: Value) ->
         .as_object_mut()
         .and_then(|obj| obj.remove("__format"))
         .and_then(|v| v.as_str().map(str::to_owned));
+    let json_out = params
+        .as_object_mut()
+        .and_then(|obj| obj.remove("__json"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if method == "plugin.slots" {
+        let native = send_rpc(client, "plugin.list", json!({})).await?;
+        return plugin_dev::print_slots(&native, json_out);
+    }
 
     if method == "plugin.list" {
         let native = send_rpc(client, "plugin.list", json!({})).await?;
@@ -745,6 +803,9 @@ pub(crate) async fn run(client: &mut Client, method: &str, mut params: Value) ->
                 });
                 if let Some(reference) = params["source"].get("ref") {
                     compat_params["ref"] = reference.clone();
+                }
+                if params.get("overwrite").and_then(Value::as_bool) == Some(true) {
+                    compat_params["overwrite"] = json!(true);
                 }
                 let result = call_compat(client, "compat_plugin.install", compat_params).await?;
                 print_compat_result("compat_plugin.install", &result);
@@ -1087,11 +1148,18 @@ fn list_line(item: &Value) -> String {
     }
     line.push_str(&format!("  candidates={}", candidates.join(",")));
     if let Some(error) = item["error"].as_str() {
-        line.push_str(&format!("\n    error: {}", safe(error)));
+        if let Some(code) = item["errorCode"].as_str() {
+            line.push_str(&format!("\n    error: {} [{}]", safe(error), safe(code)));
+        } else {
+            line.push_str(&format!("\n    error: {}", safe(error)));
+        }
     }
     if let Some(waiting) = item["waitingFor"].as_array().filter(|w| !w.is_empty()) {
         let names: Vec<String> = waiting.iter().map(text).collect();
         line.push_str(&format!("\n    waiting for: {}", names.join(", ")));
+        for hint in plugin_dev::runtime_enable_hints(&item["waitingFor"]) {
+            line.push_str(&format!("\n    enable runtime: {hint}"));
+        }
     }
     if installable {
         line.push_str(&format!(
@@ -1124,7 +1192,13 @@ fn summary(method: &str, result: &Value) -> String {
     if parts.len() == 1 {
         parts.push("done".into());
     }
-    parts.join(" ")
+    let mut output = parts.join(" ");
+    if method == "plugin.install" {
+        for hint in plugin_dev::runtime_enable_hints(&result["waitingFor"]) {
+            output.push_str(&format!("\n    enable runtime: {hint}"));
+        }
+    }
+    output
 }
 
 #[cfg(test)]
@@ -1374,6 +1448,136 @@ mod tests {
         assert!(
             line.contains("network unreachable"),
             "the failure is named: {line}"
+        );
+    }
+
+    #[test]
+    fn native_install_supports_overwrite_with_id_and_replace_slot() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            parsed(&["install", "x", "--id", "my-id", "--overwrite"]),
+            Ok((
+                "plugin.install".to_owned(),
+                json!({
+                    "source": {"path": cwd.join("x")},
+                    "enable": true,
+                    "id": "my-id",
+                    "overwrite": true,
+                })
+            ))
+        );
+        assert_eq!(
+            parsed(&["install", "x", "--replace", "AutoReview"]),
+            Ok((
+                "plugin.install".to_owned(),
+                json!({
+                    "source": {"path": cwd.join("x")},
+                    "enable": true,
+                    "replace": "AutoReview",
+                })
+            ))
+        );
+        assert!(
+            parsed(&[
+                "install",
+                "x",
+                "--format",
+                "compat",
+                "--replace",
+                "AutoReview"
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            parsed(&["slots", "--json"]),
+            Ok(("plugin.slots".to_owned(), json!({"__json": true})))
+        );
+        assert_eq!(
+            parsed(&["check", "./demo", "--json"]),
+            Ok((
+                "plugin.check".to_owned(),
+                json!({"dir": "./demo", "__json": true})
+            ))
+        );
+        assert_eq!(
+            parsed(&[
+                "init",
+                "./demo",
+                "--template",
+                "slot",
+                "--slot",
+                "AutoReview"
+            ]),
+            Ok((
+                "plugin.init".to_owned(),
+                json!({
+                    "dir": "./demo",
+                    "template": "slot",
+                    "slot": "AutoReview",
+                    "force": false,
+                })
+            ))
+        );
+    }
+
+    #[test]
+    fn list_line_and_install_summary_render_error_codes_and_runtime_hints() {
+        let failed = json!({
+            "name": "AutoReview",
+            "use": "my-autoreview",
+            "status": "failed",
+            "candidates": [{"id": "builtin"}, {"id": "my-autoreview"}],
+            "error": "Plugin method names must use lowercase snake_case",
+            "errorCode": "invalid_method_name",
+        });
+        let line = list_line(&failed);
+        assert!(
+            line.contains(
+                "\n    error: Plugin method names must use lowercase snake_case [invalid_method_name]"
+            ),
+            "{line}"
+        );
+
+        let pending = json!({
+            "name": "AutoReview",
+            "use": "my-autoreview",
+            "status": "pending",
+            "candidates": [{"id": "builtin"}, {"id": "my-autoreview"}],
+            "waitingFor": ["session-node"],
+        });
+        let line = list_line(&pending);
+        assert!(line.contains("\n    waiting for: session-node"), "{line}");
+        assert!(
+            line.contains("\n    enable runtime: dimcode runtime install node"),
+            "{line}"
+        );
+
+        let install = super::summary(
+            "plugin.install",
+            &json!({
+                "status": "pending",
+                "id": "my-autoreview",
+                "name": "AutoReview",
+                "waitingFor": ["session-node"],
+            }),
+        );
+        assert!(
+            install.contains("\n    enable runtime: dimcode runtime install node"),
+            "{install}"
+        );
+
+        let py_install = super::summary(
+            "plugin.install",
+            &json!({
+                "status": "pending",
+                "id": "py-tool",
+                "name": "py-tool",
+                "waitingFor": ["pythonRuntime"],
+            }),
+        );
+        assert!(
+            py_install.contains("\n    enable runtime: dimcode runtime install python"),
+            "{py_install}"
         );
     }
 }

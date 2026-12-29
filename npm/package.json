@@ -6,7 +6,7 @@
   "repository": { "type": "git", "url": "git+https://github.com/arcships/dim.git" },
   "type": "module",
   "bin": { "dim": "bin/dimcode.mjs", "dimcode": "bin/dimcode.mjs" },
-  "files": ["bin", "README.md", "LICENSE", "NOTICE", "plugin.d.ts", "branch-services.d.ts", "ui.d.ts", "client-protocol.d.ts"],
+  "files": ["bin", "schemas", "README.md", "LICENSE", "NOTICE", "plugin.d.ts", "branch-services.d.ts", "ui.d.ts", "client-protocol.d.ts"],
   "exports": {
     "./plugin": { "types": "./plugin.d.ts" },
     "./ui": { "types": "./ui.d.ts" },
