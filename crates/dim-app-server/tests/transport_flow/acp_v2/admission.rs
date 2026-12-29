@@ -91,7 +91,8 @@ async fn reuse(reverse: bool) {
     peer.ok("session/resume", json!({"sessionId":lead,"cwd":cwd}))
         .await;
     let mut work = json!({"action":"request","title":"Off branch","profile":{
-        "name":"off-branch-worker","description":"work","systemPrompt":"work","tools":["agent","danger"]},
+            "name":"off-branch-worker","description":"work",
+            "systemPrompt":"work","tools":["agent","danger"]},
         "prompt":"tool:danger {\"command\":\"cargo check\"}"});
     assert_ok(
         &native
@@ -126,7 +127,7 @@ async fn reuse(reverse: bool) {
     if reverse {
         let line = session.line(sibling).unwrap();
         let timeline = line.timeline();
-        dispatch.pause(&timeline, sibling).await;
+        dispatch.pause(timeline, sibling).await;
         let first = timeline
             .append(
                 EventKind::CollaborationRequest(CollaborationRequestData {
@@ -161,6 +162,11 @@ async fn reuse(reverse: bool) {
                 .any(|p| p["sessionId"] == child && p["update"]["state"] == "unknown"),
             "{states:?}"
         );
+        assert!(states.iter().any(
+            |p| p["update"]["sessionId"] == child && p["update"]["state"]["state"] == "unknown"
+        ));
+        assert!(states.iter().any(|p| p["sessionId"] == lead
+            && p["update"]["background"] == json!([{"type":"subagent","sessionId":child}])));
         let pending = native
             .rpc(
                 "session.collaboration.pending",
@@ -221,6 +227,14 @@ async fn reuse(reverse: bool) {
                 }
                 states.push(f["params"].clone());
             }
+            assert_eq!(
+                states
+                    .iter()
+                    .rev()
+                    .find(|p| p["update"]["sessionId"] == child && p["update"]["title"].is_string())
+                    .unwrap()["update"]["title"],
+                "New task"
+            );
             let state = &states
                 .iter()
                 .rev()
