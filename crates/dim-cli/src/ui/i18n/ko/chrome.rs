@@ -27,6 +27,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Pre-upgrade pairings (shared credential)" => "업그레이드 전 페어링(공용 자격 증명)",
         "Online" => "온라인",
         "Offline" => "오프라인",
+        "Removing" => "제거 중",
         "Never" => "없음",
         "LAN / Tailscale" => "LAN / Tailscale",
         "Lists computers paired via LAN or Tailscale." => {

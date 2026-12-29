@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Online" => "Daring",
         "Offline" => "Luring",
+        "Removing" => "Menghapus",
         "Never" => "Belum pernah",
         "LAN / Tailscale" => "LAN / Tailscale",
         "Lists computers paired via LAN or Tailscale." => {

@@ -504,7 +504,9 @@ impl RemoteAccess {
             }
             Page::PairedPeers => {
                 items.extend(self.paired_peers.iter().map(|peer| {
-                    let status = if peer.connected {
+                    let status = if peer.revoking {
+                        t("Removing")
+                    } else if peer.connected {
                         t("Online")
                     } else {
                         t("Offline")
@@ -533,7 +535,9 @@ impl RemoteAccess {
                     .iter()
                     .find(|item| item.id == peer.id)
                     .unwrap_or(peer);
-                let status = if current.connected {
+                let status = if current.revoking {
+                    t("Removing")
+                } else if current.connected {
                     t("Online")
                 } else {
                     t("Offline")

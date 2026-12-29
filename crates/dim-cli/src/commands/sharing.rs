@@ -53,6 +53,8 @@ pub(crate) struct PairedPeer {
     #[serde(default)]
     pub legacy: bool,
     #[serde(default)]
+    pub revoking: bool,
+    #[serde(default)]
     pub paired_at: Option<String>,
     #[serde(default)]
     pub last_connected_at: Option<String>,
@@ -94,7 +96,13 @@ fn format_paired_peers(peers: &[PairedPeer]) -> String {
     }
     let mut out = String::new();
     for peer in peers {
-        let status = if peer.connected {
+        let status = if peer.revoking {
+            if peer.connected {
+                format!("revoking ({} active)", peer.active_connections)
+            } else {
+                "revoking".to_owned()
+            }
+        } else if peer.connected {
             if peer.active_connections > 1 {
                 format!("online ({})", peer.active_connections)
             } else {
@@ -394,6 +402,7 @@ mod tests {
                 name: "Studio Mac".into(),
                 transport: "lan".into(),
                 legacy: false,
+                revoking: false,
                 paired_at: Some("2026-12-29T01:02:00Z".into()),
                 last_connected_at: Some("2026-12-29T03:04:00Z".into()),
                 connected: true,
@@ -404,10 +413,22 @@ mod tests {
                 name: "Pre-upgrade pairings (shared credential)".into(),
                 transport: "legacy".into(),
                 legacy: true,
+                revoking: false,
                 paired_at: None,
                 last_connected_at: None,
                 connected: false,
                 active_connections: 0,
+            },
+            PairedPeer {
+                id: "peer-2".into(),
+                name: "Stuck Box".into(),
+                transport: "tailscale".into(),
+                legacy: false,
+                revoking: true,
+                paired_at: Some("2026-12-29T02:00:00Z".into()),
+                last_connected_at: None,
+                connected: true,
+                active_connections: 1,
             },
         ];
         let text = format_paired_peers(&peers);
@@ -421,6 +442,10 @@ mod tests {
             text.contains(
                 "legacy  Pre-upgrade pairings (shared credential)  LAN / Tailscale  offline  paired —  last never"
             ),
+            "{text}"
+        );
+        assert!(
+            text.contains("peer-2  Stuck Box  Tailscale  revoking (1 active)"),
             "{text}"
         );
 

@@ -223,6 +223,7 @@ func startTestLANServer(t *testing.T, dir string) *testLANServer {
 		_ = ln.Close()
 		peers.close()
 		srv.wg.Wait()
+		<-peers.settledDone
 	})
 	return srv
 }
@@ -471,6 +472,7 @@ type testTailnetServer struct {
 	sessions *tailnetSessions
 	peers    *peerSessionRegistry
 	terminal *testTerminalController
+	cancel   context.CancelFunc
 	serve    func(net.Conn)
 }
 
@@ -524,6 +526,7 @@ func startTestTailnetServer(t *testing.T, dir string) *testTailnetServer {
 		cancel()
 		peers.close()
 		wg.Wait()
+		<-peers.settledDone
 	})
 	serveConn := func(raw net.Conn) {
 		wg.Add(1)
@@ -562,6 +565,7 @@ func startTestTailnetServer(t *testing.T, dir string) *testTailnetServer {
 		sessions: srv,
 		peers:    peers,
 		terminal: ctrl,
+		cancel:   cancel,
 		serve:    serveConn,
 	}
 }
@@ -1189,12 +1193,40 @@ func TestRevokeDistinguishesPendingAndFailedDisconnect(t *testing.T) {
 			t.Fatal("stuck peer terminal was not canceled during revoke")
 		}
 
+		stAfterFirst, err := readSettings(dir)
+		if err != nil || stAfterFirst.peerAllowed(peerA.ID) {
+			t.Fatalf("credential must stay revoked while disconnect is pending: err=%v allowed=%v", err, stAfterFirst.peerAllowed(peerA.ID))
+		}
+		pendingView := findPeerByName(t, dir, "Stuck-A")
+		if !pendingView.Revoking || !pendingView.Connected || pendingView.ActiveConnections != 1 {
+			t.Fatalf("pending revoke must remain visible in peer list: %+v", pendingView)
+		}
+		if retryRes, retryErr := revokePairedPeerWithTimeout(dir, peerA.ID, 80*time.Millisecond); retryErr == nil || retryRes.Revoked || !errors.Is(retryErr, errPeerDisconnectIncomplete) {
+			t.Fatalf("retrying revoke while still pending must fail closed (not not-found): res=%+v err=%v", retryRes, retryErr)
+		}
+
 		if bad, dialErr := srv.dialWithCert(leafA, keyA); dialErr == nil {
 			bad.close()
 			t.Fatal("credential must already be revoked even when active disconnect timed out")
 		}
 		if got, rpcErr := connB.rpc("still-alive"); rpcErr != nil || got != "rpc:still-alive" {
 			t.Fatalf("healthy peer B was disrupted: %q %v", got, rpcErr)
+		}
+
+		releaseSettled()
+		finalRes, finalErr := revokePairedPeer(dir, peerA.ID)
+		if finalErr != nil || !finalRes.Revoked || finalRes.ID != peerA.ID || len(finalRes.Peers) != 1 || finalRes.Peers[0].Name != "Healthy-B" {
+			t.Fatalf("idempotent revoke retry must succeed once terminal settles: res=%+v err=%v", finalRes, finalErr)
+		}
+		if _, againErr := revokePairedPeer(dir, peerA.ID); !errors.Is(againErr, errPeerNotFound) {
+			t.Fatalf("revoking already-settled peer again must return not found, got %v", againErr)
+		}
+		if bad, dialErr := srv.dialWithCert(leafA, keyA); dialErr == nil {
+			bad.close()
+			t.Fatal("revoked credential must never be reinstated after retry")
+		}
+		if got, rpcErr := connB.rpc("still-alive-after-retry"); rpcErr != nil || got != "rpc:still-alive-after-retry" {
+			t.Fatalf("healthy peer B was disrupted after retry: %q %v", got, rpcErr)
 		}
 	})
 
@@ -1216,11 +1248,12 @@ func TestRevokeDistinguishesPendingAndFailedDisconnect(t *testing.T) {
 		if err := lock.Lock(); err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
+		cleanupFake := sync.OnceFunc(func() {
 			_ = lock.Unlock()
 			_ = os.Remove(filePath)
 			_ = os.Remove(lockPath)
-		}()
+		})
+		defer cleanupFake()
 		if err := os.WriteFile(filePath, []byte("{not-json"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -1228,6 +1261,15 @@ func TestRevokeDistinguishesPendingAndFailedDisconnect(t *testing.T) {
 		res, err := revokePairedPeerWithTimeout(dir, peer.ID, 200*time.Millisecond)
 		if err == nil || res.Revoked || !errors.Is(err, errPeerDisconnectIncomplete) {
 			t.Fatalf("corrupt live registry metadata must fail disconnect verification: res=%+v err=%v", res, err)
+		}
+		pendingView := findPeerByName(t, dir, "Peer-Corrupt")
+		if !pendingView.Revoking {
+			t.Fatalf("failed revoke must remain visible as revoking: %+v", pendingView)
+		}
+		cleanupFake()
+		retryRes, retryErr := revokePairedPeer(dir, peer.ID)
+		if retryErr != nil || !retryRes.Revoked || len(retryRes.Peers) != 0 {
+			t.Fatalf("retry after clearing corrupt registry must complete revocation: res=%+v err=%v", retryRes, retryErr)
 		}
 	})
 
@@ -1256,11 +1298,12 @@ func TestRevokeDistinguishesPendingAndFailedDisconnect(t *testing.T) {
 		if err := lock.Lock(); err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
+		cleanupFake := sync.OnceFunc(func() {
 			_ = lock.Unlock()
 			_ = os.Remove(filePath)
 			_ = os.Remove(lockPath)
-		}()
+		})
+		defer cleanupFake()
 		if err := save(filePath, activeRegistryFile{
 			Link:           "lan",
 			ControlAddress: deadAddr,
@@ -1272,6 +1315,327 @@ func TestRevokeDistinguishesPendingAndFailedDisconnect(t *testing.T) {
 		res, err := revokePairedPeerWithTimeout(dir, peer.ID, 250*time.Millisecond)
 		if err == nil || res.Revoked || !errors.Is(err, errPeerDisconnectIncomplete) {
 			t.Fatalf("unreachable live registry control must fail disconnect verification: res=%+v err=%v", res, err)
+		}
+		pendingView := findPeerByName(t, dir, "Peer-Unreachable")
+		if !pendingView.Revoking {
+			t.Fatalf("failed revoke must remain visible as revoking: %+v", pendingView)
+		}
+		cleanupFake()
+		retryRes, retryErr := revokePairedPeer(dir, peer.ID)
+		if retryErr != nil || !retryRes.Revoked || len(retryRes.Peers) != 0 {
+			t.Fatalf("retry after unreachable registry exits must complete revocation: res=%+v err=%v", retryRes, retryErr)
+		}
+	})
+}
+
+func TestListenerCloseRetainsOutstandingLeaseUntilSettled(t *testing.T) {
+	t.Run("lan", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		srv := startTestLANServer(t, dir)
+		srv.peers.closeWait = 50 * time.Millisecond
+
+		credA := pairPeerInTests(t, dir, "lan", "Closing-LAN-A")
+		peerA := findPeerByName(t, dir, "Closing-LAN-A")
+		leafA, keyA, replyA := enrollLANLeafInTests(t, dir, credA.Secret, srv.ca.cert.Raw)
+		if replyA.Error != "" {
+			t.Fatalf("enroll A failed: %+v", replyA)
+		}
+
+		canceled, releaseSettled := srv.terminal.holdNextSettled()
+		defer releaseSettled()
+
+		connA, err := srv.dialWithCert(leafA, keyA)
+		if err != nil {
+			t.Fatalf("dial A failed: %v", err)
+		}
+		defer connA.close()
+		if got, err := connA.rpc("before-close"); err != nil || got != "rpc:before-close" {
+			t.Fatalf("initial rpc failed: %q %v", got, err)
+		}
+
+		srv.cancel()
+		_ = srv.ln.Close()
+		srv.peers.close()
+
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("closing listener did not cancel active LAN terminal")
+		}
+
+		select {
+		case <-srv.peers.settledDone:
+			t.Fatal("closing listener must not drop registry while terminal lease is unsettled")
+		default:
+		}
+
+		beforeRevoke := findPeerByName(t, dir, "Closing-LAN-A")
+		if !beforeRevoke.Connected || beforeRevoke.ActiveConnections != 1 {
+			t.Fatalf("outstanding lease must remain visible after close window expires: %+v", beforeRevoke)
+		}
+
+		res, err := revokePairedPeerWithTimeout(dir, peerA.ID, 120*time.Millisecond)
+		if err == nil || res.Revoked || !errors.Is(err, errPeerDisconnectIncomplete) {
+			t.Fatalf("revoke must fail closed while closed listener still holds unsettled lease: res=%+v err=%v", res, err)
+		}
+		var discErr *peerRevokeDisconnectError
+		if !errors.As(err, &discErr) || discErr.PendingConnections != 1 {
+			t.Fatalf("expected PendingConnections=1, got %+v (%v)", discErr, err)
+		}
+		pendingView := findPeerByName(t, dir, "Closing-LAN-A")
+		if !pendingView.Revoking || !pendingView.Connected || pendingView.ActiveConnections != 1 {
+			t.Fatalf("pending revoke must remain visible while unsettled: %+v", pendingView)
+		}
+
+		if retryRes, retryErr := revokePairedPeerWithTimeout(dir, peerA.ID, 80*time.Millisecond); retryErr == nil || retryRes.Revoked || !errors.Is(retryErr, errPeerDisconnectIncomplete) {
+			t.Fatalf("retry before settlement must still fail closed: res=%+v err=%v", retryRes, retryErr)
+		}
+
+		releaseSettled()
+		select {
+		case <-srv.peers.settledDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("closing listener registry did not clean up after terminal settled")
+		}
+
+		finalRes, finalErr := revokePairedPeer(dir, peerA.ID)
+		if finalErr != nil || !finalRes.Revoked || finalRes.ID != peerA.ID || len(finalRes.Peers) != 0 {
+			t.Fatalf("idempotent revoke retry must succeed after closed listener settles: res=%+v err=%v", finalRes, finalErr)
+		}
+		st, err := readSettings(dir)
+		if err != nil || st.peerAllowed(peerA.ID) {
+			t.Fatalf("credential must remain revoked after retry: err=%v allowed=%v", err, st.peerAllowed(peerA.ID))
+		}
+		if _, againErr := revokePairedPeer(dir, peerA.ID); !errors.Is(againErr, errPeerNotFound) {
+			t.Fatalf("second revoke after completion must return not found, got %v", againErr)
+		}
+	})
+
+	t.Run("tailscale", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		tsSrv := startTestTailnetServer(t, dir)
+		tsSrv.peers.closeWait = 50 * time.Millisecond
+
+		credA := pairPeerInTests(t, dir, "tailscale", "Closing-TS-A")
+		peerA := findPeerByName(t, dir, "Closing-TS-A")
+
+		canceled, releaseSettled := tsSrv.terminal.holdNextSettled()
+		defer releaseSettled()
+
+		connA, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &credA)
+		if err != nil {
+			t.Fatalf("dial tailnet A failed: %v", err)
+		}
+		defer connA.framed.close()
+		if got, err := connA.framed.rpc("before-close"); err != nil || got != "rpc:before-close" {
+			t.Fatalf("initial tailnet rpc failed: %q %v", got, err)
+		}
+
+		tsSrv.cancel()
+		tsSrv.peers.close()
+
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("closing listener did not cancel active Tailscale terminal")
+		}
+
+		select {
+		case <-tsSrv.peers.settledDone:
+			t.Fatal("closing Tailscale listener must not drop registry while terminal lease is unsettled")
+		default:
+		}
+
+		res, err := revokePairedPeerWithTimeout(dir, peerA.ID, 120*time.Millisecond)
+		if err == nil || res.Revoked || !errors.Is(err, errPeerDisconnectIncomplete) {
+			t.Fatalf("revoke must fail closed while closed Tailscale listener still holds unsettled lease: res=%+v err=%v", res, err)
+		}
+		pendingView := findPeerByName(t, dir, "Closing-TS-A")
+		if !pendingView.Revoking || !pendingView.Connected || pendingView.ActiveConnections != 1 {
+			t.Fatalf("pending Tailscale revoke must remain visible while unsettled: %+v", pendingView)
+		}
+
+		releaseSettled()
+		select {
+		case <-tsSrv.peers.settledDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("closing Tailscale registry did not clean up after terminal settled")
+		}
+
+		finalRes, finalErr := revokePairedPeer(dir, peerA.ID)
+		if finalErr != nil || !finalRes.Revoked || finalRes.ID != peerA.ID || len(finalRes.Peers) != 0 {
+			t.Fatalf("idempotent Tailscale revoke retry must succeed after settlement: res=%+v err=%v", finalRes, finalErr)
+		}
+	})
+}
+
+func TestPolicyWatcherUsesConsistentCutForNewlyPairedPeers(t *testing.T) {
+	t.Run("lan", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		srv := startTestLANServer(t, dir)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		srv.peers.setBeforePolicyEval(func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+		defer srv.peers.setBeforePolicyEval(nil)
+
+		policyDone := make(chan struct{})
+		go func() {
+			defer close(policyDone)
+			srv.peers.enforcePolicy()
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("enforcePolicy did not reach consistent-cut barrier")
+		}
+
+		type dialResult struct {
+			peer *testFramedPeer
+			err  error
+		}
+		dialDone := make(chan dialResult, 1)
+		go func() {
+			cred := pairPeerInTests(t, dir, "lan", "Fresh-LAN")
+			leaf, key, reply := enrollLANLeafInTests(t, dir, cred.Secret, srv.ca.cert.Raw)
+			if reply.Error != "" {
+				dialDone <- dialResult{nil, errors.New(reply.Error)}
+				return
+			}
+			conn, err := srv.dialWithCert(leaf, key)
+			dialDone <- dialResult{conn, err}
+		}()
+
+		select {
+		case res := <-dialDone:
+			if res.peer != nil {
+				res.peer.close()
+			}
+			t.Fatalf("new peer admission must serialize with enforcePolicy consistent cut: err=%v", res.err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case <-policyDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("enforcePolicy did not finish after barrier release")
+		}
+
+		var fresh *testFramedPeer
+		select {
+		case res := <-dialDone:
+			if res.err != nil {
+				t.Fatalf("newly paired LAN peer failed to connect: %v", res.err)
+			}
+			fresh = res.peer
+		case <-time.After(3 * time.Second):
+			t.Fatal("newly paired LAN peer did not finish connecting")
+		}
+		defer fresh.close()
+
+		if got, err := fresh.rpc("alive-after-cut"); err != nil || got != "rpc:alive-after-cut" {
+			t.Fatalf("newly paired LAN peer was disrupted by stale policy snapshot: %q %v", got, err)
+		}
+		srv.peers.setBeforePolicyEval(nil)
+		srv.peers.enforcePolicy()
+		if got, err := fresh.rpc("alive-after-recheck"); err != nil || got != "rpc:alive-after-recheck" {
+			t.Fatalf("newly paired LAN peer failed subsequent rpc: %q %v", got, err)
+		}
+	})
+
+	t.Run("tailscale", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		tsSrv := startTestTailnetServer(t, dir)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		tsSrv.peers.setBeforePolicyEval(func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		})
+		defer tsSrv.peers.setBeforePolicyEval(nil)
+
+		policyDone := make(chan struct{})
+		go func() {
+			defer close(policyDone)
+			tsSrv.peers.enforcePolicy()
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("enforcePolicy did not reach consistent-cut barrier")
+		}
+
+		type dialResult struct {
+			peer testTailnetPeer
+			err  error
+		}
+		dialDone := make(chan dialResult, 1)
+		go func() {
+			cred := pairPeerInTests(t, dir, "tailscale", "Fresh-TS")
+			peer, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &cred)
+			dialDone <- dialResult{peer, err}
+		}()
+
+		select {
+		case res := <-dialDone:
+			if res.peer.framed != nil {
+				res.peer.framed.close()
+			}
+			t.Fatalf("new Tailscale peer admission must serialize with enforcePolicy consistent cut: err=%v", res.err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case <-policyDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("enforcePolicy did not finish after barrier release")
+		}
+
+		var fresh testTailnetPeer
+		select {
+		case res := <-dialDone:
+			if res.err != nil {
+				t.Fatalf("newly paired Tailscale peer failed to connect: %v", res.err)
+			}
+			fresh = res.peer
+		case <-time.After(3 * time.Second):
+			t.Fatal("newly paired Tailscale peer did not finish connecting")
+		}
+		defer fresh.framed.close()
+
+		if got, err := fresh.framed.rpc("alive-after-cut"); err != nil || got != "rpc:alive-after-cut" {
+			t.Fatalf("newly paired Tailscale peer was disrupted by stale policy snapshot: %q %v", got, err)
+		}
+		tsSrv.peers.setBeforePolicyEval(nil)
+		tsSrv.peers.enforcePolicy()
+		if got, err := fresh.framed.rpc("alive-after-recheck"); err != nil || got != "rpc:alive-after-recheck" {
+			t.Fatalf("newly paired Tailscale peer failed subsequent rpc: %q %v", got, err)
 		}
 	})
 }

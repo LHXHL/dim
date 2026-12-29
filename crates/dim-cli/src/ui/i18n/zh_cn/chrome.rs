@@ -25,6 +25,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Pre-upgrade pairings (shared credential)" => "升级前的配对（共用凭据）",
         "Online" => "在线",
         "Offline" => "离线",
+        "Removing" => "正在移除",
         "Never" => "从未",
         "LAN / Tailscale" => "局域网 / Tailscale",
         "Lists computers paired via LAN or Tailscale." => "列出通过局域网或 Tailscale 配对的电脑。",

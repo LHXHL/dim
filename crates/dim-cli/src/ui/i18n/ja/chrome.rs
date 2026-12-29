@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Online" => "オンライン",
         "Offline" => "オフライン",
+        "Removing" => "削除中",
         "Never" => "なし",
         "LAN / Tailscale" => "LAN / Tailscale",
         "Lists computers paired via LAN or Tailscale." => {

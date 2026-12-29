@@ -348,6 +348,7 @@ fn paired_computers_flow_lists_metadata_and_revokes_individual_peer() {
             name: "Work MacBook".into(),
             transport: "lan".into(),
             legacy: false,
+            revoking: false,
             paired_at: Some("2026-12-29T01:00:00Z".into()),
             last_connected_at: Some("2026-12-29T05:15:00Z".into()),
             connected: true,
@@ -358,6 +359,7 @@ fn paired_computers_flow_lists_metadata_and_revokes_individual_peer() {
             name: "Build Box".into(),
             transport: "tailscale".into(),
             legacy: false,
+            revoking: false,
             paired_at: Some("2026-12-28T10:00:00Z".into()),
             last_connected_at: None,
             connected: false,
@@ -368,6 +370,7 @@ fn paired_computers_flow_lists_metadata_and_revokes_individual_peer() {
             name: "Pre-upgrade pairings (shared credential)".into(),
             transport: "legacy".into(),
             legacy: true,
+            revoking: false,
             paired_at: None,
             last_connected_at: Some("2026-12-27T08:00:00Z".into()),
             connected: false,
@@ -464,6 +467,7 @@ fn legacy_paired_computer_uses_localized_label_in_zh_cn() {
         name: "Pre-upgrade pairings (shared credential)".into(),
         transport: "legacy".into(),
         legacy: true,
+        revoking: false,
         paired_at: None,
         last_connected_at: None,
         connected: false,
@@ -485,6 +489,7 @@ fn paired_computer_revoke_error_survives_background_peer_refresh() {
         name: "Stuck Laptop".into(),
         transport: "lan".into(),
         legacy: false,
+        revoking: false,
         paired_at: Some("2026-12-29T01:00:00Z".into()),
         last_connected_at: Some("2026-12-29T05:15:00Z".into()),
         connected: true,
@@ -492,7 +497,7 @@ fn paired_computer_revoke_error_survives_background_peer_refresh() {
     };
     panel.paired_peers = vec![peer.clone()];
     panel.paired_peers_loaded = true;
-    panel.route(Page::RevokePeer(peer), Some("confirm"));
+    panel.route(Page::RevokePeer(peer.clone()), Some("confirm"));
 
     let (rtx, rrx) = channel();
     panel.peers_pending = Some((rrx, true));
@@ -508,9 +513,12 @@ fn paired_computer_revoke_error_survives_background_peer_refresh() {
             .is_some_and(|e| e.contains("did not finish disconnecting"))
     );
 
+    let mut revoking_peer = peer;
+    revoking_peer.revoking = true;
     let (ptx, prx) = channel();
     panel.peers_pending = Some((prx, false));
-    ptx.send(Ok(Reply::PairedPeers(vec![]))).unwrap();
+    ptx.send(Ok(Reply::PairedPeers(vec![revoking_peer])))
+        .unwrap();
     assert!(panel.tick());
     assert!(
         panel
@@ -518,5 +526,8 @@ fn paired_computer_revoke_error_survives_background_peer_refresh() {
             .as_deref()
             .is_some_and(|e| e.contains("did not finish disconnecting"))
     );
-    assert!(drawn(&panel, 120).contains("did not finish disconnecting"));
+    let screen = drawn(&panel, 120);
+    assert!(screen.contains("Status: Removing"), "{screen}");
+    assert!(screen.contains("Remove computer"), "{screen}");
+    assert!(screen.contains("did not finish disconnecting"), "{screen}");
 }

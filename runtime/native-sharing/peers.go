@@ -70,11 +70,20 @@ type pairedPeer struct {
 	PairedAt  time.Time `json:"pairedAt"`
 }
 
+type revokingPeer struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Transport string     `json:"transport"`
+	Legacy    bool       `json:"legacy,omitempty"`
+	PairedAt  *time.Time `json:"pairedAt,omitempty"`
+}
+
 type pairedPeerView struct {
 	ID                string     `json:"id"`
 	Name              string     `json:"name"`
 	Transport         string     `json:"transport"`
 	Legacy            bool       `json:"legacy,omitempty"`
+	Revoking          bool       `json:"revoking,omitempty"`
 	PairedAt          *time.Time `json:"pairedAt,omitempty"`
 	LastConnectedAt   *time.Time `json:"lastConnectedAt,omitempty"`
 	Connected         bool       `json:"connected"`
@@ -517,11 +526,7 @@ func activeConnections(dir string) map[string]int {
 	return counts
 }
 
-func disconnectRevokedPeer(dir, peerID string, timeout time.Duration) (int, error) {
-	registries, err := inspectLiveRegistriesLocked(dir)
-	if err != nil {
-		return 0, err
-	}
+func disconnectFromRegistries(registries []liveRegistry, peerID string, timeout time.Duration) (int, error) {
 	if len(registries) == 0 {
 		return 0, nil
 	}
@@ -569,8 +574,10 @@ func disconnectRevokedPeer(dir, peerID string, timeout time.Duration) (int, erro
 }
 
 func buildPairedPeerViews(s settings, activity peerActivityStore, live map[string]int) []pairedPeerView {
-	views := make([]pairedPeerView, 0, len(s.Peers)+1)
+	views := make([]pairedPeerView, 0, len(s.Peers)+len(s.Revoking)+1)
+	seen := make(map[string]struct{}, len(s.Peers)+len(s.Revoking)+1)
 	for _, peer := range s.Peers {
+		seen[peer.ID] = struct{}{}
 		pairedAt := peer.PairedAt.UTC()
 		view := pairedPeerView{
 			ID:                peer.ID,
@@ -581,6 +588,29 @@ func buildPairedPeerViews(s settings, activity peerActivityStore, live map[strin
 			Connected:         live[peer.ID] > 0,
 		}
 		if act, ok := activity.Peers[peer.ID]; ok && !act.LastConnectedAt.IsZero() {
+			ts := act.LastConnectedAt.UTC()
+			view.LastConnectedAt = &ts
+		}
+		views = append(views, view)
+	}
+	for _, pending := range s.Revoking {
+		if _, exists := seen[pending.ID]; exists || pending.Legacy || pending.ID == legacyPeerID {
+			continue
+		}
+		seen[pending.ID] = struct{}{}
+		view := pairedPeerView{
+			ID:                pending.ID,
+			Name:              pending.Name,
+			Transport:         pending.Transport,
+			Revoking:          true,
+			ActiveConnections: live[pending.ID],
+			Connected:         live[pending.ID] > 0,
+		}
+		if pending.PairedAt != nil && !pending.PairedAt.IsZero() {
+			ts := pending.PairedAt.UTC()
+			view.PairedAt = &ts
+		}
+		if act, ok := activity.Peers[pending.ID]; ok && !act.LastConnectedAt.IsZero() {
 			ts := act.LastConnectedAt.UTC()
 			view.LastConnectedAt = &ts
 		}
@@ -603,6 +633,21 @@ func buildPairedPeerViews(s settings, activity peerActivityStore, live map[strin
 			Name:              legacyPeerName,
 			Transport:         legacyPeerID,
 			Legacy:            true,
+			ActiveConnections: live[legacyPeerID],
+			Connected:         live[legacyPeerID] > 0,
+		}
+		if act, ok := activity.Peers[legacyPeerID]; ok && !act.LastConnectedAt.IsZero() {
+			ts := act.LastConnectedAt.UTC()
+			legacy.LastConnectedAt = &ts
+		}
+		views = append(views, legacy)
+	} else if slices.ContainsFunc(s.Revoking, func(p revokingPeer) bool { return p.ID == legacyPeerID }) {
+		legacy := pairedPeerView{
+			ID:                legacyPeerID,
+			Name:              legacyPeerName,
+			Transport:         legacyPeerID,
+			Legacy:            true,
+			Revoking:          true,
 			ActiveConnections: live[legacyPeerID],
 			Connected:         live[legacyPeerID] > 0,
 		}
@@ -636,40 +681,82 @@ func revokePairedPeerWithTimeout(dir, id string, disconnectTimeout time.Duration
 	if id == "" {
 		return revokePeerResult{}, errPeerNotFound
 	}
-	var removedName string
-	var removedLegacy bool
+	var (
+		removedName   string
+		removedLegacy bool
+		registries    []liveRegistry
+		inspectErr    error
+	)
 	s, err := editSettings(dir, func(s *settings) error {
+		var entry revokingPeer
 		if id == legacyPeerID {
-			if !s.legacyPairingActive() {
+			if s.legacyPairingActive() {
+				s.PeerCredentials = true
+				s.LegacyEnabled = false
+				entry = revokingPeer{
+					ID:        legacyPeerID,
+					Name:      legacyPeerName,
+					Transport: legacyPeerID,
+					Legacy:    true,
+				}
+			} else if idx := slices.IndexFunc(s.Revoking, func(p revokingPeer) bool { return p.ID == legacyPeerID }); idx >= 0 {
+				entry = s.Revoking[idx]
+			} else {
 				return errPeerNotFound
 			}
-			s.PeerCredentials = true
-			s.LegacyEnabled = false
-			removedName = legacyPeerName
-			removedLegacy = true
-			return nil
-		}
-		idx := slices.IndexFunc(s.Peers, func(p pairedPeer) bool { return p.ID == id })
-		if idx < 0 {
+		} else if idx := slices.IndexFunc(s.Peers, func(p pairedPeer) bool { return p.ID == id }); idx >= 0 {
+			peer := s.Peers[idx]
+			pairedAt := peer.PairedAt.UTC()
+			entry = revokingPeer{
+				ID:        peer.ID,
+				Name:      peer.Name,
+				Transport: peer.Transport,
+				PairedAt:  &pairedAt,
+			}
+			s.Peers = slices.Delete(s.Peers, idx, idx+1)
+		} else if idx := slices.IndexFunc(s.Revoking, func(p revokingPeer) bool { return p.ID == id }); idx >= 0 {
+			entry = s.Revoking[idx]
+		} else {
 			return errPeerNotFound
 		}
-		removedName = s.Peers[idx].Name
-		s.Peers = slices.Delete(s.Peers, idx, idx+1)
+		removedName = entry.Name
+		removedLegacy = entry.Legacy
+		registries, inspectErr = inspectLiveRegistries(dir)
+		s.Revoking = slices.DeleteFunc(s.Revoking, func(p revokingPeer) bool { return p.ID == id })
+		if inspectErr != nil || len(registries) > 0 {
+			s.Revoking = append(s.Revoking, entry)
+		}
 		return nil
 	})
 	if err != nil {
 		return revokePeerResult{}, err
 	}
-	pending, disconnectErr := disconnectRevokedPeer(dir, id, disconnectTimeout)
-	_ = deletePeerActivity(dir, id)
-	if disconnectErr != nil {
+	if inspectErr != nil {
 		return revokePeerResult{}, &peerRevokeDisconnectError{
-			ID:                 id,
-			Name:               removedName,
-			PendingConnections: pending,
-			Cause:              disconnectErr,
+			ID:    id,
+			Name:  removedName,
+			Cause: inspectErr,
 		}
 	}
+	if len(registries) > 0 {
+		pending, disconnectErr := disconnectFromRegistries(registries, id, disconnectTimeout)
+		if disconnectErr != nil {
+			return revokePeerResult{}, &peerRevokeDisconnectError{
+				ID:                 id,
+				Name:               removedName,
+				PendingConnections: pending,
+				Cause:              disconnectErr,
+			}
+		}
+		s, err = editSettings(dir, func(s *settings) error {
+			s.Revoking = slices.DeleteFunc(s.Revoking, func(p revokingPeer) bool { return p.ID == id })
+			return nil
+		})
+		if err != nil {
+			return revokePeerResult{}, err
+		}
+	}
+	_ = deletePeerActivity(dir, id)
 	activity, err := readPeerActivity(dir)
 	if err != nil {
 		activity = peerActivityStore{Version: 1, Peers: map[string]peerActivity{}}
@@ -784,11 +871,15 @@ type peerSessionRegistry struct {
 	next               uint64
 	active             map[string]map[uint64]*trackedPeerSession
 	closed             bool
+	closeWait          time.Duration
+	closeOnce          sync.Once
+	settledDone        chan struct{}
 	stopWatch          context.CancelFunc
 	watchDone          chan struct{}
 	beforeAdmit        func(peerID string)
 	afterAdmit         func(peerID string)
 	beforeTerminalOpen func(peerID string)
+	beforePolicyEval   func()
 }
 
 func newPeerSessionRegistry(parent context.Context, dir, link, generation string) (*peerSessionRegistry, error) {
@@ -836,6 +927,7 @@ func newPeerSessionRegistry(parent context.Context, dir, link, generation string
 		controlToken: controlToken,
 		ctrlDone:     make(chan struct{}),
 		active:       map[string]map[uint64]*trackedPeerSession{},
+		settledDone:  make(chan struct{}),
 		stopWatch:    stopWatch,
 		watchDone:    make(chan struct{}),
 	}
@@ -1091,56 +1183,119 @@ func (r *peerSessionRegistry) revokePeer(ctx context.Context, peerID string) (in
 	return 0, nil
 }
 
+func (r *peerSessionRegistry) setBeforePolicyEval(fn func()) {
+	r.mu.Lock()
+	r.beforePolicyEval = fn
+	r.mu.Unlock()
+}
+
 func (r *peerSessionRegistry) enforcePolicy() {
-	st, err := readSettings(r.dir)
+	var revoked []*trackedPeerSession
+	_, err := withSettingsLock(r.dir, func(st settings) error {
+		r.mu.Lock()
+		hook := r.beforePolicyEval
+		r.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for peerID, conns := range r.active {
+			if !st.peerAllowed(peerID) {
+				for _, s := range conns {
+					revoked = append(revoked, s)
+				}
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return
 	}
-	r.mu.Lock()
-	var revoked []*trackedPeerSession
-	for peerID, conns := range r.active {
-		if !st.peerAllowed(peerID) {
-			for _, s := range conns {
-				revoked = append(revoked, s)
-			}
-		}
-	}
-	r.mu.Unlock()
 	for _, s := range revoked {
 		s.cancel()
 	}
 }
 
-func (r *peerSessionRegistry) close() {
-	if r == nil {
-		return
-	}
-	r.stopWatch()
-	<-r.watchDone
+func (r *peerSessionRegistry) activeSessionsSnapshot() []*trackedPeerSession {
 	r.mu.Lock()
-	r.closed = true
+	defer r.mu.Unlock()
 	var sessions []*trackedPeerSession
 	for _, conns := range r.active {
 		for _, s := range conns {
 			sessions = append(sessions, s)
 		}
 	}
-	r.mu.Unlock()
-	for _, s := range sessions {
-		s.cancel()
-	}
-	waitCtx, stopWait := context.WithTimeout(context.Background(), peerRegistryCloseWait)
-	for _, s := range sessions {
-		select {
-		case <-s.done:
-		case <-waitCtx.Done():
-		}
-	}
-	stopWait()
+	return sessions
+}
+
+func (r *peerSessionRegistry) cleanupControlAndFiles() {
 	_ = r.ctrlLn.Close()
 	<-r.ctrlDone
 	r.ctrlWG.Wait()
 	_ = r.lock.Unlock()
 	_ = os.Remove(r.filePath)
 	_ = os.Remove(r.lockPath)
+	close(r.settledDone)
+}
+
+func (r *peerSessionRegistry) close() {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		var sessions []*trackedPeerSession
+		for _, conns := range r.active {
+			for _, s := range conns {
+				sessions = append(sessions, s)
+			}
+		}
+		r.mu.Unlock()
+
+		r.stopWatch()
+		<-r.watchDone
+
+		for _, s := range sessions {
+			s.cancel()
+		}
+		waitTimeout := r.closeWait
+		if waitTimeout <= 0 {
+			waitTimeout = peerRegistryCloseWait
+		}
+		waitCtx, stopWait := context.WithTimeout(context.Background(), waitTimeout)
+		allSettled := true
+		for _, s := range sessions {
+			select {
+			case <-s.done:
+			case <-waitCtx.Done():
+				allSettled = false
+			}
+			if !allSettled {
+				break
+			}
+		}
+		stopWait()
+
+		if allSettled && !r.hasActive() {
+			r.cleanupControlAndFiles()
+			return
+		}
+		go func() {
+			for {
+				remaining := r.activeSessionsSnapshot()
+				if len(remaining) == 0 {
+					r.cleanupControlAndFiles()
+					return
+				}
+				for _, s := range remaining {
+					s.cancel()
+				}
+				for _, s := range remaining {
+					<-s.done
+				}
+			}
+		}()
+	})
 }

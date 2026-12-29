@@ -23,18 +23,19 @@ type methodOptions struct {
 
 type settings struct {
 	methodOptions
-	Methods         []string     `json:"methods,omitempty"`
-	Version         int          `json:"version"`
-	Grant           *pairingCode `json:"pairing,omitempty"`
-	Name            string       `json:"name"`
-	LANOff          bool         `json:"lanOff,omitempty"`
-	TailnetOff      bool         `json:"tailnetOff,omitempty"`
-	Enabled         bool         `json:"enabled"`
-	Identity        identity     `json:"identity"`
-	Revision        uint64       `json:"revision"`
-	PeerCredentials bool         `json:"peerCredentials,omitempty"`
-	LegacyEnabled   bool         `json:"legacyEnabled,omitempty"`
-	Peers           []pairedPeer `json:"peers,omitempty"`
+	Methods         []string       `json:"methods,omitempty"`
+	Version         int            `json:"version"`
+	Grant           *pairingCode   `json:"pairing,omitempty"`
+	Name            string         `json:"name"`
+	LANOff          bool           `json:"lanOff,omitempty"`
+	TailnetOff      bool           `json:"tailnetOff,omitempty"`
+	Enabled         bool           `json:"enabled"`
+	Identity        identity       `json:"identity"`
+	Revision        uint64         `json:"revision"`
+	PeerCredentials bool           `json:"peerCredentials,omitempty"`
+	LegacyEnabled   bool           `json:"legacyEnabled,omitempty"`
+	Peers           []pairedPeer   `json:"peers,omitempty"`
+	Revoking        []revokingPeer `json:"revoking,omitempty"`
 }
 
 func (s settings) methodEnabled(link string) bool {
@@ -160,6 +161,7 @@ func withSettingsLock(dir string, fn func(settings) error) (settings, error) {
 		s.PeerCredentials = true
 		s.LegacyEnabled = false
 		s.Peers = nil
+		s.Revoking = nil
 		s.Revision++
 		if err := writeJSON(filepath.Join(dir, "sharing.json"), s, replaceDurably); err != nil {
 			return s, err
@@ -197,6 +199,7 @@ func editSettings(dir string, edit func(*settings) error) (settings, error) {
 		s.PeerCredentials = true
 		s.LegacyEnabled = false
 		s.Peers = nil
+		s.Revoking = nil
 		s.Revision++
 	case 2, 3, 4:
 		if edit == nil {
@@ -284,6 +287,7 @@ func mutate(dir, op, name string) (settings, error) {
 			s.PeerCredentials = true
 			s.LegacyEnabled = false
 			s.Peers = nil
+			s.Revoking = nil
 		default:
 			return fmt.Errorf("unknown sharing setting %q", op)
 		}

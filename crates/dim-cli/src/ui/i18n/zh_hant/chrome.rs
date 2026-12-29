@@ -25,6 +25,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Pre-upgrade pairings (shared credential)" => "升級前的配對（共用憑證）",
         "Online" => "在線",
         "Offline" => "離線",
+        "Removing" => "正在移除",
         "Never" => "從未",
         "LAN / Tailscale" => "區域網路 / Tailscale",
         "Lists computers paired via LAN or Tailscale." => {
