@@ -38,7 +38,6 @@ pub(super) struct State {
     submissions: Vec<Submission>,
     stops: Vec<Stop>,
     close_error: Option<Error>,
-    recheck_on_close: bool,
     pub(super) close_report: Option<CloseReport>,
 }
 
@@ -239,11 +238,18 @@ enum SubmissionStop {
     Idle,
     Wanted,
     InFlight { op: Operation, progress: bool },
-    Unconfirmed,
+    Unconfirmed { retry_on_close: bool },
 }
 impl SubmissionStop {
     fn blocking(&self) -> bool {
-        matches!(self, Self::Wanted | Self::InFlight { .. })
+        matches!(
+            self,
+            Self::Wanted
+                | Self::InFlight { .. }
+                | Self::Unconfirmed {
+                    retry_on_close: true
+                }
+        )
     }
 }
 struct Operation {
@@ -547,11 +553,10 @@ impl State {
             local.cancel();
         }
         self.close_error = None;
-        self.recheck_on_close = false;
         self.seen.clear();
         self.submissions.retain_mut(|r| match r.stop {
             _ if matches!(r.phase, Phase::Finished) => false,
-            SubmissionStop::InFlight { .. } | SubmissionStop::Unconfirmed => {
+            SubmissionStop::InFlight { .. } | SubmissionStop::Unconfirmed { .. } => {
                 r.stop = SubmissionStop::Wanted;
                 true
             }
@@ -662,9 +667,7 @@ impl State {
             }
             r.progress_through = sequence;
             match &mut r.stop {
-                SubmissionStop::Unconfirmed if !self.recheck_on_close => {
-                    r.stop = SubmissionStop::Wanted
-                }
+                SubmissionStop::Unconfirmed { .. } => r.stop = SubmissionStop::Wanted,
                 SubmissionStop::InFlight { progress, .. } => *progress = true,
                 _ => {}
             }
@@ -794,7 +797,7 @@ impl State {
         {
             r.branch.clone_from(&branch);
             r.phase = Phase::Queued(id.clone());
-            if matches!(r.stop, SubmissionStop::Unconfirmed) {
+            if matches!(r.stop, SubmissionStop::Unconfirmed { .. }) {
                 r.stop = SubmissionStop::Idle;
             }
         }
@@ -874,7 +877,6 @@ impl State {
         Ok(())
     }
     pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
-        self.recheck_on_close = false;
         for receipt in self.awaiting_receipt.values_mut() {
             receipt.timed_out = true;
         }
@@ -893,18 +895,44 @@ impl State {
                     );
                 }
                 let error = submission_unknown(id, &p.sid(id));
-                if p.key.is_some() {
-                    self.want_pending(i);
-                }
+                self.want_pending(i);
                 self.settle(i, Err(error), true)?;
             }
         }
         Ok(())
     }
-    pub(super) fn close(&mut self) {
+    pub(super) fn close(&mut self, projection: &Projection) {
         self.close_error = None;
-        self.recheck_on_close = true;
         self.cancel_pending();
+        for i in 0..self.pending.len() {
+            if self.pending[i].input.is_some() {
+                self.want_pending(i);
+            }
+        }
+        for r in &mut self.submissions {
+            if let SubmissionStop::Unconfirmed { retry_on_close } = &mut r.stop
+                && !matches!(r.phase, Phase::Consumed(_))
+            {
+                *retry_on_close = true;
+            }
+        }
+        self.stop_owned(projection, None);
+    }
+
+    fn stop_owned(&mut self, projection: &Projection, token: Option<Uuid>) {
+        if projection.turn.is_some() || self.activity.manual().is_none() {
+            return;
+        }
+        for r in &mut self.submissions {
+            if token.is_none_or(|id| id == r.token)
+                && r.branch == projection.branch
+                && let Phase::Released(mid, _) = &r.phase
+                && self.submitted.contains(mid)
+                && matches!(r.stop, SubmissionStop::Idle)
+            {
+                r.stop = SubmissionStop::Wanted;
+            }
+        }
     }
     fn cancel_pending(&mut self) {
         for p in &mut self.pending {
@@ -1438,6 +1466,27 @@ impl Gateway {
                 });
                 continue 'drive;
             }
+            let settled = v.awaiting_receipt.values().all(|r| r.timed_out)
+                && v.pending.iter().all(|p| p.operation().is_none());
+            if settled
+                && !v.submissions.iter().any(|r| {
+                    matches!(
+                        r.stop,
+                        SubmissionStop::Wanted | SubmissionStop::InFlight { .. }
+                    )
+                })
+            {
+                let mut retry = false;
+                for r in &mut v.submissions {
+                    if r.stop.blocking() {
+                        r.stop = SubmissionStop::Wanted;
+                        retry = true;
+                    }
+                }
+                if retry {
+                    continue 'drive;
+                }
+            }
             if let Some((token, request)) = v.next_stop(&id, &s.projection, received) {
                 let args = encode_native(request)?;
                 let session = id.clone();
@@ -1452,27 +1501,13 @@ impl Gateway {
             }
             if s.removal.is_some()
                 && self.closing[&id].stage == CloseStage::Waiting
-                && v.awaiting_receipt.values().all(|r| r.timed_out)
-                && v.pending.iter().all(|p| p.operation().is_none())
+                && settled
                 && !v.stopping(None)
+                && !v.stops.iter().any(|stop| {
+                    matches!(stop.stage, StopStage::Sent(_))
+                        && matches!(stop.target, StopTarget::Compaction { .. })
+                })
             {
-                if std::mem::take(&mut v.recheck_on_close) {
-                    for r in &mut v.submissions {
-                        if let Phase::Released(mid, _) = &r.phase
-                            && (matches!(r.stop, SubmissionStop::Unconfirmed)
-                                || matches!(r.stop, SubmissionStop::Idle)
-                                    && s.projection.turn.is_none()
-                                    && v.activity.manual().is_some()
-                                    && r.branch == s.projection.branch
-                                    && v.submitted.contains(mid))
-                        {
-                            r.stop = SubmissionStop::Wanted;
-                        }
-                    }
-                    if v.stopping(None) {
-                        continue 'drive;
-                    }
-                }
                 if let Some(error) = v
                     .close_error
                     .take()
@@ -1756,7 +1791,7 @@ impl Gateway {
                             r.stop = if !matches!(r.phase, Phase::Consumed(_)) && progressed {
                                 SubmissionStop::Wanted
                             } else {
-                                SubmissionStop::Unconfirmed
+                                SubmissionStop::Unconfirmed { retry_on_close: false }
                             };
                             if matches!(result, Ok(Delivery::Missing)) {
                                 return self.drive_v2(id);
@@ -1829,6 +1864,11 @@ impl Gateway {
                     }
                 }
                 let Some(i) = stopped_pending.or(pending) else {
+                    if s.removal.is_some()
+                        && matches!(result, Ok(Delivery::Submitted(_) | Delivery::Found(_)))
+                    {
+                        v.stop_owned(&s.projection, Some(op));
+                    }
                     return self.drive_v2(id);
                 };
                 let p = &mut v.pending[i];
@@ -1956,6 +1996,9 @@ impl Gateway {
                                     });
                                 }
                                 v.finish(i, Ok(mid))?;
+                                if s.removal.is_some() {
+                                    v.stop_owned(&s.projection, Some(token));
+                                }
                             }
                             _ => {
                                 let origin = if r.replaced_by.is_some() {

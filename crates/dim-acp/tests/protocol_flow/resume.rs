@@ -2299,7 +2299,15 @@ async fn a_missing_submit_receipt_bounds_close_and_allows_retry() {
         tokio::time::resume();
         h.deadline = Instant::now() + Duration::from_secs(3);
         if !released {
-            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+            let reply = h.answer(3).await;
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["data"]["code"], "submission_unknown");
+            let stop = c.stop_submission().await;
+            assert_eq!(
+                stop["params"]["submissionId"],
+                submit["params"]["submissionId"]
+            );
+            c.ok(&stop, refused());
         }
         assert_eq!(h.answer(4).await["error"]["code"], -32001);
         h.unkeyed(6, "alive").await;
@@ -2743,6 +2751,15 @@ async fn deletion_waits_for_subscription_and_bounds_the_closed_notice() {
     }
 }
 
+async fn fail_private_stop(c: &mut Controls, submit: &Value) {
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.reject(&stop, "operation_interrupted");
+}
+
 #[tokio::test]
 async fn late_private_receipt_is_counted_by_a_second_shared_close() {
     let (mut h, mut c) = open(false).await;
@@ -2756,6 +2773,7 @@ async fn late_private_receipt_is_counted_by_a_second_shared_close() {
     tokio::time::resume();
     assert_eq!(h.answer(3).await["error"]["code"], -32001);
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
+    fail_private_stop(&mut c, &submit).await;
     let e = input(&submit, "mine", 9);
     c.event("main", e.clone());
     c.event("main", terminal("mine", 10, "applied"));
@@ -3121,6 +3139,8 @@ async fn private_timeout_then_disconnect_recovers_input() {
     for id in [3, 4] {
         assert_eq!(h.answer(id).await["error"]["code"], -32001);
     }
+    fail_private_stop(&mut c, &submit).await;
+    h.barrier(&mut c, 8).await;
     let gap = reconnect_read(&mut c, "fixture", 13).await;
     c.ok(
         &gap,
@@ -3436,6 +3456,8 @@ async fn replay_recognizes_private_input_after_change_away_and_back() {
     for id in [3, 4] {
         assert_eq!(h.answer(id).await["error"]["code"], -32001);
     }
+    fail_private_stop(&mut c, &submit).await;
+    h.barrier(&mut c, 10).await;
     let events = json!([
         input(&submit, "mine", 9),
         terminal("mine", 10, "applied"),

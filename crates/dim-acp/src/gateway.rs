@@ -2420,7 +2420,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         session.removal = Some(Removal::Requested);
-                        session.v2.close();
+                        session.v2.close(&session.projection);
                         for (queued, reply) in session.v2.after_fork.drain(..) {
                             let error = if reply.cancellation().is_cancelled() {
                                 Error::request_cancelled()
