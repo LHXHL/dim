@@ -601,13 +601,34 @@ async fn stop_while_submit_in_checks_and_disconnect_refuses_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_refused_persists_across_session_unload_and_reopen() {
     let store = super::deletion::Store::new();
-    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let (server, _agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let created = client
         .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
         .await;
     assert_ok(&created);
     let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "warmup",
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await,
+    );
     let submission_id = uuid::Uuid::new_v4().to_string();
 
     let stopped = client
@@ -621,8 +642,7 @@ async fn stop_refused_persists_across_session_unload_and_reopen() {
         json!({"stopped": true, "outcome": "refused"}),
         "{stopped}"
     );
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(&session_id).is_none());
+    unload_session(&server, &session_id).await;
 
     let attached = client
         .rpc("session.attach", json!({"sessionId": session_id}))
