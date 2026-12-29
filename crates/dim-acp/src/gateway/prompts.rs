@@ -1,5 +1,6 @@
 mod activity;
 mod receipts;
+pub(super) mod subagents;
 pub(super) mod tools;
 use super::*;
 pub(super) use activity::{ImageRead, InteractionChange};
@@ -18,6 +19,7 @@ pub(super) struct State {
     pub(super) compaction_ended: HashSet<String>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
+    pub(super) subagents: subagents::Subagents,
     pub(super) switching: Option<resume::Switch>,
     pub(super) after_fork: std::collections::VecDeque<(UntypedMessage, Responder)>,
     pub(super) after_fork_configuring: bool,
@@ -85,12 +87,28 @@ pub(super) struct StopRequest<'a> {
     pub(super) turn_id: Option<&'a str>,
 }
 
+pub(crate) enum LocalKind {
+    Slash {
+        name: String,
+        words: String,
+    },
+    Goal {
+        control: crate::lody::Action,
+        branch: String,
+    },
+}
+
 struct Local {
     token: Uuid,
-    name: String,
-    words: String,
+    kind: LocalKind,
     compact: Option<ManualCompaction>,
     cancel: CancellationToken,
+}
+
+pub(crate) struct GoalOutcome {
+    owner: u64,
+    at: u64,
+    read: Option<GoalRead>,
 }
 
 struct ManualCompaction {
@@ -143,6 +161,7 @@ struct Pending {
     key: Option<v2::IdempotencyKey>,
     attempt: u32,
     blocks: Vec<Block>,
+    goal: Option<(crate::lody::Action, String)>,
     replies: Vec<Responder>,
     done: CancellationToken,
     stage: Stage,
@@ -256,7 +275,12 @@ impl Pending {
 
 pub(crate) enum Action {
     Cancel(Uuid),
-    Command(Uuid, Result<Option<String>, Error>, Option<u64>),
+    Command(
+        Uuid,
+        Result<Option<String>, Error>,
+        Option<u64>,
+        Option<GoalOutcome>,
+    ),
     Stopped(Uuid, Result<(), Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
@@ -267,7 +291,7 @@ pub(crate) enum Delivery {
     Rejected(Error),
     Refused(Error),
     Redirect(String),
-    Command(String, String),
+    Command(LocalKind),
     Aborted,
     Missing,
     Removed(Option<u64>),
@@ -962,11 +986,11 @@ impl Session {
         let background = self.v2.tools.release();
         let announced = !background.is_empty();
         updates.extend(background);
-        updates.extend(
-            self.v2
-                .tools
-                .finish_foreground(None, v2::ToolCallStatus::Cancelled),
-        );
+        updates.extend(self.v2.tools.finish_foreground(
+            None,
+            v2::ToolCallStatus::Cancelled,
+            self.turn_ids,
+        ));
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()
@@ -1013,6 +1037,14 @@ impl Gateway {
         r: v2::PromptRequest,
         reply: Responder,
     ) -> Result<(), Error> {
+        let goal = match crate::lody::goal_control_v2(
+            r.meta.as_ref(),
+            self.declarations.goal,
+            self.rpc.supports("session.goal"),
+        ) {
+            Ok(goal) => goal,
+            Err(error) => return reply.respond_with_error(error),
+        };
         let id = r.session_id.to_string();
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return reply.respond_with_error(self.missing(id));
@@ -1020,7 +1052,13 @@ impl Gateway {
         if s.removal.is_some() {
             return reply.respond_with_error(self.missing(id));
         }
-        if r.prompt.is_empty() {
+        if let Some(control) = &goal {
+            if !s.config.methods.contains(control.action.method())
+                || !s.config.methods.contains("session.goal.get")
+            {
+                return reply.respond_with_error(crate::lody::unsupported("goalControl"));
+            }
+        } else if r.prompt.is_empty() {
             return reply.respond_with_error(Error::invalid_params());
         }
         let key = r.idempotency_key;
@@ -1056,11 +1094,14 @@ impl Gateway {
         } else {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
+            let blocks = if goal.is_some() { Vec::new() } else { r.prompt };
+            let goal = goal.map(|action| (action, s.projection.branch.clone()));
             s.v2.pending.push(Pending {
                 token,
                 key,
                 attempt: 0,
-                blocks: r.prompt,
+                blocks,
+                goal,
                 replies: vec![reply],
                 done: done.clone(),
                 cancelled: false,
@@ -1091,6 +1132,8 @@ impl Gateway {
         self.drive_v2(id)
     }
     fn start_command(&mut self, id: String) {
+        let managed = self.managed();
+        let mcp = self.mcp.clone();
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -1100,47 +1143,123 @@ impl Gateway {
         let Some(local) = s.v2.commands.front_mut() else {
             return;
         };
-        let server_compact = local.name == "compact"
-            && local.words.is_empty()
-            && s.config.methods.contains("session.context.compact");
-        local.compact = server_compact.then(|| ManualCompaction {
-            sent: Arc::default(),
-            branch: s.projection.branch.clone(),
-        });
-        let sent = local.compact.as_ref().map(|c| c.sent.clone());
-        let (token, name, words, cancel) = (
-            local.token,
-            local.name.clone(),
-            local.words.clone(),
-            local.cancel.clone(),
-        );
+        let token = local.token;
+        let cancel = local.cancel.clone();
         let config = s.config.clone();
         let branch = s.projection.branch.clone();
         let rpc = self.rpc.clone();
-        self.spawn(async move {
-            let (result, through) = if let Some(sent) = sent {
-                #[cfg(feature = "testing")]
-                crate::lookup_gate::pause(&format!("compact:{id}")).await;
-                if !cancel.is_cancelled() && sent.set(true).is_ok() {
-                    match crate::commands::compact(&rpc, &id, &branch).await {
-                        Ok(end) => (Ok(None), end),
-                        Err(error) => (Err(error), None),
-                    }
-                } else {
-                    (Err(Error::request_cancelled()), None)
+        match &local.kind {
+            LocalKind::Slash { name, words } => {
+                let server_compact = name == "compact"
+                    && words.is_empty()
+                    && s.config.methods.contains("session.context.compact");
+                local.compact = server_compact.then(|| ManualCompaction {
+                    sent: Arc::default(),
+                    branch: branch.clone(),
+                });
+                let sent = local.compact.as_ref().map(|c| c.sent.clone());
+                let (name, words) = (name.clone(), words.clone());
+                self.spawn(async move {
+                    let (result, through) = if let Some(sent) = sent {
+                        #[cfg(feature = "testing")]
+                        crate::lookup_gate::pause(&format!("compact:{id}")).await;
+                        if !cancel.is_cancelled() && sent.set(true).is_ok() {
+                            match crate::commands::compact(&rpc, &id, &branch).await {
+                                Ok(end) => (Ok(None), end),
+                                Err(error) => (Err(error), None),
+                            }
+                        } else {
+                            (Err(Error::request_cancelled()), None)
+                        }
+                    } else {
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(Error::request_cancelled()),
+                            result = crate::commands::run(
+                                &rpc, &id, &branch, &config, &name, &words, &cancel
+                            ) => result,
+                        };
+                        (result, None)
+                    };
+                    Work::PromptV2(id, Action::Command(token, result, through, None))
+                });
+            }
+            LocalKind::Goal {
+                control,
+                branch: target,
+            } => {
+                if *target != branch {
+                    local.cancel();
+                    self.spawn(async move {
+                        Work::PromptV2(
+                            id,
+                            Action::Command(token, Err(Error::request_cancelled()), None, None),
+                        )
+                    });
+                    return;
                 }
-            } else {
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(Error::request_cancelled()),
-                    result = crate::commands::run(
-                        &rpc, &id, &branch, &config, &name, &words, &cancel
-                    ) => result,
-                };
-                (result, None)
-            };
-            Work::PromptV2(id, Action::Command(token, result, through))
-        });
+                let control = control.clone();
+                let owner = s.goal.owner;
+                self.spawn(async move {
+                    let outcome = async {
+                        if control.action.driving() {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(Error::request_cancelled()),
+                                result = async {
+                                    mcp.ensure(&id).await?;
+                                    if let Some(model) = &config.model {
+                                        crate::auth::ensure(&rpc, &model.provider_id, &managed)
+                                            .await?;
+                                    }
+                                    Ok::<(), Error>(())
+                                } => result?,
+                            }
+                        }
+                        if control.action == ActionName::Resume {
+                            let current = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(Error::request_cancelled()),
+                                read = super::read_goal_for(true, &rpc, &id, &branch, 0) => read?,
+                            };
+                            if current.goal.is_none() {
+                                return Err(Error::invalid_params());
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(Error::request_cancelled());
+                        }
+                        let at = super::change_goal(
+                            &rpc,
+                            &id,
+                            &branch,
+                            control.action,
+                            control.objective,
+                        )
+                        .await
+                        .map_err(|mut error| {
+                            if control.action == ActionName::Resume
+                                && error
+                                    .data
+                                    .as_ref()
+                                    .is_some_and(|data| data["nativeAppError"] == "no_goal")
+                            {
+                                error.code = agent_client_protocol::ErrorCode::INVALID_PARAMS;
+                            }
+                            error
+                        })?;
+                        let read = super::read_goal_optional(&rpc, &id, &branch, at).await;
+                        Ok(GoalOutcome { owner, at, read })
+                    }
+                    .await;
+                    let (result, goal) = match outcome {
+                        Ok(goal) => (Ok(None), Some(goal)),
+                        Err(error) => (Err(error), None),
+                    };
+                    Work::PromptV2(id, Action::Command(token, result, None, goal))
+                });
+            }
+        }
     }
 
     pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
@@ -1356,6 +1475,7 @@ impl Gateway {
             let check = p.key.is_some() || p.sent;
             let redirected = p.redirected;
             let blocks = p.blocks.clone();
+            let goal = p.goal.clone();
             let branch = s.projection.branch.clone();
             let config = s.config.clone();
             let abort = CancellationToken::new();
@@ -1375,10 +1495,16 @@ impl Gateway {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&id).await;
                     }
+                    if let Some((control, branch)) = goal {
+                        return Ok(Delivery::Command(LocalKind::Goal { control, branch }));
+                    }
                     if let [Block::Text(t)] = blocks.as_slice()
                         && let Some((name, words)) = crate::commands::parse_text(&t.text)
                     {
-                        return Ok(Delivery::Command(name.into(), words.into()));
+                        return Ok(Delivery::Command(LocalKind::Slash {
+                            name: name.into(),
+                            words: words.into(),
+                        }));
                     }
                     let prepare = async {
                         mcp.ensure(&id).await?;
@@ -1432,7 +1558,7 @@ impl Gateway {
         };
 
         match action {
-            Action::Command(token, result, through) => {
+            Action::Command(token, result, through, goal) => {
                 if v.commands.front().is_none_or(|local| local.token != token) {
                     return Ok(());
                 }
@@ -1442,6 +1568,8 @@ impl Gateway {
                     .as_ref()
                     .filter(|c| c.sent.get() == Some(&true));
                 let mut output = None;
+                let compact_cmd =
+                    matches!(&local.kind, LocalKind::Slash { name, .. } if name == "compact");
                 let reason = if sent.is_none() && local.cancel.is_cancelled() {
                     v2::StopReason::Cancelled
                 } else {
@@ -1456,7 +1584,7 @@ impl Gateway {
                             v2::StopReason::EndTurn
                         }
                         Err(e)
-                            if local.name == "compact"
+                            if compact_cmd
                                 && match e.data.as_ref().and_then(|d| d["nativeAppError"].as_str())
                                 {
                                     Some("compaction_cancelled" | "session_closed") => true,
@@ -1469,7 +1597,10 @@ impl Gateway {
                         {
                             v2::StopReason::Cancelled
                         }
-                        Err(e) => activity::failure(&e.message, false),
+                        Err(e) => activity::failure(
+                            &e.message,
+                            e.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED,
+                        ),
                     }
                 };
                 if let Some(compact) = sent {
@@ -1479,8 +1610,20 @@ impl Gateway {
                     v.compact_reply(token, through);
                 }
                 let idle = s.settle_v2(reason);
+                if let Some(goal) = goal
+                    && s.goal.owner == goal.owner
+                {
+                    if goal.read.is_none() {
+                        s.goal.dirty = s.goal.dirty.max(goal.at);
+                    }
+                    self.goal_read(&id, goal.read)?;
+                }
                 for update in output.into_iter().chain(idle) {
-                    notify(update)?;
+                    if let Some(pending) = self.resumes.get_mut(&id) {
+                        pending.update(update, None)?;
+                    } else {
+                        self.update_v2(&id, update)?;
+                    }
                 }
                 self.start_command(id.clone());
             }
@@ -1652,27 +1795,31 @@ impl Gateway {
                     {
                         p.stage = Stage::Queued
                     }
-                    Ok(Delivery::Command(name, words)) => {
+                    Ok(Delivery::Command(kind)) => {
                         let token = p.token;
+                        let echo = matches!(kind, LocalKind::Slash { .. });
                         let local = Local {
                             compact: None,
                             token,
-                            name,
-                            words,
+                            kind,
                             cancel: CancellationToken::new(),
                         };
                         let mid = local.token.to_string();
-                        let update = v2::SessionUpdate::UserMessage(
-                            v2::UserMessage::new(mid.clone())
-                                .content(std::mem::take(&mut v.pending[i].blocks)),
-                        );
+                        let update = echo.then(|| {
+                            v2::SessionUpdate::UserMessage(
+                                v2::UserMessage::new(mid.clone())
+                                    .content(std::mem::take(&mut v.pending[i].blocks)),
+                            )
+                        });
                         let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
                         if let Some(running) = s.waiting_v2(false) {
                             notify(running)?;
                         }
-                        notify(update)?;
+                        if let Some(update) = update {
+                            notify(update)?;
+                        }
                         s.v2.submissions.retain(|r| r.token != token);
                         s.v2.finish(i, Ok(mid))?;
                         if !active && let Some(update) = s.snapshot(None) {
@@ -1739,10 +1886,12 @@ impl Gateway {
                                         && r.replaced_by.is_none()
                                         && v.activity.echoed.insert(mid.clone())
                                     {
-                                        notify(v2::SessionUpdate::UserMessage(
-                                            v2::UserMessage::new(mid.clone())
-                                                .content(std::mem::take(&mut p.blocks)),
-                                        ))?;
+                                        let message = v2::UserMessage::new(mid.clone())
+                                            .content(std::mem::take(&mut p.blocks));
+                                        if self.declarations.fork_at_turn {
+                                            v.activity.user_messages.insert(mid.clone());
+                                        }
+                                        notify(v2::SessionUpdate::UserMessage(message))?;
                                     }
                                     v.discard_compaction_stop(&r.branch_id, |operation| {
                                         unseen || r.event.sequence > operation.unwrap_or(received)

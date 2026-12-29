@@ -2821,7 +2821,11 @@ async fn compaction_update_matches_live_and_replay_on_real_server() {
         .cloned()
         .collect();
     assert_eq!(replayed, live, "replayed={replayed:?} live={live:?}");
+    observer
+        .wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     observer.finish().await;
+    peer.ok("session/close", json!({"sessionId": id})).await;
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
@@ -2977,6 +2981,8 @@ async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_
         "completed"
     );
     peer.wait_update(|u| u["state"] == "idle").await;
+    peer.wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     let later = std::mem::take(&mut peer.updates);
 
     peer.finish().await;
@@ -3000,4 +3006,472 @@ async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_
         later_compactions.is_empty(),
         "unexpected compaction_update after return: {later_compactions:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_goal_controls_work_end_to_end_on_real_server() {
+    let store = super::super::deletion::Store::new();
+    let home = store.0.join("home");
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(true)));
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(model),
+        ServerConfig {
+            product_home: Some(home),
+            ..store.config()
+        },
+        dim_app_server::collaboration::install,
+        |builder| {
+            dim_goal::install(builder);
+            builder
+                .require_part(dim_goal::SESSION_PART)
+                .require_part(dim_goal::BRANCH_PART);
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({"providerId": p, "modelId": "alpha"}),
+            )
+            .await,
+    );
+
+    let mut peer = Peer::connect(&server).await;
+    let init = peer
+        .ok(
+            "initialize",
+            json!({
+                "protocolVersion": 2,
+                "info": {"name": "test", "version": "1"},
+                "capabilities": {"_meta": {"ai.lody/goal": {"version": 1}}}
+            }),
+        )
+        .await;
+    assert_eq!(
+        init["capabilities"]["_meta"]["ai.lody/goal"],
+        json!({
+            "version": 1,
+            "actions": ["set", "pause", "resume", "clear"],
+            "controlActions": ["pause", "clear"],
+            "promptActions": ["set", "pause", "resume", "clear"],
+        })
+    );
+    let opened = peer.ok("session/new", json!({"cwd": store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap().to_owned();
+
+    let set_params = json!({
+        "sessionId": id,
+        "idempotencyKey": "goal-set-1",
+        "prompt": [
+            {"type": "text", "text": "FALLBACK_ONLY"},
+            {"type": "image", "mimeType": "image/png", "data": "invalid"}
+        ],
+        "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "Reach orbit"}}
+    });
+    let first = peer.ok("session/prompt", set_params.clone()).await;
+    let dup = peer.ok("session/prompt", set_params).await;
+    assert_eq!(first["messageId"], dup["messageId"]);
+
+    let first_call = settled("goal set turn started", calls.recv())
+        .await
+        .unwrap();
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u["_meta"]["ai.lody/goal"]["objective"] == "Reach orbit"
+            && u["_meta"]["ai.lody/goal"]["status"] == "active"
+    })
+    .await;
+
+    let paused = peer
+        .ok(
+            "_lody/session/goal",
+            json!({"sessionId": id, "action": "pause"}),
+        )
+        .await;
+    assert_eq!(paused["goal"]["status"], "paused");
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u["_meta"]["ai.lody/goal"]["status"] == "paused"
+    })
+    .await;
+    assert!(
+        !peer.updates.iter().any(
+            |u| u["sessionUpdate"] == "user_message" && u.to_string().contains("FALLBACK_ONLY")
+        ),
+        "placeholder leaked as user_message: {:?}",
+        peer.updates
+    );
+    peer.updates.clear();
+    let _ = first_call.send(Ok(()));
+    peer.wait_update(|u| u["sessionUpdate"] == "state_update" && u["state"] == "idle")
+        .await;
+    peer.updates.clear();
+
+    let resumed = peer
+        .ok(
+            "session/prompt",
+            json!({
+                "sessionId": id,
+                "prompt": [],
+                "_meta": {"lody": {"goalControl": {"version": 1, "action": "resume"}}}
+            }),
+        )
+        .await;
+    assert!(resumed["messageId"].is_string(), "{resumed}");
+    let resume_call = settled("goal resume turn started", calls.recv())
+        .await
+        .unwrap();
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u["_meta"]["ai.lody/goal"]["status"] == "active"
+    })
+    .await;
+    peer.updates.clear();
+    let cleared = peer
+        .ok(
+            "_lody/session/goal",
+            json!({"sessionId": id, "action": "clear"}),
+        )
+        .await;
+    assert_eq!(cleared["goal"], Value::Null);
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u["_meta"].get("ai.lody/goal") == Some(&Value::Null)
+    })
+    .await;
+    peer.updates.clear();
+    let _ = resume_call.send(Ok(()));
+    peer.wait_update(|u| u["sessionUpdate"] == "state_update" && u["state"] == "idle")
+        .await;
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_fork_at_turn_uses_live_and_replayed_turn_ids_on_real_server() {
+    let store = super::super::deletion::Store::new();
+    let cwd = store.0.canonicalize().unwrap();
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(true)));
+    let (server, _) = launch_with_model(Arc::new(MockTools), model, store.config()).await;
+
+    let caps = json!({"_meta": {"ai.lody/fork_at_turn": {"version": 1}}});
+    let mut peer = Peer::connect(&server).await;
+    let init = peer
+        .ok(
+            "initialize",
+            json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": caps}),
+        )
+        .await;
+    assert_eq!(
+        init["capabilities"]["_meta"]["ai.lody/fork_at_turn"],
+        json!({"version": 1})
+    );
+    let opened = peer.ok("session/new", json!({"cwd": cwd})).await;
+    let id = opened["sessionId"].as_str().unwrap().to_owned();
+
+    async fn run_turn(
+        peer: &mut Peer,
+        calls: &mut mpsc::UnboundedReceiver<Reply>,
+        id: &str,
+        text: &str,
+    ) -> String {
+        peer.updates.clear();
+        peer.ok(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": text}]}),
+        )
+        .await;
+        let call = settled(text, calls.recv()).await.unwrap();
+        let _ = call.send(Ok(()));
+        peer.wait_update(|u| u["sessionUpdate"] == "state_update" && u["stopReason"] == "end_turn")
+            .await;
+        let agent = peer
+            .updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .expect("agent_message_chunk");
+        let turn_id = agent["_meta"]["ai.lody/turn_id"]
+            .as_str()
+            .expect("ai.lody/turn_id")
+            .to_owned();
+        assert_eq!(agent["_meta"]["lody"]["turnId"], turn_id);
+        assert!(
+            peer.updates.iter().any(|u| {
+                u["sessionUpdate"] == "user_message"
+                    && u["_meta"]["ai.lody/turn_id"] == turn_id
+                    && u["_meta"]["lody"]["turnId"] == turn_id
+            }),
+            "user_message missing turn_id {turn_id}: {:?}",
+            peer.updates
+        );
+        turn_id
+    }
+
+    let t1 = run_turn(&mut peer, &mut calls, &id, "first turn").await;
+    let t2 = run_turn(&mut peer, &mut calls, &id, "second turn").await;
+    assert_ne!(t1, t2);
+
+    peer.updates.clear();
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "third open turn"}]}),
+    )
+    .await;
+    let open_call = settled("third turn open", calls.recv()).await.unwrap();
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "user_message"
+            && u["_meta"]["ai.lody/turn_id"]
+                .as_str()
+                .is_some_and(|t| t != t1 && t != t2)
+    })
+    .await;
+    let t3 = peer
+        .updates
+        .iter()
+        .find_map(|u| {
+            (u["sessionUpdate"] == "user_message")
+                .then(|| u["_meta"]["ai.lody/turn_id"].as_str())
+                .flatten()
+                .map(str::to_owned)
+        })
+        .unwrap();
+
+    peer.error(
+        "session/fork",
+        json!({
+            "sessionId": id,
+            "cwd": cwd,
+            "_meta": {"ai.lody/fork_at_turn": {"version": 1, "turnId": t3}}
+        }),
+        -32602,
+    )
+    .await;
+    peer.error(
+        "session/fork",
+        json!({
+            "sessionId": id,
+            "cwd": cwd,
+            "_meta": {"ai.lody/fork_at_turn": {"version": 1, "turnId": "missing-turn"}}
+        }),
+        -32602,
+    )
+    .await;
+
+    peer.updates.clear();
+    let _ = open_call.send(Ok(()));
+    peer.wait_update(|u| u["sessionUpdate"] == "state_update" && u["stopReason"] == "end_turn")
+        .await;
+
+    let fork1 = peer
+        .ok(
+            "session/fork",
+            json!({
+                "sessionId": id,
+                "cwd": cwd,
+                "_meta": {"ai.lody/fork_at_turn": {"version": 1, "turnId": t1}}
+            }),
+        )
+        .await;
+    let fork1_id = fork1["sessionId"].as_str().unwrap().to_owned();
+
+    let mut observer = Peer::connect(&server).await;
+    observer
+        .ok(
+            "initialize",
+            json!({"protocolVersion": 2, "info": {"name": "obs", "version": "1"}, "capabilities": caps}),
+        )
+        .await;
+    observer
+        .ok(
+            "session/resume",
+            json!({"sessionId": fork1_id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let end1 = observer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let fork1_texts: Vec<_> = observer.updates[..end1]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .filter_map(|u| u["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(fork1_texts, ["first turn"]);
+
+    observer.updates.clear();
+    observer
+        .ok(
+            "session/resume",
+            json!({"sessionId": id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let end_src = observer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let replayed_turns: Vec<_> = observer.updates[..end_src]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message")
+        .map(|u| {
+            let top = u["_meta"]["ai.lody/turn_id"].as_str().unwrap().to_owned();
+            assert_eq!(u["_meta"]["lody"]["turnId"], top);
+            top
+        })
+        .collect();
+    assert_eq!(replayed_turns, [t1.clone(), t2.clone(), t3.clone()]);
+
+    let fork2 = observer
+        .ok(
+            "session/fork",
+            json!({
+                "sessionId": id,
+                "cwd": cwd,
+                "_meta": {"lody": {"forkAtTurn": {"version": 1, "turnId": replayed_turns[1]}}}
+            }),
+        )
+        .await;
+    let fork2_id = fork2["sessionId"].as_str().unwrap().to_owned();
+    observer.updates.clear();
+    observer
+        .ok(
+            "session/resume",
+            json!({"sessionId": fork2_id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let end2 = observer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let fork2_texts: Vec<_> = observer.updates[..end2]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .filter_map(|u| u["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(fork2_texts, ["first turn", "second turn"]);
+    observer.finish().await;
+
+    let mut plain = Peer::connect(&server).await;
+    let plain_init = plain.initialize().await;
+    assert!(plain_init["capabilities"].get("_meta").is_none());
+    plain
+        .ok(
+            "session/resume",
+            json!({"sessionId": id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let end_plain = plain
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    for u in &plain.updates[..end_plain] {
+        assert!(
+            u.get("_meta").is_none(),
+            "undeclared client received turn_id metadata: {u}"
+        );
+    }
+    plain.finish().await;
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_unconsumed_append_gets_turn_id_only_when_consumed_on_real_server() {
+    let store = super::super::deletion::Store::new();
+    let cwd = store.0.canonicalize().unwrap();
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(true)));
+    let (server, _) = launch_with_model(Arc::new(MockTools), model, store.config()).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.ok(
+        "initialize",
+        json!({
+            "protocolVersion": 2,
+            "info": {"name": "test", "version": "1"},
+            "capabilities": {"_meta": {"ai.lody/fork_at_turn": {"version": 1}}}
+        }),
+    )
+    .await;
+    let opened = peer.ok("session/new", json!({"cwd": cwd})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId": id})).await);
+
+    peer.ok("session/prompt", prompt(id, "first")).await;
+    let first = settled("first model call", calls.recv()).await.unwrap();
+    let added = native
+        .rpc(
+            "session.submit",
+            json!({"sessionId": id, "branchId": "main", "mode": "append", "text": "note"}),
+        )
+        .await;
+    assert_ok(&added);
+    let note = added["result"]["event"]["id"].as_str().unwrap();
+    peer.wait_update(|u| u["messageId"] == note).await;
+    first.send(Ok(())).unwrap();
+    peer.ended(1).await;
+
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == note))
+    );
+    let note_after_first: Vec<_> = peer
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == note)
+        .collect();
+    assert_eq!(note_after_first.len(), 1, "{note_after_first:?}");
+    assert!(
+        note_after_first[0].get("_meta").is_none(),
+        "unconsumed append must not carry turn_id: {:?}",
+        note_after_first[0]
+    );
+
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "second")).await;
+    let second = settled("second model call", calls.recv()).await.unwrap();
+    second.send(Ok(())).unwrap();
+    peer.ended(1).await;
+
+    let second_turn = peer
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .unwrap()["_meta"]["ai.lody/turn_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let patch = peer
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == note)
+        .expect("consumed append gets turn_id patch");
+    assert!(patch.get("content").is_none(), "{patch}");
+    assert_eq!(
+        patch["_meta"],
+        json!({"ai.lody/turn_id": second_turn, "lody": {"turnId": second_turn}})
+    );
+
+    peer.ok("session/list", json!({})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
 }

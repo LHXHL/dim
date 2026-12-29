@@ -276,9 +276,17 @@ fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
 }
 
 impl Tools {
-    pub(in crate::gateway) fn approval(&mut self, token: &ClientRequest, approval: &Approval) {
+    pub(in crate::gateway) fn approval(
+        &mut self,
+        token: &ClientRequest,
+        approval: &Approval,
+        turn_ids: bool,
+    ) {
         self.sent_approvals();
-        if let Some((turn, call)) = approval.subject_tool() {
+        if let Some((turn, mut call)) = approval.subject_tool() {
+            if turn_ids && !turn.is_empty() {
+                call = call.meta(crate::lody::turn_meta_v2(turn));
+            }
             let mut record = Record::new(&approval.branch_id, turn, &call);
             record.call = call;
             self.preparing.push((token.sent.clone(), record));
@@ -413,11 +421,20 @@ impl Tools {
                 .is_some_and(|r| r.delivered >= sequence)
     }
 
-    pub(in crate::gateway) fn historical(&mut self, record: &mut Record, ancestor: bool) -> Call {
+    pub(in crate::gateway) fn historical(
+        &mut self,
+        record: &mut Record,
+        ancestor: bool,
+        turn_ids: bool,
+    ) -> Call {
         self.sent_approvals();
         let id = record.call.tool_call_id.0.as_ref();
         if let Some(status) = self.finished.get(id) {
-            return Call::new(id.to_owned()).status(status.clone());
+            let mut call = Call::new(id.to_owned()).status(status.clone());
+            if turn_ids && !record.turn.is_empty() {
+                call = call.meta(crate::lody::turn_meta_v2(&record.turn));
+            }
+            return call;
         }
         if ancestor && !self.records.contains_key(id) {
             return record.call.clone().status(Status::Completed);
@@ -458,6 +475,7 @@ impl Tools {
         &mut self,
         turn: Option<(&str, &str)>,
         status: Status,
+        turn_ids: bool,
     ) -> Vec<Update> {
         self.sent_approvals();
         let mut updates = Vec::new();
@@ -472,7 +490,7 @@ impl Tools {
                 || Call::new(r.call.tool_call_id.clone()).status(status.clone()),
                 |call| *call,
             );
-            updates.extend(r.change(call, self.replay));
+            updates.extend(r.change(call, self.replay, turn_ids));
         }
         updates
     }
@@ -482,6 +500,7 @@ impl Tools {
         branch: &str,
         turn: &str,
         outcome: &TurnOutcome,
+        turn_ids: bool,
     ) -> Vec<Update> {
         let updates = self.finish_foreground(
             Some((branch, turn)),
@@ -490,6 +509,7 @@ impl Tools {
             } else {
                 Status::Cancelled
             },
+            turn_ids,
         );
         if !self.pending_exec(branch) {
             self.exits.retain(|(b, _), _| b != branch);
@@ -503,7 +523,12 @@ impl Tools {
             .is_some_and(|r| r.call.raw_input.is_value())
     }
 
-    pub(in crate::gateway) fn sync(&mut self, branch: &str, tasks: &[PendingExec]) -> Vec<Update> {
+    pub(in crate::gateway) fn sync(
+        &mut self,
+        branch: &str,
+        tasks: &[PendingExec],
+        turn_ids: bool,
+    ) -> Vec<Update> {
         let mut updates = Vec::new();
         for t in tasks {
             let id = tool_id(branch, &t.request_id, &t.call_id);
@@ -513,6 +538,9 @@ impl Tools {
             let mut call = Call::new(id.clone()).status(Status::InProgress);
             if !self.records.contains_key(&id) {
                 call = call.title(t.description.clone()).kind(ToolKind::Execute);
+            }
+            if turn_ids && !t.turn_id.is_empty() {
+                call = call.meta(crate::lody::turn_meta_v2(&t.turn_id));
             }
             let r = self
                 .records
@@ -528,6 +556,10 @@ impl Tools {
         updates
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit per-event projection inputs"
+    )]
     pub(in crate::gateway) fn event(
         &mut self,
         current: &str,
@@ -536,6 +568,7 @@ impl Tools {
         sequence: u64,
         view: View<'_>,
         images: &mut Vec<(String, ImageRead)>,
+        turn_ids: bool,
     ) -> Vec<Update> {
         self.sent_approvals();
         let mut updates = Vec::new();
@@ -644,6 +677,9 @@ impl Tools {
                 };
                 let output = render(&result.content, diff, missing);
                 if terminal(&patch) && !output.files.is_empty() {
+                    if turn_ids && !r.turn.is_empty() {
+                        patch = patch.meta(crate::lody::turn_meta_v2(&r.turn));
+                    }
                     r.sequence = r.sequence.max(sequence);
                     r.before_history = None;
                     r.call.apply_update(patch.clone());
@@ -665,14 +701,16 @@ impl Tools {
                 r.before_history = None;
             }
             r.sequence = r.sequence.max(sequence);
-            if let Some(update) = r.change(patch, self.replay)
+            if let Some(update) = r.change(patch, self.replay, turn_ids)
                 && (!r.deferred || terminal(&r.call))
             {
                 updates.push(update);
             }
         };
         match event {
-            EventContent::TurnEnd(d) => return self.finish_turn(branch, &d.turn_id, &d.outcome),
+            EventContent::TurnEnd(d) => {
+                return self.finish_turn(branch, &d.turn_id, &d.outcome, turn_ids);
+            }
             EventContent::ToolUseStart(d) => apply(
                 &d.turn_id,
                 describe(
@@ -762,7 +800,7 @@ impl Record {
             before_history: None,
         }
     }
-    fn change(&mut self, mut patch: Call, replay: bool) -> Option<Update> {
+    fn change(&mut self, mut patch: Call, replay: bool, turn_ids: bool) -> Option<Update> {
         let current = &mut self.call;
         if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
             || patch.status == current.status
@@ -771,6 +809,9 @@ impl Record {
         }
         if replay {
             current.apply_update(patch);
+            if turn_ids && !self.turn.is_empty() && current.meta.is_undefined() {
+                current.meta = MaybeUndefined::Value(crate::lody::turn_meta_v2(&self.turn));
+            }
             return terminal(current).then(|| Update::ToolCallUpdate(current.clone()));
         }
         omit_unchanged(&mut patch.name, &current.name);
@@ -781,6 +822,9 @@ impl Record {
         omit_unchanged(&mut patch.content, &current.content);
         if patch == Call::new(patch.tool_call_id.clone()) {
             return None;
+        }
+        if turn_ids && !self.turn.is_empty() {
+            patch = patch.meta(crate::lody::turn_meta_v2(&self.turn));
         }
         current.apply_update(patch.clone());
         Some(Update::ToolCallUpdate(patch))
