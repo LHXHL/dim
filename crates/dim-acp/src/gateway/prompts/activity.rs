@@ -542,7 +542,6 @@ impl Session {
 
     pub(in crate::gateway) fn switch_v2(&mut self) -> Vec<Update> {
         self.images.leave_branch();
-        self.v2.leave_branch();
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);

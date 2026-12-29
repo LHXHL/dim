@@ -402,6 +402,36 @@ async fn unconfirmed_stop_allows_another_prompt_and_shared_close_retries_once() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_submission_stop_cancels_the_opener_after_natural_compaction() {
+    let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
+    let session = f.session();
+    let (sid, mid) = queue_and_promote(&mut f, &mut relay, &mut other, "mine").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let stop = relay.next("session.stop").await;
+    f.model.1.store(true, Ordering::SeqCst);
+    gate.proceed.notify_one();
+    let mut call = f.call().await;
+    assert!(
+        branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == mid))
+    );
+    answer_stop(&mut relay, stop, &sid, "turnStopped").await;
+    settled("opener stopped", call.closed()).await;
+    f.peer.ended(2).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_clients_opener_runs_or_its_deletion_unblocks_the_retry() {
     for delete in [false, true] {
         let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
@@ -469,6 +499,19 @@ async fn another_clients_opener_runs_or_its_deletion_unblocks_the_retry() {
                 events.iter().any(
                     |e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == opener)
                 )
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == own))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(&e.kind, EventKind::ModelCall(call) if {
+                        let text = serde_json::to_string(&call.request.messages).unwrap();
+                        text.contains("mine") && text.contains("other")
+                    }))
             );
             assert!(
                 events

@@ -3535,6 +3535,69 @@ async fn unconfirmed_stop_retries_on_old_branch_progress_only() {
 }
 
 #[tokio::test]
+async fn a_late_unkeyed_receipt_keeps_the_cancel_until_the_opener_is_deleted() {
+    let (mut h, mut c) = open(false).await;
+    let first = release_before_start(&mut h, &mut c).await;
+    h.unkeyed(4, "second").await;
+    let submit = c.call("session.submit").await;
+    h.cancel_request(4).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.ok(&stop, stop_none());
+    h.barrier(&mut c, 5).await;
+    let mut result = inserted(&submit, input(&submit, "two", 11));
+    result["state"] = json!("released");
+    c.ok(&submit, result);
+    assert_eq!(h.answer(4).await["result"]["messageId"], "two");
+    h.cancel().await;
+    let opener = c.stop_submission().await;
+    assert_eq!(opener["params"]["submissionId"], first);
+    c.ok(&opener, turn_stopped(13));
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], stop["params"]);
+    c.ok(&retry, turn_stopped(14));
+    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_stale_release_lookup_cannot_revive_a_deleted_or_consumed_prompt() {
+    for deleted in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        h.unkeyed(3, "mine").await;
+        let input = c.queued("mine", 9).await;
+        h.barrier(&mut c, 4).await;
+        h.cancel_request(3).await;
+        let stop = c.stop_submission().await;
+        c.ok(&stop, stop_none());
+        let read = c.call("session.input_lookup").await;
+        c.event("main", terminal("mine", 10, "applied"));
+        assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
+        if deleted {
+            c.event("main", terminal("mine", 11, "deleted"));
+        } else {
+            c.event("main", turn("running", 11, None));
+            c.event("main", terminal("mine", 12, "consumed"));
+            h.state("running").await;
+        }
+        h.barrier(&mut c, 5).await;
+        c.ok(&read, accepted("main", input, "released"));
+        c.event("main", terminal("other", 13, "deleted"));
+        assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+        if !deleted {
+            c.event("main", turn("running", 14, Some("completed")));
+            h.state("idle").await;
+        }
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn released_stops_retry_on_progress_before_or_after_none_without_a_delete_notice() {
     for none_first in [true, false] {
         let (mut h, mut c) = open(false).await;
@@ -3587,6 +3650,52 @@ async fn natural_completion_expires_compaction_stop_while_released_stop_is_in_fl
     c.event("main", turn("other", 15, None));
     h.state("running").await;
     c.ok(&stop, turn_stopped(13));
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_replayed_turn_end_retires_the_consumed_opener_before_its_successor() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compact_command(9));
+    c.event("main", compacting(10));
+    h.state("running").await;
+    h.unkeyed(3, "mine").await;
+    let item = c.queued("mine", 11).await;
+    c.event("main", terminal("mine", 12, "applied"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
+    h.cancel().await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        item["data"]["submission_id"]
+    );
+    c.event("main", compacted(13, 10, "completed"));
+    h.state("idle").await;
+    c.event("main", turn("opener", 14, None));
+    h.state("running").await;
+    c.event("main", terminal("mine", 15, "consumed"));
+    h.barrier(&mut c, 4).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer(
+        "session.attach",
+        json!({"sequence":17,"model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer(
+        "session.history",
+        page(
+            17,
+            json!([
+                turn("opener", 16, Some("completed")),
+                turn("other", 17, None)
+            ]),
+        ),
+    )
+    .await;
+    h.state("idle").await;
+    h.state("running").await;
     assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
     h.finish().await;
 }
