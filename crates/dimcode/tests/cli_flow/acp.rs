@@ -6066,10 +6066,22 @@ async fn model_connection(mut stream: tokio::net::TcpStream, grant: Option<Strin
                 Value::Null,
             ) + &model_frame(json!({}), json!("stop"))
         } else if last["role"] == "tool" {
+            let content = if last["tool_call_id"] == "call-question" {
+                last["content"].to_string()
+            } else {
+                "GRANT_DONE".to_owned()
+            };
             model_frame(
-                json!({"role":"assistant","content":"GRANT_DONE"}),
+                json!({"role":"assistant","content":content}),
                 Value::Null,
             ) + &model_frame(json!({}), json!("stop"))
+        } else if prompt.contains("ACP_QUESTION") {
+            let arguments = ask_user_input(&[(false, false)]).to_string();
+            model_frame(
+                json!({"role":"assistant","tool_calls":[{"index":0,"id":"call-question",
+                    "type":"function","function":{"name":"ask_user","arguments":arguments}}]}),
+                Value::Null,
+            ) + &model_frame(json!({}), json!("tool_calls"))
         } else if prompt.contains("ACP_GRANT_ACCESS")
             || prompt.contains("ACP_GRANT_OUTSIDE")
             || prompt.contains("ACP_GRANT_THIRD")

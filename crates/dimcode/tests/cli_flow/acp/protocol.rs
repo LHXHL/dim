@@ -97,3 +97,131 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
         }
     }
 }
+
+#[test]
+fn acp_auto_lody_approves_answers_cancels_and_resumes_after_stdio_disconnect() {
+    let home = Home::new();
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let outside = tempfile::tempdir().unwrap();
+    let requested = fs::canonicalize(outside.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let model = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let address = model.local_addr().unwrap();
+    runtime.spawn(serve_model(model, Some(requested.display().to_string())));
+    let config = home.0.join("model.json");
+    fs::write(
+        &config,
+        json!({
+            "defaultModel":{"providerId":"local","modelId":"fixture-model"},
+            "providers":[{"id":"local","kind":"openai-compatible",
+                "baseUrl":format!("http://{address}/v1"),
+                "models":[{"id":"fixture-model","contextWindow":128000,
+                    "maxOutputTokens":4096,"config":{"maxTokens":256}}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let connect = || {
+        let mut peer = Peer::spawn(
+            home.command()
+                .arg("--model-config")
+                .arg(&config)
+                .args(["acp", "--protocol", "auto"])
+                .env_remove("RUST_LOG"),
+        );
+        peer.send(1, "initialize", lody_0_125_1());
+        let reply = peer.response(1);
+        assert_eq!(reply["result"]["protocolVersion"], 2, "{reply}");
+        peer
+    };
+    let mut peer = connect();
+    peer.send(
+        2,
+        "session/new",
+        json!({"cwd":home.0,"configOptions":[
+            {"configId":"mode","type":"id","value":"workspace-write"}
+        ]}),
+    );
+    let created = peer.response(2);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let mut answered = Value::Null;
+    for (number, text, method) in [
+        (3, "ACP_GRANT_ACCESS", "session/request_permission"),
+        (4, "ACP_QUESTION", "elicitation/create"),
+        (5, "ACP_QUESTION_CANCEL", "elicitation/create"),
+    ] {
+        peer.updates.clear();
+        peer.send(
+            number,
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":text}]}),
+        );
+        let mut message = None;
+        let mut request = None;
+        while message.is_none() || request.is_none() {
+            let frame = peer.frame();
+            if frame["method"] == method {
+                assert_eq!(frame["params"]["sessionId"], id);
+                request = Some(frame);
+            } else if frame.get("method").is_none() {
+                assert_eq!(frame["id"], number);
+                assert!(frame["result"]["messageId"].is_string(), "{frame}");
+                message = Some(frame["result"]["messageId"].clone());
+            } else {
+                peer.updates.push(frame);
+            }
+        }
+        let request = request.unwrap();
+        peer.wait_update("blocked tool", &|f| f["params"]["update"]["state"] == "requires_action");
+        if number == 5 {
+            writeln!(
+                peer.input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}})
+            )
+            .unwrap();
+            peer.wait_update("cancelled turn", &|f| f["params"]["update"]["stopReason"] == "cancelled");
+            break;
+        }
+        let (answer, expected) = if number == 3 {
+            (json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}), "GRANT_DONE")
+        } else {
+            answered = message.unwrap();
+            (json!({"action":"accept","content":{"q0":"B"}}), "-> B")
+        };
+        peer.answer(&request, answer);
+        peer.wait_update("completed turn", &|f| f["params"]["update"]["stopReason"] == "end_turn");
+        if number == 3 {
+            assert!(completed_grant(&peer), "{:?}", peer.updates);
+        }
+        let output: String = peer.updates.iter()
+            .map(|f| &f["params"]["update"])
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["content"]["text"].as_str())
+            .collect();
+        assert!(output.contains(expected), "{output}");
+    }
+    peer.close();
+    let mut peer = connect();
+    peer.send(
+        2,
+        "session/resume",
+        json!({"cwd":home.0,"sessionId":id,"replayFrom":{"type":"start"}}),
+    );
+    let resumed = peer.response(2);
+    assert!(resumed["result"].is_object(), "{resumed}");
+    peer.wait_update("replay complete", &|f| f["params"]["update"]["sessionUpdate"] == "replay_complete");
+    assert!(peer.updates.iter().any(|f| {
+        let update = &f["params"]["update"];
+        update["sessionUpdate"] == "user_message" && update["messageId"] == answered
+    }));
+    peer.send(3, "session/close", json!({"sessionId":id}));
+    assert_eq!(peer.response(3)["result"], json!({}));
+    peer.close();
+}
