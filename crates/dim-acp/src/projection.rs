@@ -78,7 +78,7 @@ pub(crate) fn tool_id(branch: &str, request: &str, call: &str) -> String {
     json!([branch, request, call]).to_string()
 }
 
-fn compaction_id(branch: &str, start: u64) -> String {
+pub(crate) fn compaction_id(branch: &str, start: u64) -> String {
     if branch == ROOT_BRANCH_ID {
         json!(["compaction", start]).to_string()
     } else {

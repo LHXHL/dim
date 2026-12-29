@@ -1,5 +1,8 @@
 use super::*;
-use crate::{interaction::Approval, projection::tool_id};
+use crate::{
+    interaction::Approval,
+    projection::{compaction_id, tool_id},
+};
 use dim_agent_types::{
     ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, markup,
 };
@@ -60,6 +63,19 @@ impl Session {
 
 fn text(value: String) -> Block {
     Block::Text(v2::TextContent::new(value))
+}
+
+fn compaction_update(
+    branch: &str,
+    start: u64,
+    status: v2::CompactionStatus,
+    error: Option<String>,
+) -> Update {
+    let mut update = v2::CompactionUpdate::new(compaction_id(branch, start)).status(status);
+    if let Some(error) = error {
+        update = update.error(error);
+    }
+    Update::CompactionUpdate(update)
 }
 
 fn chunk(id: String, delta: String, thought: bool) -> Option<Update> {
@@ -374,35 +390,151 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
-        let activity = &mut self.v2.activity;
-        let through = activity.retire_through.take()?;
-        activity.pending_manual = activity.pending_manual.filter(|&id| id > through);
-        if activity.compacting.is_empty() {
-            return None;
-        }
-        activity.compacting.retain(|&start, _| start > through);
-        if !activity.compacting.is_empty() {
-            return None;
-        }
-        self.settle_v2(Reason::Cancelled)
+    pub(in crate::gateway) fn active_compactions(
+        &self,
+        through: Option<u64>,
+        ended: Option<&HashSet<String>>,
+    ) -> Vec<Update> {
+        let mut active: Vec<_> = self
+            .v2
+            .activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|&start| through.is_none_or(|cut| start <= cut))
+            .collect();
+        active.sort_unstable();
+        active
+            .into_iter()
+            .filter(|&start| {
+                let id = compaction_id(&self.projection.branch, start);
+                !self.v2.compaction_ended.contains(&id)
+                    && !ended.is_some_and(|set| set.contains(&id))
+            })
+            .map(|start| {
+                compaction_update(
+                    &self.projection.branch,
+                    start,
+                    v2::CompactionStatus::InProgress,
+                    None,
+                )
+            })
+            .collect()
     }
 
-    pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
+    pub(in crate::gateway) fn cancel_compaction(
+        &mut self,
+        start: u64,
+        reason: &str,
+    ) -> Option<Update> {
+        let id = compaction_id(&self.projection.branch, start);
+        self.v2.compaction_ended.insert(id).then(|| {
+            compaction_update(
+                &self.projection.branch,
+                start,
+                v2::CompactionStatus::Cancelled,
+                Some(reason.into()),
+            )
+        })
+    }
+
+    pub(in crate::gateway) fn cancel_active_compactions(&mut self, reason: &str) -> Vec<Update> {
+        let mut active: Vec<_> = self
+            .v2
+            .activity
+            .compacting
+            .drain()
+            .map(|(k, _)| k)
+            .collect();
+        active.sort_unstable();
+        active
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, reason))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn refresh_compactions(
+        &mut self,
+        incoming: &Activity,
+        updates: &mut Vec<Update>,
+    ) -> Vec<Update> {
+        let mut missing: Vec<_> = self
+            .v2
+            .activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|start| !incoming.compacting.contains_key(start))
+            .collect();
+        missing.sort_unstable();
+        updates.retain(|update| match update {
+            Update::CompactionUpdate(c) => {
+                let id = c.compaction_id.0.as_ref();
+                !self
+                    .v2
+                    .activity
+                    .compacting
+                    .keys()
+                    .any(|&start| compaction_id(&self.projection.branch, start) == id)
+            }
+            _ => true,
+        });
+        missing
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn retire_compactions(&mut self) -> Vec<Update> {
+        let activity = &mut self.v2.activity;
+        let Some(through) = activity.retire_through.take() else {
+            return Vec::new();
+        };
+        activity.pending_manual = activity.pending_manual.filter(|&id| id > through);
+        if activity.compacting.is_empty() {
+            return Vec::new();
+        }
+        let mut retired: Vec<_> = activity
+            .compacting
+            .keys()
+            .copied()
+            .filter(|&start| start <= through)
+            .collect();
+        if retired.is_empty() {
+            return Vec::new();
+        }
+        retired.sort_unstable();
+        activity.compacting.retain(|&start, _| start > through);
+        let mut updates: Vec<_> = retired
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: App Server restarted"))
+            .collect();
+        if self.v2.activity.compacting.is_empty() {
+            updates.extend(self.settle_v2(Reason::Cancelled));
+        }
+        updates
+    }
+
+    pub(in crate::gateway) fn switch_v2(&mut self) -> Vec<Update> {
         self.images.leave_branch();
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
+        let mut active: Vec<_> = previous.compacting.keys().copied().collect();
+        active.sort_unstable();
+        let mut updates: Vec<_> = active
+            .into_iter()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
+            .collect();
         if previous.interrupted {
-            return self.settle_v2(Reason::Cancelled);
-        }
-        if running {
-            return self.settle_v2(failure(
+            updates.extend(self.settle_v2(Reason::Cancelled));
+        } else if running {
+            updates.extend(self.settle_v2(failure(
                 "The default branch changed. Work is still running on the previous branch.",
                 false,
-            ));
+            )));
         }
-        None
+        updates
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
         let (id, delta) = self.projection.progress_text(progress)?;
@@ -578,9 +710,36 @@ impl Session {
                         .or(activity.pending_manual.take())
                         .unwrap_or(event.sequence)
                 });
-                activity.compacting.insert(event.sequence, manual);
+                let fresh = activity.compacting.insert(event.sequence, manual).is_none();
+                let id = compaction_id(&projection.branch, event.sequence);
+                if fresh && !self.v2.compaction_ended.contains(&id) {
+                    updates.push(compaction_update(
+                        &projection.branch,
+                        event.sequence,
+                        v2::CompactionStatus::InProgress,
+                        None,
+                    ));
+                }
             }
             EventContent::Compaction(d) => {
+                let start = d.start.unwrap_or(event.sequence);
+                let id = compaction_id(&projection.branch, start);
+                if self.v2.compaction_ended.insert(id) {
+                    let (status, error) = match &d.outcome {
+                        ContextCompactionResult::Completed { .. }
+                        | ContextCompactionResult::Skipped { .. } => {
+                            (v2::CompactionStatus::Completed, None)
+                        }
+                        ContextCompactionResult::Failed { error, .. } => {
+                            (v2::CompactionStatus::Failed, Some(error.clone()))
+                        }
+                        ContextCompactionResult::Cancelled { reason } => (
+                            v2::CompactionStatus::Cancelled,
+                            Some(format!("Cancelled: {reason}")),
+                        ),
+                    };
+                    updates.push(compaction_update(&projection.branch, start, status, error));
+                }
                 if !self.finish_compaction(d.start, d.command) {
                     return updates;
                 }
@@ -591,6 +750,16 @@ impl Session {
                 });
             }
             EventContent::CompactionSummary(d) => {
+                let start = d.start.unwrap_or(event.sequence);
+                let id = compaction_id(&projection.branch, start);
+                if self.v2.compaction_ended.insert(id) {
+                    updates.push(compaction_update(
+                        &projection.branch,
+                        start,
+                        v2::CompactionStatus::Completed,
+                        None,
+                    ));
+                }
                 settled = self
                     .finish_compaction(d.start, None)
                     .then_some(Reason::EndTurn);

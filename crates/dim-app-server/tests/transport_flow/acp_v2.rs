@@ -264,14 +264,14 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut peer = Peer::connect(&server).await;
     let init = peer.initialize().await;
     let capabilities = &init["capabilities"]["session"];
-    for feature in ["title", "delete", "options"] {
+    for feature in ["title", "delete", "options", "fork"] {
         assert_eq!(capabilities[feature], json!({}), "{init}");
     }
     assert_eq!(
         capabilities["prompt"],
         json!({"image":{},"embeddedContext":{}})
     );
-    for absent in ["resume", "fork", "systemPrompt", "additionalDirectories"] {
+    for absent in ["resume", "systemPrompt", "additionalDirectories"] {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
@@ -1196,6 +1196,87 @@ async fn v1_rebinds_an_expired_route_even_for_the_same_model_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_resume_rebinds_an_expired_route_on_real_server() {
+    let home = temp_dir("dim-acp-v2-rebind-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let route = json!({"providerId":provider,"connection":{
+        "apiFormat":"openai-compatible","baseUrl":ROUTE
+    }});
+    assert_ok(&native.rpc("provider.routes.set", route).await);
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":cwd,"model":{"provider":provider,"modelId":"alpha"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let opened = &created["result"];
+    let before = adopted_model(&mut native, opened).await;
+    assert_eq!(before["catalogProviderId"], provider);
+    assert_ne!(before["model"]["providerId"], provider);
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let session_id = opened["sessionId"].as_str().unwrap();
+
+    let unrecovered = peer
+        .error(
+            "session/resume",
+            json!({"sessionId":session_id,"cwd":cwd}),
+            -32001,
+        )
+        .await;
+    assert_eq!(unrecovered["nativeAppError"], "provider_route_unavailable");
+
+    let bad_model = peer
+        .error(
+            "session/resume",
+            json!({
+                "sessionId":session_id,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{provider}/missing")}]
+            }),
+            -32001,
+        )
+        .await;
+    assert_eq!(bad_model["nativeAppError"], "provider_route_unavailable");
+
+    let target = format!("{provider}/alpha");
+    let resumed = peer
+        .ok(
+            "session/resume",
+            json!({
+                "sessionId":session_id,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":target}]
+            }),
+        )
+        .await;
+    assert_eq!(option(&resumed, "model")["currentValue"], target);
+    let after = adopted_model(&mut native, opened).await;
+    assert_eq!(
+        after["model"],
+        json!({"providerId":provider,"modelId":"alpha"})
+    );
+    assert!(after.get("catalogProviderId").is_none());
+    peer.ok("session/close", json!({"sessionId":session_id}))
+        .await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn previewed_model_ignores_an_unrelated_project_login() {
     let home = temp_dir("dim-acp-login-");
     let cwd = home.path().canonicalize().unwrap();
@@ -1608,6 +1689,325 @@ async fn managed_model_values_survive_a_later_catalog_entry() {
     let current = option(&second, "model");
     assert_eq!(current["options"].as_array().unwrap().len(), 2, "{current}");
     assert_eq!(current["currentValue"], models["currentValue"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_route_recovery_skips_write_for_disabled_target_provider() {
+    let home = temp_dir("acp-rebind-disabled-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let route =
+        json!({"providerId":p,"connection":{"apiFormat":"openai-compatible","baseUrl":ROUTE}});
+    assert_ok(&native.rpc("provider.routes.set", route).await);
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = &created["result"]["sessionId"];
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let no_model = peer
+        .error("session/resume", json!({"sessionId":sid,"cwd":cwd}), -32001)
+        .await;
+    assert_eq!(no_model["nativeAppError"], "provider_route_unavailable");
+    peer.ok("providers/disable", json!({"providerId":p2})).await;
+    let before = adopted_model(&mut native, &created["result"]).await;
+    let failed = peer
+        .error(
+            "session/resume",
+            json!({
+                "sessionId":sid,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{p2}/alpha")}]
+            }),
+            -32001,
+        )
+        .await;
+    let after = adopted_model(&mut native, &created["result"]).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(before["catalogProviderId"], p);
+    assert_eq!(before["model"]["modelId"], "beta");
+    assert_eq!(after["model"], before["model"]);
+    assert_eq!(failed["nativeAppError"], "provider_route_unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_failure_after_creation_reports_new_session_id() {
+    let home = temp_dir("acp-fork-failure-id-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("providers/disable", json!({"providerId":p2})).await;
+    let error = peer
+        .error(
+            "session/fork",
+            json!({
+                "sessionId":sid,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{p2}/alpha")}]
+            }),
+            -32001,
+        )
+        .await;
+    let listed = peer.ok("session/list", json!({"cwd":cwd})).await;
+    let source = adopted_model(&mut native, &created["result"]).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(error["nativeAppError"], "provider_route_disabled");
+    let created_id = error["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing sessionId in {error}"));
+    assert_ne!(created_id, sid);
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == created_id),
+        "created {created_id} not in {listed}"
+    );
+    assert_eq!(source["model"]["modelId"], "beta");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    async fn mcp_rpc(State(gate): State<Arc<Gate>>, Json(body): Json<Value>) -> impl IntoResponse {
+        let Some(id) = body.get("id").cloned() else {
+            return StatusCode::ACCEPTED.into_response();
+        };
+        let result = match body["method"].as_str().unwrap_or_default() {
+            "initialize" => {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hold", "version": "1"}
+                })
+            }
+            "tools/list" => json!({"tools": []}),
+            _ => json!({}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    }
+
+    let gate = Arc::new(Gate::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", post(mcp_rpc))
+                .with_state(gate.clone()),
+        )
+        .with_graceful_shutdown(stop.clone().cancelled_owned())
+        .into_future(),
+    );
+
+    let home = temp_dir("acp-fork-mcp-race-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, true, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let req = peer
+        .send(
+            "session/fork",
+            json!({
+                "sessionId": sid,
+                "cwd": cwd,
+                "mcpServers": [{"type": "http", "name": "hold", "url": mcp_url, "headers": []}]
+            }),
+        )
+        .await;
+
+    settled("mcp bind entered", gate.entered.notified()).await;
+    let listed = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&listed);
+    let fork_id = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["sessionId"].as_str().unwrap())
+        .find(|id| *id != sid)
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": fork_id}))
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.model.update",
+                json!({
+                    "sessionId": fork_id,
+                    "branchId": "main",
+                    "providerId": p2,
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    loop {
+        let notice = native.notice("session.event").await;
+        if notice["params"]["sessionId"] == fork_id
+            && notice["params"]["event"]["type"] == "context"
+            && notice["params"]["event"]["name"] == "configured"
+        {
+            break;
+        }
+    }
+    assert_ok(
+        &native
+            .rpc(
+                "session.rename",
+                json!({"sessionId": fork_id, "title": "Renamed during MCP bind"}),
+            )
+            .await,
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    gate.release.notify_one();
+
+    let response = peer.reply(req).await;
+    assert_eq!(response["result"]["sessionId"], fork_id, "{response}");
+    assert_eq!(
+        option(&response["result"], "model")["currentValue"],
+        format!("{p}/beta"),
+        "{response}"
+    );
+    let target = format!("{p2}/alpha");
+    settled(
+        "config_option_update after fork catch-up",
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "config_option_update"
+                && u["configOptions"].as_array().is_some_and(|opts| {
+                    opts.iter()
+                        .any(|o| o["configId"] == "model" && o["currentValue"] == target)
+                })
+        }),
+    )
+    .await;
+    settled(
+        "session_info_update after fork catch-up",
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed during MCP bind"
+        }),
+    )
+    .await;
+
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    stop.cancel();
+    let _ = mcp_server.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_accepts_archived_source_session_on_real_server() {
+    let home = temp_dir("acp-fork-archived-");
+    let cwd = home.path().canonicalize().unwrap();
+    let other_dir = temp_dir("acp-fork-archived-other-");
+    let other_cwd = other_dir.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd": cwd, "model": {"provider": p, "modelId": "beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let archived = native
+        .rpc("session.archive", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&archived);
+    assert!(archived["result"]["archivedAt"].as_u64().is_some());
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let listed = peer.ok("session/list", json!({"cwd": cwd})).await;
+    assert_eq!(listed["sessions"], json!([]), "{listed}");
+
+    peer.error(
+        "session/fork",
+        json!({"sessionId": sid, "cwd": other_cwd}),
+        -32602,
+    )
+    .await;
+
+    let forked = peer
+        .ok("session/fork", json!({"sessionId": sid, "cwd": cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap();
+    assert_ne!(fork_id, sid);
+    assert_eq!(
+        option(&forked, "model")["currentValue"],
+        format!("{p}/beta"),
+        "{forked}"
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();

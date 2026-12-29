@@ -52,6 +52,7 @@ enum Daemon {
     CloseCommands,
     ToolRead,
     ResumeConfig,
+    V2Parity,
     Questions,
     V2Extensions,
     Script,
@@ -126,6 +127,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ResumeConfig
+            | Daemon::V2Parity
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
@@ -144,12 +146,16 @@ async fn greeted(
         Daemon::Script
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
+        | Daemon::V2Parity
         | Daemon::CloseCommands
         | Daemon::ToolRead
         | Daemon::Questions
         | Daemon::V2Extensions => {
             features.retain(|name| name.starts_with("session."));
-            if matches!(daemon, Daemon::Script | Daemon::V2Extensions) {
+            if matches!(
+                daemon,
+                Daemon::Script | Daemon::V2Parity | Daemon::V2Extensions
+            ) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
             features.push("mcp.temporary.capabilities");
@@ -158,13 +164,27 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
-            if matches!(daemon, Daemon::ResumeConfig | Daemon::V2Extensions) {
+            if matches!(
+                daemon,
+                Daemon::ResumeConfig | Daemon::V2Parity | Daemon::V2Extensions
+            ) {
                 features.extend([
                     "session.permission.get",
                     "session.permission.update",
                     "session.model.preview",
                     "provider.models.query",
                     "session.model.update",
+                ]);
+            }
+            if daemon == Daemon::V2Parity {
+                features.extend([
+                    "session.fork",
+                    "session.summaries",
+                    "session.model.get",
+                    "session.model.update.requireExpiredRoute",
+                    "mcp.temporary.stdio",
+                    "account.providers",
+                    "account.usage",
                 ]);
             }
             if daemon == Daemon::V2Extensions {
@@ -246,6 +266,7 @@ async fn start_with(
             Daemon::Script
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
+                | Daemon::V2Parity
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions
