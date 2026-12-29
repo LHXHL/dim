@@ -2499,10 +2499,7 @@ async fn v2_fork_catchup_delivers_final_goal_title_and_usage_without_duplicates(
         }
     })
     .await;
-    assert_eq!(
-        forked["result"]["sessionId"], "fork-untouched",
-        "{forked}"
-    );
+    assert_eq!(forked["result"]["sessionId"], "fork-untouched", "{forked}");
     assert!(before_reply.is_empty(), "{before_reply:?}");
 
     let mut seen = Vec::new();
@@ -2875,9 +2872,7 @@ async fn v2_fork_catchup_delivers_final_goal_title_and_usage_without_duplicates(
     assert!(
         !plain_seen.iter().any(|f| {
             f["params"]["update"]["sessionUpdate"] == "config_option_update"
-                || f["params"]["update"]["_meta"]
-                    .get("ai.lody/goal")
-                    .is_some()
+                || f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
         }),
         "{plain_seen:?}"
     );

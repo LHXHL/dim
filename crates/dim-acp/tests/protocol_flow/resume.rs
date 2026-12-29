@@ -6179,8 +6179,15 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         .await;
         c.answer("session.permission.get", policy("workspace-write"))
             .await;
-        c.answer("session.branches", tree).await;
+        c.answer("session.branches", tree.clone()).await;
         assert_eq!(h.answer(id).await["result"]["sessionId"], forked_id);
+        c.answer(
+            "session.attach",
+            json!({"sequence":seq,"model":{"providerId":"plain","modelId":"beta"}}),
+        )
+        .await;
+        c.answer("session.branches", tree).await;
+        c.answer("session.history", page(seq, json!([]))).await;
     }
     h.finish().await;
 }
