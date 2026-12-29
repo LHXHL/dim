@@ -99,6 +99,50 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
 }
 
 #[test]
+fn acp_v2_text_goal_and_loop_commands_reply_locally_without_model_input() {
+    let home = Home::new();
+    let model = session_goal::Model::new(&home);
+    let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
+    let mut peer = Peer::spawn(
+        home.command()
+            .arg("--model-config")
+            .arg(home.0.join("model.json"))
+            .args(["acp", "--protocol", "auto"]),
+    );
+    peer.send(1, "initialize", lody_0_125_1());
+    assert_eq!(peer.response(1)["result"]["protocolVersion"], 2);
+    let id = session_goal::open(&mut peer, &home);
+    for (number, text, expected) in [
+        (3, "/goal clear", "No goal on main."),
+        (4, "/loop stop", "No live loop on main."),
+    ] {
+        peer.updates.clear();
+        peer.send(
+            number,
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":text}]}),
+        );
+        assert!(peer.response(number)["result"]["messageId"].is_string());
+        let reply = peer.wait_update(text, &|f| {
+            f["params"]["update"]["sessionUpdate"] == "agent_message"
+        });
+        assert!(
+            reply["params"]["update"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{reply}"
+        );
+        peer.wait_update(text, &|f| f["params"]["update"]["stopReason"] == "end_turn");
+        assert!(matches!(
+            model.requests.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+    peer.close();
+}
+
+#[test]
 fn acp_auto_lody_approves_answers_cancels_and_resumes_after_stdio_disconnect() {
     let home = Home::new();
     let _daemon = OwnedDaemon(home.0.join("rust/daemon.sock"));
