@@ -5569,3 +5569,133 @@ async fn v2_available_commands_update_defers_during_replay_switch_and_reconnect(
     assert!(!command_names(&after_reconnect).contains(&"usage"));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_resume_rebinds_expired_temporary_route_when_valid_model_supplied() {
+    for reason in ["provider_route_unavailable", "provider_route_disabled"] {
+        let (mut h, mut c, _) = parity_client(false).await;
+        let cwd = std::fs::canonicalize("/tmp")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let models = json!({"models":[
+            {"providerId":"plain","model":{"id":"alpha","name":"Alpha"}}
+        ]});
+
+        h.request(
+            2,
+            "session/resume",
+            json!({"sessionId":"expired","cwd":cwd}),
+        )
+        .await;
+        let failed = c.call("session.attach").await;
+        c.reject(&failed, reason);
+        let reply = h.answer(2).await;
+        assert_eq!(reply["error"]["data"]["nativeAppError"], reason, "{reply}");
+
+        h.request(
+            3,
+            "session/resume",
+            json!({
+                "sessionId":"expired",
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":"plain/missing"}]
+            }),
+        )
+        .await;
+        let failed = c.call("session.attach").await;
+        c.reject(&failed, reason);
+        c.directory("main").await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let reply = h.answer(3).await;
+        assert_eq!(reply["error"]["data"]["nativeAppError"], reason, "{reply}");
+
+        h.request(
+            4,
+            "session/resume",
+            json!({
+                "sessionId":"expired",
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":"plain/alpha"}]
+            }),
+        )
+        .await;
+        let failed = c.call("session.attach").await;
+        c.reject(&failed, reason);
+        c.directory("main").await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let rebind = c.call("session.model.update").await;
+        assert_eq!(
+            rebind["params"],
+            json!({
+                "sessionId":"expired",
+                "branchId":"main",
+                "providerId":"plain",
+                "modelId":"alpha",
+                "requireExpiredRoute":true
+            })
+        );
+        c.ok(
+            &rebind,
+            json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+        )
+        .await;
+        let attached = c.call("session.attach").await;
+        c.ok(
+            &attached,
+            json!({"sequence":5,"model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        c.directory("main").await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let set = c.call("session.model.update").await;
+        assert!(set["params"].get("requireExpiredRoute").is_none());
+        c.ok(
+            &set,
+            json!({"outcome":"unchanged","model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+        )
+        .await;
+        c.answer("provider.models.query", models).await;
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":5,"turn":null}),
+        )
+        .await;
+        c.answer("session.history", page(5, json!([]))).await;
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+        )
+        .await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.directory("main").await;
+        assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+        let ok = h.frame().await;
+        assert_eq!(ok["id"], 4, "{ok}");
+        let model_opt = ok["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["configId"] == "model")
+            .unwrap();
+        assert_eq!(model_opt["currentValue"], "plain/alpha");
+        h.finish().await;
+    }
+}

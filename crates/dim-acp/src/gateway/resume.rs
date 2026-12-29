@@ -905,7 +905,35 @@ async fn prepare(
     receipts: prompts::State,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
-    let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
+    let attached = match step(attach_session(rpc, id, Some(cwd.clone()), None)).await {
+        Ok(attached) => attached,
+        Err(error)
+            if error.data.as_ref().is_some_and(|data| {
+                matches!(
+                    data["nativeAppError"].as_str(),
+                    Some("provider_route_unavailable" | "provider_route_disabled")
+                )
+            }) && rpc.supports("session.model.update.requireExpiredRoute")
+                && rpc.supports("session.model.get") =>
+        {
+            let Some(model) = args
+                .config_options
+                .iter()
+                .find(|option| option.config_id.0.as_ref() == "model")
+                .and_then(|option| option.value.as_id())
+            else {
+                return Err(error);
+            };
+            if step(Config::recover_model(rpc, id, &model.0, true))
+                .await
+                .is_err()
+            {
+                return Err(error);
+            }
+            step(attach_session(rpc, id, Some(cwd.clone()), None)).await?
+        }
+        Err(error) => return Err(error),
+    };
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
     let delivered = active
