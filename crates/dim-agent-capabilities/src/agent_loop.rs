@@ -753,6 +753,7 @@ impl NativeAgentLoop {
         reason: String,
     ) -> Result<Option<StopSubmissionAction>> {
         let mut slot = self.turn.lock().unwrap();
+        self.ensure_open_agent()?;
         if let Some(turn) = slot.as_mut() {
             if turn.opener.as_deref() == Some(input_id) {
                 if turn.ending || turn.interrupted.is_some() {
@@ -2752,5 +2753,166 @@ fn a_new_request_can_help(failure: &ModelFailure) -> bool {
         | ModelFailureKind::InvalidRequest
         | ModelFailureKind::ContentFiltered
         | ModelFailureKind::ContextTooLong => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults::{
+        self,
+        adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    };
+    use crate::history::HistoryRenderer;
+    use crate::host::*;
+    use dim_agent_runtime::{
+        AgentBuilder, AgentConfig, ConfigureUpdate, Feature, SessionConfig, SessionLines,
+        testing::{MinimalHost, branch_events},
+    };
+    use rutis::host::CtxHost;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct CompactionGate {
+        hold: AtomicBool,
+        ready: tokio::sync::Notify,
+    }
+
+    impl ResolveContextModel for CompactionGate {
+        fn resolve(
+            &self,
+            request: Arc<ModelRequest>,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+            Box::pin(async move {
+                if self.hold.swap(false, Ordering::SeqCst) {
+                    self.ready.notify_one();
+                    cancel.cancelled().await;
+                    return Err(HostError::Cancelled("stopped".into()));
+                }
+                Ok(crate::context::model::window_facts(16_000, 200., &request))
+            })
+        }
+    }
+
+    impl CompactionStrategy for CompactionGate {
+        fn name(&self) -> &str {
+            "gate"
+        }
+
+        fn replacement_size(&self, _: &dyn ContextModel, _: f64) -> f64 {
+            0.
+        }
+
+        fn compact(
+            &self,
+            _: CompactionInput,
+            _: CancellationToken,
+        ) -> HostFuture<'_, StrategyOutcome> {
+            Box::pin(async { Err(HostError::failed("unused")) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_native_loop_refuses_stop_submission_after_reload() {
+        let gate = Arc::new(CompactionGate::default());
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_with_prompt(
+            &mut builder,
+            Arc::new(EmptyPrompt),
+            Some(ConfigureUpdate {
+                sources: Vec::new(),
+                model: Some(ModelSelection {
+                    provider_id: "mock".into(),
+                    model_id: "echo".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+            }),
+        );
+        defaults::tool_host(&mut builder, Arc::new(MockTools));
+        builder
+            .session_value(Arc::new(HistoryRenderer::default()))
+            .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+            .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+            .session_value(Arc::new(ContextModelHost(Some(gate.clone()))))
+            .session_value(Arc::new(CompactionStrategyHost(Some(gate.clone()))))
+            .require_feature(
+                Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                    Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+                }),
+            );
+        let host = MinimalHost::start(&builder).await.unwrap();
+        let session = host
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
+        let line = session.line("main").unwrap();
+        for _ in 0..3 {
+            session
+                .submit("hello ".repeat(24), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+        }
+        gate.hold.store(true, Ordering::SeqCst);
+        line.service::<AgentLoop>().unwrap().compact().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.ready.notified())
+            .await
+            .unwrap();
+        let mut message = InputMessageData::text("PROBE_B", Some(InputMode::Steer));
+        message.submission_id = Some(uuid::Uuid::new_v4().to_string());
+        let b = session.input(message, "main").await.unwrap();
+        line.reached(b.sequence).await.unwrap();
+        line.reached(line.timeline().committed()).await.unwrap();
+        let plugin = session
+            .branch_diagnostics("main")
+            .unwrap()
+            .plugins
+            .iter()
+            .find(|part| part.name == "Loop")
+            .unwrap()
+            .id;
+        let old = line.service::<AgentLoop>().unwrap();
+        let LoopDriver::Native(native) = &old.0 else {
+            unreachable!()
+        };
+        native.ensure_open_agent().unwrap();
+        host.root().view(plugin).unwrap().restart().await.unwrap();
+        session.idle("main").await.unwrap();
+        let outcome = native.stop_submission_inner(&b.id, "User interrupted the run.".into());
+        if let Ok(Some(StopSubmissionAction::Deleted { sequence })) = &outcome {
+            line.context().wait_published(*sequence).await.unwrap();
+            line.reached(*sequence).await.unwrap();
+        }
+        let events = branch_events(&session, "main", b.sequence..).await.unwrap();
+        let consumed = events
+            .iter()
+            .find(|event| matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == b.id))
+            .map(|event| event.sequence);
+        let deleted = events
+            .iter()
+            .find(|event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == b.id))
+            .map(|event| event.sequence);
+        let prepared = events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ContextPrepare(data)
+                    if serde_json::to_string(&data.request).unwrap().contains("PROBE_B")
+            )
+        });
+        host.close().await.unwrap();
+        assert!(
+            matches!(outcome, Err(AgentError::Reloading(_))),
+            "stale native loop must return Reloading after reload: {outcome:?}"
+        );
+        assert!(consumed.is_some());
+        assert!(prepared);
+        assert!(deleted.is_none());
     }
 }
