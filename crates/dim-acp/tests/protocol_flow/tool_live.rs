@@ -87,6 +87,8 @@ async fn open_live() -> (Harness, Controls) {
         json!({"branchId":"main","through":8,"turn":null}),
     )
     .await;
+    c.answer(TOOL_LIVE_FEATURE, live_snapshot("main", 0, &[], None))
+        .await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
     (h, c)
 }

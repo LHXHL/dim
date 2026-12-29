@@ -248,6 +248,7 @@ pub(crate) struct Prepared {
     title_revision: u64,
     title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
+    live: prompts::Live,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
@@ -3425,11 +3426,23 @@ impl Gateway {
                                 self.title(&id, title, title_revision, title_source).await?;
                             }
                         }
+                        let mut live = prepared.live;
+                        let mut buffered = Vec::with_capacity(loading.buffered.len());
                         for (method, params) in loading.buffered {
+                            if self.protocol == ProtocolVersion::V2
+                                && rpc::is_tool_live_notice(&method, &params)
+                            {
+                                live.accept(decode_native(params["data"].clone())?);
+                            } else {
+                                buffered.push((method, params));
+                            }
+                        }
+                        self.apply_live_set(&id, live);
+                        for (method, params) in buffered {
                             self.notice(method, params).await?;
                         }
-                        self.questions(&id);
                         self.interaction_state(&id)?;
+                        self.questions(&id);
                         self.usage(&id);
                         self.ask_refused(&id);
                     }
@@ -6728,6 +6741,18 @@ async fn read_history(
     } else {
         None
     };
+    let mut live = prompts::Live::default();
+    if v2 && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE) {
+        resume::read_open_live(
+            rpc,
+            id,
+            Some(&conversation),
+            directory.as_ref(),
+            config.methods.contains("session.question.pending"),
+            &mut live,
+        )
+        .await?;
+    }
     Ok(Prepared {
         directory,
         goal,
@@ -6743,6 +6768,7 @@ async fn read_history(
         title_revision: attached.title_revision,
         title_source: attached.title_source,
         questions,
+        live,
         tasks,
         delegations,
         inputs,

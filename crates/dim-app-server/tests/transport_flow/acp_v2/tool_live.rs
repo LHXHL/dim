@@ -1247,3 +1247,94 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_session_surfaces_question_published_before_attach() {
+    let store = Store::new();
+    let mut cfg = store.config();
+    cfg.session_defaults.tools = Some(vec!["ask_user".into()]);
+    cfg.session_defaults.permission_policy.allowed_tools = vec!["ask_user".into()];
+    let model = Arc::new(TurnBatchesModel::new(vec![vec![question_call(
+        "q-1", "Start?",
+    )]]));
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(model),
+        cfg,
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let mut peer = LivePeer::connect(&server).await;
+
+    let hold = server.hold_next_attach_registration().unwrap();
+    let req = peer.peer.send("session/new", json!({"cwd": store.0})).await;
+    within(
+        "gateway before listener registration",
+        hold.entered.notified(),
+    )
+    .await;
+
+    let listed = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&listed);
+    let sid = listed["result"][0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+            )
+            .await,
+    );
+    within("published question", async {
+        loop {
+            let notice = native.notice("session.notice").await;
+            if notice["params"]["source"] == TOOL_LIVE_NOTICE_SOURCE
+                && notice["params"]["kind"] == TOOL_LIVE_NOTICE_KIND
+                && notice["params"]["data"]["waiting"][0]["callId"] == "q-1"
+            {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let before = read_live_snapshot(&mut native, &sid, "main").await;
+    assert_eq!(before.waiting.len(), 1);
+    hold.release.notify_one();
+
+    loop {
+        let frame = peer.read_frame().await;
+        if frame["id"] == req && frame.get("method").is_none() {
+            assert_eq!(frame["result"]["sessionId"], sid, "{frame}");
+            break;
+        }
+        peer.record(frame);
+    }
+
+    let form = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("q-1"))
+        })
+        .await;
+    if !peer.states().iter().any(|s| s == "requires_action") {
+        peer.wait_state("requires_action").await;
+    }
+    assert_eq!(peer.states(), ["requires_action"]);
+
+    peer.respond(&form, json!({"action": "accept", "content": {"q0": "Yes"}}))
+        .await;
+    peer.wait_state("idle").await;
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

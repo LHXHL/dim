@@ -1003,7 +1003,7 @@ async fn refresh_config(
     Ok(cut)
 }
 
-async fn read_open_live(
+pub(super) async fn read_open_live(
     rpc: &Rpc,
     session_id: &str,
     branch: Option<&str>,
