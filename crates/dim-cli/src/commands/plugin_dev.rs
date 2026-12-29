@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 const RUNTIME_PACKAGE_JSON: &str = include_str!("../../../../runtime/package.json");
 const SCHEMA_REF: &str = "./node_modules/dimcode/schemas/dim-plugin.schema.json";
+const PACK_WINDOWS_GUARD_COMMAND: &str = "powershell -NoLogo -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -Command \"Set-Variable ErrorActionPreference Stop; & (Join-Path (Join-Path (Get-Item env:DIM_PLUGIN_ROOT).Value scripts) guard.ps1); exit (Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore)\"";
 
 const MANIFEST_FIELDS: [&str; 10] = [
     "$schema",
@@ -634,7 +635,7 @@ export default definePlugin({{\n\
                                 {
                                     "type": "command",
                                     "command": "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"",
-                                    "commandWindows": "cmd /c call \"%DIM_PLUGIN_ROOT%\\scripts\\guard.cmd\"",
+                                    "commandWindows": PACK_WINDOWS_GUARD_COMMAND,
                                     "onFailure": "block"
                                 }
                             ]
@@ -643,7 +644,7 @@ export default definePlugin({{\n\
                 }
             });
             let guard_sh = "#!/bin/sh\nexit 0\n".to_owned();
-            let guard_cmd = "@echo off\r\nexit /b 0\r\n".to_owned();
+            let guard_ps1 = "exit 0\n".to_owned();
             vec![
                 (
                     "dim-plugin.json",
@@ -655,7 +656,7 @@ export default definePlugin({{\n\
                     format!("{}\n", serde_json::to_string_pretty(&hooks_json).unwrap()),
                 ),
                 ("scripts/guard.sh", guard_sh),
-                ("scripts/guard.cmd", guard_cmd),
+                ("scripts/guard.ps1", guard_ps1),
             ]
         }
         _ => {
@@ -2786,11 +2787,8 @@ mod tests {
         let command_windows = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["commandWindows"]
             .as_str()
             .unwrap();
-        assert_eq!(
-            command_windows,
-            "cmd /c call \"%DIM_PLUGIN_ROOT%\\scripts\\guard.cmd\""
-        );
-        assert!(dir.join("scripts/guard.cmd").is_file());
+        assert_eq!(command_windows, PACK_WINDOWS_GUARD_COMMAND);
+        assert!(dir.join("scripts/guard.ps1").is_file());
 
         std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).unwrap();
         let status = std::process::Command::new("sh")
@@ -2806,6 +2804,154 @@ mod tests {
         let report = check_plugin_dir(dir.to_str().unwrap());
         assert!(report.ok, "{:?}", report.errors);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pack_template_guard_runs_across_windows_shells_with_spaces() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let root = temp_dir("pack-guard-win");
+        let dir = root.join("my pack dir");
+        assert_eq!(
+            run_init(&json!({
+                "dir": dir.to_string_lossy(),
+                "template": "pack",
+                "force": false,
+            }))
+            .unwrap(),
+            0
+        );
+        let guard = dir.join("scripts/guard.ps1");
+        assert!(guard.is_file());
+
+        let hooks: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("hooks/hooks.json")).unwrap()).unwrap();
+        let command_windows = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["commandWindows"]
+            .as_str()
+            .unwrap();
+        assert_eq!(command_windows, PACK_WINDOWS_GUARD_COMMAND);
+
+        let report = check_plugin_dir(dir.to_str().unwrap());
+        assert!(report.ok, "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let find_git_bash = || -> Option<PathBuf> {
+            if let Ok(output) = Command::new("git").arg("--exec-path").output()
+                && output.status.success()
+            {
+                let exec_path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+                for ancestor in exec_path.ancestors() {
+                    for rel in ["bin\\bash.exe", "usr\\bin\\bash.exe"] {
+                        let candidate = ancestor.join(rel);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(base) = std::env::var_os(env_key) {
+                    for rel in ["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"] {
+                        let candidate = PathBuf::from(&base).join(rel);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let mut shells: Vec<(&str, PathBuf, Vec<&str>)> = vec![
+            (
+                "powershell",
+                PathBuf::from("powershell.exe"),
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    command_windows,
+                ],
+            ),
+            (
+                "cmd",
+                PathBuf::from("cmd.exe"),
+                vec!["/d", "/s", "/v:off", "/c", command_windows],
+            ),
+        ];
+        if let Some(git_bash) = find_git_bash() {
+            shells.push(("git-bash", git_bash, vec!["-lc", command_windows]));
+        }
+
+        let run_shell = |exe: &Path, args: &[&str], probe: &Path| {
+            let mut child = Command::new(exe)
+                .args(args)
+                .env("DIM_PLUGIN_ROOT", &dir)
+                .env("DIM_GUARD_PROBE", probe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|error| panic!("failed to launch {}: {error}", exe.display()));
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(br#"{"tool_name":"wait"}"#).unwrap();
+            }
+            child.wait_with_output().unwrap()
+        };
+
+        let probe = root.join("ran.txt");
+        std::fs::write(
+            &guard,
+            "Add-Content -Path $env:DIM_GUARD_PROBE -Value 'ran'\nexit 0\n",
+        )
+        .unwrap();
+        for (label, exe, args) in &shells {
+            let _ = std::fs::remove_file(&probe);
+            let output = run_shell(exe, args, &probe);
+            assert!(
+                output.status.success(),
+                "{label} allow failed: status={} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&probe).unwrap().trim(),
+                "ran",
+                "{label} did not execute guard.ps1"
+            );
+        }
+
+        std::fs::write(&guard, "exit 2\n").unwrap();
+        for (label, exe, args) in &shells {
+            let output = run_shell(exe, args, &probe);
+            assert!(
+                !output.status.success(),
+                "{label} must propagate blocking exit"
+            );
+            if *label != "powershell" {
+                assert_eq!(
+                    output.status.code(),
+                    Some(2),
+                    "{label} must preserve exit code 2: {:?}",
+                    output.status
+                );
+            }
+        }
+
+        std::fs::remove_file(&guard).unwrap();
+        for (label, exe, args) in &shells {
+            let output = run_shell(exe, args, &probe);
+            assert!(
+                !output.status.success(),
+                "{label} must fail when guard.ps1 is missing"
+            );
+        }
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
