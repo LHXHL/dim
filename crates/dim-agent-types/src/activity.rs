@@ -122,3 +122,43 @@ pub struct ToolRead {
     pub through: u64,
     pub call: Option<crate::ToolUseView>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolLiveWaiting {
+    pub request_id: String,
+    pub call_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolLivePhase {
+    Active,
+    Pending,
+    Ended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolLiveCall {
+    pub call_id: String,
+    pub phase: ToolLivePhase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolLiveBatch {
+    pub request_id: String,
+    pub call_event_id: String,
+    pub calls: Vec<ToolLiveCall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolLiveSnapshot {
+    pub branch_id: String,
+    #[serde(with = "crate::safe_integer")]
+    pub revision: u64,
+    pub waiting: Vec<ToolLiveWaiting>,
+    pub batch: Option<ToolLiveBatch>,
+}

@@ -2152,6 +2152,9 @@ async fn interactive_approval_allow_and_deny_round_trip() {
 async fn interactive_question_answer_and_decline_round_trip() {
     let (dir, server) = start_server(true).await;
     let mut client = RpcClient::connect_local(&server).await;
+    let mut live_observer =
+        RpcClient::connect_local_with_features(&server, &[dim_agent_types::TOOL_LIVE_FEATURE])
+            .await;
 
     let state = MockDriverState::new("mock", MockTurnBehavior::RequestQuestion);
     let _plugin = server.root().plugin(MockExternalAgentPlugin {
@@ -2161,6 +2164,11 @@ async fn interactive_question_answer_and_decline_round_trip() {
     wait_for_agent(&mut client, "external:mock", true).await;
 
     let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &live_observer
+            .rpc("session.attach", json!({ "sessionId": session_id }))
+            .await,
+    );
 
     assert_ok(
         &client
@@ -2199,6 +2207,35 @@ async fn interactive_question_answer_and_decline_round_trip() {
         .await;
     assert_ok(&pending);
     assert_eq!(pending["result"]["batches"].as_array().unwrap().len(), 1);
+    let live_waiting = live_observer
+        .next_notice(|notice| {
+            notice["method"] == "session.notice"
+                && notice["params"]["source"] == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+                && notice["params"]["kind"] == dim_agent_types::TOOL_LIVE_NOTICE_KIND
+        })
+        .await;
+    let waiting_snapshot: dim_agent_types::ToolLiveSnapshot =
+        serde_json::from_value(live_waiting["params"]["data"].clone()).unwrap();
+    assert!(waiting_snapshot.batch.is_none());
+    assert_eq!(
+        waiting_snapshot.waiting,
+        vec![dim_agent_types::ToolLiveWaiting {
+            request_id: request_id.clone(),
+            call_id: call_id.clone(),
+        }]
+    );
+    let live_read = live_observer
+        .rpc(
+            dim_agent_types::TOOL_LIVE_FEATURE,
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&live_read);
+    assert_eq!(
+        serde_json::from_value::<dim_agent_types::ToolLiveSnapshot>(live_read["result"].clone())
+            .unwrap(),
+        waiting_snapshot
+    );
 
     assert_ok(
         &client
@@ -2225,6 +2262,18 @@ async fn interactive_question_answer_and_decline_round_trip() {
     let answered = state.last_question.lock().unwrap().clone().unwrap();
     assert!(!answered.declined);
     assert_eq!(answered.answers.unwrap()[0].selected, vec!["Beta"]);
+    let live_cleared = live_observer
+        .next_notice(|notice| {
+            notice["method"] == "session.notice"
+                && notice["params"]["source"] == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+                && notice["params"]["kind"] == dim_agent_types::TOOL_LIVE_NOTICE_KIND
+        })
+        .await;
+    let cleared_snapshot: dim_agent_types::ToolLiveSnapshot =
+        serde_json::from_value(live_cleared["params"]["data"].clone()).unwrap();
+    assert!(cleared_snapshot.revision > waiting_snapshot.revision);
+    assert!(cleared_snapshot.waiting.is_empty());
+    assert!(cleared_snapshot.batch.is_none());
 
     assert_ok(
         &client
@@ -6223,6 +6272,149 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
     let turn3 = turn_input_text(&turns[2]);
     assert!(!turn3.contains("PROJECT_RULE_V1"), "{turn3}");
 
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_question_attention_matches_pre_live_behavior_while_waiting_waits_for_publication()
+{
+    let (dir, server) = start_server(true).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let mut live_observer =
+        RpcClient::connect_local_with_features(&server, &[dim_agent_types::TOOL_LIVE_FEATURE])
+            .await;
+    let state = MockDriverState::new("mock", MockTurnBehavior::RequestQuestion);
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let sid = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &live_observer
+            .rpc("session.attach", json!({ "sessionId": sid }))
+            .await,
+    );
+
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        &sid,
+        ROOT_BRANCH_ID,
+        "step/tool-call",
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": sid,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "ask me"
+                }),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(300), gate.arrived())
+        .await
+        .unwrap();
+
+    let before = client.rpc("session.attention.list", json!({})).await;
+    let pending = client
+        .rpc(
+            "session.question.pending",
+            json!({ "sessionId": sid, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    let live_before = live_observer
+        .rpc(
+            dim_agent_types::TOOL_LIVE_FEATURE,
+            json!({ "sessionId": sid, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&before);
+    assert_ok(&pending);
+    assert_ok(&live_before);
+    assert_eq!(
+        before["result"]["branches"].as_array().unwrap().len(),
+        1,
+        "undeclared attention list keeps pre-live count before publication"
+    );
+    assert_eq!(pending["result"]["batches"].as_array().unwrap().len(), 0);
+    let live_before_snap: dim_agent_types::ToolLiveSnapshot =
+        serde_json::from_value(live_before["result"].clone()).unwrap();
+    assert!(
+        live_before_snap.waiting.is_empty(),
+        "external question must not enter live waiting before publication"
+    );
+    assert!(live_before_snap.batch.is_none());
+
+    gate.release();
+    let asked = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event" && notice["params"]["event"]["name"] == "tool-call"
+        })
+        .await;
+    let data = &asked["params"]["event"]["data"];
+    let request_id = data["request_id"].as_str().unwrap().to_owned();
+    let call_id = data["calls"][0]["id"].as_str().unwrap().to_owned();
+
+    let after = client.rpc("session.attention.list", json!({})).await;
+    assert_ok(&after);
+    assert_eq!(after["result"]["branches"].as_array().unwrap().len(), 1);
+
+    let live_notice = live_observer
+        .next_notice(|notice| {
+            notice["method"] == "session.notice"
+                && notice["params"]["source"] == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+                && notice["params"]["kind"] == dim_agent_types::TOOL_LIVE_NOTICE_KIND
+        })
+        .await;
+    let live_after_snap: dim_agent_types::ToolLiveSnapshot =
+        serde_json::from_value(live_notice["params"]["data"].clone()).unwrap();
+    assert!(live_after_snap.revision > live_before_snap.revision);
+    assert_eq!(
+        live_after_snap.waiting,
+        vec![dim_agent_types::ToolLiveWaiting {
+            request_id: request_id.clone(),
+            call_id: call_id.clone(),
+        }]
+    );
+
+    let reply = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": ROOT_BRANCH_ID,
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true
+            }),
+        )
+        .await;
+    assert_ok(&reply);
+
+    let live_cleared = live_observer
+        .next_notice(|notice| {
+            notice["method"] == "session.notice"
+                && notice["params"]["source"] == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
+                && notice["params"]["kind"] == dim_agent_types::TOOL_LIVE_NOTICE_KIND
+        })
+        .await;
+    let cleared_snap: dim_agent_types::ToolLiveSnapshot =
+        serde_json::from_value(live_cleared["params"]["data"].clone()).unwrap();
+    assert!(cleared_snap.revision > live_after_snap.revision);
+    assert!(cleared_snap.waiting.is_empty());
+    assert!(cleared_snap.batch.is_none());
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": sid, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
     server.shutdown();
     server.join().await.expect("server shutdown");
 }

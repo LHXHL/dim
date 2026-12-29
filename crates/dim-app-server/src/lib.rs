@@ -2324,6 +2324,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
+        ("toolLive", "hot-path"),
         ("uiHost", "control"),
     ] {
         builder.internal_name(name, reason);
