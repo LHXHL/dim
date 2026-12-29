@@ -1793,3 +1793,166 @@ async fn fork_failure_after_creation_reports_new_session_id() {
     );
     assert_eq!(source["model"]["modelId"], "beta");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    async fn mcp_rpc(State(gate): State<Arc<Gate>>, Json(body): Json<Value>) -> impl IntoResponse {
+        let Some(id) = body.get("id").cloned() else {
+            return StatusCode::ACCEPTED.into_response();
+        };
+        let result = match body["method"].as_str().unwrap_or_default() {
+            "initialize" => {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hold", "version": "1"}
+                })
+            }
+            "tools/list" => json!({"tools": []}),
+            _ => json!({}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    }
+
+    let gate = Arc::new(Gate::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", post(mcp_rpc))
+                .with_state(gate.clone()),
+        )
+        .with_graceful_shutdown(stop.clone().cancelled_owned())
+        .into_future(),
+    );
+
+    let home = temp_dir("acp-fork-mcp-race-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, true, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let req = peer
+        .send(
+            "session/fork",
+            json!({
+                "sessionId": sid,
+                "cwd": cwd,
+                "mcpServers": [{"type": "http", "name": "hold", "url": mcp_url, "headers": []}]
+            }),
+        )
+        .await;
+
+    settled("mcp bind entered", gate.entered.notified()).await;
+    let listed = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&listed);
+    let fork_id = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["sessionId"].as_str().unwrap())
+        .find(|id| *id != sid)
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": fork_id}))
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.model.update",
+                json!({
+                    "sessionId": fork_id,
+                    "branchId": "main",
+                    "providerId": p2,
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    loop {
+        let notice = native.notice("session.event").await;
+        if notice["params"]["sessionId"] == fork_id
+            && notice["params"]["event"]["type"] == "context"
+            && notice["params"]["event"]["name"] == "configured"
+        {
+            break;
+        }
+    }
+    assert_ok(
+        &native
+            .rpc(
+                "session.rename",
+                json!({"sessionId": fork_id, "title": "Renamed during MCP bind"}),
+            )
+            .await,
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    gate.release.notify_one();
+
+    let response = peer.reply(req).await;
+    assert_eq!(response["result"]["sessionId"], fork_id, "{response}");
+    assert_eq!(
+        option(&response["result"], "model")["currentValue"],
+        format!("{p}/beta"),
+        "{response}"
+    );
+    let target = format!("{p2}/alpha");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "config_option_update"
+                && u["configOptions"].as_array().is_some_and(|opts| {
+                    opts.iter()
+                        .any(|o| o["configId"] == "model" && o["currentValue"] == target)
+                })
+        }),
+    )
+    .await
+    .expect("expected config_option_update after fork catch-up");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed during MCP bind"
+        }),
+    )
+    .await
+    .expect("expected session_info_update after fork catch-up");
+
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    stop.cancel();
+    let _ = mcp_server.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

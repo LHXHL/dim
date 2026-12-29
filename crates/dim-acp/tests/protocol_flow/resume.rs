@@ -5298,6 +5298,27 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
     assert!(commands.contains(&"compact"));
     assert!(!commands.contains(&"usage"));
 
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "forked");
+    c.ok(
+        &catchup_attach,
+        json!({
+            "sequence":6,
+            "title":"Copied title",
+            "titleRevision":2,
+            "model":{"providerId":"plain","modelId":"beta"}
+        }),
+    );
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]}),
+    )
+    .await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let catchup_history = c.call("session.history").await;
+    assert_eq!(catchup_history["params"]["after"], 6);
+    c.ok(&catchup_history, page(6, json!([])));
+
     c.frames
         .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
             "sessionId":"forked","branchId":"main",
@@ -5929,5 +5950,301 @@ async fn v2_fork_post_creation_failures_include_created_session_id() {
         failed["error"]["data"]["code"], "daemon_unavailable",
         "{failed}"
     );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_reconciles_model_change_during_mcp_bind() {
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":configured_event(6, "plain", "beta")
+        }}))
+        .unwrap();
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert!(command_names(&reply["result"]).contains(&"usage"));
+
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({"sequence":6,"model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]});
+    c.answer("session.branches", tree).await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["after"], 5);
+    c.ok(
+        &history,
+        page(6, json!([configured_event(6, "plain", "beta")])),
+    );
+
+    let config = update(&mut h, "config_option_update").await;
+    let model = config["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta");
+    let commands = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&commands).contains(&"usage"));
+
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_reconciles_turn_approval_and_title_during_mcp_bind() {
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    let approval = json!({
+        "sessionId":"forked",
+        "branchId":"main",
+        "requestId":"approval-c1",
+        "env":"local",
+        "source":{"kind":"tool","turn_id":"t2","request_id":"r2","call_id":"c1"},
+        "call":{"name":"confirm","input":{}},
+        "reason":"Needs review"
+    });
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"approval.request","params":approval}))
+        .unwrap();
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({
+            "sequence":12,
+            "title":"Renamed in window",
+            "titleRevision":1,
+            "model":{"providerId":"quota","modelId":"alpha"}
+        }),
+    );
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"approval.request","params":approval}))
+        .unwrap();
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":12}]}),
+    )
+    .await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["after"], 5);
+    c.ok(
+        &history,
+        page(
+            12,
+            json!([
+                message("other", 6),
+                terminal("other", 7, "applied"),
+                turn("t1", 8, None),
+                {"id":"text-9","sequence":9,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","turn_id":"t1","delta":"done"}},
+                turn("t1", 10, Some("end_turn")),
+                turn("t2", 11, None),
+                {"id":"calls-12","sequence":12,"create_at":1,"type":"step","name":"tool-call",
+                 "data":{"request_id":"r2","turn_id":"t2","calls":[{"id":"c1","name":"confirm","input":{}}]}}
+            ]),
+        ),
+    );
+
+    let mut titles = Vec::new();
+    let mut texts = Vec::new();
+    let mut idle_count = 0;
+    let mut permissions = Vec::new();
+    let mut saw_requires_action = false;
+    let mut saw_config = false;
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    loop {
+        let frame = h.frame().await;
+        if frame["id"] == 3 {
+            break;
+        }
+        if frame["method"] == "session/request_permission" {
+            permissions.push(frame);
+            continue;
+        }
+        let u = &frame["params"]["update"];
+        match u["sessionUpdate"].as_str() {
+            Some("session_info_update") => {
+                if let Some(title) = u["title"].as_str() {
+                    titles.push(title.to_owned());
+                }
+            }
+            Some("agent_message_chunk") => {
+                if let Some(text) = u["content"]["text"].as_str() {
+                    texts.push(text.to_owned());
+                }
+            }
+            Some("state_update") if u["state"] == "idle" => idle_count += 1,
+            Some("state_update") if u["state"] == "requires_action" => saw_requires_action = true,
+            Some("config_option_update") => saw_config = true,
+            _ => {}
+        }
+    }
+    assert_eq!(titles, ["Renamed in window"]);
+    assert_eq!(texts, ["done"]);
+    assert_eq!(idle_count, 1);
+    assert_eq!(permissions.len(), 1, "{permissions:?}");
+    assert!(saw_requires_action);
+    assert!(!saw_config);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_reconciles_default_branch_switch_during_mcp_bind() {
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert!(command_names(&reply["result"]).contains(&"usage"));
+
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    let moved_tree = json!({
+        "defaultBranchId":"child",
+        "branches":[
+            {"branchId":"main","state":"open","head":5},
+            {"branchId":"child","state":"open","head":7}
+        ]
+    });
+    c.answer("session.branches", moved_tree.clone()).await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
+    ]});
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":7,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":7,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(7, json!([]))).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":7,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", moved_tree).await;
+
+    let config = update(&mut h, "config_option_update").await;
+    let model = config["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta");
+    let commands = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&commands).contains(&"usage"));
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_without_changes_emits_no_extra_updates_and_queues_prompt_during_catchup() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}}
+    ]});
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree.clone()).await;
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "forked");
+    h.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":"forked","prompt":[{"type":"text","text":"queued"}]}),
+    )
+    .await;
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["after"], 5);
+    c.ok(&history, page(5, json!([])));
+
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "forked");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 6)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":terminal("m1", 7, "applied")
+        }}))
+        .unwrap();
+    let accepted = h.frame().await;
+    assert_eq!(accepted["id"], 3, "no extra updates expected: {accepted}");
+    assert_eq!(accepted["result"]["messageId"], "m1");
     h.finish().await;
 }

@@ -252,6 +252,7 @@ pub(super) struct Switch {
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
+    quiet_config: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1631,8 +1632,9 @@ impl Gateway {
             if let Some(scope) = &mut s.usage_scope {
                 scope.resume(None, &s.projection.branch, s.projection.through);
             }
-            s.v2.switching.get_or_insert_default().reconnect =
-                Some(Reconnect::Attach(same_instance));
+            let switch = s.v2.switching.get_or_insert_default();
+            switch.reconnect = Some(Reconnect::Attach(same_instance));
+            switch.quiet_config = false;
             self.sync(id, None, false);
         }
     }
@@ -1870,7 +1872,9 @@ impl Gateway {
                     for update in s.retire_compactions() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
-                    self.update_configured(&id).await?;
+                    if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
+                        self.update_configured(&id).await?;
+                    }
                 }
                 Ok(SyncResult::Snapshot(mut snapshot)) => {
                     s.v2.submitted.extend(snapshot.session.v2.submitted.drain());
@@ -2686,8 +2690,7 @@ impl Gateway {
                         question_through: HashMap::new(),
                         usage_pending: false,
                         usage_scope: None,
-                        title_revision: (attached.title_revision > 0)
-                            .then_some(attached.title_revision),
+                        title_revision: Some(attached.title_revision),
                         subagents: Default::default(),
                         stopping: false,
                         removal: None,
@@ -2754,8 +2757,15 @@ impl Gateway {
                 let response = v2::ForkSessionResponse::new(id.clone())
                     .config_options(session.config.v2_options())
                     .available_commands(commands);
-                self.sessions.insert(id, Slot::Ready(session));
-                reply.respond(response)
+                self.sessions.insert(id.clone(), Slot::Ready(session));
+                reply.respond(response)?;
+                self.reconnect(id.clone(), true);
+                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
+                    && let Some(switch) = &mut session.v2.switching
+                {
+                    switch.quiet_config = true;
+                }
+                Ok(())
             }
             Err(mut error) => {
                 if let Some(id) = created {
