@@ -1283,7 +1283,11 @@ async fn new_session_surfaces_question_published_before_attach() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
     assert_ok(
         &native
             .rpc(
@@ -1325,9 +1329,7 @@ async fn new_session_surfaces_question_published_before_attach() {
                 .is_some_and(|id| id.contains("q-1"))
         })
         .await;
-    if !peer.states().iter().any(|s| s == "requires_action") {
-        peer.wait_state("requires_action").await;
-    }
+    peer.wait_state("requires_action").await;
     assert_eq!(peer.states(), ["requires_action"]);
 
     peer.respond(&form, json!({"action": "accept", "content": {"q0": "Yes"}}))
