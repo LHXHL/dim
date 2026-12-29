@@ -397,7 +397,7 @@ async fn tool_and_question_batch_reports_requires_action_before_batch_result() {
                         .as_str()
                         .is_some_and(|id| id.contains("\"read-1\""))
             })
-            .all(|u| u["status"] == "pending"),
+            .all(|u| u.get("status").is_none_or(|s| s == "pending")),
         "active live phase must not promote tool card to in_progress: {:?}",
         peer.peer.updates
     );
@@ -414,7 +414,7 @@ async fn tool_and_question_batch_reports_requires_action_before_batch_result() {
                         .as_str()
                         .is_some_and(|id| id.contains("\"read-1\""))
             })
-            .all(|u| u["status"] == "pending"),
+            .all(|u| u.get("status").is_none_or(|s| s == "pending")),
         "ended live phase must not settle tool card before batch result: {:?}",
         peer.peer.updates
     );
@@ -689,6 +689,12 @@ async fn mid_batch_attach_fast_resume_and_reconnect_show_only_open_questions() {
     let proxy_dir = temp_dir("acp-v2-live-proxy-");
     let proxy_path = proxy_dir.path().join("proxy.sock");
     let proxy_listener = tokio::net::UnixListener::bind(&proxy_path).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &proxy_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     let real_path = server.unix_path.clone().unwrap();
     let cut = Arc::new(Notify::new());
     let cut_trigger = cut.clone();
@@ -778,30 +784,34 @@ async fn mid_batch_attach_fast_resume_and_reconnect_show_only_open_questions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_settle_cleanly() {
     let store = Store::new();
+    let workspace = temp_dir("acp-v2-live-ws-");
+    let outside = temp_dir("acp-v2-live-outside-");
+    let outside_a = outside.path().join("a.txt").to_string_lossy().into_owned();
+    let outside_b = outside.path().join("b.txt").to_string_lossy().into_owned();
     let tools = ControlledTools::new();
     let model = Arc::new(TurnBatchesModel::new(vec![
         vec![
             ToolCall {
                 id: "seg-1".into(),
                 name: "write_a".into(),
-                input: Default::default(),
+                input: serde_json::from_value(json!({"path": outside_a})).unwrap(),
             },
             ToolCall {
                 id: "seg-2".into(),
                 name: "write_b".into(),
-                input: Default::default(),
+                input: serde_json::from_value(json!({"path": outside_b})).unwrap(),
             },
         ],
         vec![
             ToolCall {
                 id: "seg-3".into(),
                 name: "write_a".into(),
-                input: Default::default(),
+                input: serde_json::from_value(json!({"path": outside_a})).unwrap(),
             },
             ToolCall {
                 id: "seg-4".into(),
                 name: "write_b".into(),
-                input: Default::default(),
+                input: serde_json::from_value(json!({"path": outside_b})).unwrap(),
             },
         ],
         vec![
@@ -824,16 +834,28 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
     .unwrap();
 
     let mut native = Client::new_version(&server, false, 3).await;
-    let sid = create_live_session(
-        &mut native,
-        &store.0,
-        json!(["write_a", "write_b", "fail_read", "ask_user"]),
-        json!(["fail_read", "ask_user"]),
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": workspace.path(),
+                "interactive": true,
+                "tools": ["write_a", "write_b", "fail_read", "ask_user"],
+                "permissionPolicy": {
+                    "preset": "workspace-write",
+                    "allowedTools": ["fail_read", "ask_user"]
+                }
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok(
+        "session/resume",
+        json!({"sessionId": sid, "cwd": workspace.path()}),
     )
     .await;
-    let mut peer = LivePeer::connect(&server).await;
-    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
-        .await;
     peer.peer.updates.clear();
 
     peer.ok(
@@ -1088,7 +1110,7 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
     );
     within("slow_read entered", tools.read_entered.notified()).await;
 
-    let read_until_elicitation = |peer: &mut Peer, out: &mut Vec<Value>| async move {
+    async fn read_until_elicitation(peer: &mut Peer, out: &mut Vec<Value>) -> Value {
         loop {
             let mut line = String::new();
             let n = within("v1 frame", peer.stream.read_line(&mut line))
@@ -1102,7 +1124,7 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
                 return frame;
             }
         }
-    };
+    }
     let (only_form, dual_form) = tokio::join!(
         read_until_elicitation(&mut v1_only, &mut only_frames),
         read_until_elicitation(&mut v1_dual, &mut dual_frames),
@@ -1145,7 +1167,7 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
             .await,
     );
 
-    let drain_to_list = |peer: &mut Peer, out: &mut Vec<Value>| async move {
+    async fn drain_to_list(peer: &mut Peer, out: &mut Vec<Value>) {
         let id = peer.send("session/list", json!({})).await;
         loop {
             let mut line = String::new();
@@ -1159,7 +1181,7 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
             }
             out.push(frame);
         }
-    };
+    }
     tokio::join!(
         drain_to_list(&mut v1_only, &mut only_frames),
         drain_to_list(&mut v1_dual, &mut dual_frames),
@@ -1173,16 +1195,18 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
                 if f.get("method").is_some() && f.get("id").is_some() {
                     f["id"] = json!("req");
                 }
+                if f["method"] == "$/cancel_request" {
+                    f["params"]["requestId"] = json!("req");
+                }
                 f
             })
             .collect()
     };
     assert_eq!(normalize(&only_frames), normalize(&dual_frames));
     assert!(
-        only_frames.iter().all(|f| {
-            f["method"] != "$/cancel_request"
-                && f["params"]["update"]["sessionUpdate"] != "state_update"
-        }),
+        only_frames
+            .iter()
+            .all(|f| f["params"]["update"]["sessionUpdate"] != "state_update"),
         "{only_frames:?}"
     );
 

@@ -76,13 +76,13 @@ async fn open_live() -> (Harness, Controls) {
     c.directory("main").await;
     c.answer("session.history", page(8, json!([]))).await;
     c.answer(
-        "session.turn.get",
-        json!({"branchId":"main","through":8,"turn":null}),
+        "session.question.pending",
+        json!({"branchId":"main","through":8,"batches":[]}),
     )
     .await;
     c.answer(
-        "session.question.pending",
-        json!({"branchId":"main","through":8,"batches":[]}),
+        "session.turn.get",
+        json!({"branchId":"main","through":8,"turn":null}),
     )
     .await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
@@ -403,11 +403,7 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
     );
     expect_no_frames(&mut h, &mut c, 3).await;
 
-    c.event(
-        "main",
-        json!({"id":"def","sequence":11,"create_at":1,"type":"branch","name":"default",
-            "data":{"branch":"child"}}),
-    );
+    c.event("main", resume::changed("child", 11));
     let turn_read = c.call("session.turn.get").await;
     assert_eq!(turn_read["params"]["branchId"], "child");
     c.ok(
@@ -525,6 +521,10 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
         h.frame().await["params"]["update"]["sessionUpdate"],
         "session_info_update"
     );
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "config_option_update"
+    );
     let reissued = h.frame().await;
     assert_eq!(reissued["method"], FORM, "{reissued}");
     assert_eq!(
@@ -540,6 +540,7 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
     let home = tempfile::tempdir().unwrap();
     let endpoint = home.path().join("hello-check.sock");
     let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let (hellos_tx, mut hellos_rx) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {
@@ -550,6 +551,7 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
             let hello = read_frame(&mut read, deadline).await.unwrap();
             hellos_tx.send(hello["params"].clone()).unwrap();
             let mut features = FEATURES.to_vec();
+            features.retain(|name| name.starts_with("session."));
             features.extend(["session.branches", "session.turn.get", "session.methods"]);
             send(
                 &mut write,
@@ -658,13 +660,13 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
     c.directory("main").await;
     c.answer("session.history", page(8, json!([]))).await;
     c.answer(
-        "session.turn.get",
-        json!({"branchId":"main","through":8,"turn":null}),
+        "session.question.pending",
+        json!({"branchId":"main","through":8,"batches":[]}),
     )
     .await;
     c.answer(
-        "session.question.pending",
-        json!({"branchId":"main","through":8,"batches":[]}),
+        "session.turn.get",
+        json!({"branchId":"main","through":8,"turn":null}),
     )
     .await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
