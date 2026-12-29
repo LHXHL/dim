@@ -1258,9 +1258,10 @@ async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
     check_promoted_stop(true).await;
 }
 
-async fn check_promoted_stop(restart: bool) {
-    use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
+mod promotions;
+use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
 
+async fn compacting_fixture() -> (Fixture, OrderedRelay, Client, Arc<CompactionGate>) {
     let store = super::super::super::deletion::Store::new();
     let (tx, calls) = mpsc::unbounded_channel();
     let model = Arc::new(Model(tx, AtomicBool::new(false)));
@@ -1286,12 +1287,17 @@ async fn check_promoted_stop(restart: bool) {
         f.peer.accepted(req).await;
         f.peer.ended(n).await;
     }
-    let mut relay = OrderedRelay::connect(&mut f).await;
+    let relay = OrderedRelay::connect(&mut f).await;
     let mut other = Client::new_version(&f.server, false, 3).await;
     assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
     let compact = f.send("/compact").await;
     f.peer.accepted(compact).await;
     settled("manual compaction started", gate.ready.notified()).await;
+    (f, relay, other, gate)
+}
+
+async fn check_promoted_stop(restart: bool) {
+    let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
     let from = f.session().sequence("main").unwrap();
     let req = f.send("first").await;
     let (first, send_first) = relay.next("session.submit").await;

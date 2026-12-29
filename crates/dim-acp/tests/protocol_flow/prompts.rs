@@ -3449,6 +3449,91 @@ async fn release_before_start(h: &mut Harness, c: &mut Controls) -> String {
     e["data"]["submission_id"].as_str().unwrap().to_owned()
 }
 
+#[tokio::test]
+async fn unconfirmed_stop_retries_on_old_branch_progress_only() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.cancel().await;
+    let stop = c.stop_submission().await;
+    assert_eq!(stop["params"]["submissionId"], sid);
+    c.ok(&stop, stop_none());
+    h.unkeyed(4, "new").await;
+    let redirect = c.call("session.submit").await;
+    c.reject(&redirect, "branch_not_default");
+    c.directory("new").await;
+    c.switched("new").await;
+    let submit = c.call("session.submit").await;
+    c.reject(&submit, "input_blocked");
+    assert!(h.answer(4).await["error"].is_object());
+    c.event("new", terminal("other", 9, "deleted"));
+    h.barrier(&mut c, 5).await;
+    c.event("main", terminal("before", 11, "deleted"));
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], stop["params"]);
+    c.event("main", terminal("one", 12, "deleted"));
+    c.ok(&retry, stop_none());
+    c.event("main", terminal("after", 13, "deleted"));
+    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn released_stops_retry_on_progress_before_or_after_none_without_a_delete_notice() {
+    for none_first in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        let first = release_before_start(&mut h, &mut c).await;
+        h.unkeyed(4, "second").await;
+        let second = c.queued("two", 11).await;
+        c.event("main", terminal("two", 12, "applied"));
+        assert_eq!(h.answer(4).await["result"]["messageId"], "two");
+        h.cancel().await;
+        let mut a = c.stop_submission().await;
+        let mut b = c.stop_submission().await;
+        if a["params"]["submissionId"] != first {
+            std::mem::swap(&mut a, &mut b);
+        }
+        assert_eq!(a["params"]["submissionId"], first);
+        assert_eq!(b["params"]["submissionId"], second["data"]["submission_id"]);
+        if none_first {
+            c.ok(&b, stop_none());
+            h.barrier(&mut c, 5).await;
+            c.ok(&a, turn_stopped(13));
+        } else {
+            c.ok(&a, turn_stopped(13));
+            h.barrier(&mut c, 5).await;
+            c.ok(&b, stop_none());
+        }
+        let retry = c.stop_submission().await;
+        assert_eq!(retry["params"], b["params"]);
+        c.ok(&retry, turn_stopped(14));
+        assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn natural_completion_expires_compaction_stop_while_released_stop_is_in_flight() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compact_command(9));
+    c.event("main", compacting(10));
+    h.state("running").await;
+    h.unkeyed(3, "mine").await;
+    c.queued("mine", 11).await;
+    c.event("main", terminal("mine", 12, "applied"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "mine");
+    h.cancel().await;
+    let stop = c.stop_submission().await;
+    h.barrier(&mut c, 4).await;
+    c.event("main", terminal("mine", 13, "deleted"));
+    c.event("main", compacted(14, 10, "completed"));
+    h.state("idle").await;
+    c.event("main", turn("other", 15, None));
+    h.state("running").await;
+    c.ok(&stop, turn_stopped(13));
+    assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+    h.finish().await;
+}
+
 async fn start_another_turn(h: &mut Harness, c: &mut Controls) {
     c.event("main", turn("first", 11, None));
     h.state("running").await;
