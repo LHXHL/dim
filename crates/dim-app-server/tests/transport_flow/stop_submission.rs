@@ -802,6 +802,57 @@ async fn stop_running_turn_steer_ended_and_cross_branch_lookup() {
     );
     assert_eq!(session.sequence("main").unwrap(), settled_seq);
 
+    let sub_completed = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": sub_completed,
+                    "mode": "queue",
+                    "text": "complete normally",
+                }),
+            )
+            .await,
+    );
+    session.idle("main").await.unwrap();
+
+    let sub_next = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": sub_next,
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("next turn holding tool", tools.started()).await;
+    let before_stale = session.sequence("main").unwrap();
+    let stale_while_next_runs = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_completed}),
+        )
+        .await;
+    assert_eq!(
+        stale_while_next_runs["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{stale_while_next_runs}"
+    );
+    assert_eq!(session.sequence("main").unwrap(), before_stale);
+    assert!(session.state("main").unwrap().running);
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    let settled_seq = session.sequence("main").unwrap();
+
     let created_branch = client
         .rpc(
             "session.branch_create",

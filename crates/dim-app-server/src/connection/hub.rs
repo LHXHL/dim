@@ -1,5 +1,9 @@
 use super::*;
 
+type SubmissionKey = (String, String);
+type SubmissionGateMap = HashMap<SubmissionKey, Weak<tokio::sync::Mutex<()>>>;
+type CancelledSubmissionMap = HashMap<SubmissionKey, Vec<Weak<Connection>>>;
+
 #[derive(Default)]
 pub(super) struct UiPresence {
     leaves: HashSet<String>,
@@ -23,8 +27,8 @@ pub(crate) struct ConnectionHub {
     staging: tokio::sync::OnceCell<Arc<UploadStaging>>,
     pub(crate) ui: Arc<crate::ui::host::UiHost>,
     ui_presence: Mutex<UiPresence>,
-    submission_gates: Mutex<HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>>,
-    cancelled_submissions: Mutex<HashMap<(String, String), Vec<Weak<Connection>>>>,
+    submission_gates: Mutex<SubmissionGateMap>,
+    cancelled_submissions: Mutex<CancelledSubmissionMap>,
     #[cfg(feature = "testing")]
     follow_hold: Mutex<Option<Arc<crate::FollowHold>>>,
     #[cfg(feature = "testing")]

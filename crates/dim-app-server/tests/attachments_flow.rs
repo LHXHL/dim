@@ -881,6 +881,7 @@ async fn a_bound_connection_without_an_authorizer_cannot_upload_to_a_readable_se
         "approval.respond",
         "session.stop",
         "session.stop.turnId",
+        "session.stop.submissionId",
         "session.branch_create",
         "session.branch_end",
         "session.branch_set_default",
