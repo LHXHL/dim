@@ -2216,6 +2216,7 @@ impl HostPlatform {
         }
     }
 
+    #[cfg(feature = "pty")]
     fn spawn_prepared_pty(
         &self,
         prepared: PreparedProcess,
@@ -2240,7 +2241,15 @@ impl HostPlatform {
         Ok(pty)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(not(feature = "pty"), any(test, feature = "testing"), windows))]
+    fn spawn_prepared_pty(&self, _: PreparedProcess, _: PtySize) -> io::Result<PtyProcessTree> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY support requires the `pty` feature",
+        ))
+    }
+
+    #[cfg(all(feature = "pty", unix))]
     fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
         let pty_system = portable_pty::native_pty_system();
         let pty = pty_system
@@ -2275,9 +2284,17 @@ impl HostPlatform {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(all(feature = "pty", windows))]
     fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
         windows_sandbox::mxc::spawn_plain_pty(spec, size)
+    }
+
+    #[cfg(all(not(feature = "pty"), any(test, feature = "testing")))]
+    fn spawn_pty(&self, _: ProcessSpec, _: PtySize) -> io::Result<PtyProcessTree> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY support requires the `pty` feature",
+        ))
     }
 
     fn remove_exec_directory(&self, path: &Path) -> io::Result<()> {

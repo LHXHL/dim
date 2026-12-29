@@ -1,4 +1,5 @@
 use crate::file_storage::{EntryKind, FileError, FileStorage, list_root_relative};
+#[cfg(feature = "search")]
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -222,6 +223,7 @@ pub fn candidates(found: &[Candidate]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "search")]
 fn walk(root: &Path) -> Vec<Entry> {
     let started = Instant::now();
     let walker = WalkBuilder::new(root)
@@ -261,6 +263,59 @@ fn walk(root: &Path) -> Vec<Entry> {
             dir: entry.file_type().is_some_and(|kind| kind.is_dir()),
             depth: entry.depth(),
         });
+    }
+    entries
+}
+
+#[cfg(not(feature = "search"))]
+fn walk(root: &Path) -> Vec<Entry> {
+    let started = Instant::now();
+    let mut entries = Vec::new();
+    let mut directories = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    'walk: while let Some((directory, depth)) = directories.pop_front() {
+        if started.elapsed() > WALK_BUDGET {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for child in read_dir.flatten() {
+            if started.elapsed() > WALK_BUDGET {
+                break 'walk;
+            }
+            let Ok(file_type) = child.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if child
+                .file_name()
+                .to_str()
+                .is_some_and(|name| SKIPPED.contains(&name))
+            {
+                continue;
+            }
+            let path = child.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Some(rel) = rel.to_str() else { continue };
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            let dir = file_type.is_dir();
+            if dir && depth + 1 < MAX_DEPTH {
+                directories.push_back((path, depth + 1));
+            }
+            entries.push(Entry {
+                lower: rel.to_lowercase(),
+                rel,
+                dir,
+                depth: depth + 1,
+            });
+            if entries.len() >= MAX_ENTRIES {
+                break 'walk;
+            }
+        }
     }
     entries
 }

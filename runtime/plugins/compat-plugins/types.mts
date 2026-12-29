@@ -17,7 +17,7 @@ export interface CompatManifest {
   interface?: CompatManifestInterface
   skills?: string
   hooks?: string
-  mcpServers?: string
+  mcpServers?: string | Record<string, unknown>
 }
 
 export interface CompatProvenance {
@@ -40,6 +40,7 @@ export interface DiscoveredBundle {
   manifest: CompatManifest
   skillsDir?: string
   mcpPath?: string
+  inlineMcpServers?: Record<string, unknown>
   hooksPath?: string
   binDir?: string
   provenance?: CompatProvenance

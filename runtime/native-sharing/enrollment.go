@@ -45,6 +45,7 @@ type registrationPeer struct {
 	mu       sync.Mutex
 	finished bool
 	settled  chan struct{}
+	peerID   string
 }
 
 type admissionDecision struct {
@@ -240,7 +241,11 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			if err != nil {
 				return err
 			}
-			return peer.decide(st.admissionError(cfg.Generation, cfg.Method))
+			reason := st.admissionError(cfg.Generation, cfg.Method)
+			if reason == "" && peer.peerID != "" && !st.peerAllowed(peer.peerID) {
+				reason = "revoked"
+			}
+			return peer.decide(reason)
 		}
 		received = true
 		if cfg.ExchangeDir != "" {
@@ -277,10 +282,12 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 				return sendRegistrationFrame(far, enrollmentReply{BoundEnrollment: true})
 			}
 		case request.Operation == "enroll" || request.Operation == boundEnrollment:
-			reply, err = st.Identity.enroll(request, cfg.Issuer, far.ChannelBinding)
+			var peerID string
+			reply, peerID, err = st.enroll(request, cfg.Issuer, far.ChannelBinding)
 			if err != nil {
 				return err
 			}
+			peer.peerID = peerID
 		default:
 			reply.Error = "admission-malformed"
 		}

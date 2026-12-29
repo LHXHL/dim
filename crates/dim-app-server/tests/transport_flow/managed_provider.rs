@@ -3412,3 +3412,71 @@ async fn across_branches_recovers_a_receipt_when_the_selected_model_is_gone() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_connections_hide_param_field_diagnostics_while_unbound_local_returns_them() {
+    let directory = private_temp_dir("dm-bound-diag-");
+    let home = directory.path().canonicalize().unwrap();
+    let (_fixture, row) = fixture_row(true);
+    let (server, _agent) = launch_with_agent(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut unbound = Client::new_version(&server, false, 4).await;
+    let unbound_err = unbound
+        .rpc(
+            "session.input_lookup",
+            json!({ "sessionId": "s1", "submissionId": "secret-not-uuid-token" }),
+        )
+        .await;
+    assert_eq!(unbound_err["error"]["code"], -32602, "{unbound_err}");
+    assert!(
+        !unbound_err.to_string().contains("secret-not-uuid-token"),
+        "{unbound_err}"
+    );
+    assert_eq!(
+        unbound_err["error"]["data"],
+        json!({
+            "appError": "invalid_params",
+            "method": "session.input_lookup",
+            "field": "submissionId",
+            "reason": "invalid_value"
+        }),
+        "{unbound_err}"
+    );
+
+    let mut bound = bound_client(&server).await;
+    let denied = bound.rpc("session.exec.stop", json!({ "bad": 123 })).await;
+    assert_eq!(denied["error"]["code"], -32601, "{denied}");
+    assert_eq!(
+        denied["error"]["data"],
+        json!({ "appError": "unknown_method" }),
+        "{denied}"
+    );
+
+    let allowed_bad = bound
+        .rpc(
+            "session.input_lookup",
+            json!({ "sessionId": "s1", "submissionId": "secret-not-uuid-token" }),
+        )
+        .await;
+    assert_eq!(allowed_bad["error"]["code"], -32602, "{allowed_bad}");
+    assert!(
+        !allowed_bad.to_string().contains("secret-not-uuid-token"),
+        "{allowed_bad}"
+    );
+    assert_eq!(
+        allowed_bad["error"]["data"],
+        json!({ "appError": "invalid_params" }),
+        "{allowed_bad}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

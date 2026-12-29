@@ -22,6 +22,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "Révoquer l’accès",
         "Device authorization" => "Autorisation de l’appareil",
         "Revoke access?" => "Révoquer l’accès ?",
+        "Paired computers" => "Ordinateurs jumelés",
+        "Paired computer" => "Ordinateur jumelé",
+        "Pre-upgrade pairings (shared credential)" => {
+            "Jumelages avant mise à jour (identifiant partagé)"
+        }
+        "Online" => "En ligne",
+        "Offline" => "Hors ligne",
+        "Removing" => "Suppression",
+        "Never" => "Jamais",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "Liste les ordinateurs jumelés via LAN ou Tailscale."
+        }
+        "No paired computers" => "Aucun ordinateur jumelé",
+        "Method: {method}" => "Méthode : {method}",
+        "Status: {status}" => "État : {status}",
+        "Paired: {time}" => "Jumelé : {time}",
+        "Last connected: {time}" => "Dernière connexion : {time}",
+        "Remove computer" => "Retirer l’ordinateur",
+        "Remove computer?" => "Retirer l’ordinateur ?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "Déconnecte cet ordinateur et impose un nouveau jumelage. Les autres ordinateurs jumelés restent connectés."
+        }
         "Show QR code" => "Afficher le QR code",
         "Account invitation" => "Invitation du compte",
         "Generate a new code" => "Générer un nouveau code",

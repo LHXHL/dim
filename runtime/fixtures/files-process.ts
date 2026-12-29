@@ -8,7 +8,7 @@ const base64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base6
 function errorCode(error: unknown): string {
   const failure = error as { code?: string; data?: { appError?: string } }
   const code = failure.data?.appError ?? failure.code ?? 'io'
-  return ({ Io: 'io', InvalidPath: 'invalid_path', InvalidData: 'invalid_data', Closed: 'closed', Cancelled: 'cancelled', Unsynced: 'unsynced', Rejected: 'rejected' } as Record<string, string>)[code] ?? code.toLowerCase()
+  return ({ Io: 'io', InvalidPath: 'invalid_path', InvalidData: 'invalid_data', RawFileNotVersionedText: 'raw_file_not_versioned_text', VersionedTextNotRaw: 'versioned_text_not_raw', Closed: 'closed', Cancelled: 'cancelled', Unsynced: 'unsynced', Rejected: 'rejected' } as Record<string, string>)[code] ?? code.toLowerCase()
 }
 
 async function outcome<T>(run: () => Promise<T>, value: (result: T) => unknown = result => result) {

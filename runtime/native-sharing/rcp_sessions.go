@@ -50,7 +50,7 @@ var rcpSessionRow = rutis.Define(rutis.Plugin[rcpTerminalConfig]{
 			return errors.New("invalid RCP terminal role")
 		}
 		row.Provide("accountCredentials", &accountCredentials{cfg})
-		row.Provide("rutis/sessions", &rcpSessions{terminalSessions{row, t}, cfg.TicketFile})
+		row.Provide("rutis/sessions", &rcpSessions{terminalSessions{row: row, config: t}, cfg.TicketFile})
 		return nil
 	},
 })

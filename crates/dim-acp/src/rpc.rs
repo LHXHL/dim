@@ -99,6 +99,11 @@ pub(crate) fn missing_features(missing: &[&str]) -> Error {
     .data(json!({"code":"daemon_unavailable"}))
 }
 
+const NO_AVAILABLE_MODEL_GUIDANCE: &str = concat!(
+    "No available model; configure a provider with 'dimcode login' ",
+    "or pass '--model-config PATH'",
+);
+
 pub(crate) fn boundary(error: dim_client::Error) -> Error {
     if let Some(error) = error.downcast_ref::<dim_client::RpcError>() {
         let app = error
@@ -106,6 +111,10 @@ pub(crate) fn boundary(error: dim_client::Error) -> Error {
             .as_ref()
             .and_then(|data| data.get("appError"))
             .and_then(Value::as_str);
+        if app == Some("provider_failed") && error.message == "No available model" {
+            return Error::new(-32001, NO_AVAILABLE_MODEL_GUIDANCE)
+                .data(json!({"code":"no_available_model","nativeAppError":"provider_failed"}));
+        }
         let code = match error.code {
             -32601 | -32602 => error.code,
             _ => -32001,

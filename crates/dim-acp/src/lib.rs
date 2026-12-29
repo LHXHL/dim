@@ -32,7 +32,8 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
 };
 use tokio_util::{
-    codec::{FramedRead, FramedWrite, LinesCodec},
+    bytes::BytesMut,
+    codec::{Decoder, FramedRead, FramedWrite, LinesCodec, LinesCodecError},
     sync::CancellationToken,
     task::TaskTracker,
 };
@@ -279,6 +280,92 @@ impl Side {
     }
 }
 
+enum DecodedFrame {
+    Line(String),
+    TooLarge,
+}
+
+struct AcpLineCodec(LinesCodec);
+
+impl Decoder for AcpLineCodec {
+    type Item = DecodedFrame;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.0.decode(src) {
+            Ok(Some(line)) => Ok(Some(DecodedFrame::Line(line))),
+            Ok(None) => Ok(None),
+            Err(LinesCodecError::MaxLineLengthExceeded) => Ok(Some(DecodedFrame::TooLarge)),
+            Err(LinesCodecError::Io(error)) => Err(error),
+        }
+    }
+
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.0.decode_eof(src) {
+            Ok(Some(line)) => Ok(Some(DecodedFrame::Line(line))),
+            Ok(None) => Ok(None),
+            Err(LinesCodecError::MaxLineLengthExceeded) => Ok(Some(DecodedFrame::TooLarge)),
+            Err(LinesCodecError::Io(error)) => Err(error),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct FrameTooLargeFrame {
+    jsonrpc: &'static str,
+    id: Option<()>,
+    error: FrameTooLargeError,
+}
+
+#[derive(serde::Serialize)]
+struct FrameTooLargeError {
+    code: i32,
+    message: &'static str,
+    data: FrameTooLargeData,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameTooLargeData {
+    code: &'static str,
+    max_bytes: usize,
+}
+
+fn frame_too_large_line() -> String {
+    serde_json::to_string(&FrameTooLargeFrame {
+        jsonrpc: "2.0",
+        id: None,
+        error: FrameTooLargeError {
+            code: -32600,
+            message: "ACP frame exceeds 16 MiB limit",
+            data: FrameTooLargeData {
+                code: "frame_too_large",
+                max_bytes: FRAME_LIMIT,
+            },
+        },
+    })
+    .expect("frame_too_large error frame serializes")
+}
+
+async fn write_frame(
+    writer: &tokio::sync::Mutex<FramedWrite<Box<dyn AsyncWrite + Unpin + Send>, LinesCodec>>,
+    line: String,
+) -> io::Result<()> {
+    if line.len() > FRAME_LIMIT {
+        return Err(io::Error::other("ACP frame exceeds 16 MiB"));
+    }
+    let mut writer = writer.lock().await;
+    tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.send(line))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ACP writer did not flush a frame within five seconds",
+            )
+        })?
+        .map_err(io::Error::other)
+}
+
 async fn serve(
     client: Client,
     io: Io,
@@ -292,32 +379,44 @@ async fn serve(
     let native_tasks = TaskTracker::new();
     let work_stop = CancellationToken::new();
     let native_stop = CancellationToken::new();
-    let incoming_frames = FramedRead::new(io.reader, LinesCodec::new_with_max_length(FRAME_LIMIT))
-        .map(|line| line.map_err(io::Error::other));
-    let outbox = outbox::Outbox::default();
-    let flushed = outbox.clone();
-    let outgoing = futures_util::sink::unfold(
-        FramedWrite::new(io.writer, LinesCodec::new()),
-        move |mut writer, line: String| {
-            let flushed = flushed.clone();
+    let writer = Arc::new(tokio::sync::Mutex::new(FramedWrite::new(
+        io.writer,
+        LinesCodec::new(),
+    )));
+    let incoming_writer = writer.clone();
+    let incoming_frames = futures_util::stream::unfold(
+        FramedRead::new(
+            io.reader,
+            AcpLineCodec(LinesCodec::new_with_max_length(FRAME_LIMIT)),
+        ),
+        move |mut reader| {
+            let writer = incoming_writer.clone();
             async move {
-                if line.len() > FRAME_LIMIT {
-                    return Err(io::Error::other("ACP frame exceeds 16 MiB"));
+                loop {
+                    match reader.next().await {
+                        Some(Ok(DecodedFrame::Line(line))) => return Some((Ok(line), reader)),
+                        Some(Ok(DecodedFrame::TooLarge)) => {
+                            if let Err(error) = write_frame(&writer, frame_too_large_line()).await {
+                                return Some((Err(error), reader));
+                            }
+                        }
+                        Some(Err(error)) => return Some((Err(error), reader)),
+                        None => return None,
+                    }
                 }
-                tokio::time::timeout(FRAME_WRITE_TIMEOUT, writer.send(line.clone()))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "ACP writer did not flush a frame within five seconds",
-                        )
-                    })?
-                    .map_err(io::Error::other)?;
-                flushed.flushed(&line);
-                Ok(writer)
             }
         },
     );
+    let outbox = outbox::Outbox::default();
+    let flushed = outbox.clone();
+    let outgoing = futures_util::sink::unfold(writer, move |writer, line: String| {
+        let flushed = flushed.clone();
+        async move {
+            write_frame(&writer, line.clone()).await?;
+            flushed.flushed(&line);
+            Ok(writer)
+        }
+    });
     let (rpc, failed) = rpc::Rpc::start(
         client,
         &native_tasks,
@@ -340,7 +439,7 @@ async fn serve(
         })
         .connect_to(agent_client_protocol::Lines::new(
             Box::pin(outgoing),
-            incoming_frames,
+            Box::pin(incoming_frames),
         ));
     let result = {
         tokio::pin!(connection);

@@ -1,5 +1,6 @@
 pub mod access;
 pub mod boundaries;
+mod events_types;
 pub mod i18n;
 pub mod literal_main;
 pub mod modules;
