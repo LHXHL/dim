@@ -5,6 +5,8 @@ use rutis::host::FiberView;
 use tokio::io::DuplexStream;
 use tokio::sync::oneshot;
 
+#[path = "acp_v2/tool_live.rs"]
+mod tool_live;
 #[path = "acp_v2/usage.rs"]
 mod usage;
 
@@ -42,7 +44,10 @@ impl Peer {
                 client_name: "AcpGateway",
                 protocol_version: 3,
             },
-            &[dim_agent_types::USAGE_SOURCE_FEATURE],
+            &[
+                dim_agent_types::USAGE_SOURCE_FEATURE,
+                dim_agent_types::TOOL_LIVE_FEATURE,
+            ],
         )
         .await
         .unwrap();
@@ -694,7 +699,7 @@ async fn shutdown_while_waiting_for_detach_answers_once() {
         }
     });
     let (reader, writer) = tokio::io::split(transport);
-    let client = dim_client::Client::connect_io(
+    let client = dim_client::Client::connect_io_with_features(
         reader,
         writer,
         dim_client::HandshakeConfig {
@@ -703,6 +708,10 @@ async fn shutdown_while_waiting_for_detach_answers_once() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
+        &[
+            dim_agent_types::USAGE_SOURCE_FEATURE,
+            dim_agent_types::TOOL_LIVE_FEATURE,
+        ],
     )
     .await
     .unwrap();
@@ -1366,7 +1375,7 @@ async fn previewed_model_survives_a_project_change_before_create() {
                 .unwrap();
         }
     });
-    let client = dim_client::Client::connect_io(
+    let client = dim_client::Client::connect_io_with_features(
         reader,
         requests_out,
         dim_client::HandshakeConfig {
@@ -1375,6 +1384,10 @@ async fn previewed_model_survives_a_project_change_before_create() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
+        &[
+            dim_agent_types::USAGE_SOURCE_FEATURE,
+            dim_agent_types::TOOL_LIVE_FEATURE,
+        ],
     )
     .await
     .unwrap();

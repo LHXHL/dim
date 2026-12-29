@@ -1,0 +1,1193 @@
+use super::super::deletion::Store;
+use super::*;
+use dim_agent_capabilities::host::{
+    ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream, ToolConcurrency,
+};
+use dim_agent_types::{
+    ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE,
+    ToolLivePhase, ToolLiveSnapshot, USAGE_SOURCE_FEATURE,
+};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what} within {WAIT:?}"))
+}
+
+fn question_call(id: &str, text: &str) -> ToolCall {
+    let input = serde_json::from_value(json!({
+        "questions": [{
+            "question": text,
+            "options": [{"label": "Yes"}, {"label": "No"}]
+        }]
+    }))
+    .unwrap();
+    ToolCall {
+        id: id.into(),
+        name: "ask_user".into(),
+        input,
+    }
+}
+
+struct TurnBatchesModel {
+    turns: Mutex<VecDeque<Vec<ToolCall>>>,
+}
+
+impl TurnBatchesModel {
+    fn new(turns: Vec<Vec<ToolCall>>) -> Self {
+        Self {
+            turns: Mutex::new(turns.into()),
+        }
+    }
+}
+
+impl ModelDriver for TurnBatchesModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let user_turn =
+            dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
+                .is_some_and(|message| message.role == dim_agent_types::Role::User);
+        let calls = if user_turn {
+            self.turns.lock().unwrap().pop_front().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: "batch-model".into(),
+            })];
+            if calls.is_empty() {
+                chunks.push(Ok(ModelChunk::Text("done".into())));
+                chunks.push(Ok(ModelChunk::TextEnd));
+                chunks.push(Ok(ModelChunk::MessageStop {
+                    message_id: "batch-model".into(),
+                    reason: ModelStopReason::EndTurn,
+                }));
+                return Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream);
+            }
+            for call in calls {
+                chunks.push(Ok(ModelChunk::ToolStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                }));
+                chunks.push(Ok(ModelChunk::ToolUse(call)));
+            }
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id: "batch-model".into(),
+                reason: ModelStopReason::ToolUse,
+            }));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+struct ControlledTools {
+    read_entered: Notify,
+    read_release: Notify,
+    fail_entered: Notify,
+    fail_release: Notify,
+}
+
+impl ControlledTools {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            read_entered: Notify::new(),
+            read_release: Notify::new(),
+            fail_entered: Notify::new(),
+            fail_release: Notify::new(),
+        })
+    }
+}
+
+impl ToolDriver for ControlledTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut slow_read = dim_agent_capabilities::tool_registry::definition(
+            "slow_read",
+            "Blocking concurrent read",
+            json!({"type": "object"}),
+        );
+        slow_read.risk = Some("read".into());
+        let mut fail_read = dim_agent_capabilities::tool_registry::definition(
+            "fail_read",
+            "Blocking concurrent failing read",
+            json!({"type": "object"}),
+        );
+        fail_read.risk = Some("read".into());
+        let mut write_a = dim_agent_capabilities::tool_registry::definition(
+            "write_a",
+            "First exclusive write",
+            json!({"type": "object"}),
+        );
+        write_a.risk = Some("write_filesystem".into());
+        let mut write_b = dim_agent_capabilities::tool_registry::definition(
+            "write_b",
+            "Second exclusive write",
+            json!({"type": "object"}),
+        );
+        write_b.risk = Some("write_filesystem".into());
+        vec![slow_read, fail_read, write_a, write_b]
+    }
+
+    fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
+        match call.name.as_str() {
+            "slow_read" | "fail_read" => ToolConcurrency::Concurrent,
+            _ => ToolConcurrency::Exclusive,
+        }
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            match call.name.as_str() {
+                "slow_read" => {
+                    self.read_entered.notify_one();
+                    tokio::select! {
+                        _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                        _ = self.read_release.notified() => Ok(ToolResult::text("read output")),
+                    }
+                }
+                "fail_read" => {
+                    self.fail_entered.notify_one();
+                    tokio::select! {
+                        _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                        _ = self.fail_release.notified() => Ok(ToolResult::error("read failed")),
+                    }
+                }
+                _ => Ok(ToolResult::text("written")),
+            }
+        })
+    }
+}
+
+struct LivePeer {
+    peer: Peer,
+    requests: Vec<Value>,
+    cancels: Vec<Value>,
+}
+
+impl LivePeer {
+    async fn connect(server: &RunningServer) -> Self {
+        Self::from_peer(Peer::connect(server).await).await
+    }
+
+    async fn from_peer(mut peer: Peer) -> Self {
+        let init = peer
+            .ok(
+                "initialize",
+                json!({
+                    "protocolVersion": 2,
+                    "info": {"name": "live-test", "version": "1"},
+                    "capabilities": {"elicitation": {"form": {}}}
+                }),
+            )
+            .await;
+        assert_eq!(init["protocolVersion"], 2, "{init}");
+        Self {
+            peer,
+            requests: Vec::new(),
+            cancels: Vec::new(),
+        }
+    }
+
+    async fn read_frame(&mut self) -> Value {
+        let mut line = String::new();
+        let count = within("ACP frame", self.peer.stream.read_line(&mut line))
+            .await
+            .unwrap();
+        assert_ne!(count, 0, "unexpected ACP EOF");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn record(&mut self, frame: Value) {
+        match frame["method"].as_str() {
+            Some("session/update") => self.peer.updates.push(frame["params"]["update"].clone()),
+            Some("$/cancel_request") => self.cancels.push(frame),
+            Some(_) => self.requests.push(frame),
+            None => panic!("unexpected response frame: {frame}"),
+        }
+    }
+
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        let id = self.peer.send(method, params).await;
+        loop {
+            let frame = self.read_frame().await;
+            if frame["id"] == id && frame.get("method").is_none() {
+                assert!(frame["result"].is_object(), "{method}: {frame}");
+                return frame["result"].clone();
+            }
+            self.record(frame);
+        }
+    }
+
+    async fn respond(&mut self, request: &Value, result: Value) {
+        let frame = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+        self.peer
+            .stream
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn barrier(&mut self) {
+        self.ok("session/list", json!({})).await;
+    }
+
+    async fn wait_state(&mut self, expected: &str) -> Value {
+        let mut index = 0;
+        loop {
+            while index < self.peer.updates.len() {
+                let u = &self.peer.updates[index];
+                index += 1;
+                if u["sessionUpdate"] == "state_update" && u["state"] == expected {
+                    return u.clone();
+                }
+            }
+            let frame = self.read_frame().await;
+            self.record(frame);
+        }
+    }
+
+    async fn wait_request(&mut self, method: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            if let Some(pos) = self
+                .requests
+                .iter()
+                .position(|r| r["method"] == method && predicate(r))
+            {
+                return self.requests.remove(pos);
+            }
+            let frame = self.read_frame().await;
+            self.record(frame);
+        }
+    }
+
+    async fn wait_cancel(&mut self, request_id: &Value) {
+        loop {
+            if let Some(pos) = self
+                .cancels
+                .iter()
+                .position(|c| &c["params"]["requestId"] == request_id)
+            {
+                self.cancels.remove(pos);
+                return;
+            }
+            let frame = self.read_frame().await;
+            self.record(frame);
+        }
+    }
+
+    fn states(&self) -> Vec<&str> {
+        self.peer
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "state_update")
+            .filter_map(|u| u["state"].as_str())
+            .collect()
+    }
+
+    async fn finish(self) {
+        self.peer.finish().await;
+    }
+}
+
+async fn create_live_session(
+    native: &mut Client,
+    cwd: &std::path::Path,
+    tools: Value,
+    allowed: Value,
+) -> String {
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": cwd,
+                "interactive": true,
+                "tools": tools,
+                "permissionPolicy": {"preset": "read-only", "allowedTools": allowed}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    created["result"]["sessionId"].as_str().unwrap().to_owned()
+}
+
+async fn read_live_snapshot(client: &mut Client, sid: &str, branch: &str) -> ToolLiveSnapshot {
+    let reply = client
+        .rpc(
+            TOOL_LIVE_FEATURE,
+            json!({"sessionId": sid, "branchId": branch}),
+        )
+        .await;
+    assert_ok(&reply);
+    serde_json::from_value(reply["result"].clone()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_and_question_batch_reports_requires_action_before_batch_result() {
+    let store = Store::new();
+    let tools = ControlledTools::new();
+    let model = Arc::new(TurnBatchesModel::new(vec![vec![
+        ToolCall {
+            id: "read-1".into(),
+            name: "slow_read".into(),
+            input: Default::default(),
+        },
+        question_call("q-1", "Proceed?"),
+    ]]));
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version(&server, false, 3).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["slow_read", "ask_user"]),
+        json!(["slow_read", "ask_user"]),
+    )
+    .await;
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    peer.peer.updates.clear();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}),
+    )
+    .await;
+    within("slow_read entered", tools.read_entered.notified()).await;
+    let form = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-1\""))
+        })
+        .await;
+    peer.barrier().await;
+    assert_eq!(peer.states(), ["running"], "{:?}", peer.peer.updates);
+    assert!(
+        peer.peer
+            .updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.contains("\"read-1\""))
+            })
+            .all(|u| u["status"] == "pending"),
+        "active live phase must not promote tool card to in_progress: {:?}",
+        peer.peer.updates
+    );
+
+    tools.read_release.notify_one();
+    peer.wait_state("requires_action").await;
+    assert!(
+        peer.peer
+            .updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.contains("\"read-1\""))
+            })
+            .all(|u| u["status"] == "pending"),
+        "ended live phase must not settle tool card before batch result: {:?}",
+        peer.peer.updates
+    );
+
+    peer.peer.updates.clear();
+    peer.respond(
+        &form,
+        json!({"action": "accept", "content": {"q0": "Yes"}}),
+    )
+    .await;
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+    assert!(
+        peer.peer.updates.iter().any(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("\"read-1\""))
+                && u["status"] == "completed"
+        }),
+        "batch result settles tool card: {:?}",
+        peer.peer.updates
+    );
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_questions_two_clients_withdraws_only_answered_without_flashing() {
+    let store = Store::new();
+    let model = Arc::new(TurnBatchesModel::new(vec![vec![
+        question_call("q-1", "First?"),
+        question_call("q-2", "Second?"),
+    ]]));
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["ask_user"]),
+        json!(["ask_user"]),
+    )
+    .await;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    peer.peer.updates.clear();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "ask two"}]}),
+    )
+    .await;
+    let form_1 = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-1\""))
+        })
+        .await;
+    let form_2 = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-2\""))
+        })
+        .await;
+    peer.wait_state("requires_action").await;
+    peer.peer.updates.clear();
+
+    let live = read_live_snapshot(&mut native, &sid, "main").await;
+    let request_id = live.waiting[0].request_id.clone();
+    assert_ok(
+        &native
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "callId": "q-1",
+                    "answers": [{"questionId": "1", "selected": ["Yes"]}]
+                }),
+            )
+            .await,
+    );
+
+    peer.wait_cancel(&form_1["id"]).await;
+    peer.barrier().await;
+    assert!(
+        peer.cancels.is_empty(),
+        "second question must stay open: {:?}",
+        peer.cancels
+    );
+    assert!(
+        peer.states().is_empty(),
+        "answering one of two questions must not flash state: {:?}",
+        peer.peer.updates
+    );
+
+    peer.respond(
+        &form_1,
+        json!({"action": "accept", "content": {"q0": "No"}}),
+    )
+    .await;
+    peer.barrier().await;
+    assert!(peer.states().is_empty());
+
+    peer.respond(
+        &form_2,
+        json!({"action": "accept", "content": {"q0": "Yes"}}),
+    )
+    .await;
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_batch_attach_fast_resume_and_reconnect_show_only_open_questions() {
+    let store = Store::new();
+    let tools = ControlledTools::new();
+    let model = Arc::new(TurnBatchesModel::new(vec![vec![
+        ToolCall {
+            id: "read-1".into(),
+            name: "slow_read".into(),
+            input: Default::default(),
+        },
+        question_call("q-1", "Already answered?"),
+        question_call("q-2", "Still open?"),
+    ]]));
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["slow_read", "ask_user"]),
+        json!(["slow_read", "ask_user"]),
+    )
+    .await;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+            )
+            .await,
+    );
+    within("slow_read entered", tools.read_entered.notified()).await;
+
+    let mut snap = read_live_snapshot(&mut native, &sid, "main").await;
+    while snap.waiting.len() < 2 {
+        let notice = within("waiting notice", native.notice("session.notice")).await;
+        if notice["params"]["source"] == TOOL_LIVE_NOTICE_SOURCE
+            && notice["params"]["kind"] == TOOL_LIVE_NOTICE_KIND
+        {
+            snap = serde_json::from_value(notice["params"]["data"].clone()).unwrap();
+        }
+    }
+    let request_id = snap.waiting[0].request_id.clone();
+    assert_ok(
+        &native
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "callId": "q-1",
+                    "answers": [{"questionId": "1", "selected": ["Yes"]}]
+                }),
+            )
+            .await,
+    );
+    tools.read_release.notify_one();
+    loop {
+        let current = read_live_snapshot(&mut native, &sid, "main").await;
+        let read_ended = current.batch.as_ref().is_some_and(|b| {
+            b.calls
+                .iter()
+                .any(|c| c.call_id == "read-1" && c.phase == ToolLivePhase::Ended)
+        });
+        if read_ended && current.waiting.len() == 1 && current.waiting[0].call_id == "q-2" {
+            break;
+        }
+        let _ = within("read ended notice", native.notice("session.notice")).await;
+    }
+
+    let mut mid = LivePeer::connect(&server).await;
+    mid.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(mid.states(), ["requires_action"], "{:?}", mid.peer.updates);
+    let q2_mid = mid
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-2\""))
+        })
+        .await;
+    mid.barrier().await;
+    assert!(
+        mid.requests.is_empty(),
+        "answered q-1 must never open on mid-batch attach: {:?}",
+        mid.requests
+    );
+
+    mid.peer.updates.clear();
+    mid.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(mid.states(), ["requires_action"], "{:?}", mid.peer.updates);
+    mid.barrier().await;
+    assert!(
+        mid.requests.is_empty(),
+        "fast resume must not open answered q-1 or duplicate q-2: {:?}",
+        mid.requests
+    );
+    let _ = q2_mid;
+    mid.finish().await;
+
+    let mut replay = LivePeer::connect(&server).await;
+    replay
+        .ok(
+            "session/resume",
+            json!({"sessionId": sid, "cwd": store.0, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    assert_eq!(
+        replay.states(),
+        ["requires_action"],
+        "{:?}",
+        replay.peer.updates
+    );
+    let _ = replay
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-2\""))
+        })
+        .await;
+    replay.barrier().await;
+    assert!(replay.requests.is_empty(), "{:?}", replay.requests);
+    replay.finish().await;
+
+    let proxy_dir = temp_dir("acp-v2-live-proxy-");
+    let proxy_path = proxy_dir.path().join("proxy.sock");
+    let proxy_listener = tokio::net::UnixListener::bind(&proxy_path).unwrap();
+    let real_path = server.unix_path.clone().unwrap();
+    let cut = Arc::new(Notify::new());
+    let cut_trigger = cut.clone();
+    let reconnected = Arc::new(Notify::new());
+    let reconnected_signal = reconnected.clone();
+    let proxy = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let Ok((downstream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            if attempt == 1 {
+                reconnected_signal.notify_one();
+            }
+            let upstream = UnixStream::connect(&real_path).await.unwrap();
+            let (mut d_read, mut d_write) = downstream.into_split();
+            let (mut u_read, mut u_write) = upstream.into_split();
+            let copy = async {
+                let a = tokio::io::copy(&mut d_read, &mut u_write);
+                let b = tokio::io::copy(&mut u_read, &mut d_write);
+                let _ = tokio::join!(a, b);
+            };
+            if attempt == 0 {
+                tokio::select! {
+                    _ = cut_trigger.notified() => {}
+                    _ = copy => {}
+                }
+            } else {
+                copy.await;
+            }
+        }
+    });
+
+    let mut proxy_peer = LivePeer::from_peer(Peer::connect_to(proxy_path, None).await).await;
+    proxy_peer
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(proxy_peer.states(), ["requires_action"]);
+    let first_q2 = proxy_peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-2\""))
+        })
+        .await;
+    proxy_peer.peer.updates.clear();
+
+    cut.notify_one();
+    proxy_peer.wait_cancel(&first_q2["id"]).await;
+    within("proxy reconnect", reconnected.notified()).await;
+    let reissued_q2 = proxy_peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-2\""))
+        })
+        .await;
+    assert_ne!(reissued_q2["id"], first_q2["id"]);
+    proxy_peer.barrier().await;
+    assert!(
+        proxy_peer.requests.is_empty(),
+        "reconnect must not open answered q-1: {:?}",
+        proxy_peer.requests
+    );
+    assert!(
+        !proxy_peer.states().contains(&"running"),
+        "reconnect must not flash running: {:?}",
+        proxy_peer.peer.updates
+    );
+
+    proxy_peer.peer.updates.clear();
+    proxy_peer
+        .respond(
+            &reissued_q2,
+            json!({"action": "accept", "content": {"q0": "Yes"}}),
+        )
+        .await;
+    let idle = proxy_peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    assert_eq!(proxy_peer.states(), ["running", "idle"]);
+
+    proxy_peer.finish().await;
+    proxy.abort();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_settle_cleanly() {
+    let store = Store::new();
+    let tools = ControlledTools::new();
+    let model = Arc::new(TurnBatchesModel::new(vec![
+        vec![
+            ToolCall {
+                id: "seg-1".into(),
+                name: "write_a".into(),
+                input: Default::default(),
+            },
+            ToolCall {
+                id: "seg-2".into(),
+                name: "write_b".into(),
+                input: Default::default(),
+            },
+        ],
+        vec![
+            ToolCall {
+                id: "seg-3".into(),
+                name: "write_a".into(),
+                input: Default::default(),
+            },
+            ToolCall {
+                id: "seg-4".into(),
+                name: "write_b".into(),
+                input: Default::default(),
+            },
+        ],
+        vec![
+            ToolCall {
+                id: "fail-1".into(),
+                name: "fail_read".into(),
+                input: Default::default(),
+            },
+            question_call("q-err", "Continue after error?"),
+        ],
+    ]));
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version(&server, false, 3).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["write_a", "write_b", "fail_read", "ask_user"]),
+        json!(["fail_read", "ask_user"]),
+    )
+    .await;
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    peer.peer.updates.clear();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 1"}]}),
+    )
+    .await;
+    let perm_1 = peer
+        .wait_request("session/request_permission", |r| {
+            r["params"]["subject"]["toolCall"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"seg-1\""))
+        })
+        .await;
+    let perm_2 = peer
+        .wait_request("session/request_permission", |r| {
+            r["params"]["subject"]["toolCall"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"seg-2\""))
+        })
+        .await;
+    peer.wait_state("requires_action").await;
+    peer.peer.updates.clear();
+
+    peer.respond(
+        &perm_2,
+        json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}),
+    )
+    .await;
+    peer.barrier().await;
+    assert!(
+        peer.states().is_empty(),
+        "approving later segment while earlier waits must not flash running: {:?}",
+        peer.peer.updates
+    );
+
+    peer.respond(
+        &perm_1,
+        json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}}),
+    )
+    .await;
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+
+    peer.peer.updates.clear();
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 2"}]}),
+    )
+    .await;
+    let perm_3 = peer
+        .wait_request("session/request_permission", |r| {
+            r["params"]["subject"]["toolCall"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"seg-3\""))
+        })
+        .await;
+    let perm_4 = peer
+        .wait_request("session/request_permission", |r| {
+            r["params"]["subject"]["toolCall"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"seg-4\""))
+        })
+        .await;
+    peer.wait_state("requires_action").await;
+    peer.peer.updates.clear();
+
+    peer.respond(
+        &perm_4,
+        json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}}),
+    )
+    .await;
+    peer.barrier().await;
+    assert!(peer.states().is_empty(), "{:?}", peer.peer.updates);
+
+    peer.peer
+        .notify("session/cancel", json!({"sessionId": sid}))
+        .await;
+    peer.wait_cancel(&perm_3["id"]).await;
+    let cancelled = peer.wait_state("idle").await;
+    assert_eq!(cancelled["stopReason"], "cancelled");
+    assert_eq!(
+        peer.states(),
+        ["idle"],
+        "cancel from requires_action must not flash running: {:?}",
+        peer.peer.updates
+    );
+
+    peer.peer.updates.clear();
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 3"}]}),
+    )
+    .await;
+    within("fail_read entered", tools.fail_entered.notified()).await;
+    let err_form = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-err\""))
+        })
+        .await;
+    peer.barrier().await;
+    assert_eq!(peer.states(), ["running"], "{:?}", peer.peer.updates);
+
+    tools.fail_release.notify_one();
+    peer.wait_state("requires_action").await;
+    peer.peer.updates.clear();
+
+    peer.respond(
+        &err_form,
+        json!({"action": "accept", "content": {"q0": "Yes"}}),
+    )
+    .await;
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+    assert!(
+        peer.peer.updates.iter().any(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("\"fail-1\""))
+                && u["status"] == "failed"
+        }),
+        "failing tool settles as failed on batch result: {:?}",
+        peer.peer.updates
+    );
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
+    let features: &[&str] = if dual {
+        &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE]
+    } else {
+        &[USAGE_SOURCE_FEATURE]
+    };
+    let native = dim_client::Client::connect_with_features(
+        &dim_client::ConnectionConfig {
+            endpoint: server.unix_path.clone().unwrap(),
+            server: dim_client::Server {
+                program: "unused".into(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "other",
+            client_name: "AcpGateway",
+            protocol_version: 3,
+        },
+        features,
+    )
+    .await
+    .unwrap();
+    let negotiated = native.features().to_vec();
+    let (peer, gateway) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(gateway);
+    let (gateway, finished) = AcpGateway::new(
+        native,
+        Io {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+        },
+        None,
+        env!("CARGO_PKG_VERSION").into(),
+    );
+    let gateway = if dual { gateway.protocol_v2() } else { gateway };
+    let root = rutis::Ctx::root().unwrap();
+    let mounted = root.plugin(gateway);
+    (&mounted).await.unwrap();
+    let peer = Peer {
+        stream: BufReader::new(peer),
+        root,
+        mounted,
+        finished,
+        updates: Vec::new(),
+        next_id: 0,
+    };
+    (peer, negotiated)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_real_server_behavior_and_frames_stay_unchanged() {
+    let store = Store::new();
+    let tools = ControlledTools::new();
+    let model = Arc::new(TurnBatchesModel::new(vec![vec![
+        ToolCall {
+            id: "read-1".into(),
+            name: "slow_read".into(),
+            input: Default::default(),
+        },
+        question_call("q-1", "Continue?"),
+    ]]));
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["slow_read", "ask_user"]),
+        json!(["slow_read", "ask_user"]),
+    )
+    .await;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+
+    let (mut v1_only, only_features) = mount_v1(&server, false).await;
+    let (mut v1_dual, dual_features) = mount_v1(&server, true).await;
+    assert!(
+        !only_features.iter().any(|f| f == TOOL_LIVE_FEATURE),
+        "v1-only must not negotiate session.tool.live: {only_features:?}"
+    );
+    assert!(
+        dual_features.iter().any(|f| f == TOOL_LIVE_FEATURE),
+        "dual v2-capable connection negotiates session.tool.live: {dual_features:?}"
+    );
+
+    let init_params = json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"elicitation": {"form": {}}}
+    });
+    let init_only = v1_only.ok("initialize", init_params.clone()).await;
+    let init_dual = v1_dual.ok("initialize", init_params).await;
+    assert_eq!(init_only, init_dual);
+    assert_eq!(init_only["protocolVersion"], 1);
+
+    let load_params = json!({"sessionId": sid, "cwd": store.0, "mcpServers": []});
+    let load_only = v1_only.ok("session/load", load_params.clone()).await;
+    let load_dual = v1_dual.ok("session/load", load_params).await;
+    assert_eq!(load_only, load_dual);
+
+    let mut only_frames = Vec::new();
+    let mut dual_frames = Vec::new();
+
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "go"}),
+            )
+            .await,
+    );
+    within("slow_read entered", tools.read_entered.notified()).await;
+
+    let read_until_elicitation = |peer: &mut Peer, out: &mut Vec<Value>| async move {
+        loop {
+            let mut line = String::new();
+            let n = within("v1 frame", peer.stream.read_line(&mut line))
+                .await
+                .unwrap();
+            assert_ne!(n, 0);
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let method = frame["method"].as_str().unwrap().to_owned();
+            out.push(frame.clone());
+            if method == "elicitation/create" {
+                return frame;
+            }
+        }
+    };
+    let (only_form, dual_form) = tokio::join!(
+        read_until_elicitation(&mut v1_only, &mut only_frames),
+        read_until_elicitation(&mut v1_dual, &mut dual_frames),
+    );
+    assert_eq!(only_form["params"], dual_form["params"]);
+
+    tools.read_release.notify_one();
+    loop {
+        let current = read_live_snapshot(&mut native, &sid, "main").await;
+        if current.batch.as_ref().is_some_and(|b| {
+            b.calls
+                .iter()
+                .any(|c| c.call_id == "read-1" && c.phase == ToolLivePhase::Ended)
+        }) {
+            break;
+        }
+        let _ = within("live notice", native.notice("session.notice")).await;
+    }
+
+    let request_id = read_live_snapshot(&mut native, &sid, "main").await.waiting[0]
+        .request_id
+        .clone();
+    assert_ok(
+        &native
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "callId": "q-1",
+                    "answers": [{"questionId": "1", "selected": ["Yes"]}]
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc("session.idle", json!({"sessionId": sid, "branchId": "main"}))
+            .await,
+    );
+
+    let drain_to_list = |peer: &mut Peer, out: &mut Vec<Value>| async move {
+        let id = peer.send("session/list", json!({})).await;
+        loop {
+            let mut line = String::new();
+            let n = within("v1 frame", peer.stream.read_line(&mut line))
+                .await
+                .unwrap();
+            assert_ne!(n, 0);
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == id && frame.get("method").is_none() {
+                break;
+            }
+            out.push(frame);
+        }
+    };
+    tokio::join!(
+        drain_to_list(&mut v1_only, &mut only_frames),
+        drain_to_list(&mut v1_dual, &mut dual_frames),
+    );
+
+    let normalize = |frames: &[Value]| -> Vec<Value> {
+        frames
+            .iter()
+            .map(|f| {
+                let mut f = f.clone();
+                if f.get("method").is_some() && f.get("id").is_some() {
+                    f["id"] = json!("req");
+                }
+                f
+            })
+            .collect()
+    };
+    assert_eq!(normalize(&only_frames), normalize(&dual_frames));
+    assert!(
+        only_frames.iter().all(|f| {
+            f["method"] != "$/cancel_request"
+                && f["params"]["update"]["sessionUpdate"] != "state_update"
+        }),
+        "{only_frames:?}"
+    );
+
+    v1_only.finish().await;
+    v1_dual.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

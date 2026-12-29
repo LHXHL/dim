@@ -547,7 +547,11 @@ async fn retry_during_withdrawal_keeps_the_next_slot_after_a_rejection() {
 
 #[tokio::test]
 async fn only_v2_requires_cross_branch_receipts_and_targeted_stops() {
-    for feature in ["session.input.acrossBranches", "session.stop.turnId"] {
+    for feature in [
+        "session.input.acrossBranches",
+        "session.stop.turnId",
+        dim_agent_types::TOOL_LIVE_FEATURE,
+    ] {
         for v2 in [false, true] {
             let (mut h, _controls) =
                 start_with(Daemon::Missing(feature), v2, 64 * 1024, String::new()).await;
@@ -4080,3 +4084,4 @@ async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, 
 }
 
 mod interactions;
+mod tool_live;

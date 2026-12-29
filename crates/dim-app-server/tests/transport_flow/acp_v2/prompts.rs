@@ -1598,17 +1598,23 @@ async fn other_client_after_reconnect(disconnect: Disconnect) {
         }
         methods
     });
-    let client = dim_client::Client::connect(&dim_client::ConnectionConfig {
-        endpoint,
-        server: dim_client::Server {
-            program: "unused".into(),
-            embedded: false,
+    let client = dim_client::Client::connect_with_features(
+        &dim_client::ConnectionConfig {
+            endpoint,
+            server: dim_client::Server {
+                program: "unused".into(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "other",
+            client_name: "AcpGateway",
+            protocol_version: 3,
         },
-        profile: None,
-        client_kind: "other",
-        client_name: "AcpGateway",
-        protocol_version: 3,
-    })
+        &[
+            dim_agent_types::USAGE_SOURCE_FEATURE,
+            dim_agent_types::TOOL_LIVE_FEATURE,
+        ],
+    )
     .await
     .unwrap();
     let mut peer = Peer::mount(client, None).await;

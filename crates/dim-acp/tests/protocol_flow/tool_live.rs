@@ -1,0 +1,699 @@
+use super::*;
+use dim_agent_types::{TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE};
+
+const FORM: &str = "elicitation/create";
+
+fn ask(id: &str, question: &str) -> Value {
+    json!({"id":id,"name":"ask_user","input":{"questions":[
+        {"question":question,"options":[{"label":"Yes"},{"label":"No"}],"allowCustom":false}
+    ]}})
+}
+
+fn batch_event(seq: u64, event_id: &str, request_id: &str, calls: Value) -> Value {
+    json!({"id":event_id,"sequence":seq,"create_at":1,"type":"step","name":"tool-call",
+        "data":{"turn_id":"turn","request_id":request_id,"calls":calls}})
+}
+
+fn batch_result(seq: u64, call_event_id: &str, request_id: &str, call_ids: &[&str]) -> Value {
+    let results: Vec<_> = call_ids
+        .iter()
+        .map(|id| json!({"call_id":id,"result":{"content":"done"}}))
+        .collect();
+    json!({"id":format!("result-{seq}"),"sequence":seq,"create_at":1,"type":"step","name":"tool-result",
+        "data":{"turn_id":"turn","request_id":request_id,"call_event_id":call_event_id,"results":results}})
+}
+
+fn live_snapshot(
+    branch: &str,
+    revision: u64,
+    waiting: &[(&str, &str)],
+    batch: Option<(&str, &str, &[(&str, &str)])>,
+) -> Value {
+    let waiting: Vec<_> = waiting
+        .iter()
+        .map(|(req, call)| json!({"requestId":req,"callId":call}))
+        .collect();
+    let batch = batch.map(|(req, event_id, calls)| {
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|(call, phase)| json!({"callId":call,"phase":phase}))
+            .collect();
+        json!({"requestId":req,"callEventId":event_id,"calls":calls})
+    });
+    json!({"branchId":branch,"revision":revision,"waiting":waiting,"batch":batch})
+}
+
+fn send_live(c: &Controls, snapshot: Value) {
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.notice","params":{
+            "sessionId":"session",
+            "source":TOOL_LIVE_NOTICE_SOURCE,
+            "kind":TOOL_LIVE_NOTICE_KIND,
+            "data":snapshot,
+        }}))
+        .unwrap();
+}
+
+async fn open_live() -> (Harness, Controls) {
+    let (mut h, mut c) = start_with(Daemon::ToolLive, true, 64 * 1024, String::new()).await;
+    let init = h
+        .initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"fixture","version":"1"},
+                "capabilities":{"elicitation":{"form":{}}}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+    h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+        .await;
+    c.answer("session.create", json!({"sessionId":"session"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":8,"origin":"acp","model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":8,"turn":null}),
+    )
+    .await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"main","through":8,"batches":[]}),
+    )
+    .await;
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    (h, c)
+}
+
+async fn expect_no_frames(h: &mut Harness, c: &mut Controls, id: u64) {
+    h.request(id, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], id, "unexpected frame before barrier: {reply}");
+}
+
+#[tokio::test]
+async fn question_before_live_snapshot_waits_for_waiting_membership() {
+    let (mut h, mut c) = open_live().await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        batch_event(10, "b1", "r1", json!([ask("q1", "First?")])),
+    );
+    let card = h.frame().await;
+    assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+    assert_eq!(card["params"]["update"]["status"], "pending");
+    expect_no_frames(&mut h, &mut c, 10).await;
+
+    send_live(&c, live_snapshot("main", 1, &[("r1", "q1")], None));
+    h.state("requires_action").await;
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM, "{form}");
+    assert_eq!(
+        form["params"]["toolCallId"],
+        json!(["main", "r1", "q1"]).to_string()
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn live_snapshot_before_question_opens_once_question_arrives() {
+    let (mut h, mut c) = open_live().await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            5,
+            &[("r1", "q1")],
+            Some(("r1", "b1", &[("read", "ended"), ("q1", "pending")])),
+        ),
+    );
+    expect_no_frames(&mut h, &mut c, 10).await;
+
+    c.event(
+        "main",
+        batch_event(
+            10,
+            "b1",
+            "r1",
+            json!([{"id":"read","name":"read","input":{}}, ask("q1", "First?")]),
+        ),
+    );
+    h.state("requires_action").await;
+    for call in ["read", "q1"] {
+        let card = h.frame().await;
+        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            card["params"]["update"]["toolCallId"],
+            json!(["main", "r1", call]).to_string()
+        );
+        assert_eq!(card["params"]["update"]["status"], "pending");
+    }
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM, "{form}");
+    assert_eq!(
+        form["params"]["toolCallId"],
+        json!(["main", "r1", "q1"]).to_string()
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn higher_revision_wins_over_lower_and_equal_without_rereading_gaps() {
+    let (mut h, mut c) = open_live().await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        batch_event(
+            10,
+            "b1",
+            "r1",
+            json!([{"id":"read","name":"read","input":{}}, ask("q1", "First?")]),
+        ),
+    );
+    let _ = h.frame().await;
+    let _ = h.frame().await;
+
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            20,
+            &[("r1", "q1")],
+            Some(("r1", "b1", &[("read", "ended"), ("q1", "pending")])),
+        ),
+    );
+    h.state("requires_action").await;
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM, "{form}");
+
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            19,
+            &[],
+            Some(("r1", "b1", &[("read", "active"), ("q1", "pending")])),
+        ),
+    );
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            20,
+            &[],
+            Some(("r1", "b1", &[("read", "active"), ("q1", "pending")])),
+        ),
+    );
+    expect_no_frames(&mut h, &mut c, 11).await;
+
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            25,
+            &[],
+            Some(("r1", "b1", &[("read", "ended"), ("q1", "ended")])),
+        ),
+    );
+    let cancelled = h.frame().await;
+    assert_eq!(cancelled["method"], "$/cancel_request", "{cancelled}");
+    assert_eq!(cancelled["params"]["requestId"], form["id"]);
+    expect_no_frames(&mut h, &mut c, 12).await;
+
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{"q0":"Yes"}}}),
+    )
+    .await;
+    expect_no_frames(&mut h, &mut c, 13).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn batch_result_and_turn_end_block_stale_snapshot_resurrection_and_leave_cards_unchanged() {
+    let (mut h, mut c) = open_live().await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        batch_event(
+            10,
+            "b1",
+            "r1",
+            json!([{"id":"read","name":"read","input":{}}, ask("q1", "First?")]),
+        ),
+    );
+    let _ = h.frame().await;
+    let _ = h.frame().await;
+
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            10,
+            &[("r1", "q1")],
+            Some(("r1", "b1", &[("read", "active"), ("q1", "pending")])),
+        ),
+    );
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM, "{form}");
+    expect_no_frames(&mut h, &mut c, 10).await;
+
+    c.event("main", batch_result(11, "b1", "r1", &["read", "q1"]));
+    let cancelled = h.frame().await;
+    assert_eq!(cancelled["method"], "$/cancel_request", "{cancelled}");
+    assert_eq!(cancelled["params"]["requestId"], form["id"]);
+    for call in ["read", "q1"] {
+        let card = h.frame().await;
+        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            card["params"]["update"]["toolCallId"],
+            json!(["main", "r1", call]).to_string()
+        );
+        assert_eq!(card["params"]["update"]["status"], "completed");
+    }
+
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            12,
+            &[("r1", "q1")],
+            Some(("r1", "b1", &[("read", "ended"), ("q1", "pending")])),
+        ),
+    );
+    expect_no_frames(&mut h, &mut c, 11).await;
+
+    c.event(
+        "main",
+        batch_event(12, "b2", "r2", json!([ask("q2", "Second?")])),
+    );
+    let _ = h.frame().await;
+    c.event("main", turn("turn", 13, Some("cancelled")));
+    assert_eq!(h.frame().await["params"]["update"]["status"], "cancelled");
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+
+    send_live(&c, live_snapshot("main", 14, &[("r2", "q2")], None));
+    expect_no_frames(&mut h, &mut c, 12).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
+    let (mut h, mut c) = start_with(Daemon::ToolLive, true, 64 * 1024, String::new()).await;
+    let init = h
+        .initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"fixture","version":"1"},
+                "capabilities":{"elicitation":{"form":{}}}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.history",
+        page(
+            10,
+            json!([
+                turn("turn", 9, None),
+                batch_event(
+                    10,
+                    "b1",
+                    "r1",
+                    json!([
+                        {"id":"read","name":"read","input":{}},
+                        ask("q1", "First?"),
+                        ask("q2", "Second?")
+                    ])
+                )
+            ]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"main","through":10,"batches":[{
+            "eventId":"b1","sequence":10,"requestId":"r1",
+            "calls":[ask("q1", "First?"), ask("q2", "Second?")]
+        }]}),
+    )
+    .await;
+    let live_read = c.call(TOOL_LIVE_FEATURE).await;
+    assert_eq!(live_read["params"], json!({"sessionId":"session","branchId":"main"}));
+    send_live(
+        &c,
+        live_snapshot(
+            "main",
+            15,
+            &[("r1", "q2")],
+            Some((
+                "r1",
+                "b1",
+                &[("read", "ended"), ("q1", "ended"), ("q2", "pending")],
+            )),
+        ),
+    );
+    c.ok(
+        &live_read,
+        live_snapshot(
+            "main",
+            10,
+            &[("r1", "q1"), ("r1", "q2")],
+            Some((
+                "r1",
+                "b1",
+                &[("read", "active"), ("q1", "pending"), ("q2", "pending")],
+            )),
+        ),
+    );
+    c.directory("main").await;
+
+    for _ in 0..3 {
+        let card = h.frame().await;
+        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+    }
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "replay_complete"
+    );
+    h.state("requires_action").await;
+    assert_eq!(h.frame().await["id"], 2);
+    let form = h.frame().await;
+    assert_eq!(form["method"], FORM, "{form}");
+    assert_eq!(
+        form["params"]["toolCallId"],
+        json!(["main", "r1", "q2"]).to_string()
+    );
+    expect_no_frames(&mut h, &mut c, 3).await;
+
+    c.event(
+        "main",
+        json!({"id":"def","sequence":11,"create_at":1,"type":"branch","name":"default",
+            "data":{"branch":"child"}}),
+    );
+    let turn_read = c.call("session.turn.get").await;
+    assert_eq!(turn_read["params"]["branchId"], "child");
+    c.ok(
+        &turn_read,
+        json!({"branchId":"child","through":2,"turn":{"sequence":1,"turnId":"turn","ended":false}}),
+    );
+    c.answer(
+        "session.history",
+        page(
+            2,
+            json!([batch_event(
+                2,
+                "cb1",
+                "cr1",
+                json!([{"id":"read","name":"read","input":{}}, ask("cq1", "C1?"), ask("cq2", "C2?")])
+            )]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"child","through":2,"batches":[{
+            "eventId":"cb1","sequence":2,"requestId":"cr1",
+            "calls":[ask("cq1", "C1?"), ask("cq2", "C2?")]
+        }]}),
+    )
+    .await;
+    let child_live = c.call(TOOL_LIVE_FEATURE).await;
+    assert_eq!(
+        child_live["params"],
+        json!({"sessionId":"session","branchId":"child"})
+    );
+    send_live(
+        &c,
+        live_snapshot(
+            "child",
+            22,
+            &[("cr1", "cq2")],
+            Some((
+                "cr1",
+                "cb1",
+                &[("read", "ended"), ("cq1", "ended"), ("cq2", "pending")],
+            )),
+        ),
+    );
+    c.ok(
+        &child_live,
+        live_snapshot(
+            "child",
+            20,
+            &[("cr1", "cq1"), ("cr1", "cq2")],
+            Some((
+                "cr1",
+                "cb1",
+                &[("read", "active"), ("cq1", "pending"), ("cq2", "pending")],
+            )),
+        ),
+    );
+    c.directory("child").await;
+    assert_eq!(h.state("idle").await["stopReason"], "error");
+    for _ in 0..3 {
+        let card = h.frame().await;
+        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+    }
+    h.state("requires_action").await;
+    let child_form = h.frame().await;
+    assert_eq!(child_form["method"], FORM, "{child_form}");
+    assert_eq!(
+        child_form["params"]["toolCallId"],
+        json!(["child", "cr1", "cq2"]).to_string()
+    );
+    expect_no_frames(&mut h, &mut c, 4).await;
+
+    c.frames.send(json!("restarted")).unwrap();
+    let mut cancelled_ids = Vec::new();
+    for _ in 0..2 {
+        let f = h.frame().await;
+        assert_eq!(f["method"], "$/cancel_request", "{f}");
+        cancelled_ids.push(f["params"]["requestId"].clone());
+    }
+    assert!(cancelled_ids.contains(&form["id"]));
+    assert!(cancelled_ids.contains(&child_form["id"]));
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":2})).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"open","head":11},
+        {"branchId":"child","state":"open","head":2}]});
+    c.answer("session.branches", tree).await;
+    let main_pending = c.call("session.question.pending").await;
+    assert_eq!(main_pending["params"]["branchId"], "main");
+    c.ok(
+        &main_pending,
+        json!({"branchId":"main","through":11,"batches":[]}),
+    );
+    let reconnect_child_live = c.call(TOOL_LIVE_FEATURE).await;
+    assert_eq!(reconnect_child_live["params"]["branchId"], "child");
+    c.ok(
+        &reconnect_child_live,
+        live_snapshot(
+            "child",
+            1,
+            &[("cr1", "cq2")],
+            Some((
+                "cr1",
+                "cb1",
+                &[("read", "ended"), ("cq1", "ended"), ("cq2", "pending")],
+            )),
+        ),
+    );
+    let reconnect_main_live = c.call(TOOL_LIVE_FEATURE).await;
+    assert_eq!(reconnect_main_live["params"]["branchId"], "main");
+    c.ok(&reconnect_main_live, live_snapshot("main", 1, &[], None));
+    c.answer("session.history", page(2, json!([]))).await;
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "session_info_update"
+    );
+    let reissued = h.frame().await;
+    assert_eq!(reissued["method"], FORM, "{reissued}");
+    assert_eq!(
+        reissued["params"]["toolCallId"],
+        json!(["child", "cr1", "cq2"]).to_string()
+    );
+    expect_no_frames(&mut h, &mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("hello-check.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (hellos_tx, mut hellos_rx) = mpsc::unbounded_channel::<Value>();
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let hello = read_frame(&mut read, deadline).await.unwrap();
+            hellos_tx.send(hello["params"].clone()).unwrap();
+            let mut features = FEATURES.to_vec();
+            features.extend(["session.branches", "session.turn.get", "session.methods"]);
+            send(
+                &mut write,
+                json!({"jsonrpc":"2.0","id":hello["id"],"result":{
+                    "instanceId":format!("inst-{attempt}"),"serverVersion":"fixture",
+                    "protocolVersion":3,"daemonProfile":{"kind":"product"},"features":features}}),
+            )
+            .await;
+            if attempt == 0 {
+                let list = read_frame(&mut read, deadline).await.unwrap();
+                assert_eq!(list["method"], "session.list");
+                drop((read, write));
+            } else {
+                while let Some(frame) = read_frame(&mut read, deadline).await {
+                    if frame["method"] == "session.list" {
+                        send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[]}))
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+    let client = Client::connect_with_features(
+        &ConnectionConfig {
+            endpoint,
+            server: Server {
+                program: "unused".into(),
+                embedded: false,
+            },
+            profile: Some(DaemonProfile::Product),
+            client_kind: "other",
+            client_name: "AcpGateway",
+            protocol_version: 3,
+        },
+        &[dim_agent_types::USAGE_SOURCE_FEATURE],
+    )
+    .await
+    .unwrap();
+    let (peer, transport) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(transport);
+    let (gateway, finished) = AcpGateway::new(
+        client,
+        Io {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+        },
+        None,
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    let root = rutis::Ctx::root().unwrap();
+    let mounted = root.plugin(gateway);
+    (&mounted).await.unwrap();
+    let (reader, writer) = tokio::io::split(peer);
+    let mut h = Harness {
+        root,
+        mounted: Some(mounted),
+        peer: BufReader::new(reader),
+        writer,
+        finished,
+        server,
+        deadline,
+        _home: home,
+    };
+    let init = h
+        .initialize(
+            1,
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    let first_hello = timeout_at(deadline, hellos_rx.recv()).await.unwrap().unwrap();
+    assert!(
+        !first_hello["features"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|item| item == TOOL_LIVE_FEATURE)),
+        "v1-only initial hello must not declare session.tool.live: {first_hello}"
+    );
+    h.request(2, "session/list", json!({})).await;
+    assert_eq!(h.reply(2).await["error"]["code"], -32001);
+    let reconnect_hello = timeout_at(deadline, hellos_rx.recv()).await.unwrap().unwrap();
+    assert!(
+        !reconnect_hello["features"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|item| item == TOOL_LIVE_FEATURE)),
+        "v1-only reconnect hello must not declare session.tool.live: {reconnect_hello}"
+    );
+    h.finish().await;
+
+    let (mut h, mut c) = start_with(Daemon::ToolLive, true, 64 * 1024, String::new()).await;
+    let init = h
+        .initialize(
+            1,
+            json!({"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+    h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+        .await;
+    c.answer("session.create", json!({"sessionId":"session"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":8,"origin":"acp","model":{"providerId":"test","modelId":"model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":8,"turn":null}),
+    )
+    .await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"main","through":8,"batches":[]}),
+    )
+    .await;
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+
+    send_live(&c, live_snapshot("main", 1, &[], None));
+    c.event(
+        "main",
+        batch_event(10, "b1", "r1", json!([ask("q1", "First?")])),
+    );
+    let mut form = None;
+    while form.is_none() {
+        let frame = h.frame().await;
+        if frame["method"] == FORM {
+            form = Some(frame);
+        } else {
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            assert_ne!(frame["params"]["update"]["sessionUpdate"], "state_update");
+        }
+    }
+    let form = form.unwrap();
+    send_live(&c, live_snapshot("main", 2, &[], None));
+    expect_no_frames(&mut h, &mut c, 3).await;
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{"q0":"Yes"}}}),
+    )
+    .await;
+    let respond = c.call("session.question.respond").await;
+    assert_eq!(respond["params"]["callId"], "q1");
+    c.ok(&respond, json!({}));
+    h.finish().await;
+}
