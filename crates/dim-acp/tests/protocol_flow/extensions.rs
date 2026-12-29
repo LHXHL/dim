@@ -2403,6 +2403,7 @@ async fn v2_rate_limits_emit_completed_read_and_refresh_after_settle() {
         json!({"sessionId": "session", "cwd": "/tmp"}),
     )
     .await;
+    let mut branched = false;
     let snapshot = loop {
         let call = timeout_at(c.deadline, c.native.recv())
             .await
@@ -2410,8 +2411,11 @@ async fn v2_rate_limits_emit_completed_read_and_refresh_after_settle() {
             .unwrap();
         match call["method"].as_str().unwrap_or_default() {
             "session.attach" => c.ok(&call, json!({"sequence": 3})),
-            "session.branches" => c.ok(&call, single_branch_directory(3)),
-            "session.goal.get" => break call,
+            "session.branches" => {
+                c.ok(&call, single_branch_directory(3));
+                branched = true;
+            }
+            "session.goal.get" if branched => break call,
             _ => assert!(server.answer_call(&c, &call), "{call}"),
         }
     };
@@ -2823,6 +2827,129 @@ async fn v2_fork_catchup_delivers_final_goal_title_and_usage_without_duplicates(
             .any(|f| f["params"]["update"]["sessionUpdate"] == "config_option_update"),
         "{changed_seen:?}"
     );
+
+    let mut held_goal = None;
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 5,
+        "goal": {
+            "objective": "Recovered after timeout",
+            "status": {"kind": "active"},
+            "evaluator": false
+        }
+    })));
+    h.request(6, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
+        .await;
+    let (forked_stalled, before_stalled) =
+        drive_until_reply(&mut h, &mut c, 6, &server, |c, call| {
+            assert_ne!(call["method"], "session.goal.get", "{call}");
+            match call["method"].as_str().unwrap_or_default() {
+                "session.summaries" | "session.list" => {
+                    c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 4, "turn": null}),
+                    );
+                    true
+                }
+                "session.fork" => {
+                    c.ok(&call, json!({"sessionId": "fork-stalled"}));
+                    true
+                }
+                "session.attach" => {
+                    c.ok(
+                        &call,
+                        json!({
+                            "sequence": 4,
+                            "title": "Stalled Goal Title",
+                            "titleRevision": 1,
+                            "titleSource": "manual",
+                            "model": {"providerId": "p1", "modelId": "shared"}
+                        }),
+                    );
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(4));
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert_eq!(forked_stalled["result"]["sessionId"], "fork-stalled");
+    assert!(before_stalled.is_empty(), "{before_stalled:?}");
+
+    let mut saw_title = false;
+    let mut saw_usage = false;
+    while held_goal.is_none() || !saw_title || !saw_usage {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.attach" => c.ok(
+                        &call,
+                        json!({
+                            "sequence": 4,
+                            "title": "Stalled Goal Title",
+                            "titleRevision": 1,
+                            "titleSource": "manual",
+                            "model": {"providerId": "p1", "modelId": "shared"}
+                        }),
+                    ),
+                    "session.branches" => c.ok(&call, single_branch_directory(4)),
+                    "session.history" => c.ok(&call, page(4, json!([]))),
+                    "session.goal.get" if held_goal.is_none() => held_goal = Some(call),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                let u = &frame["params"]["update"];
+                if frame["params"]["sessionId"] == "fork-stalled" {
+                    assert!(
+                        u["_meta"].get("ai.lody/goal").is_none(),
+                        "stalled goal read must not emit before refresh: {frame}"
+                    );
+                    if u["sessionUpdate"] == "session_info_update" && u.get("title").is_some() {
+                        saw_title = true;
+                    }
+                    if u["sessionUpdate"] == "usage_update" {
+                        saw_usage = true;
+                    }
+                }
+            }
+        }
+    }
+    c.frames
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "session.event",
+            "params": {
+                "sessionId": "fork-stalled",
+                "branchId": "main",
+                "event": goal_input(
+                    5,
+                    "<dim-goal kind=\"state\" status=\"active\">Recovered after timeout</dim-goal>"
+                )
+            }
+        }))
+        .unwrap();
+    let (refreshed, _) = tokio::time::timeout(
+        Duration::from_secs(30),
+        drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["params"]["sessionId"] == "fork-stalled"
+                && f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"]["ai.lody/goal"]["objective"]
+                    == "Recovered after timeout"
+        }),
+    )
+    .await
+    .expect("forked session must refresh goal after stalled first read times out");
+    assert_eq!(refreshed["params"]["sessionId"], "fork-stalled");
+    drop(held_goal);
     h.finish().await;
 
     let server = ExtServer::default();
@@ -4954,5 +5081,595 @@ async fn v2_fork_and_goal_control_reject_subagent_child_session_ids() {
         assert_eq!(reply["error"]["code"], -32602, "{method}: {reply}");
     }
 
+    h.finish().await;
+}
+
+async fn fork_with_in_flight_catchup_reads()
+-> (Harness, Controls, ExtServer, Value, Value, Vec<Value>) {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({
+            "ai.lody/goal": {"version": 1},
+            "ai.lody/session_title": {"version": 1},
+        })),
+        false,
+        &server,
+    )
+    .await;
+    h.request(2, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
+        .await;
+    let mut goal = None;
+    let mut usage = None;
+    let mut seen = Vec::new();
+    let mut forked = false;
+    let mut attach_count = 0usize;
+    while !forked || goal.is_none() || usage.is_none() {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.summaries" | "session.list" => {
+                        c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+                    }
+                    "session.turn.get" => {
+                        c.ok(
+                            &call,
+                            json!({"branchId": "main", "through": 4, "turn": null}),
+                        );
+                    }
+                    "session.fork" => c.ok(&call, json!({"sessionId": "session"})),
+                    "session.attach" => {
+                        attach_count += 1;
+                        c.ok(
+                            &call,
+                            json!({
+                                "sequence": 4,
+                                "title": "old title",
+                                "titleRevision": 1,
+                                "titleSource": "manual",
+                                "model": {"providerId": "p1", "modelId": "shared"}
+                            }),
+                        );
+                    }
+                    "session.branches" => c.ok(&call, single_branch_directory(4)),
+                    "session.history" => c.ok(&call, page(4, json!([]))),
+                    "session.goal.get" => goal = Some(call),
+                    "session.context.usage" => usage = Some(call),
+                    _ => assert!(server.answer_call(&c, &call), "{call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame["id"] == 2 {
+                    assert_eq!(frame["result"]["sessionId"], "session");
+                    forked = true;
+                } else {
+                    seen.push(frame);
+                }
+            }
+        }
+    }
+    assert_eq!(attach_count, 2);
+    (h, c, server, goal.unwrap(), usage.unwrap(), seen)
+}
+
+#[tokio::test]
+async fn v2_branch_switch_clears_goal_even_after_previous_read_failed() {
+    let (mut h, mut c, mut server) = open_declared_ext().await;
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 1,
+        "goal": {"objective": "only main", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event(
+        "main",
+        goal_input(
+            1,
+            "<dim-goal kind=\"state\" status=\"active\">only main</dim-goal>",
+        ),
+    );
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["_meta"]["ai.lody/goal"]["objective"] == "only main"
+    })
+    .await;
+
+    c.event(
+        "main",
+        goal_input(
+            2,
+            "<dim-goal kind=\"state\" status=\"active\">updated main</dim-goal>",
+        ),
+    );
+    let stale = c.call("session.goal.get").await;
+    c.reject(&stale, "temporarily_unavailable");
+    h.request(12, "session/list", json!({})).await;
+    let (_, before) = drive_until_reply(&mut h, &mut c, 12, &server, |c, call| {
+        assert_ne!(call["method"], "session.goal.get", "{call}");
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+
+    h.request(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "pause"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    let held = c.call("session.goal.pause").await;
+
+    c.event("main", changed("child", 3));
+    let mut failed = false;
+    let mut updates = before;
+    while !failed {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.turn.get" => {
+                        c.ok(&call, json!({"branchId": "child", "through": 2, "turn": null}));
+                    }
+                    "session.history" => c.ok(&call, page(2, json!([]))),
+                    "session.branches" => c.ok(
+                        &call,
+                        json!({
+                            "defaultBranchId": "child",
+                            "branches": [{"branchId": "child", "head": 2, "state": "open"}]
+                        }),
+                    ),
+                    "session.goal.get" => {
+                        assert_eq!(call["params"]["branchId"], "child");
+                        c.reject(&call, "temporarily_unavailable");
+                        failed = true;
+                    }
+                    _ => assert!(server.answer_call(&c, &call), "{call}"),
+                }
+            }
+            frame = h.frame() => updates.push(frame),
+        }
+    }
+
+    c.ok(&held, json!({"sequence": 4}));
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.goal.get" && call["params"]["branchId"] == "main" {
+                    c.ok(
+                        &call,
+                        json!({
+                            "branchId": "main",
+                            "through": 4,
+                            "goal": {
+                                "objective": "updated main",
+                                "status": {"kind": "paused", "reason": "user"},
+                                "evaluator": false
+                            }
+                        }),
+                    );
+                } else {
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+            }
+            frame = h.frame() => {
+                let idle = frame["params"]["update"]["state"] == "idle";
+                updates.push(frame);
+                if idle {
+                    break;
+                }
+            }
+        }
+    }
+
+    server.goal = Some(Ok(json!({"branchId": "child", "through": 9, "goal": null})));
+    c.event(
+        "child",
+        json!({
+            "id": "u",
+            "sequence": 3,
+            "create_at": 1,
+            "type": "input",
+            "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": "child question"}]}}
+        }),
+    );
+    c.event("child", terminal("u", 4, "applied"));
+    c.event("child", turn("child-turn", 5, None));
+    c.event("child", consumed_event(6, "u"));
+    c.event("child", model_start_event("child-turn", 7));
+    c.event(
+        "child",
+        json!({
+            "id": "end",
+            "sequence": 8,
+            "create_at": 1,
+            "type": "step",
+            "name": "model-output-end",
+            "data": {
+                "turn_id": "child-turn",
+                "request_id": "r7",
+                "status": "completed",
+                "finish_reason": "end_turn"
+            }
+        }),
+    );
+    c.event("child", turn("child-turn", 9, Some("done")));
+    let (_, frames) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["state"] == "idle"
+    })
+    .await;
+    updates.extend(frames);
+    h.request(4, "session/list", json!({})).await;
+    let (_, more) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    updates.extend(more);
+    let goals: Vec<_> = updates
+        .iter()
+        .filter_map(|f| f["params"]["update"]["_meta"].get("ai.lody/goal"))
+        .collect();
+    assert_eq!(goals, vec![&Value::Null], "{goals:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_failed_catchup_goal_read_recovers_on_next_event() {
+    let (mut h, mut c, mut server, goal, usage, mut seen) =
+        fork_with_in_flight_catchup_reads().await;
+    c.frames
+        .send(title_notice(2, Some("new title"), Some("manual")))
+        .unwrap();
+    c.event(
+        "main",
+        goal_input(
+            5,
+            "<dim-goal kind=\"state\" status=\"active\">new</dim-goal>",
+        ),
+    );
+    c.event("main", turn("A", 6, None));
+    c.event("main", turn("A", 7, Some("done")));
+    let (idle, frames) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["state"] == "idle"
+    })
+    .await;
+    seen.extend(frames);
+    seen.push(idle);
+
+    c.ok(
+        &goal,
+        json!({
+            "branchId": "main",
+            "through": 4,
+            "goal": {"objective": "old", "status": {"kind": "active"}, "evaluator": false}
+        }),
+    );
+    c.ok(
+        &usage,
+        json!({"estimatedInputTokens": 120.0, "contextWindow": 1000.0}),
+    );
+    let mut failed = false;
+    let mut usage_sent = false;
+    while !failed || !usage_sent {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.goal.get" => {
+                        c.reject(&call, "temporarily_unavailable");
+                        failed = true;
+                    }
+                    "session.context.usage" => {
+                        assert!(server.answer_call(&c, &call));
+                        usage_sent = true;
+                    }
+                    _ => assert!(server.answer_call(&c, &call), "{call}"),
+                }
+            }
+            frame = h.frame() => seen.push(frame),
+        }
+    }
+
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 9,
+        "goal": {"objective": "new", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    h.request(3, "session/list", json!({})).await;
+    let (_, trail) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.goal.get",
+            "failed catch-up read must wait for next event: {call}"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    seen.extend(trail);
+
+    server.usage = Some(Ok(
+        json!({"estimatedInputTokens": 130.0, "contextWindow": 1000.0}),
+    ));
+    c.event("main", turn("B", 8, None));
+    c.event("main", turn("B", 9, Some("done")));
+    let mut saw_new_goal = false;
+    let mut saw_new_usage = false;
+    while !saw_new_goal || !saw_new_usage {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert!(server.answer_call(&c, &call), "{call}");
+            }
+            frame = h.frame() => {
+                let u = &frame["params"]["update"];
+                if u["_meta"]["ai.lody/goal"]["objective"] == "new" {
+                    saw_new_goal = true;
+                }
+                if u["used"] == 130 {
+                    saw_new_usage = true;
+                }
+                seen.push(frame);
+            }
+        }
+    }
+    h.request(4, "session/list", json!({})).await;
+    let (_, trail) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    seen.extend(trail);
+
+    let goals: Vec<_> = seen
+        .iter()
+        .filter_map(|f| f["params"]["update"]["_meta"].get("ai.lody/goal"))
+        .collect();
+    let titles: Vec<_> = seen
+        .iter()
+        .filter_map(|f| f["params"]["update"].get("title"))
+        .collect();
+    assert_eq!(
+        goals.last().and_then(|g| g["objective"].as_str()),
+        Some("new"),
+        "{goals:?}"
+    );
+    assert_eq!(titles, vec![&json!("old title"), &json!("new title")]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_direct_goal_control_times_out_stalled_post_write_read() {
+    let (mut h, mut c, server) = open_declared_ext().await;
+    h.request(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "clear"}),
+    )
+    .await;
+    c.answer("session.goal.clear", json!({"sequence": 1})).await;
+    let held = c.call("session.goal.get").await;
+
+    h.request(4, "session/close", json!({"sessionId": "session"}))
+        .await;
+    let (closed, during_close) =
+        drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+            match call["method"].as_str().unwrap_or_default() {
+                "session.list" => {
+                    c.ok(
+                        &call,
+                        json!([{"sessionId": "session", "cwd": "/tmp", "attachedClients": 1}]),
+                    );
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(2));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 2, "turn": null}),
+                    );
+                    true
+                }
+                "session.stop" | "session.idle" => {
+                    c.ok(&call, json!({}));
+                    true
+                }
+                "session.goal.pause" => {
+                    c.ok(&call, json!({"sequence": 2}));
+                    true
+                }
+                "session.goal.get" => {
+                    c.ok(
+                        &call,
+                        json!({
+                            "branchId": "main",
+                            "through": 2,
+                            "goal": {
+                                "objective": "Closed mid-flight",
+                                "status": {"kind": "active"},
+                                "evaluator": false
+                            }
+                        }),
+                    );
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert!(closed["result"].is_object(), "{closed}");
+
+    let reply = match during_close.into_iter().find(|f| f["id"] == 3) {
+        Some(frame) => frame,
+        None => tokio::time::timeout(Duration::from_secs(30), h.reply(3))
+            .await
+            .expect("direct goal control must finish after post-write read timeout"),
+    };
+    assert_eq!(reply["error"]["code"], -32001, "{reply}");
+    drop(held);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_stalled_first_goal_read_does_not_block_later_goal_updates() {
+    let (mut h, mut c, mut server, held_goal, usage, _) = fork_with_in_flight_catchup_reads().await;
+    assert!(server.answer_call(&c, &usage));
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 8,
+        "goal": {"objective": "latest", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event(
+        "main",
+        goal_input(
+            5,
+            "<dim-goal kind=\"state\" status=\"active\">next</dim-goal>",
+        ),
+    );
+    c.event(
+        "main",
+        goal_input(
+            6,
+            "<dim-goal kind=\"state\" status=\"active\">latest</dim-goal>",
+        ),
+    );
+    c.event("main", turn("A", 7, None));
+    c.event("main", turn("A", 8, Some("done")));
+    let (idle, frames) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["state"] == "idle"
+    })
+    .await;
+    assert_eq!(idle["params"]["update"]["state"], "idle");
+    let is_latest =
+        |f: &Value| f["params"]["update"]["_meta"]["ai.lody/goal"]["objective"] == "latest";
+    if !frames.iter().any(is_latest) {
+        let (updated, _) = tokio::time::timeout(
+            Duration::from_secs(30),
+            drive_until_frame(&mut h, &mut c, &server, is_latest),
+        )
+        .await
+        .expect("latest goal must arrive once stalled initial read times out");
+        assert_eq!(
+            updated["params"]["update"]["_meta"]["ai.lody/goal"]["objective"],
+            "latest"
+        );
+    }
+    drop(held_goal);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_failed_goal_read_does_not_loop_without_new_events() {
+    let (mut h, mut c, mut server) = open_declared_ext().await;
+    h.unkeyed(3, "hi").await;
+    c.queued("u1", 1).await;
+    c.event("main", terminal("u1", 2, "applied"));
+    c.event("main", turn("t1", 3, None));
+    c.event("main", consumed_event(4, "u1"));
+    assert_eq!(h.reply(3).await["result"]["messageId"], "u1");
+
+    c.event(
+        "main",
+        goal_input(
+            5,
+            "<dim-goal kind=\"state\" status=\"active\">pending</dim-goal>",
+        ),
+    );
+    let first = c.call("session.goal.get").await;
+    c.reject(&first, "temporarily_unavailable");
+
+    for id in [4, 5] {
+        h.request(id, "session/list", json!({})).await;
+        let (list, _) = drive_until_reply(&mut h, &mut c, id, &server, |c, call| {
+            assert_ne!(
+                call["method"], "session.goal.get",
+                "failed goal read must not loop without a new event: {call}"
+            );
+            if call["method"] == "session.list" {
+                c.ok(&call, json!([]));
+                return true;
+            }
+            false
+        })
+        .await;
+        assert!(list["result"]["sessions"].is_array(), "{list}");
+    }
+
+    c.event("main", turn("t1", 6, Some("done")));
+    let mut goal_calls = 0usize;
+    while goal_calls == 0 {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert_ne!(
+                    call["method"], "session.suggestion.request",
+                    "suggestion must not run while goal read is stale: {call}"
+                );
+                if call["method"] == "session.goal.get" {
+                    goal_calls += 1;
+                    c.reject(&call, "temporarily_unavailable");
+                } else {
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+            }
+            _ = h.frame() => {}
+        }
+    }
+
+    for id in [6, 7] {
+        h.request(id, "session/list", json!({})).await;
+        let (list, _) = drive_until_reply(&mut h, &mut c, id, &server, |c, call| {
+            assert_ne!(
+                call["method"], "session.goal.get",
+                "failed TurnEnd goal read must not loop without a new event: {call}"
+            );
+            assert_ne!(
+                call["method"], "session.suggestion.request",
+                "suggestion must not wake a failed goal read: {call}"
+            );
+            if call["method"] == "session.list" {
+                c.ok(&call, json!([]));
+                return true;
+            }
+            false
+        })
+        .await;
+        assert!(list["result"]["sessions"].is_array(), "{list}");
+    }
+
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 7,
+        "goal": {"objective": "recovered", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event("main", turn("t2", 7, None));
+    let (recovered, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["_meta"]["ai.lody/goal"]["objective"] == "recovered"
+    })
+    .await;
+    assert_eq!(
+        recovered["params"]["update"]["_meta"]["ai.lody/goal"]["objective"],
+        "recovered"
+    );
     h.finish().await;
 }

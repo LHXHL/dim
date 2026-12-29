@@ -2718,10 +2718,11 @@ impl Gateway {
                 let rpc = self.rpc.clone();
                 let branch = session.projection.branch.clone();
                 let owner = session.goal.owner;
+                let v2 = self.protocol == ProtocolVersion::V2;
                 self.spawn(async move {
                     let result = async {
                         let at = change_goal(&rpc, &id, &branch, args.action, None).await?;
-                        read_goal(&rpc, &id, &branch, at).await
+                        read_goal_for(v2, &rpc, &id, &branch, at).await
                     }
                     .await;
                     Work::Goal(id, owner, Some(reply), result)
@@ -3105,9 +3106,13 @@ impl Gateway {
                 let Some(at) = state.reading.take() else {
                     return Ok(());
                 };
-                if self.protocol == ProtocolVersion::V2
-                    && (session.v2.switching.is_some() || self.resumes.contains_key(&id))
-                {
+                if self.protocol == ProtocolVersion::V2 {
+                    if session.v2.switching.is_none()
+                        && !self.resumes.contains_key(&id)
+                        && (result.is_ok() || state.dirty > at)
+                    {
+                        self.goal_read(&id, result.ok())?;
+                    }
                     return Ok(());
                 }
                 if let Err(error) = &result
@@ -5823,8 +5828,9 @@ impl Gateway {
             let rpc = self.rpc.clone();
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
+            let v2 = self.protocol == ProtocolVersion::V2;
             self.spawn(async move {
-                let result = read_goal(&rpc, &id, &branch, at).await;
+                let result = read_goal_for(v2, &rpc, &id, &branch, at).await;
                 Work::Goal(id, owner, None, result)
             });
         }
@@ -6457,16 +6463,29 @@ pub(super) async fn read_goal(
     Ok(read)
 }
 
+async fn read_goal_for(
+    v2: bool,
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+) -> Result<GoalRead, Error> {
+    let read = read_goal(rpc, id, branch, at);
+    if !v2 {
+        return read.await;
+    }
+    tokio::time::timeout(OPTIONAL_GOAL_TIMEOUT, read)
+        .await
+        .map_err(|_| Error::new(-32001, "Timed out reading session goal"))?
+}
+
 pub(super) async fn read_goal_optional(
     rpc: &Rpc,
     id: &str,
     branch: &str,
     at: u64,
 ) -> Option<GoalRead> {
-    tokio::time::timeout(OPTIONAL_GOAL_TIMEOUT, read_goal(rpc, id, branch, at))
-        .await
-        .ok()?
-        .ok()
+    read_goal_for(true, rpc, id, branch, at).await.ok()
 }
 
 async fn attach_session(
