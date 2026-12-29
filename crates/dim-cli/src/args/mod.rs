@@ -19,7 +19,7 @@ Commands:
   acp [--agent ID] [--protocol v1|auto]
                                   Serve ACP over stdin/stdout (default v1)
                                   auto lets clients request v1 or v2 (preview)
-                                  Remove --protocol auto and reconnect for v1 only
+                                  For v1 only, reconnect without --protocol auto
   exec [-p TEXT] [--image PATH ...] [--json] [--permission PRESET]
                                   Run text and/or local images and exit
   exec resume SESSION_ID [-p TEXT] [--image PATH ...] [--json]
