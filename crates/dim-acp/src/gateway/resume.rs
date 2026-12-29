@@ -334,6 +334,7 @@ pub(super) struct Switch {
     stale: bool,
     pub(super) refresh: bool,
     moved: bool,
+    quiet_config: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1778,8 +1779,9 @@ impl Gateway {
             if let Some(scope) = &mut s.usage_scope {
                 scope.resume(None, &s.projection.branch, s.projection.through);
             }
-            s.v2.switching.get_or_insert_default().reconnect =
-                Some(Reconnect::Attach(same_instance));
+            let switch = s.v2.switching.get_or_insert_default();
+            switch.reconnect = Some(Reconnect::Attach(same_instance));
+            switch.quiet_config = false;
             self.sync(id, None, false);
         }
     }
@@ -2027,7 +2029,9 @@ impl Gateway {
                     for update in s.retire_compactions() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
-                    self.update_configured(&id).await?;
+                    if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
+                        self.update_configured(&id).await?;
+                    }
                 }
                 Ok(SyncResult::Snapshot(mut snapshot)) => {
                     s.v2.submitted.extend(snapshot.session.v2.submitted.drain());
@@ -2051,6 +2055,33 @@ impl Gateway {
                                     && notice_event(method, params)["sequence"].as_u64()
                                         .is_some_and(|seq| seq <= session.projection.through))
                     });
+                    let held_compactions: Vec<_> = if moved || refresh {
+                        switch
+                            .held
+                            .output
+                            .iter()
+                            .filter_map(|item| {
+                                let Output::Notice(method, params) = item else {
+                                    return None;
+                                };
+                                if !matches!(method.as_str(), "session.event" | "session.display") {
+                                    return None;
+                                }
+                                let notice = decode_event(method, params).ok()?;
+                                (notice.branch_id == s.projection.branch
+                                    && (moved
+                                        || notice.event.sequence <= session.projection.through)
+                                    && matches!(
+                                        notice.event.content,
+                                        EventContent::Compaction(_)
+                                            | EventContent::CompactionSummary(_)
+                                    ))
+                                .then_some(notice.event)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let before = s.snapshot(None);
                     for update in s.v2.tools.release() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
@@ -2062,15 +2093,20 @@ impl Gateway {
                         }
                         let reopening = s.v2.close_report.take().is_some();
 
+                        let mut old = Vec::new();
+                        let mut images = Vec::new();
+                        for event in &held_compactions {
+                            old.extend(s.activity_v2(event, &mut images));
+                        }
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                         updates
                             .extend(session.active_compactions(None, Some(&s.v2.compaction_ended)));
-                        let old = if moved {
+                        old.extend(if moved {
                             s.switch_v2()
                         } else {
                             s.refresh_compactions(&session.v2.activity, &mut updates)
-                        };
+                        });
                         let old_settled = old.iter().any(|u| matches!(u, Update::StateUpdate(_)));
                         s.adopt(*session, questions);
                         if snapshot_is_current {
@@ -2770,16 +2806,21 @@ impl Gateway {
             let mut created_id = None;
             let result = async {
                 let cwd = canonical(&path).await?;
-                let listed: Vec<SessionInfo> = rpc
-                    .typed(
-                        if rpc.supports("session.summaries") {
-                            "session.summaries"
-                        } else {
-                            "session.list"
-                        },
-                        json!({}),
+                #[derive(Serialize)]
+                struct Summaries {
+                    archived: &'static str,
+                }
+                let (method, args) = if rpc.supports("session.summaries") {
+                    (
+                        "session.summaries",
+                        encode_native(Summaries {
+                            archived: "include",
+                        })?,
                     )
-                    .await?;
+                } else {
+                    ("session.list", json!({}))
+                };
+                let listed: Vec<SessionInfo> = rpc.typed(method, args).await?;
                 let Some(found) = listed.into_iter().find(|s| s.session_id == source) else {
                     return Err(v2::Error::session_not_found(source).into());
                 };
@@ -3011,6 +3052,12 @@ impl Gateway {
                     self.title(&id, title, title_revision, title_source).await?;
                 }
                 self.usage(&id);
+                self.reconnect(id.clone(), true);
+                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
+                    && let Some(switch) = &mut session.v2.switching
+                {
+                    switch.quiet_config = true;
+                }
                 Ok(())
             }
             Err(mut error) => {
