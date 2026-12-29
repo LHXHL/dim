@@ -463,6 +463,11 @@ pub fn video_output(
     let mut links = Vec::new();
     for video in &result.videos {
         match video {
+            VideoData::Uploaded { .. } => {
+                return Err(AdapterError::provider_error(
+                    "The provider uploaded the video without returning a URL or file".to_owned(),
+                ));
+            }
             VideoData::Url { url, media_type } => links.push(VideoLink {
                 url: url.clone(),
                 media_type: video_media_type(media_type),
