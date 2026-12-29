@@ -473,29 +473,21 @@ impl Session {
     pub(in crate::gateway) fn subagent_updates(
         &mut self,
         root: &str,
+        tracked_branch: Option<&str>,
         event: &Event,
     ) -> Vec<subagents::Sent> {
         let before = self.v2.subagents.background();
         let mut sent = Vec::new();
-        self.v2
-            .subagents
-            .event(root, &self.projection.branch, event, &mut sent);
-        if before != self.v2.subagents.background()
-            && let Some(update) = self.background_changed()
-        {
-            sent.push(subagents::Sent::Parent(update));
+        match tracked_branch {
+            Some(branch) => self
+                .v2
+                .subagents
+                .tracked_event(root, branch, event, &mut sent),
+            None => self
+                .v2
+                .subagents
+                .event(root, &self.projection.branch, event, &mut sent),
         }
-        sent
-    }
-
-    pub(in crate::gateway) fn tracked_subagent_updates(
-        &mut self,
-        root: &str,
-        event: &Event,
-    ) -> Vec<subagents::Sent> {
-        let before = self.v2.subagents.background();
-        let mut sent = Vec::new();
-        self.v2.subagents.tracked_event(root, event, &mut sent);
         if before != self.v2.subagents.background()
             && let Some(update) = self.background_changed()
         {

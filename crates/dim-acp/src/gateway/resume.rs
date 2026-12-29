@@ -140,12 +140,18 @@ impl Pending {
             EventContent::CollaborationRequest(_)
                 | EventContent::CollaborationDelivered(_)
                 | EventContent::CollaborationResult(_)
-        ) && (current || matches!(notice.event.content, EventContent::CollaborationResult(_)))
+        ) && (current
+            || matches!(
+                notice.event.content,
+                EventContent::CollaborationDelivered(_) | EventContent::CollaborationResult(_)
+            ))
         {
             self.held.bytes += size(params)?;
-            self.held
-                .output
-                .push_back(Output::SubagentEvent(current, Box::new(notice.event)));
+            self.held.output.push_back(Output::SubagentEvent(
+                current,
+                notice.branch_id,
+                Box::new(notice.event),
+            ));
             return Ok(true);
         }
         if !current {
@@ -182,7 +188,7 @@ enum Output {
     Notice(String, Value),
     Image(CancellationToken, Encoded),
     Content(Box<Event>),
-    SubagentEvent(bool, Box<Event>),
+    SubagentEvent(bool, String, Box<Event>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Update(Box<Update>),
@@ -499,6 +505,7 @@ pub(crate) struct Snapshot {
     updates: Vec<Update>,
     questions: Vec<PendingQuestions>,
     replayed_children: HashSet<String>,
+    checked_subagent_branches: HashSet<String>,
     default: Option<String>,
 }
 
@@ -681,7 +688,7 @@ impl<'a> Read<'a> {
         if s.config.methods.contains("session.collaboration.pending") {
             let delegations = self.delegations(rpc).await?;
             s.v2.subagents
-                .sync_pending(self.session_id, self.branch_id, &delegations);
+                .sync_pending(self.session_id, self.branch_id, &delegations, false);
         }
         let updates = if let Some(tasks) = tasks {
             if !replaying && s.config.methods.contains("session.tool.get") {
@@ -1136,6 +1143,29 @@ async fn open_questions(
     Ok(())
 }
 
+async fn open_delegations(
+    rpc: &Rpc,
+    session_id: &str,
+    tree: Option<&BranchDirectory>,
+    skip: &str,
+    subagents: &mut prompts::subagents::Subagents,
+    checked: &mut HashSet<String>,
+) -> Result<(), Error> {
+    let Some(tree) = tree else { return Ok(()) };
+    for branch in tree
+        .branches
+        .iter()
+        .filter(|b| b.branch_id != skip && b.state != "ended")
+    {
+        let delegations = Read::new(session_id, &branch.branch_id)
+            .delegations(rpc)
+            .await?;
+        subagents.sync_pending(session_id, &branch.branch_id, &delegations, true);
+        checked.insert(branch.branch_id.clone());
+    }
+    Ok(())
+}
+
 async fn snapshot(
     rpc: &Rpc,
     id: &str,
@@ -1191,8 +1221,28 @@ async fn snapshot(
     if !replaying {
         updates = session.v2.tools.calls(false);
     }
+    let mut checked_subagent_branches = HashSet::new();
+    if replaying {
+        checked_subagent_branches.insert(branch.to_owned());
+    }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
+    }
+    if session
+        .config
+        .methods
+        .contains("session.collaboration.pending")
+    {
+        checked_subagent_branches.insert(branch.to_owned());
+        open_delegations(
+            rpc,
+            id,
+            tree,
+            branch,
+            &mut session.v2.subagents,
+            &mut checked_subagent_branches,
+        )
+        .await?;
     }
     let verified = directory(rpc, id).await?;
     session.v2.default_through = default_through(&verified);
@@ -1202,6 +1252,7 @@ async fn snapshot(
         updates,
         questions,
         replayed_children,
+        checked_subagent_branches,
         default: verified.default_branch_id,
     })
 }
@@ -1977,6 +2028,7 @@ impl Gateway {
                         mut session,
                         mut updates,
                         questions,
+                        checked_subagent_branches,
                         ..
                     } = snapshot;
                     let snapshot_is_current = switch.held.output.iter().all(|item| {
@@ -1998,7 +2050,7 @@ impl Gateway {
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                         let subagent_sent = s.v2.subagents.adopt(
                             std::mem::take(&mut session.v2.subagents),
-                            &session.projection.branch,
+                            &checked_subagent_branches,
                         );
                         s.adopt(*session, questions);
                         if snapshot_is_current {
@@ -2298,15 +2350,11 @@ impl Gateway {
                     }
                     s.send_update(&self.cx, &self.outbox, id, *update)?;
                 }
-                Output::SubagentEvent(current, event) => {
+                Output::SubagentEvent(current, branch, event) => {
                     if current && event.sequence <= s.projection.through {
                         continue;
                     }
-                    let sent = if current {
-                        s.subagent_updates(id, &event)
-                    } else {
-                        s.tracked_subagent_updates(id, &event)
-                    };
+                    let sent = s.subagent_updates(id, (!current).then_some(&branch), &event);
                     for item in sent {
                         s.send_subagent(&self.cx, &self.outbox, id, item)?;
                     }
@@ -2566,6 +2614,7 @@ impl Gateway {
                 mut session,
                 mut updates,
                 questions,
+                checked_subagent_branches,
                 ..
             }) => {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
@@ -2598,7 +2647,7 @@ impl Gateway {
                     }
                     let _ = previous.v2.subagents.adopt(
                         std::mem::take(&mut session.v2.subagents),
-                        &session.projection.branch,
+                        &checked_subagent_branches,
                     );
                     previous.adopt(*session, questions);
                     previous.title_revision = None;

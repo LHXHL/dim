@@ -1622,6 +1622,7 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                 session_defaults: dim_agent_runtime::SessionConfig {
                     tools: Some(vec![
                         "agent".into(),
+                        "branch".into(),
                         "echo".into(),
                         "wait".into(),
                         "danger".into(),
@@ -1675,7 +1676,7 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                 "session.create",
                 json!({
                     "cwd": cwd,
-                    "tools": ["agent", "echo", "danger", "member_approval_allow", "member_approval_reject"],
+                    "tools": ["agent", "branch", "echo", "danger", "member_approval_allow", "member_approval_reject"],
                     "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
                 }),
             )
@@ -1890,8 +1891,207 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                 .any(|(s, u)| s == &child && u["sessionUpdate"] == "state_update")
         );
         assert_eq!(replayed[announce].1["title"], "Verifier");
-
         peer2.finish().await;
+
+        let mut native = Client::new_version(&server, false, 3).await;
+        assert_ok(&native.rpc("session.attach", json!({"sessionId": lead})).await);
+        let branches = native
+            .rpc("session.branches", json!({"sessionId": lead}))
+            .await;
+        assert_ok(&branches);
+        let branch_point = branches["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["branchId"] == "main")
+            .unwrap()["head"]
+            .as_u64()
+            .unwrap();
+
+        let off_branch_prompt = format!(
+            "tool:agent {}",
+            json!({
+                "action": "request",
+                "title": "OffBranch",
+                "profile": {
+                    "name": "off-branch-worker",
+                    "description": "off-branch fixture",
+                    "systemPrompt": "work",
+                    "tools": ["agent", "danger"]
+                },
+                "prompt": "tool:danger {\"command\":\"cargo check\"}"
+            })
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": lead,
+                        "branchId": "main",
+                        "text": off_branch_prompt,
+                        "mode": "queue"
+                    }),
+                )
+                .await,
+        );
+        let approval = native.notice("approval.request").await;
+        let approval_req_id = approval["params"]["requestId"].as_str().unwrap().to_owned();
+
+        let created_branch = native
+            .rpc(
+                "session.branch_create",
+                json!({
+                    "sessionId": lead,
+                    "parentBranchId": "main",
+                    "at": branch_point,
+                    "prompt": "sibling"
+                }),
+            )
+            .await;
+        assert_ok(&created_branch);
+        let sibling = created_branch["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ok(
+            &native
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": lead, "branchId": sibling}),
+                )
+                .await,
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId": lead, "branchId": sibling}),
+                )
+                .await,
+        );
+
+        let mut peer3 = Peer::connect(&server).await;
+        peer3.initialize().await;
+        let fresh_resume_id = peer3
+            .send(
+                "session/resume",
+                json!({"sessionId": lead, "cwd": cwd, "replayFrom": {"type": "start"}}),
+            )
+            .await;
+        let mut fresh_frames = Vec::new();
+        loop {
+            let frame = peer3.read().await;
+            if frame["id"] == fresh_resume_id {
+                assert!(frame["result"].is_object(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            fresh_frames.push((
+                frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                frame["params"]["update"].clone(),
+            ));
+        }
+        let off_announce = fresh_frames
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["title"] == "OffBranch"
+                    && u.get("state").is_none()
+            })
+            .expect("fresh connection must announce off-branch subagent");
+        let off_child = fresh_frames[off_announce].1["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(off_child, child);
+        let off_marker = fresh_frames
+            .iter()
+            .position(|(s, u)| s == &off_child && u["sessionUpdate"] == "replay_complete")
+            .expect("fresh connection must send replay_complete for off-branch subagent");
+        let off_unknown = fresh_frames
+            .iter()
+            .position(|(s, u)| {
+                s == &off_child && u["sessionUpdate"] == "state_update" && u["state"] == "unknown"
+            })
+            .expect("fresh connection must report off-branch subagent as unknown");
+        assert!(off_announce < off_marker && off_marker < off_unknown);
+        let last_fresh_root = fresh_frames
+            .iter()
+            .rev()
+            .find(|(s, u)| s == &lead && u["sessionUpdate"] == "state_update")
+            .expect("fresh connection root state_update");
+        assert!(
+            last_fresh_root.1["background"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "subagent" && item["sessionId"] == off_child),
+            "off-branch subagent missing from fresh connection background: {last_fresh_root:?}"
+        );
+
+        assert_ok(
+            &native
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": lead,
+                        "branchId": "main",
+                        "requestId": approval_req_id,
+                        "decision": "allow"
+                    }),
+                )
+                .await,
+        );
+
+        let mut saw_off_idle = false;
+        let mut saw_off_mirror = false;
+        let mut saw_off_bg_cleared = false;
+        while !(saw_off_idle && saw_off_mirror && saw_off_bg_cleared) {
+            let frame = peer3.read().await;
+            if frame["method"] != "session/update" {
+                continue;
+            }
+            let session = frame["params"]["sessionId"].as_str().unwrap();
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str().unwrap() {
+                "state_update" if session == off_child && update["state"] == "idle" => {
+                    assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                    saw_off_idle = true;
+                }
+                "subagent_update"
+                    if session == lead
+                        && update["sessionId"] == off_child
+                        && update["state"]["state"] == "idle" =>
+                {
+                    assert_eq!(update["state"]["stopReason"], "end_turn", "{frame}");
+                    saw_off_mirror = true;
+                }
+                "state_update" if session == lead && saw_off_idle => {
+                    let bg = update["background"].as_array().unwrap();
+                    if !bg
+                        .iter()
+                        .any(|item| item["type"] == "subagent" && item["sessionId"] == off_child)
+                    {
+                        saw_off_bg_cleared = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_ok(
+            &native
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": lead, "branchId": "main"}),
+                )
+                .await,
+        );
+        drop(native);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        peer3.finish().await;
         server.shutdown();
         server.join().await.unwrap();
     })

@@ -135,13 +135,22 @@ impl Subagents {
     pub(in crate::gateway) fn tracked_event(
         &mut self,
         root: &str,
+        branch: &str,
         event: &Event,
         sent: &mut Vec<Sent>,
     ) {
-        if let EventContent::CollaborationResult(data) = &event.content
-            && self.ops.contains_key(&data.request_event_id)
-        {
-            self.event(root, "", event, sent);
+        let tracked = match &event.content {
+            EventContent::CollaborationDelivered(data) => {
+                self.pending.contains_key(&data.op_event_id)
+            }
+            EventContent::CollaborationResult(data) => {
+                self.ops.contains_key(&data.request_event_id)
+                    || self.pending.contains_key(&data.request_event_id)
+            }
+            _ => false,
+        };
+        if tracked {
+            self.event(root, branch, event, sent);
         }
     }
 
@@ -260,10 +269,22 @@ impl Subagents {
         root: &str,
         branch: &str,
         delegations: &[dim_agent_types::PendingDelegation],
+        preserve_existing: bool,
     ) {
         for delegation in delegations {
             match &delegation.delivery {
                 Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) => {
+                    if preserve_existing
+                        && self
+                            .members
+                            .get(session_id)
+                            .is_some_and(|member| member.current.is_some())
+                    {
+                        self.ops
+                            .entry(delegation.event_id.clone())
+                            .or_insert_with(|| session_id.clone());
+                        continue;
+                    }
                     self.register(
                         root,
                         branch,
@@ -295,18 +316,22 @@ impl Subagents {
     pub(in crate::gateway) fn adopt(
         &mut self,
         mut snapshot: Self,
-        current_branch: &str,
+        checked_branches: &HashSet<String>,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
-        for (op, member_id) in snapshot.ops {
-            self.ops.entry(op).or_insert(member_id);
-        }
         let existing_ids: Vec<String> = self.members.keys().cloned().collect();
         for member_id in existing_ids {
             let next = snapshot.members.remove(&member_id);
             let (report_state, title_update) = {
                 let existing = self.members.get_mut(&member_id).unwrap();
                 match next {
+                    Some(next)
+                        if next.current.as_deref().is_some_and(|op| {
+                            self.ops.contains_key(op) && existing.current.as_deref() != Some(op)
+                        }) =>
+                    {
+                        (None, None)
+                    }
                     Some(next) if next.current.is_some() => {
                         let same_op = existing.current == next.current;
                         existing.current = next.current;
@@ -319,7 +344,10 @@ impl Subagents {
                     }
                     Some(next)
                         if existing.current.is_some()
-                            && existing.branch.as_deref() == Some(current_branch) =>
+                            && existing
+                                .branch
+                                .as_deref()
+                                .is_some_and(|branch| checked_branches.contains(branch)) =>
                     {
                         existing.current = None;
                         existing.branch = None;
@@ -336,7 +364,10 @@ impl Subagents {
                             .filter(|state| existing.state.as_ref() != Some(state));
                         (state, title)
                     }
-                    None if existing.branch.as_deref() == Some(current_branch)
+                    None if existing
+                        .branch
+                        .as_deref()
+                        .is_some_and(|branch| checked_branches.contains(branch))
                         && existing
                             .current
                             .as_deref()
@@ -360,8 +391,13 @@ impl Subagents {
                 );
             }
         }
+        for (op, member_id) in snapshot.ops {
+            self.ops.entry(op).or_insert(member_id);
+        }
         for (op, title) in snapshot.pending {
-            self.pending.entry(op).or_insert(title);
+            if !self.ops.contains_key(&op) {
+                self.pending.entry(op).or_insert(title);
+            }
         }
         for (member_id, next) in snapshot.members {
             let state = next.state.clone();

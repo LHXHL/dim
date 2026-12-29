@@ -4497,8 +4497,11 @@ impl Gateway {
                     session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
                 }
                 if !recovering {
-                    for sent in session.tracked_subagent_updates(&notice.session_id, &notice.event)
-                    {
+                    for sent in session.subagent_updates(
+                        &notice.session_id,
+                        Some(&notice.branch_id),
+                        &notice.event,
+                    ) {
                         session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
                     }
                 }
@@ -5130,7 +5133,11 @@ impl Gateway {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
             }
             if notice.branch_id != session.projection.branch {
-                for sent in session.tracked_subagent_updates(&notice.session_id, &notice.event) {
+                for sent in session.subagent_updates(
+                    &notice.session_id,
+                    Some(&notice.branch_id),
+                    &notice.event,
+                ) {
                     session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
                 }
             }
@@ -5255,7 +5262,7 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2 {
             let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
             let updates = session.project_v2(&notice.event, &mut images);
-            let subagents = session.subagent_updates(&notice.session_id, &notice.event);
+            let subagents = session.subagent_updates(&notice.session_id, None, &notice.event);
             let state = session.interaction_update(
                 &notice.session_id,
                 &self.interactions,
