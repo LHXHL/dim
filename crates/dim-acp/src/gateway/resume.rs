@@ -851,7 +851,8 @@ async fn prepare(
                 .find(|b| b.branch_id == branch)
                 .ok_or_else(Error::internal_error)?
                 .head;
-            step(forward(rpc, id, branch, head, None)).await?;
+            let (page, _) = step(forward(rpc, id, branch, head, None)).await?;
+            receipts.replay_events(branch, page.events)?;
             Some(head)
         } else {
             None
@@ -1190,19 +1191,7 @@ impl Replay {
             loop {
                 let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
                 through = Some(page.through);
-                let events = page
-                    .events
-                    .into_iter()
-                    .map(decode_native)
-                    .collect::<Result<Vec<Event>, _>>()?;
-                if events
-                    .windows(2)
-                    .any(|pair| pair[0].sequence >= pair[1].sequence)
-                {
-                    return Err(Error::internal_error());
-                }
-                s.v2.observe_replay(branch, &events);
-                for event in events {
+                for event in s.v2.replay_events(branch, page.events)? {
                     s.v2.observe_submission(&event);
                     if index != chain.current()
                         && matches!(event.content, EventContent::InputApplied(_))

@@ -268,37 +268,34 @@ impl State {
         known.fetch_max(through, Ordering::Relaxed);
     }
 
-    pub(super) fn observe_replay(&mut self, branch: &str, events: &[Event]) {
-        if !self.known_through.contains_key(branch) {
-            return;
+    pub(super) fn replay_events(
+        &self,
+        branch: &str,
+        events: Vec<Value>,
+    ) -> Result<Vec<Event>, Error> {
+        let events = events
+            .into_iter()
+            .map(decode_native)
+            .collect::<Result<Vec<Event>, _>>()?;
+        if events
+            .windows(2)
+            .any(|pair| pair[0].sequence >= pair[1].sequence)
+        {
+            return Err(Error::internal_error());
         }
-        let mut starts: HashSet<_> = self
-            .activity
-            .compacting
-            .iter()
-            .filter_map(|(&seq, command)| command.map(|_| seq))
-            .collect();
-        let mut latest = None;
-        for event in events {
-            let manual = |start: u64| starts.contains(&start);
-            match &event.content {
-                EventContent::CompactionStart(d)
-                    if d.trigger == dim_agent_types::CompactionTrigger::Manual =>
-                {
-                    starts.insert(event.sequence);
-                    continue;
-                }
-                EventContent::TurnStart(_) => {}
-                EventContent::Compaction(d)
-                    if d.command.is_some() || d.start.is_some_and(manual) => {}
-                EventContent::CompactionSummary(d) if d.start.is_some_and(manual) => {}
-                _ => continue,
-            }
-            latest = Some(event.sequence);
+        if let Some(known) = self.known_through.get(branch)
+            && let Some(event) = events.iter().rev().find(|event| {
+                matches!(
+                    event.content,
+                    EventContent::TurnStart(_)
+                        | EventContent::Compaction(_)
+                        | EventContent::CompactionSummary(_)
+                )
+            })
+        {
+            known.fetch_max(event.sequence, Ordering::Relaxed);
         }
-        if let Some(sequence) = latest {
-            self.observe_through(branch.into(), sequence);
-        }
+        Ok(events)
     }
 
     fn command_cancelled(&self, local: &Local, closing: bool) -> bool {

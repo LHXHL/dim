@@ -423,6 +423,8 @@ impl Session {
             EventContent::TurnStart(d) => {
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
+                self.v2
+                    .discard_compaction_stop(&projection.branch, |_| true);
             }
             EventContent::StopInterrupt if projection.turn.is_some() => {
                 activity.interrupted = true;
