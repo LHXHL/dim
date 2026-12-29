@@ -5768,6 +5768,9 @@ async fn pack_guard_allows_tool_call_and_failed_overwrite_preserves_active_conte
 
     let home = home();
     let mut cfg = config(&home);
+    let db_path = home.join("dim.sqlite");
+    cfg.target_home = None;
+    cfg.database_path = Some(db_path.clone());
     cfg.unix_path = Some(home.join("ipc/server.sock"));
     let work = home.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -5911,6 +5914,54 @@ async fn pack_guard_allows_tool_call_and_failed_overwrite_preserves_active_conte
     assert!(
         hook_sources.contains(&&json!("plugin:pack-guard")),
         "active hooks must remain registered after failed overwrite: {hooks}"
+    );
+
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER block_hooks_plugins_write \
+         BEFORE UPDATE ON settings_documents \
+         WHEN NEW.source = 'user/hooks-plugins' \
+         BEGIN SELECT RAISE(ABORT, 'settings_readonly'); END;",
+    )
+    .unwrap();
+    let partial = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": pack_v2}, "id": "pack-guard", "overwrite": true}),
+    )
+    .await;
+    assert_ok(&partial);
+    assert!(
+        partial["result"]["refused"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "hooks")),
+        "overwrite must surface hook withdrawal failure in refused: {partial}"
+    );
+    let listed = call(&mut client, "plugin.list", json!({})).await;
+    assert!(
+        item(&listed, "pack-guard")["refused"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["kind"] == "hooks")),
+        "plugin.list must surface unresolved hook withdrawal refusal: {listed}"
+    );
+
+    db.execute_batch("DROP TRIGGER block_hooks_plugins_write;")
+        .unwrap();
+    drop(db);
+    let recovered = call(&mut client, "plugin.reload", json!({"name": "pack-guard"})).await;
+    assert_ok(&recovered);
+    assert!(
+        recovered["result"].get("refused").is_none(),
+        "reload must recover cleanly once hooks storage is writable: {recovered}"
+    );
+    let hooks_after = when_served(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        hooks_after["result"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["source"] != json!("plugin:pack-guard")),
+        "reloaded pack without hooks must withdraw stale hooks: {hooks_after}"
     );
 
     drop(client);

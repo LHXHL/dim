@@ -408,13 +408,27 @@ impl Manager {
             self.state.dirs.remove_python_link(&python_package(&id));
             self.state.update_errors.lock().unwrap().remove(&id);
         }
-        if replacing_active {
-            let _ = self.owners.withdraw(&id, &CONTENT).await;
+        let mut withdraw_refusals = Vec::new();
+        if replacing_active && let Err(failed) = self.owners.withdraw(&id, &CONTENT).await {
+            for (kind, error) in failed {
+                withdraw_refusals.push(owners::refused(kind, error));
+            }
         }
         phase("load");
         let enabled = change.after == Some(Use::Installed(id.clone()));
         let same_active = replaced_same_dir && change.before == change.after && enabled;
-        let outcome = self.switch_locked(&name, change, true).await;
+        let mut outcome = self.switch_locked(&name, change, true).await;
+        if !enabled {
+            for refusal in withdraw_refusals {
+                if !outcome
+                    .refused
+                    .iter()
+                    .any(|existing| existing.0 == refusal.0)
+                {
+                    outcome.refused.push(refusal);
+                }
+            }
+        }
         if same_active
             && entry_has_code
             && let Ok(manifest) = Manifest::read(&entry_dir)

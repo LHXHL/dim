@@ -579,6 +579,7 @@ pub struct RuntimeService {
     local: Mutex<[Option<ForeignRuntime>; 3]>,
     states: Mutex<[State; 3]>,
     pending_persist_auto: Mutex<[bool; 3]>,
+    persist_errors: Mutex<[Option<String>; 3]>,
     versions: Mutex<[Option<String>; 3]>,
     record: tokio::sync::Mutex<()>,
     ctx: Ctx,
@@ -622,6 +623,7 @@ impl RuntimeService {
         let records = read_records(&self.runtimes.lock().unwrap().record_file());
         let plans = self.plans.lock().unwrap().clone();
         let states = self.states.lock().unwrap();
+        let persist_errors = self.persist_errors.lock().unwrap();
         let versions = self.versions.lock().unwrap();
         Kind::ALL
             .into_iter()
@@ -659,6 +661,12 @@ impl RuntimeService {
                             });
                         }
                     }
+                }
+                if let Some(persist_error) = &persist_errors[index] {
+                    reason = Some(match reason.take() {
+                        Some(reason) => format!("{reason}; {persist_error}"),
+                        None => persist_error.clone(),
+                    });
                 }
                 RuntimeEntry {
                     name: kind.name(),
@@ -875,14 +883,11 @@ impl RuntimeService {
                     %error,
                     "runtime auto-start was not persisted"
                 );
-                if let Some(State::Provided(Some(provided))) = next.take() {
-                    let _ = provided.dispose().await;
-                }
                 let mut states = self.states.lock().unwrap();
                 self.pending_persist_auto.lock().unwrap()[index] = false;
-                states[index] = State::Failed(format!(
-                    "runtime acquired but auto-start was not persisted: {error}"
-                ));
+                self.persist_errors.lock().unwrap()[index] =
+                    Some(format!("auto-start was not persisted: {error}"));
+                states[index] = next.take().expect("install state set once");
                 break;
             }
         }
@@ -912,6 +917,7 @@ impl RuntimeService {
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         self.plans.lock().unwrap()[Self::index(kind)].auto = true;
+        self.persist_errors.lock().unwrap()[Self::index(kind)] = None;
         Ok(())
     }
 
@@ -1028,6 +1034,7 @@ impl RuntimeService {
                 self.states.lock().unwrap()[index],
                 State::Off | State::Failed(_)
             );
+        self.persist_errors.lock().unwrap()[index] = None;
         if skip_acquire {
             let fresh = self.runtimes.lock().unwrap().reload()?.plan(kind).clone();
             self.plans.lock().unwrap()[index] = fresh;
@@ -1763,6 +1770,7 @@ impl DynPlugin for RuntimeManagerPlugin {
                 local: Mutex::new(self.local.clone()),
                 states: Mutex::new(Kind::ALL.map(|_| State::Off)),
                 pending_persist_auto: Mutex::new([false; 3]),
+                persist_errors: Mutex::new([None, None, None]),
                 versions: Mutex::new(Kind::ALL.map(|_| None)),
                 record: tokio::sync::Mutex::new(()),
                 ctx: ctx.clone(),
@@ -2492,6 +2500,7 @@ mod tests {
             local: Mutex::new(local),
             states: Mutex::new(Kind::ALL.map(|_| State::Off)),
             pending_persist_auto: Mutex::new([false; 3]),
+            persist_errors: Mutex::new([None, None, None]),
             versions: Mutex::new(Kind::ALL.map(|_| None)),
             record: tokio::sync::Mutex::new(()),
             ctx,
