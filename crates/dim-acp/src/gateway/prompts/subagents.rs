@@ -40,6 +40,24 @@ impl Subagents {
             .collect()
     }
 
+    pub(in crate::gateway) fn ensure_announced(
+        &mut self,
+        root: &str,
+        session_id: &str,
+        delegation_id: &str,
+        sent: &mut Vec<Sent>,
+    ) -> String {
+        if let Some(member) = self.members.get(session_id)
+            && member.announced
+        {
+            return member.session.clone();
+        }
+        let title = self.pending.remove(delegation_id).flatten();
+        self.register(root, session_id, delegation_id, title);
+        self.announce_if_needed(session_id, sent);
+        self.members[session_id].session.clone()
+    }
+
     pub(in crate::gateway) fn event(&mut self, root: &str, event: &Event, sent: &mut Vec<Sent>) {
         match &event.content {
             EventContent::CollaborationRequest(data) => {
@@ -47,7 +65,19 @@ impl Subagents {
             }
             EventContent::CollaborationDelivered(data) => match &data.delivery {
                 dim_agent_types::CollaborationDelivery::Ok { session_id, .. } => {
-                    let Some(title) = self.pending.remove(&data.op_event_id) else {
+                    let title = if let Some(title) = self.pending.remove(&data.op_event_id) {
+                        title
+                    } else if self
+                        .ops
+                        .get(&data.op_event_id)
+                        .is_some_and(|member| member == session_id)
+                        && self.members.get(session_id).is_some_and(|member| {
+                            member.current.as_deref() == Some(data.op_event_id.as_str())
+                                && member.state.is_none()
+                        })
+                    {
+                        None
+                    } else {
                         return;
                     };
                     let title_update = self.register(root, session_id, &data.op_event_id, title);

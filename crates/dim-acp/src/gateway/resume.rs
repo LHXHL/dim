@@ -156,6 +156,10 @@ impl Pending {
         Ok(true)
     }
 
+    pub(super) fn hold_member_approval(&mut self, ready: Box<MemberApprovalReady>) {
+        self.held.output.push_back(Output::MemberApproval(ready));
+    }
+
     pub(super) fn cancelled(&self) -> bool {
         self.reply.cancellation().is_cancelled()
     }
@@ -168,6 +172,7 @@ enum Output {
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Update(Box<Update>),
+    MemberApproval(Box<MemberApprovalReady>),
 }
 
 #[derive(Default)]
@@ -184,11 +189,17 @@ fn size(value: &impl Serialize) -> Result<usize, Error> {
 
 impl Held {
     pub(super) fn settle(&mut self, params: &Value) -> Result<(), Error> {
-        while let Some(i) = self.output.iter().position(|item| {
-            matches!(item,
-            Output::Notice(method, request) if method == "approval.request"
-                && request["branchId"] == params["branchId"]
-                && request["requestId"] == params["requestId"])
+        while let Some(i) = self.output.iter().position(|item| match item {
+            Output::Notice(method, request) => {
+                method == "approval.request"
+                    && request["branchId"] == params["branchId"]
+                    && request["requestId"] == params["requestId"]
+            }
+            Output::MemberApproval(ready) => {
+                ready.approval.branch_id == params["branchId"].as_str().unwrap_or_default()
+                    && ready.approval.request_id == params["requestId"].as_str().unwrap_or_default()
+            }
+            _ => false,
         }) {
             if let Some(Output::Notice(_, request)) = self.output.remove(i) {
                 self.bytes -= size(&request)?;
@@ -358,6 +369,12 @@ impl Switch {
 }
 
 impl prompts::State {
+    pub(super) fn hold_switch_member_approval(&mut self, ready: Box<MemberApprovalReady>) {
+        if let Some(switch) = &mut self.switching {
+            switch.held.output.push_back(Output::MemberApproval(ready));
+        }
+    }
+
     pub(super) fn hold_switch(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
         let Some(switch) = &mut self.switching else {
             return Ok(false);
@@ -411,10 +428,14 @@ impl prompts::State {
         }
         if !switch.held.push(method, params)? {
             for item in std::mem::take(&mut switch.held).output {
-                if let Output::Notice(method, params) = item
-                    && method == "approval.request"
-                {
-                    switch.held.push(&method, &params)?;
+                match item {
+                    Output::Notice(method, params) if method == "approval.request" => {
+                        switch.held.push(&method, &params)?;
+                    }
+                    Output::MemberApproval(ready) => {
+                        switch.held.output.push_back(Output::MemberApproval(ready));
+                    }
+                    _ => {}
                 }
             }
             switch.stale = true;
@@ -1928,6 +1949,7 @@ impl Gateway {
                 }
             }
         }
+        let mut member_approvals = Vec::new();
         while let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
             let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token) else {
                 return Ok(());
@@ -1936,13 +1958,16 @@ impl Gateway {
                 self.wait_for_delivery(id, token, SyncResult::Live);
                 return Ok(());
             }
-            let Some(Output::Notice(method, params)) = switch.held.output.pop_front() else {
-                break;
-            };
-            if method == "session.closed" {
-                return self.notice(method, params).await;
+            match switch.held.output.pop_front() {
+                Some(Output::Notice(method, params)) => {
+                    if method == "session.closed" {
+                        return self.notice(method, params).await;
+                    }
+                    self.dispatch_notice(method, params).await?;
+                }
+                Some(Output::MemberApproval(ready)) => member_approvals.push(ready),
+                _ => break,
             }
-            self.dispatch_notice(method, params).await?;
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
@@ -1960,6 +1985,9 @@ impl Gateway {
                     self.load_image(id.clone(), input, read);
                 }
             }
+        }
+        for ready in member_approvals {
+            self.dispatch_member_approval(ready)?;
         }
         self.questions(&id);
         self.drive_prompts_v2(id)
@@ -2103,8 +2131,12 @@ impl Gateway {
     }
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
-        for request in self.drain_held(id, held).await? {
+        let (requests, member_approvals) = self.drain_held(id, held).await?;
+        for request in requests {
             self.spawn(request);
+        }
+        for ready in member_approvals {
+            self.dispatch_member_approval(ready)?;
         }
         Ok(())
     }
@@ -2113,17 +2145,25 @@ impl Gateway {
         &mut self,
         id: &str,
         held: Held,
-    ) -> Result<Vec<impl Future<Output = Work> + use<>>, Error> {
+    ) -> Result<
+        (
+            Vec<impl Future<Output = Work> + use<>>,
+            Vec<Box<MemberApprovalReady>>,
+        ),
+        Error,
+    > {
         let mut requests = Vec::new();
+        let mut member_approvals = Vec::new();
         let mut waiting = Vec::new();
         for output in held.output {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
-                return Ok(requests);
+                return Ok((requests, member_approvals));
             };
             match output {
                 Output::Notice(method, params) if method == "approval.request" => {
                     requests.extend(self.prepare_approval(decode_native(params)?));
                 }
+                Output::MemberApproval(ready) => member_approvals.push(ready),
                 Output::Notice(method, params) => self.deliver_notice(method, params).await?,
                 Output::Image(stop, data) => {
                     if stop.is_cancelled() {
@@ -2208,7 +2248,7 @@ impl Gateway {
                 self.update_configured(id).await?;
             }
         }
-        Ok(requests)
+        Ok((requests, member_approvals))
     }
 
     pub(super) async fn close_resume(&mut self, id: &str) -> Result<(), Error> {
@@ -2369,11 +2409,12 @@ impl Gateway {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
         let mut requests = Vec::new();
+        let mut member_approvals = Vec::new();
         if let ResumeState::Snapshot(snapshot) = &state
             && let Some(Slot::Ready(previous)) = self.sessions.get(&id)
             && previous.projection.branch != snapshot.session.projection.branch
         {
-            requests = self
+            (requests, member_approvals) = self
                 .drain_held(&id, std::mem::take(&mut pending.held))
                 .await?;
         }
@@ -2443,7 +2484,9 @@ impl Gateway {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
         }
-        requests.extend(self.drain_held(&id, pending.held).await?);
+        let (more_requests, more_member_approvals) = self.drain_held(&id, pending.held).await?;
+        requests.extend(more_requests);
+        member_approvals.extend(more_member_approvals);
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
@@ -2470,6 +2513,9 @@ impl Gateway {
         pending.reply.respond(response)?;
         for request in requests {
             self.spawn(request);
+        }
+        for ready in member_approvals {
+            self.dispatch_member_approval(ready)?;
         }
         self.questions(&id);
         self.drive_prompts_v2(id)

@@ -69,12 +69,20 @@ pub(crate) struct Refreshed {
     config: Config,
 }
 
+pub(crate) struct MemberApprovalReady {
+    pub(super) stop: CancellationToken,
+    pub(super) key: String,
+    pub(super) approval: crate::interaction::Approval,
+    pub(super) detail: Result<dim_agent_types::MemberApprovalDetail, Error>,
+}
+
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
+    MemberApprovalDetail(Box<MemberApprovalReady>),
     Response {
         reply: Responder,
         result: Result<Value, Error>,
@@ -1094,11 +1102,30 @@ impl Gateway {
             token.cancel();
             return None;
         }
-        if self.protocol == ProtocolVersion::V2 {
+        let v2_member = self.protocol == ProtocolVersion::V2
+            && approval.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW;
+        if self.protocol == ProtocolVersion::V2 && !v2_member {
             session.v2.tools.approval(&token, &approval);
         }
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
         Some(async move {
+            if v2_member {
+                let detail = tokio::select! {
+                    () = token.stop.cancelled() => return Work::Answer {
+                        stop: token.stop.clone(),
+                        key,
+                        method: "approval.respond",
+                        args: None,
+                    },
+                    detail = crate::interaction::member_approval_detail(&rpc, &approval) => detail,
+                };
+                return Work::MemberApprovalDetail(Box::new(MemberApprovalReady {
+                    stop: token.stop.clone(),
+                    key,
+                    approval,
+                    detail,
+                }));
+            }
             Work::Answer {
                 stop: token.stop.clone(),
                 key,
@@ -1109,6 +1136,99 @@ impl Gateway {
                 .await,
             }
         })
+    }
+
+    fn dispatch_member_approval(&mut self, ready: Box<MemberApprovalReady>) -> Result<(), Error> {
+        if ready.stop.is_cancelled() {
+            return Ok(());
+        }
+        let Some(interaction) = self.interactions.get(&ready.key) else {
+            return Ok(());
+        };
+        let token = interaction.token.clone();
+        if token.stop.is_cancelled() {
+            return Ok(());
+        }
+        if matches!(
+            ready.detail,
+            Ok(dim_agent_types::MemberApprovalDetail::Ended)
+        ) {
+            let rpc = self.rpc.clone();
+            let args = json!({
+                "sessionId": ready.approval.session_id,
+                "branchId": ready.approval.branch_id,
+                "requestId": ready.approval.request_id,
+                "decision": "deny",
+            });
+            token.cancel();
+            self.tasks.spawn(async move {
+                let _ = rpc.call("approval.respond", args).await;
+            });
+            return Ok(());
+        }
+        let root = ready.approval.session_id.clone();
+        if self.closing.contains_key(&root) {
+            return Ok(());
+        }
+        if let Some(pending) = self.resumes.get_mut(&root) {
+            pending.hold_member_approval(ready);
+            return Ok(());
+        }
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&root) else {
+            return Ok(());
+        };
+        if session.removal == Some(Removal::Closed) {
+            return Ok(());
+        }
+        if session.v2.switching.is_some() {
+            session.v2.hold_switch_member_approval(ready);
+            return Ok(());
+        }
+        let (target_session, include_subject) = match &ready.detail {
+            Ok(dim_agent_types::MemberApprovalDetail::Pending { descriptor, .. }) => {
+                let mut sent = Vec::new();
+                let child = session.v2.subagents.ensure_announced(
+                    &root,
+                    &descriptor.member.session_id,
+                    &descriptor.delegation_id,
+                    &mut sent,
+                );
+                for item in sent {
+                    session.send_subagent(&self.cx, &self.outbox, &root, item)?;
+                }
+                (child, false)
+            }
+            _ => {
+                session.v2.tools.approval(&token, &ready.approval);
+                (root.clone(), true)
+            }
+        };
+        let (cwd, grantable) = (session.cwd.clone(), session.grantable);
+        let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
+        let key = ready.key;
+        let approval = ready.approval;
+        let detail = ready.detail;
+        self.spawn(async move {
+            Work::Answer {
+                stop: token.stop.clone(),
+                key,
+                method: "approval.respond",
+                args: crate::interaction::approval_with_detail(
+                    cx,
+                    outbox,
+                    &token,
+                    approval,
+                    target_session,
+                    include_subject,
+                    Some(detail),
+                    cwd,
+                    grantable,
+                    rpc,
+                )
+                .await,
+            }
+        });
+        Ok(())
     }
 
     fn ask_refused(&mut self, id: &str) {
@@ -2818,6 +2938,7 @@ impl Gateway {
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
+            Work::MemberApprovalDetail(ready) => return self.dispatch_member_approval(ready),
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
             Work::ResumeCleaned(id, token) => return self.resume_cleaned(&id, token).await,
             Work::PromptV2(id, action) => {
