@@ -837,7 +837,7 @@ impl Gateway {
     ) -> Result<(), Error> {
         let goal = match crate::lody::goal_control_v2(
             r.meta.as_ref(),
-            self.declarations.lody,
+            self.declarations.goal,
             self.rpc.supports("session.goal"),
         ) {
             Ok(goal) => goal,
@@ -1515,7 +1515,7 @@ impl Gateway {
                                     {
                                         let message = v2::UserMessage::new(mid.clone())
                                             .content(std::mem::take(&mut p.blocks));
-                                        if self.declarations.lody {
+                                        if self.declarations.goal {
                                             v.activity.user_messages.insert(mid.clone());
                                         }
                                         notify(v2::SessionUpdate::UserMessage(message))?;

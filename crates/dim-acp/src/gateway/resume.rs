@@ -544,6 +544,8 @@ impl Session {
         self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
         self.v2.reset_turn();
+        self.usage_pending = None;
+        self.usage_again = false;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.config = session.config;
@@ -1205,9 +1207,9 @@ async fn snapshot(
         model_through: 0,
         questions: Default::default(),
         question_through: HashMap::new(),
-        usage_pending: false,
+        usage_pending: None,
         usage_again: false,
-        usage_sent: false,
+        client_has_usage: false,
         usage_scope: None,
         title_revision: None,
         subagents: Default::default(),
@@ -2177,6 +2179,10 @@ impl Gateway {
         if branch_moved {
             self.clear_suggestion(&id)?;
         }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            s.usage_pending = None;
+            s.usage_again = false;
+        }
         self.goal_settle(&id, None)?;
         self.usage(&id);
         if !quiet_config || branch_moved {
@@ -2259,7 +2265,7 @@ impl Gateway {
         );
         let rpc = self.rpc.clone();
         let goals = self.goals();
-        let turn_ids = self.declarations.lody;
+        let turn_ids = self.declarations.goal;
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
                 s.config_delivery = ConfigDelivery::Held;
@@ -2500,6 +2506,10 @@ impl Gateway {
             let branch = next.branch.clone();
             self.begin_switch(id.into(), branch);
         }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            s.usage_pending = None;
+            s.usage_again = false;
+        }
         self.interaction_state(id)?;
         self.goal_settle(id, None)?;
         self.usage(id);
@@ -2645,6 +2655,8 @@ impl Gateway {
                 }
                 s.v2.activity.reported = false;
                 s.v2.reset_turn();
+                s.usage_pending = None;
+                s.usage_again = false;
                 s.title_revision = None;
                 let mut updates = s.v2.tools.calls(false);
                 updates.extend(s.active_compactions(Some(s.projection.through), None));
@@ -2700,6 +2712,7 @@ impl Gateway {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();
                     }
+                    session.client_has_usage = true;
                     session.usage_scope = self
                         .declarations
                         .usage
@@ -2736,7 +2749,7 @@ impl Gateway {
             .meta(crate::lody::model_capabilities_v2(
                 &s.config,
                 s.agent_id.as_deref(),
-                self.declarations.lody,
+                self.declarations.model_capabilities,
             ));
         if let Some(update) = state {
             self.update_v2(&id, update)?;
@@ -2768,7 +2781,7 @@ impl Gateway {
             Ok(args) => args,
             Err(error) => return reply.respond_with_error(error),
         };
-        let fork_turn = match crate::lody::fork_turn_v2(args.meta.as_ref(), self.declarations.lody)
+        let fork_turn = match crate::lody::fork_turn_v2(args.meta.as_ref(), self.declarations.goal)
         {
             Ok(turn) => turn,
             Err(error) => return reply.respond_with_error(error),
@@ -2801,7 +2814,7 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let admission = self.provider_route_admission.clone();
         let mcp = self.mcp.clone();
-        let turn_ids = self.declarations.lody;
+        let turn_ids = self.declarations.goal;
         let source = args.session_id.to_string();
         let path = args.cwd.into_inner();
         let options = args.config_options;
@@ -2948,9 +2961,9 @@ impl Gateway {
                         model_through: cut,
                         questions: Default::default(),
                         question_through: HashMap::new(),
-                        usage_pending: false,
+                        usage_pending: None,
                         usage_again: false,
-                        usage_sent: false,
+                        client_has_usage: false,
                         usage_scope: None,
                         title_revision: Some(0),
                         subagents: Default::default(),
@@ -3028,7 +3041,7 @@ impl Gateway {
                 let meta = crate::lody::model_capabilities_v2(
                     &session.config,
                     session.agent_id.as_deref(),
-                    self.declarations.lody,
+                    self.declarations.model_capabilities,
                 );
                 let response = v2::ForkSessionResponse::new(id.clone())
                     .config_options(session.config.v2_options())

@@ -165,6 +165,7 @@ pub(crate) enum Work {
     Usage {
         id: String,
         branch: String,
+        token: u64,
         result: Result<Value, Error>,
     },
     Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
@@ -661,9 +662,9 @@ struct Session {
     model_through: u64,
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
-    usage_pending: bool,
+    usage_pending: Option<u64>,
     usage_again: bool,
-    usage_sent: bool,
+    client_has_usage: bool,
     usage_scope: Option<crate::lody::UsageScope>,
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
@@ -1446,7 +1447,7 @@ impl Gateway {
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
-            let declared = self.declarations.lody;
+            let declared = self.declarations.session_title;
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
@@ -1500,7 +1501,7 @@ impl Gateway {
                     if !path.is_absolute() {
                         return reply.respond_with_error(Error::invalid_params());
                     }
-                    let declared = self.declarations.lody;
+                    let declared = self.declarations.model_capabilities;
                     let active = if let Some(id) = args.session_id {
                         let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
                             return reply.respond_with_error(self.missing(id.to_string()));
@@ -1560,7 +1561,7 @@ impl Gateway {
                     return reply.respond_with_error(Error::method_not_found());
                 }
                 "_lody/rate_limits/get"
-                    if self.declarations.lody && self.rate_limits_supported() =>
+                    if self.declarations.rate_limits && self.rate_limits_supported() =>
                 {
                     crate::lody::Controls::default()
                 }
@@ -1907,7 +1908,7 @@ impl Gateway {
                             let response = session.config.response();
                             let meta = self
                                 .declarations
-                                .lody
+                                .model_capabilities
                                 .then(|| {
                                     crate::lody::model_capabilities(
                                         &session.config,
@@ -3160,7 +3161,7 @@ impl Gateway {
                         }
                         let mut session = Session {
                             v2: prompts::State::default(),
-                            turn_ids: self.declarations.lody,
+                            turn_ids: self.declarations.goal,
                             suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),
@@ -3181,9 +3182,9 @@ impl Gateway {
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
-                            usage_pending: false,
+                            usage_pending: None,
                             usage_again: false,
-                            usage_sent: false,
+                            client_has_usage: false,
                             usage_scope: self.declarations.usage.then(|| {
                                 loading
                                     .previous
@@ -3310,7 +3311,7 @@ impl Gateway {
                             let meta = crate::lody::model_capabilities_v2(
                                 &session.config,
                                 session.agent_id.as_deref(),
-                                self.declarations.lody,
+                                self.declarations.model_capabilities,
                             );
                             let commands = crate::commands::v2_commands(&session.config);
                             session.v2.available_commands = commands.clone();
@@ -3326,7 +3327,7 @@ impl Gateway {
                         };
                         let lody = self
                             .declarations
-                            .lody
+                            .model_capabilities
                             .then(|| {
                                 crate::lody::model_capabilities(
                                     &session.config,
@@ -3881,12 +3882,17 @@ impl Gateway {
                         acp::StopReason::EndTurn
                     }))?;
             }
-            Work::Usage { id, branch, result } => {
+            Work::Usage {
+                id,
+                branch,
+                token,
+                result,
+            } => {
                 if self.protocol == ProtocolVersion::V2 {
-                    return self.usage_v2(&id, &branch, result).await;
+                    return self.usage_v2(&id, &branch, token, result).await;
                 }
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                    session.usage_pending = false;
+                    session.usage_pending = None;
                 }
                 if let Ok(value) = result
                     && self.sessions.contains_key(&id)
@@ -4705,7 +4711,7 @@ impl Gateway {
         revision: u64,
         source: Option<String>,
     ) -> Result<(), Error> {
-        let source = if self.declarations.lody {
+        let source = if self.declarations.session_title {
             crate::lody::title_source(source.as_deref())
         } else {
             None
@@ -4716,7 +4722,7 @@ impl Gateway {
             session.title_revision = Some(revision);
             if self.protocol == ProtocolVersion::V2 {
                 let mut update = v2::SessionInfoUpdate::new().title(title);
-                if self.declarations.lody {
+                if self.declarations.session_title {
                     update = update.meta(crate::lody::title_source_meta(source));
                 }
                 return self.update_v2(id, v2::SessionUpdate::SessionInfoUpdate(update));
@@ -4803,7 +4809,7 @@ impl Gateway {
                 command.cancelled.cancel();
                 command.reply.respond_with_error(rpc::unavailable())?;
             }
-            session.usage_pending = false;
+            session.usage_pending = None;
             session.usage_again = false;
             if self.protocol == ProtocolVersion::V2 {
                 session.goal.reading = None;
@@ -5538,7 +5544,7 @@ impl Gateway {
     }
 
     fn goals(&self) -> bool {
-        self.declarations.lody && self.rpc.supports("session.goal")
+        self.declarations.goal && self.rpc.supports("session.goal")
     }
 
     fn goal_settle(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
@@ -5644,7 +5650,7 @@ impl Gateway {
     }
 
     fn rate_limits_eligible(&self, id: &str) -> bool {
-        if !self.declarations.lody || !self.rate_limits_supported() {
+        if !self.declarations.rate_limits || !self.rate_limits_supported() {
             return false;
         }
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
@@ -5705,13 +5711,15 @@ impl Gateway {
         {
             return;
         }
-        if session.usage_pending {
+        if session.usage_pending.is_some() {
             if self.protocol == ProtocolVersion::V2 {
                 session.usage_again = true;
             }
             return;
         }
-        session.usage_pending = true;
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        session.usage_pending = Some(token);
         let conversation = session.projection.branch.clone();
         let id = id.to_owned();
         let branch = conversation.clone();
@@ -5726,6 +5734,7 @@ impl Gateway {
                     .await,
                 id,
                 branch,
+                token,
             }
         });
     }
@@ -5734,19 +5743,23 @@ impl Gateway {
         &mut self,
         id: &str,
         branch: &str,
+        token: u64,
         result: Result<Value, Error>,
     ) -> Result<(), Error> {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
-        session.usage_pending = false;
+        if session.usage_pending != Some(token) {
+            return Ok(());
+        }
+        session.usage_pending = None;
         let again = std::mem::take(&mut session.usage_again);
         let current = session.projection.branch == branch;
         let settled = session.v2.switching.is_none()
             && !self.resumes.contains_key(id)
             && session.removal.is_none()
             && !self.closing.contains_key(id);
-        let sent = session.usage_sent;
+        let client_has_usage = session.client_has_usage;
         if current && settled {
             match result {
                 Ok(value) => {
@@ -5760,12 +5773,12 @@ impl Gateway {
                             ),
                         )?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
-                            session.usage_sent = true;
+                            session.client_has_usage = true;
                         }
                     }
                 }
                 Err(error) if context_not_configured(&error) => {
-                    if sent {
+                    if client_has_usage {
                         self.update_v2(
                             id,
                             v2::SessionUpdate::UsageUpdate(
@@ -5775,7 +5788,7 @@ impl Gateway {
                             ),
                         )?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
-                            session.usage_sent = false;
+                            session.client_has_usage = false;
                         }
                     }
                 }
