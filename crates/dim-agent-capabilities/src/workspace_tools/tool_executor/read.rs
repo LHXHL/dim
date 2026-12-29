@@ -1,10 +1,12 @@
 use crate::{
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params},
     timeline_tree::TimelineTree,
+    tool_registry::live::ToolLive,
 };
 use dim_agent_runtime::*;
 use dim_agent_types::{
-    MCP_IDENTITY_FEATURE, McpToolIdentity, ToolCallView, ToolRead, ToolUseData, ToolUseView,
+    MCP_IDENTITY_FEATURE, McpToolIdentity, TOOL_LIVE_FEATURE, ToolCallView, ToolRead, ToolUseData,
+    ToolUseView,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -21,15 +23,28 @@ struct Params {
     through: Option<u64>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveParams {
+    #[serde(rename = "sessionId")]
+    _session_id: String,
+    branch_id: String,
+}
+
 pub struct ToolMethodsPlugin {
     tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
+    live: Option<Key<ToolLive>>,
 }
 impl ToolMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
         Ok(Self {
             tree: names.key()?,
             methods: names.key()?,
+            live: names
+                .registered::<ToolLive>()
+                .then(|| names.key::<ToolLive>())
+                .transpose()?,
         })
     }
 }
@@ -44,18 +59,47 @@ impl DynPlugin for ToolMethodsPlugin {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
             let methods = ctx.require_at(&self.methods)?;
+            let live_key = self.live.clone();
+            let live_ctx = ctx.clone();
+            let mut decls = vec![MethodDecl::new(
+                "session.tool.get",
+                false,
+                Interruption::Report,
+            )];
+            if live_key.is_some() {
+                decls.push(MethodDecl::new(
+                    TOOL_LIVE_FEATURE,
+                    false,
+                    Interruption::Report,
+                ));
+            }
             SessionMethods::register_handler(
                 &methods,
                 ctx,
                 "session.tool",
-                vec![MethodDecl::new(
-                    "session.tool.get",
-                    false,
-                    Interruption::Report,
-                )],
+                decls,
                 Arc::new(move |call, cancel, _| {
                     let tree = tree.clone();
+                    let live_key = live_key.clone();
+                    let live_ctx = live_ctx.clone();
                     Box::pin(async move {
+                        if call.method == TOOL_LIVE_FEATURE {
+                            let p: LiveParams = params(call.params)?;
+                            tree.line(p.branch_id.clone())?;
+                            let live = live_key
+                                .as_ref()
+                                .and_then(|key| live_ctx.get_at(key))
+                                .ok_or_else(RpcError::reloading)?;
+                            let snapshot = live
+                                .try_snapshot(&p.branch_id)
+                                .ok_or_else(RpcError::reloading)?;
+                            return Ok(
+                                serde_json::to_value(snapshot).expect("tool live snapshot is JSON")
+                            );
+                        }
+                        if call.method != "session.tool.get" {
+                            return Err(RpcError::unknown_method());
+                        }
                         let p: Params = params(call.params)?;
                         let mcp_identity = call
                             .origin
