@@ -170,9 +170,6 @@ impl QueueState {
                 }
                 if matches!(self.turn, TurnSlot::Starting) {
                     self.turn = TurnSlot::Idle;
-                    if !self.ending {
-                        return self.release_next_queue();
-                    }
                 }
                 self.settle()
             }
@@ -216,8 +213,10 @@ impl QueueState {
                 {
                     let entry = self.entries.remove(index);
                     self.queued -= usize::from(matches!(entry.kind, EntryKind::Input { .. }));
-                    if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
-                        self.turn = TurnSlot::Idle;
+                    if matches!(entry.kind, EntryKind::Input { released: true, .. }) {
+                        if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
+                            self.turn = TurnSlot::Idle;
+                        }
                         if !self.ending {
                             return self.release_next_queue();
                         }

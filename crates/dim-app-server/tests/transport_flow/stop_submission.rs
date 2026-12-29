@@ -3528,12 +3528,25 @@ async fn stopped_unstarted_steer_does_not_run_after_restart_during_compaction() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ordinary_stop_after_compaction_releases_queued_followup() {
-    use super::branch_context::{CompactionGate, launch_context_with_store};
+async fn ordinary_stop_during_unpublished_end_keeps_queued_turns_separate() {
+    check_queued_turns_after_stop("turn/end", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_during_unpublished_release_keeps_queued_turns_separate() {
+    check_queued_turns_after_stop("input/applied", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_during_unpublished_end_keeps_next_submission_withdrawable() {
+    check_queued_turns_after_stop("turn/end", true).await;
+}
+
+async fn check_queued_turns_after_stop(kind: &str, withdraw_c: bool) {
     use dim_app_server::storage::timeline_testing::hold_publication;
+    let held = StoppingHoldTool::default();
     let store = super::deletion::Store::new();
-    let gate = Arc::new(CompactionGate::default());
-    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let (server, agent) = launch_with_agent(Arc::new(held.clone()), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let mut peer = Client::new_version(&server, false, 3).await;
     let created = client
@@ -3541,165 +3554,103 @@ async fn ordinary_stop_after_compaction_releases_queued_followup() {
             "session.create",
             json!({
                 "cwd": std::env::temp_dir(),
-                "model": {"provider": "mock", "modelId": "initial"},
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
             }),
         )
         .await;
     assert_ok(&created);
-    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
     let line = session.line("main").unwrap();
-    for _ in 0..3 {
-        assert_ok(
-            &client
-                .rpc(
-                    "session.submit",
-                    json!({
-                        "sessionId": id,
-                        "branchId": "main",
-                        "mode": "queue",
-                        "text": "hello ".repeat(24),
-                    }),
-                )
-                .await,
-        );
-        session.idle("main").await.unwrap();
-    }
-    let turns_before = branch_events(&session, "main", ..)
-        .await
-        .unwrap()
-        .iter()
-        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
-        .count();
-
-    let compact = client
-        .send(
-            "session.context.compact",
-            json!({"sessionId": id, "branchId": "main"}),
-        )
-        .await;
-    settled("manual compaction", gate.ready.notified()).await;
-
-    assert_ok(
-        &client
+    let mut inputs = std::collections::HashMap::new();
+    let sub_c = uuid::Uuid::new_v4();
+    for text in ["tool:hold {}", "B", "C", "D"] {
+        let submission = if text == "C" {
+            sub_c
+        } else {
+            uuid::Uuid::new_v4()
+        };
+        let queued = client
             .rpc(
                 "session.submit",
                 json!({
-                    "sessionId": id,
-                    "branchId": "main",
-                    "mode": "steer",
-                    "text": "B",
+                    "sessionId": id, "branchId": "main", "mode": "queue", "text": text,
+                    "submissionId": submission.to_string(),
                 }),
             )
-            .await,
-    );
-    let queued_c = client
-        .rpc(
-            "session.submit",
-            json!({
-                "sessionId": id,
-                "branchId": "main",
-                "mode": "queue",
-                "text": "C",
-            }),
-        )
-        .await;
-    assert_ok(&queued_c);
-    let c_id = queued_c["result"]["event"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+            .await;
+        assert_ok(&queued);
+        if text == "tool:hold {}" {
+            settled("A in tools", held.entered.notified()).await;
+        } else {
+            inputs.insert(
+                queued["result"]["event"]["id"].as_str().unwrap().to_owned(),
+                text,
+            );
+        }
+    }
     line.reached(line.timeline().committed()).await.unwrap();
-
-    let loop_id = session
-        .branch_diagnostics("main")
-        .unwrap()
-        .plugins
-        .iter()
-        .find(|part| part.name == "Loop")
-        .unwrap()
-        .id;
-
-    let mut hold = hold_publication(&id, "main", "context/compaction");
-    gate.proceed.notify_one();
-    settled("compaction completion held unpublished", hold.arrived()).await;
+    let mut hold = hold_publication(id, "main", kind);
+    held.release.notify_one();
+    settled(kind, hold.arrived()).await;
     let through = line.timeline().committed();
-    let ordinary = peer
+    let stop = peer
         .send("session.stop", json!({"sessionId": id, "branchId": "main"}))
         .await;
     wait_committed_kind(&line, through + 1, "stop/interrupt").await;
-    let loop_view = server.root().view(loop_id).unwrap();
-    let restart = tokio::spawn(async move { loop_view.restart().await });
-    settled("old Loop detached during restart", async {
-        loop {
-            if line
-                .service::<dim_agent_capabilities::agent_loop::AgentLoop>()
-                .is_err()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    hold.release();
-    settled("Loop restart finishes", restart)
-        .await
-        .unwrap()
-        .unwrap();
-
-    let _ = settled("ordinary stop reply", peer.response(ordinary)).await;
-    let _ = settled("compaction reply", client.response(compact)).await;
-    settled("session idle after C", session.idle("main"))
-        .await
-        .unwrap();
-
-    let queued_d = client
-        .rpc(
-            "session.submit",
-            json!({
-                "sessionId": id,
-                "branchId": "main",
-                "mode": "queue",
-                "text": "D",
-            }),
-        )
-        .await;
-    assert_ok(&queued_d);
-    let d_id = queued_d["result"]["event"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    settled("session idle after D", session.idle("main"))
-        .await
-        .unwrap();
-
+    if withdraw_c {
+        let mut opening = hold_publication(id, "main", "turn/start");
+        hold.release();
+        settled("B opening", opening.arrived()).await;
+        let through = line.timeline().committed();
+        let cancel = client
+            .send(
+                "session.stop",
+                json!({
+                    "sessionId": id, "branchId": "main", "submissionId": sub_c.to_string(),
+                }),
+            )
+            .await;
+        wait_committed_kind(&line, through + 1, "input/withdraw").await;
+        opening.release();
+        let reply = settled("withdraw C", client.response(cancel)).await;
+        assert_ok(&reply);
+        assert_eq!(reply["result"]["outcome"], "withdrawn");
+    } else {
+        hold.release();
+    }
+    assert_ok(&settled("ordinary stop", peer.response(stop)).await);
+    settled("queued turns", session.idle("main")).await.unwrap();
     let events = branch_events(&session, "main", ..).await.unwrap();
-    let starts = events
-        .iter()
-        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
-        .count();
-    assert_eq!(starts - turns_before, 2, "C and D must both open turns");
-    assert!(events.iter().any(|event| matches!(
-        &event.kind,
-        EventKind::InputConsumed(data) if data.input_id == c_id
-    )));
-    assert!(events.iter().any(|event| matches!(
-        &event.kind,
-        EventKind::InputConsumed(data) if data.input_id == d_id
-    )));
-
-    let export = client.rpc("session.export", json!({"sessionId": id})).await;
-    assert_ok(&export);
-    drop(line);
-    drop(session);
-    unload_session(&server, &id).await;
-    let attached = settled(
-        "reattach after unload",
-        client.rpc("session.attach", json!({"sessionId": id})),
-    )
-    .await;
-    assert_ok(&attached);
+    let mut ended = 0;
+    let mut releases = Vec::new();
+    let mut consumed = Vec::new();
+    for event in &events {
+        match &event.kind {
+            EventKind::TurnEnd(_) => ended += 1,
+            EventKind::InputConsumed(data) => {
+                if let Some(&text) = inputs.get(&data.input_id) {
+                    consumed.push(text);
+                }
+            }
+            EventKind::InputApplied(data) => {
+                if let Some(&text) = inputs.get(&data.input_id) {
+                    releases.push((text, ended));
+                }
+            }
+            _ => {}
+        }
+    }
+    if withdraw_c {
+        assert_eq!(releases, [("B", 1), ("D", 2)]);
+        assert_eq!(consumed, ["B", "D"]);
+        assert_eq!(ended, 3);
+    } else {
+        assert_eq!(releases, [("B", 1), ("C", 2), ("D", 3)]);
+        assert_eq!(consumed, ["B", "C", "D"]);
+        assert_eq!(ended, 4);
+    }
     server.shutdown();
     server.join().await.unwrap();
 }
