@@ -300,11 +300,13 @@ export function mount(root, context) {
 - **Binary payloads:** use `Base64String` for binary data across the bridge.
 - **Cancellation (`CancelSignal`):** in tool handlers pass `() => cancelled`; when an operation cannot be cancelled pass `() => new Promise<void>(() => {})` — never `() => {}`.
 
-## Hooks (`hooks/hooks.json` & `hooks.registerRuntime`)
+## Hooks (`hooks/hooks.json`, `hooks.registerRuntime` & `hooks.registerCallback`)
 
 - Hook commands run with `cwd` set to the Session workspace. Prefix bundled scripts with `$DIM_PLUGIN_ROOT/` (bare `./` or `../` paths are rejected).
+- Add `"$schema": "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json"` to `hooks/hooks.json` for editor validation and field completion.
 - Default `onFailure` is `"continue"`; set `"onFailure": "block"` for security guardrails.
-- From `PostToolUse`, emit `{"hookSpecificOutput":{"additionalContext":"..."}}` to attach model-visible context, or register dynamically via `hooks.registerRuntime` (for example, post-tool LSP diagnostics).
+- From `PostToolUse`, emit `{"hookSpecificOutput":{"additionalContext":"..."}}` to attach model-visible context, register command documents dynamically via `hooks.registerRuntime`, or register in-process async callbacks via `hooks.registerCallback({ plugin, event, matcher, timeoutMs, onFailure }, async (event, cancelled) => ({ additionalContext }))` for `PreToolUse`, `PostToolUse`, `SessionStart`, and `Stop` (auto-unregistered on plugin reload/disable).
+- Hook `additionalContext` above 16384 bytes is truncated on a UTF-8 character boundary with an explicit `[truncated by Dim: ...]` marker and a `WARN` log entry.
 
 ## Storage & Remote Environment Services
 

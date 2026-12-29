@@ -6,14 +6,20 @@ pub(crate) use runner::HooksRuntime;
 pub use runner::{HooksBranchPlugin, HooksSessionPlugin};
 
 pub use document::{
-    HookEntry, HookEvent, HookGroup, HookHandler, HookState, HooksDocument, OnFailure, entries,
-    handlers,
+    CallbackHookEvent, HookCallbackCancelled, HookCallbackDecision, HookCallbackEvent,
+    HookCallbackFn, HookCallbackRegistration, HookCallbackReply, HookCallbackToolResponse,
+    HookEntry, HookEvent, HookExecution, HookGroup, HookHandler, HookKind, HookState,
+    HooksDocument, OnFailure, RegisterHookCallback, callback_entries, entries, handlers,
+    validate_matcher,
 };
 pub use sources::{
     HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesError,
-    HookSourcesSnapshot, NoHookSources, ReadHookSources, ReadHookSourcesRequest,
+    HookSourcesSnapshot, HookTruncationEvent, HookTruncationSummary, NoHookSources,
+    ReadHookSources, ReadHookSourcesRequest,
 };
-pub(crate) use sources::{hook_sources_home, read_hook_sources};
+pub(crate) use sources::{
+    hook_source_callbacks, hook_sources_home, read_hook_sources, record_hook_truncation,
+};
 
 #[cfg(feature = "testing")]
 pub mod testing {
@@ -62,7 +68,7 @@ pub mod testing {
         };
         if let Some((_, _, settle)) = watch {
             let status = match result {
-                HookResult::Success { .. } => "success".into(),
+                HookResult::Success { .. } | HookResult::Callback(_) => "success".into(),
                 HookResult::Blocked { reason } => format!("blocked: {reason}"),
                 HookResult::Failed { reason, .. } => reason.clone(),
             };

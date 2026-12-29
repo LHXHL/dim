@@ -3,9 +3,10 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     hooks::{
+        CallbackHookEvent, HookCallbackDecision, HookCallbackRegistration, HookCallbackReply,
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot,
-        HooksBranchPlugin, HooksDocument, HooksSessionPlugin, ReadHookSources,
-        testing::watch_settled,
+        HookTruncationEvent, HooksBranchPlugin, HooksDocument, HooksSessionPlugin, OnFailure,
+        ReadHookSources, testing::watch_settled,
     },
     host::*,
     host_platform::{
@@ -31,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -109,6 +110,9 @@ struct Sources {
     user: Mutex<Option<HooksDocument>>,
     project: Mutex<Option<(bool, HooksDocument)>>,
     plugins: Mutex<Vec<(String, PathBuf, HooksDocument)>>,
+    callbacks: Mutex<Vec<HookCallbackRegistration>>,
+    next_callback_id: AtomicU64,
+    truncations: Mutex<Vec<HookTruncationEvent>>,
     home: Mutex<Option<PathBuf>>,
     reads: AtomicUsize,
     read: tokio::sync::Notify,
@@ -131,6 +135,39 @@ impl Sources {
             .lock()
             .unwrap()
             .retain(|(plugin, _, _)| plugin != id);
+    }
+    fn add_callback(
+        &self,
+        plugin: &str,
+        event: CallbackHookEvent,
+        matcher: Option<&str>,
+        timeout_ms: Option<u64>,
+        on_failure: OnFailure,
+        callback: dim_agent_capabilities::hooks::HookCallbackFn,
+    ) -> u64 {
+        let id = self.next_callback_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.callbacks
+            .lock()
+            .unwrap()
+            .push(HookCallbackRegistration {
+                id,
+                plugin: plugin.to_owned(),
+                event,
+                matcher: matcher.map(str::to_owned),
+                timeout_ms,
+                on_failure,
+                callback,
+            });
+        id
+    }
+    fn remove_callback(&self, id: u64) {
+        self.callbacks
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.id != id);
+    }
+    fn truncations(&self) -> Vec<HookTruncationEvent> {
+        self.truncations.lock().unwrap().clone()
     }
     fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
@@ -189,6 +226,12 @@ impl ReadHookSources for Sources {
     }
     fn home(&self) -> Option<PathBuf> {
         self.home.lock().unwrap().clone()
+    }
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        self.callbacks.lock().unwrap().clone()
+    }
+    fn record_truncation(&self, truncation: HookTruncationEvent) {
+        self.truncations.lock().unwrap().push(truncation);
     }
 }
 
@@ -6792,4 +6835,368 @@ async fn a_permission_request_allow_after_its_hook_is_removed_is_ignored() {
         }
         env.close().await;
     }
+}
+
+#[tokio::test]
+async fn callback_hooks_cover_all_four_events_without_mutating_tool_results() {
+    let env = Env::with_tools(Extra::Marked, &["marker"]).await;
+    let seen_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let start_seen = seen_events.clone();
+    env.sources.add_callback(
+        "dim-lsp-bridge",
+        CallbackHookEvent::SessionStart,
+        None,
+        Some(3_000),
+        OnFailure::Continue,
+        Arc::new(move |event, _cancelled| {
+            let start_seen = start_seen.clone();
+            Box::pin(async move {
+                assert_eq!(event.event, CallbackHookEvent::SessionStart);
+                assert_eq!(event.source.as_deref(), Some("startup"));
+                start_seen.lock().unwrap().push("SessionStart".into());
+                Ok(HookCallbackReply {
+                    additional_context: Some("startup callback note".into()),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+
+    let pre_seen = seen_events.clone();
+    env.sources.add_callback(
+        "security-guard",
+        CallbackHookEvent::PreToolUse,
+        Some("marker"),
+        Some(3_000),
+        OnFailure::Block,
+        Arc::new(move |event, _cancelled| {
+            let pre_seen = pre_seen.clone();
+            Box::pin(async move {
+                assert_eq!(event.event, CallbackHookEvent::PreToolUse);
+                assert_eq!(event.tool_name.as_deref(), Some("marker"));
+                let blocked = event
+                    .tool_input
+                    .as_ref()
+                    .and_then(|input| input.get("deny"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                pre_seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("PreToolUse:{blocked}"));
+                if blocked {
+                    Ok(HookCallbackReply {
+                        decision: Some(HookCallbackDecision::Deny),
+                        reason: Some("blocked by callback".into()),
+                        ..HookCallbackReply::default()
+                    })
+                } else {
+                    Ok(HookCallbackReply {
+                        decision: Some(HookCallbackDecision::Allow),
+                        ..HookCallbackReply::default()
+                    })
+                }
+            })
+        }),
+    );
+
+    let post_seen = seen_events.clone();
+    let post_id = env.sources.add_callback(
+        "dim-lsp-bridge",
+        CallbackHookEvent::PostToolUse,
+        Some("marker"),
+        Some(3_000),
+        OnFailure::Continue,
+        Arc::new(move |event, _cancelled| {
+            let post_seen = post_seen.clone();
+            Box::pin(async move {
+                assert_eq!(event.event, CallbackHookEvent::PostToolUse);
+                assert_eq!(event.tool_name.as_deref(), Some("marker"));
+                let path = event
+                    .tool_input
+                    .as_ref()
+                    .and_then(|input| input.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                post_seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("PostToolUse:{path}"));
+                Ok(HookCallbackReply {
+                    additional_context: Some(format!("LSP diagnostics for {path}: clean")),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let stop_counter = stop_calls.clone();
+    let stop_id = env.sources.add_callback(
+        "quality-gate",
+        CallbackHookEvent::Stop,
+        None,
+        Some(3_000),
+        OnFailure::Continue,
+        Arc::new(move |event, _cancelled| {
+            let stop_counter = stop_counter.clone();
+            Box::pin(async move {
+                assert_eq!(event.event, CallbackHookEvent::Stop);
+                let count = stop_counter.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    assert_eq!(event.stop_hook_active, Some(false));
+                    Ok(HookCallbackReply {
+                        decision: Some(HookCallbackDecision::Block),
+                        reason: Some("callback follow-up required".into()),
+                        ..HookCallbackReply::default()
+                    })
+                } else {
+                    assert_eq!(event.stop_hook_active, Some(true));
+                    Ok(HookCallbackReply::default())
+                }
+            })
+        }),
+    );
+
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let start_blocks = wait_blocks(&session, "session-start", 1).await;
+    assert!(
+        start_blocks[0].contains("startup callback note"),
+        "{start_blocks:?}"
+    );
+
+    turn(&session, "tools:marker {\"path\":\"src/lib.rs\"}").await;
+    let post_blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(
+        post_blocks[0].contains("LSP diagnostics for src/lib.rs: clean"),
+        "{post_blocks:?}"
+    );
+    let follow_ups = wait_blocks(&session, "follow-up", 1).await;
+    assert!(
+        follow_ups[0].contains("callback follow-up required"),
+        "{follow_ups:?}"
+    );
+    wait_until(
+        || stop_calls.load(Ordering::SeqCst) >= 2,
+        "second Stop callback did not run after follow-up turn",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let tool_results: Vec<ToolResult> = events(&session)
+        .await
+        .into_iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(data.results.clone()),
+            _ => None,
+        })
+        .flatten()
+        .map(|entry| entry.result)
+        .collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(
+        tool_results[0].content,
+        ToolContent::Text("marked".into()),
+        "PostToolUse callback must never mutate persisted ToolResult"
+    );
+    let post_input_modes: Vec<InputMode> = events(&session)
+        .await
+        .into_iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputMessage(data)
+                if data
+                    .blocks
+                    .iter()
+                    .any(|block| block_text(block).contains("kind=\"post-tool\"")) =>
+            {
+                Some(data.effective_mode())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(post_input_modes, vec![InputMode::Append]);
+
+    let final_request = last_request(&env.model);
+    assert!(
+        final_request.contains("LSP diagnostics for src/lib.rs: clean"),
+        "next model turn did not receive PostToolUse additionalContext: {final_request}"
+    );
+
+    env.sources.remove_callback(post_id);
+    env.sources.remove_callback(stop_id);
+
+    turn(&session, "tools:marker {\"deny\":true}").await;
+    let denied = last_result(&session).await;
+    assert_eq!(denied.is_error, Some(true));
+    let ToolContent::Text(denied_text) = &denied.content else {
+        panic!("expected denied text tool result");
+    };
+    assert!(
+        denied_text.contains("blocked by callback"),
+        "expected PreToolUse deny reason: {denied_text}"
+    );
+
+    let recorded = seen_events.lock().unwrap().clone();
+    assert!(
+        recorded.contains(&"SessionStart".to_owned()),
+        "{recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"PreToolUse:false".to_owned()),
+        "{recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"PostToolUse:src/lib.rs".to_owned()),
+        "{recorded:?}"
+    );
+    assert!(
+        recorded.contains(&"PreToolUse:true".to_owned()),
+        "{recorded:?}"
+    );
+    assert!(stop_calls.load(Ordering::SeqCst) >= 2);
+
+    env.close().await;
+}
+
+#[tokio::test]
+async fn callback_hooks_respect_disable_all_hooks_and_timeout_on_failure() {
+    let env = Env::with_tools(Extra::Marked, &["marker"]).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let timeout_calls = calls.clone();
+    env.sources.add_callback(
+        "slow-guard",
+        CallbackHookEvent::PreToolUse,
+        Some("marker"),
+        Some(50),
+        OnFailure::Block,
+        Arc::new(move |_event, cancelled| {
+            let timeout_calls = timeout_calls.clone();
+            Box::pin(async move {
+                timeout_calls.fetch_add(1, Ordering::SeqCst);
+                cancelled.cancelled().await;
+                Ok(HookCallbackReply::default())
+            })
+        }),
+    );
+
+    let session = env.session().await;
+    turn(&session, "tools:marker {}").await;
+    let timed_out = last_result(&session).await;
+    assert_eq!(timed_out.is_error, Some(true));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    env.sources.set(
+        serde_json::from_value(serde_json::json!({
+            "disableAllHooks": true,
+            "hooks": {}
+        }))
+        .unwrap(),
+    );
+    turn(&session, "tools:marker {}").await;
+    let allowed = last_result(&session).await;
+    assert_eq!(allowed.is_error, None);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "disableAllHooks must disable callbacks too"
+    );
+
+    env.close().await;
+}
+
+#[tokio::test]
+async fn oversized_session_start_and_post_tool_use_outputs_truncate_at_utf8_boundary_with_marker() {
+    let env = Env::with_tools(Extra::Marked, &["marker"]).await;
+    let session_payload = "汉".repeat(6_000) + &"🚀".repeat(620);
+    assert_eq!(session_payload.len(), 20_480);
+    let post_payload = "界".repeat(6_500);
+    let post_bytes = post_payload.len();
+    assert_eq!(post_bytes, 19_500);
+
+    let start_text = session_payload.clone();
+    env.sources.add_callback(
+        "superpowers",
+        CallbackHookEvent::SessionStart,
+        None,
+        Some(3_000),
+        OnFailure::Continue,
+        Arc::new(move |_event, _cancelled| {
+            let start_text = start_text.clone();
+            Box::pin(async move {
+                Ok(HookCallbackReply {
+                    additional_context: Some(start_text),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+    let post_text = post_payload.clone();
+    env.sources.add_callback(
+        "dim-lsp-bridge",
+        CallbackHookEvent::PostToolUse,
+        Some("marker"),
+        Some(3_000),
+        OnFailure::Continue,
+        Arc::new(move |_event, _cancelled| {
+            let post_text = post_text.clone();
+            Box::pin(async move {
+                Ok(HookCallbackReply {
+                    additional_context: Some(post_text),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+
+    let session = env.session().await;
+    let start_blocks = wait_blocks(&session, "session-start", 1).await;
+    let expected_start_marker =
+        "\n[truncated by Dim: hook output was 20480 bytes, limit is 16384 bytes]";
+    assert!(
+        start_blocks[0].contains(expected_start_marker),
+        "SessionStart block missing truncation marker: {}",
+        &start_blocks[0][start_blocks[0].len().saturating_sub(200)..]
+    );
+    let start_inner = start_blocks[0]
+        .strip_prefix("<dim-hooks kind=\"session-start\">\n")
+        .and_then(|s| s.strip_suffix("\n</dim-hooks>"))
+        .expect("wrapped SessionStart block");
+    assert!(start_inner.len() <= 16_384, "{}", start_inner.len());
+
+    turn(&session, "tools:marker {}").await;
+    let post_blocks = wait_blocks(&session, "post-tool", 1).await;
+    let expected_post_marker =
+        format!("\n[truncated by Dim: hook output was {post_bytes} bytes, limit is 16384 bytes]");
+    assert!(
+        post_blocks[0].contains(&expected_post_marker),
+        "PostToolUse block missing truncation marker: {}",
+        &post_blocks[0][post_blocks[0].len().saturating_sub(200)..]
+    );
+    let post_start = post_blocks[0].find(">\n").expect("open tag") + 2;
+    let post_end = post_blocks[0].rfind("\n</dim-hooks>").expect("close tag");
+    let post_inner = &post_blocks[0][post_start..post_end];
+    assert!(post_inner.len() <= 16_384, "{}", post_inner.len());
+
+    let truncations = env.sources.truncations();
+    assert_eq!(truncations.len(), 2, "{truncations:?}");
+    assert_eq!(
+        truncations[0].source,
+        HookSourceId::Plugin("superpowers".into())
+    );
+    assert_eq!(truncations[0].event, "SessionStart");
+    assert_eq!(truncations[0].bytes, 20_480);
+    assert_eq!(truncations[0].limit_bytes, 16_384);
+    assert_eq!(
+        truncations[1].source,
+        HookSourceId::Plugin("dim-lsp-bridge".into())
+    );
+    assert_eq!(truncations[1].event, "PostToolUse");
+    assert_eq!(truncations[1].bytes, post_bytes);
+    assert_eq!(truncations[1].limit_bytes, 16_384);
+
+    env.close().await;
 }

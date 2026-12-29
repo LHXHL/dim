@@ -3748,6 +3748,50 @@ export type HooksPluginRequest = {
   plugin: string
 }
 
+export type CallbackHookEvent = "PreToolUse" | "PostToolUse" | "SessionStart" | "Stop"
+
+export type OnFailure = "continue" | "block"
+
+export type RegisterHookCallback = {
+  plugin: string
+  event: CallbackHookEvent
+  matcher?: string | null
+  timeoutMs?: number | bigint | null
+  onFailure?: OnFailure | null
+}
+
+export type HookCallbackToolResponse = {
+  content: ToolContent
+  isError: boolean
+}
+
+export type HookCallbackEvent = {
+  event: CallbackHookEvent
+  sessionId: string
+  cwd: string
+  permissionMode: string
+  branchId: string
+  collaborationRole: string
+  dimSource: string
+  source?: string | null
+  toolName?: string | null
+  toolInput?: import('./plugin.js').BridgeJsonObject | null
+  toolUseId?: string | null
+  turnId?: string | null
+  risk?: string | null
+  permissionDecision?: string | null
+  toolResponse?: HookCallbackToolResponse | null
+  stopHookActive?: boolean | null
+}
+
+export type HookCallbackDecision = "allow" | "deny" | "ask" | "defer" | "approve" | "block"
+
+export type HookCallbackReply = {
+  decision?: HookCallbackDecision | null
+  reason?: string | null
+  additionalContext?: string | null
+}
+
 export type HookRefusal = {
   detail: string
   reason?: string | null
@@ -3766,6 +3810,8 @@ export interface HooksService {
   registerRuntime(request: RegisterHooksPlugin): Promise<void>
   /** @throws {HooksFaceErrorThrown} */
   withdrawRuntime(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  registerCallback(declaration: RegisterHookCallback, handler: (arg0: HookCallbackEvent, arg1: () => Promise<void>) => HookCallbackReply | Promise<HookCallbackReply>): Promise<void>
   /** @throws {HooksFaceErrorThrown} */
   plugins(): Promise<string[]>
   refusal(request: HooksPluginRequest): Promise<HookRefusal | null>

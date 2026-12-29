@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/arcships/dim/main/npm/schemas/hooks.schema.json",
+  "title": "Dim Hooks Configuration",
+  "description": "Declarative command hook configuration for user, project (.dimcode/hooks.json), and plugin (hooks/hooks.json) documents.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor validation and autocompletion."
+    },
+    "disableAllHooks": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true in the user hooks document, disables all hooks across all sources."
+    },
+    "hooks": {
+      "type": "object",
+      "description": "Hook groups keyed by supported Dim hook event name.",
+      "additionalProperties": false,
+      "properties": {
+        "SessionStart": { "$ref": "#/$defs/hookGroupList" },
+        "UserPromptSubmit": { "$ref": "#/$defs/hookGroupList" },
+        "PreToolUse": { "$ref": "#/$defs/hookGroupList" },
+        "PermissionRequest": { "$ref": "#/$defs/hookGroupList" },
+        "PostToolUse": { "$ref": "#/$defs/hookGroupList" },
+        "PostToolUseFailure": { "$ref": "#/$defs/hookGroupList" },
+        "Stop": { "$ref": "#/$defs/hookGroupList" },
+        "Notification": { "$ref": "#/$defs/hookGroupList" }
+      }
+    }
+  },
+  "$defs": {
+    "hookGroupList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/hookGroup" }
+    },
+    "hookGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hooks"],
+      "properties": {
+        "matcher": {
+          "type": "string",
+          "description": "Exact tool/source name list (pipe- or comma-separated), '*' wildcard, or regular expression."
+        },
+        "hooks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/hookHandler" }
+        }
+      }
+    },
+    "hookHandler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "command"],
+      "properties": {
+        "type": {
+          "const": "command",
+          "description": "Declarative hooks in hooks.json execute shell commands; register in-process callbacks via hooksService.registerCallback."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Command to execute in the Session workspace; prefix bundled plugin scripts with $DIM_PLUGIN_ROOT/."
+        },
+        "commandWindows": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional Windows-specific command override."
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Command timeout in seconds (must be >= 1)."
+        },
+        "onFailure": {
+          "type": "string",
+          "enum": ["continue", "block"],
+          "default": "continue",
+          "description": "Behavior when the hook command exits non-zero (other than 2) or times out."
+        },
+        "async": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, runs the command asynchronously without blocking the turn."
+        }
+      }
+    }
+  }
+}

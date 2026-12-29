@@ -84,9 +84,138 @@ pub enum HookState {
     Invalid,
 }
 
+pub use crate::agent_loop::input_queue::CheckCancelled as HookCallbackCancelled;
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum CallbackHookEvent {
+    PreToolUse,
+    PostToolUse,
+    SessionStart,
+    Stop,
+}
+impl CallbackHookEvent {
+    pub fn into_hook_event(self) -> HookEvent {
+        match self {
+            Self::PreToolUse => HookEvent::PreToolUse,
+            Self::PostToolUse => HookEvent::PostToolUse,
+            Self::SessionStart => HookEvent::SessionStart,
+            Self::Stop => HookEvent::Stop,
+        }
+    }
+}
+impl From<CallbackHookEvent> for HookEvent {
+    fn from(event: CallbackHookEvent) -> Self {
+        event.into_hook_event()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookKind {
+    Command,
+    Callback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookCallbackDecision {
+    Allow,
+    Deny,
+    Ask,
+    Defer,
+    Approve,
+    Block,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookCallbackToolResponse {
+    pub content: dim_agent_types::ToolContent,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookCallbackEvent {
+    pub event: CallbackHookEvent,
+    pub session_id: String,
+    pub cwd: String,
+    pub permission_mode: String,
+    pub branch_id: String,
+    pub collaboration_role: String,
+    pub dim_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<dim_agent_types::JsonObject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response: Option<HookCallbackToolResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_hook_active: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct HookCallbackReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<HookCallbackDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_context: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterHookCallback {
+    pub plugin: String,
+    pub event: CallbackHookEvent,
+    #[serde(default)]
+    pub matcher: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub on_failure: Option<OnFailure>,
+}
+
+pub type HookCallbackFn = std::sync::Arc<
+    dyn Fn(
+            HookCallbackEvent,
+            HookCallbackCancelled,
+        )
+            -> rutis::host::BoxFuture<'static, Result<HookCallbackReply, crate::host::HostError>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct HookCallbackRegistration {
+    pub id: u64,
+    pub plugin: String,
+    pub event: CallbackHookEvent,
+    pub matcher: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub on_failure: OnFailure,
+    pub callback: HookCallbackFn,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HooksDocument {
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     pub hooks: BTreeMap<String, Vec<HookGroup>>,
     pub disable_all_hooks: bool,
 }
@@ -178,22 +307,92 @@ impl Matcher {
     }
 }
 
+pub fn validate_matcher(value: Option<&str>) -> Result<(), String> {
+    Matcher::parse(value).map(|_| ())
+}
+
+#[derive(Clone)]
+pub enum HookExecution {
+    Command {
+        plugin_root: Option<std::path::PathBuf>,
+        command: String,
+        command_windows: Option<String>,
+    },
+    Callback {
+        id: u64,
+        callback: HookCallbackFn,
+    },
+}
+
+impl std::fmt::Debug for HookExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command {
+                plugin_root,
+                command,
+                command_windows,
+            } => f
+                .debug_struct("Command")
+                .field("plugin_root", plugin_root)
+                .field("command", command)
+                .field("command_windows", command_windows)
+                .finish(),
+            Self::Callback { id, .. } => f.debug_struct("Callback").field("id", id).finish(),
+        }
+    }
+}
+
+impl PartialEq for HookExecution {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Command {
+                    plugin_root: a_root,
+                    command: a_cmd,
+                    command_windows: a_win,
+                },
+                Self::Command {
+                    plugin_root: b_root,
+                    command: b_cmd,
+                    command_windows: b_win,
+                },
+            ) => a_root == b_root && a_cmd == b_cmd && a_win == b_win,
+            (Self::Callback { id: a, .. }, Self::Callback { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for HookExecution {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookHandler {
     pub event: HookEvent,
     pub source: HookSourceId,
-    pub plugin_root: Option<std::path::PathBuf>,
-    pub command: String,
-    pub command_windows: Option<String>,
     pub timeout: Duration,
     pub on_failure: OnFailure,
     pub asynchronous: bool,
+    pub execution: HookExecution,
 }
 impl HookHandler {
-    pub fn command(&self, windows: bool) -> &str {
-        match (windows, &self.command_windows) {
-            (true, Some(command)) => command,
-            _ => &self.command,
+    pub fn command(&self, windows: bool) -> Option<&str> {
+        match &self.execution {
+            HookExecution::Command {
+                command,
+                command_windows,
+                ..
+            } => match (windows, command_windows) {
+                (true, Some(command)) => Some(command),
+                _ => Some(command),
+            },
+            HookExecution::Callback { .. } => None,
+        }
+    }
+
+    pub fn plugin_root(&self) -> Option<&std::path::Path> {
+        match &self.execution {
+            HookExecution::Command { plugin_root, .. } => plugin_root.as_deref(),
+            HookExecution::Callback { .. } => None,
         }
     }
 }
@@ -204,14 +403,17 @@ pub struct HookEntry {
     pub source: HookSourceId,
     pub event: String,
     pub matcher: Option<String>,
+    pub kind: HookKind,
     pub command: Option<String>,
     pub timeout: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     pub on_failure: &'static str,
     pub r#async: bool,
     pub state: HookState,
 }
 
-fn effective(snapshot: &HookSourcesSnapshot) -> bool {
+pub(crate) fn effective(snapshot: &HookSourcesSnapshot) -> bool {
     !snapshot.sources.iter().any(|source| {
         source.id == HookSourceId::User
             && source
@@ -274,20 +476,79 @@ pub fn handlers(
                 handlers.push(HookHandler {
                     event,
                     source: source.id.clone(),
-                    plugin_root,
-                    command,
-                    command_windows: setting.command_windows.clone(),
                     timeout: setting
                         .timeout
                         .map(Duration::from_secs)
                         .unwrap_or_else(|| event.default_timeout()),
                     on_failure: setting.on_failure.unwrap_or_default(),
                     asynchronous: setting.r#async,
+                    execution: HookExecution::Command {
+                        plugin_root,
+                        command,
+                        command_windows: setting.command_windows.clone(),
+                    },
                 });
             }
         }
     }
     handlers
+}
+
+pub(crate) fn callback_handlers(
+    snapshot: &HookSourcesSnapshot,
+    callbacks: &[HookCallbackRegistration],
+    event: HookEvent,
+    name: Option<&str>,
+    aliases: &[String],
+) -> Vec<HookHandler> {
+    if !effective(snapshot) {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for registration in callbacks {
+        if registration.event.into_hook_event() != event {
+            continue;
+        }
+        let source_id = HookSourceId::Plugin(registration.plugin.clone());
+        let source_disabled = snapshot
+            .sources
+            .iter()
+            .find(|source| source.id == source_id)
+            .is_some_and(|source| !source.enabled || source.state != HookSourceState::Ok);
+        if source_disabled {
+            continue;
+        }
+        let Ok(matcher) = Matcher::parse(registration.matcher.as_deref()) else {
+            continue;
+        };
+        let matches = match (event.matcher_ignored(), event.matcher_input()) {
+            (true, _) => true,
+            (_, Some(input)) => matcher.matches(input, &[]),
+            (_, None) => match name {
+                Some(name) => matcher.matches(name, aliases),
+                None => true,
+            },
+        };
+        if !matches {
+            continue;
+        }
+        let timeout = registration
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| event.default_timeout());
+        matched.push(HookHandler {
+            event,
+            source: source_id,
+            timeout,
+            on_failure: registration.on_failure,
+            asynchronous: false,
+            execution: HookExecution::Callback {
+                id: registration.id,
+                callback: registration.callback.clone(),
+            },
+        });
+    }
+    matched
 }
 
 pub fn entries(snapshot: &HookSourcesSnapshot) -> Vec<HookEntry> {
@@ -309,6 +570,7 @@ pub fn entries(snapshot: &HookSourcesSnapshot) -> Vec<HookEntry> {
                         source: source.id.clone(),
                         event: event.clone(),
                         matcher: group.matcher.clone(),
+                        kind: HookKind::Command,
                         command: setting.command.clone(),
                         timeout: setting.timeout.unwrap_or_else(|| {
                             HookEvent::from_name(event)
@@ -316,6 +578,7 @@ pub fn entries(snapshot: &HookSourcesSnapshot) -> Vec<HookEntry> {
                                 .unwrap_or(Duration::from_secs(600))
                                 .as_secs()
                         }),
+                        timeout_ms: None,
                         on_failure: setting.on_failure.unwrap_or_default().name(),
                         r#async: setting.r#async,
                         state,
@@ -325,4 +588,36 @@ pub fn entries(snapshot: &HookSourcesSnapshot) -> Vec<HookEntry> {
         }
     }
     entries
+}
+
+pub fn callback_entries(callbacks: &[HookCallbackRegistration]) -> Vec<HookEntry> {
+    callbacks
+        .iter()
+        .map(|registration| {
+            let event = registration.event.into_hook_event();
+            let timeout = registration
+                .timeout_ms
+                .map(|ms| ms.div_ceil(1000))
+                .unwrap_or_else(|| event.default_timeout().as_secs());
+            let state = if Matcher::parse(registration.matcher.as_deref()).is_ok()
+                && registration.timeout_ms != Some(0)
+            {
+                HookState::Ok
+            } else {
+                HookState::Invalid
+            };
+            HookEntry {
+                source: HookSourceId::Plugin(registration.plugin.clone()),
+                event: event.name().to_owned(),
+                matcher: registration.matcher.clone(),
+                kind: HookKind::Callback,
+                command: None,
+                timeout,
+                timeout_ms: registration.timeout_ms,
+                on_failure: registration.on_failure.name(),
+                r#async: false,
+                state,
+            }
+        })
+        .collect()
 }
