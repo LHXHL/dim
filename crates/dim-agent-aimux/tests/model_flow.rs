@@ -893,8 +893,10 @@ async fn anthropic_output_limits_never_dispatch_an_unclosed_tool() {
             }
         }
         session.close().await.unwrap();
+        let mut requests = server.endpoint.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "one continuation for {prompt}");
+        requests.clear();
     }
-    assert_eq!(server.endpoint.requests.lock().unwrap().len(), 2);
     agent.close().await.unwrap();
     server.close().await;
 }
