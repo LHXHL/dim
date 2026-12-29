@@ -5882,8 +5882,7 @@ async fn v2_goal_resume_precheck_times_out_and_unblocks_queue() {
     .await;
     assert_eq!(idle["params"]["update"]["stopReason"], "error", "{idle}");
     assert_eq!(
-        idle["params"]["update"]["error"]["message"],
-        "Timed out reading session goal",
+        idle["params"]["update"]["error"]["message"], "Timed out reading session goal",
         "{idle}"
     );
     drop(held);
