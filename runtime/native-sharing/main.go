@@ -65,7 +65,7 @@ func run(ctx context.Context, args []string) error {
 		return advanced.ServeArgs(args, plugins...)
 	}
 	if len(args) < 3 {
-		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
+		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|peers|revoke ID|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
 	}
 	dir, err := filepath.Abs(filepath.Join(args[1], "sharing"))
 	if err != nil {
@@ -191,6 +191,24 @@ func run(ctx context.Context, args []string) error {
 			os.Setenv("DIMCODE_TERMINAL_PICK", "1")
 		}
 		return connect(ctx, dir, address, remember, fresh, append([]string{"--home", filepath.Dir(filepath.Dir(dir))}, args...), nil)
+	case "peers":
+		if len(rest) != 0 {
+			return errors.New("use share peers")
+		}
+		peers, err := listPairedPeers(dir)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(peers)
+	case "revoke":
+		if len(rest) != 1 || rest[0] == "" {
+			return errors.New("use share revoke ID")
+		}
+		result, err := revokePairedPeer(dir, rest[0])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
 	case "pair-code":
 		if len(rest) != 0 {
 			return errors.New("use share pair-code")

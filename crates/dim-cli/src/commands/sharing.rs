@@ -44,6 +44,122 @@ pub(crate) struct LinkConfig {
     pub node: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairedPeer {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub legacy: bool,
+    #[serde(default)]
+    pub paired_at: Option<String>,
+    #[serde(default)]
+    pub last_connected_at: Option<String>,
+    pub connected: bool,
+    pub active_connections: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RevokePeerResult {
+    pub revoked: bool,
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub legacy: bool,
+    #[serde(default)]
+    pub peers: Vec<PairedPeer>,
+}
+
+pub(crate) fn transport_label(transport: &str) -> &str {
+    match transport {
+        "lan" => "LAN",
+        "tailscale" => "Tailscale",
+        "legacy" => "LAN / Tailscale",
+        other => other,
+    }
+}
+
+pub(crate) fn format_timestamp(raw: &str) -> String {
+    match raw.parse::<jiff::Timestamp>() {
+        Ok(ts) => ts.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        Err(_) => crate::sanitize::safe_line(raw),
+    }
+}
+
+fn format_paired_peers(peers: &[PairedPeer]) -> String {
+    if peers.is_empty() {
+        return "No paired computers\n".to_owned();
+    }
+    let mut out = String::new();
+    for peer in peers {
+        let status = if peer.connected {
+            if peer.active_connections > 1 {
+                format!("online ({})", peer.active_connections)
+            } else {
+                "online".to_owned()
+            }
+        } else {
+            "offline".to_owned()
+        };
+        let paired = peer
+            .paired_at
+            .as_deref()
+            .map(format_timestamp)
+            .unwrap_or_else(|| "—".to_owned());
+        let last = peer
+            .last_connected_at
+            .as_deref()
+            .map(format_timestamp)
+            .unwrap_or_else(|| "never".to_owned());
+        out.push_str(&format!(
+            "{}  {}  {}  {}  paired {}  last {}\n",
+            crate::sanitize::safe_line(&peer.id),
+            crate::sanitize::safe_line(&peer.name),
+            transport_label(&peer.transport),
+            status,
+            paired,
+            last,
+        ));
+    }
+    out
+}
+
+fn format_revoke_result(result: &RevokePeerResult) -> String {
+    format!(
+        "Revoked {} ({})\n",
+        crate::sanitize::safe_line(&result.name),
+        crate::sanitize::safe_line(&result.id),
+    )
+}
+
+fn parse_peers_args(args: &[String]) -> crate::Result<bool> {
+    match args {
+        [] => Ok(false),
+        [flag] if flag == "--json" => Ok(true),
+        _ => Err("Use share peers [--json]".into()),
+    }
+}
+
+fn parse_revoke_args(args: &[String]) -> crate::Result<(&str, bool)> {
+    let mut id: Option<&str> = None;
+    let mut json = false;
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else if id.is_none() && !arg.starts_with('-') {
+            id = Some(arg.as_str());
+        } else {
+            return Err("Use share revoke ID [--json]".into());
+        }
+    }
+    let Some(id) = id.filter(|value| !value.is_empty()) else {
+        return Err("Use share revoke ID [--json]".into());
+    };
+    Ok((id, json))
+}
+
 pub(crate) fn installed() -> bool {
     crate::commands::update::launch_exe().is_ok_and(|exe| {
         exe.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX))
@@ -66,6 +182,8 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
                 | "enable"
                 | "disable"
                 | "pair-code"
+                | "peers"
+                | "revoke"
                 | "reset"
                 | "rename"
                 | "forget"
@@ -76,11 +194,47 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
         )
     {
         return Err(
-            "Use share status, enable, disable, rename NAME, pair-code, reset, tailscale, forget TARGET, discover or connect ADDRESS"
+            "Use share status, enable, disable, rename NAME, pair-code, peers, revoke ID, reset, tailscale, forget TARGET, discover or connect ADDRESS"
                 .into(),
         );
     }
     let op = args[0].as_str();
+    if op == "peers" {
+        let json = parse_peers_args(&args[1..])?;
+        let out = command(home)?
+            .arg("peers")
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        if !out.status.success() {
+            return Ok(out.status.code().unwrap_or(1));
+        }
+        let mut stdout = std::io::stdout().lock();
+        if json || !std::io::stdout().is_terminal() {
+            stdout.write_all(&out.stdout)?;
+        } else {
+            let peers: Vec<PairedPeer> = serde_json::from_slice(&out.stdout)?;
+            stdout.write_all(format_paired_peers(&peers).as_bytes())?;
+        }
+        return Ok(0);
+    }
+    if op == "revoke" {
+        let (id, json) = parse_revoke_args(&args[1..])?;
+        let out = command(home)?
+            .args(["revoke", id])
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        if !out.status.success() {
+            return Ok(out.status.code().unwrap_or(1));
+        }
+        let mut stdout = std::io::stdout().lock();
+        if json || !std::io::stdout().is_terminal() {
+            stdout.write_all(&out.stdout)?;
+        } else {
+            let result: RevokePeerResult = serde_json::from_slice(&out.stdout)?;
+            stdout.write_all(format_revoke_result(&result).as_bytes())?;
+        }
+        return Ok(0);
+    }
     if std::io::stdout().is_terminal()
         && matches!(
             op,
@@ -202,4 +356,84 @@ pub(crate) async fn leaf_address(proxy: Option<&Path>, local: &str) -> crate::Re
         .strip_suffix('\n')
         .ok_or("shared computer did not prepare its leaf listener")?
         .to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_peers_and_revoke_arguments_strictly() {
+        assert!(!parse_peers_args(&[]).unwrap());
+        assert!(parse_peers_args(&["--json".into()]).unwrap());
+        assert!(parse_peers_args(&["extra".into()]).is_err());
+
+        assert_eq!(
+            parse_revoke_args(&["peer-1".into()]).unwrap(),
+            ("peer-1", false)
+        );
+        assert_eq!(
+            parse_revoke_args(&["peer-1".into(), "--json".into()]).unwrap(),
+            ("peer-1", true)
+        );
+        assert_eq!(
+            parse_revoke_args(&["--json".into(), "legacy".into()]).unwrap(),
+            ("legacy", true)
+        );
+        assert!(parse_revoke_args(&[]).is_err());
+        assert!(parse_revoke_args(&["--json".into()]).is_err());
+        assert!(parse_revoke_args(&["a".into(), "b".into()]).is_err());
+    }
+
+    #[test]
+    fn formats_paired_peers_and_revoke_output_for_humans() {
+        assert_eq!(format_paired_peers(&[]), "No paired computers\n");
+        let peers = vec![
+            PairedPeer {
+                id: "peer-1".into(),
+                name: "Studio Mac".into(),
+                transport: "lan".into(),
+                legacy: false,
+                paired_at: Some("2026-12-29T01:02:00Z".into()),
+                last_connected_at: Some("2026-12-29T03:04:00Z".into()),
+                connected: true,
+                active_connections: 2,
+            },
+            PairedPeer {
+                id: "legacy".into(),
+                name: "Pre-upgrade pairings (shared credential)".into(),
+                transport: "legacy".into(),
+                legacy: true,
+                paired_at: None,
+                last_connected_at: None,
+                connected: false,
+                active_connections: 0,
+            },
+        ];
+        let text = format_paired_peers(&peers);
+        assert!(
+            text.contains("peer-1  Studio Mac  LAN  online (2)"),
+            "{text}"
+        );
+        assert!(text.contains("paired 2026-12-29 01:02 UTC"), "{text}");
+        assert!(text.contains("last 2026-12-29 03:04 UTC"), "{text}");
+        assert!(
+            text.contains(
+                "legacy  Pre-upgrade pairings (shared credential)  LAN / Tailscale  offline  paired —  last never"
+            ),
+            "{text}"
+        );
+
+        let revoked = RevokePeerResult {
+            revoked: true,
+            id: "peer-1".into(),
+            name: "Studio Mac".into(),
+            legacy: false,
+            peers: vec![],
+        };
+        assert_eq!(
+            format_revoke_result(&revoked),
+            "Revoked Studio Mac (peer-1)\n"
+        );
+    }
 }

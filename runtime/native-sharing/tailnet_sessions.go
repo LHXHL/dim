@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -31,6 +30,7 @@ type tailnetSessions struct {
 	tls      *tls.Config
 	pair     *pairInput
 	token    *credential
+	peers    *peerSessionRegistry
 	dialed   atomic.Bool
 	ended    chan struct{}
 }
@@ -62,6 +62,15 @@ var tailnetSessionRow = rutis.Define(rutis.Plugin[tailnetSessionConfig]{
 			}
 			s.tls.Certificates = []tls.Certificate{cert}
 			s.tls.NextProtos = append(s.tls.NextProtos, "dim-tailnet-pair/1")
+			peers, err := newPeerSessionRegistry(row, cfg.Terminal.SettingsDir, cfg.Terminal.Link, cfg.Terminal.Generation)
+			if err != nil {
+				return err
+			}
+			s.peers = peers
+			row.Effect(func(context.Context) error {
+				peers.close()
+				return nil
+			})
 		} else {
 			if cfg.Pair != nil {
 				s.token = &credential{}
@@ -126,7 +135,7 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 				close(s.ended)
 			}
 		}()
-		conn, err := s.admit(ctx, raw)
+		conn, peerID, err := s.admit(ctx, raw)
 		if err != nil {
 			if s.token != nil {
 				reason := err.Error()
@@ -145,6 +154,13 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 			}
 			return nil
 		}
+		if s.peers != nil {
+			connID, ok := s.peers.track(peerID, cancel)
+			if !ok {
+				return nil
+			}
+			defer s.peers.untrack(peerID, connID)
+		}
 		done, err := tcp.OpenManaged(ctx, s.terminal.row, conn, tcp.Sessions{Open: s.terminal.Open})
 		if err == nil {
 			<-done
@@ -154,9 +170,9 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 	return tcp.Near{Receive: func(_ context.Context, frame []byte) error { _, err := bridge.Write(frame); return err }, End: func(context.Context, tcp.CloseReason) error { cancel(); return nil }}, nil
 }
 
-func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, error) {
+func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, string, error) {
 	if err := raw.SetDeadline(time.Now().Add(tailnetAdmissionTimeout)); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var conn *tls.Conn
 	if s.token == nil {
@@ -165,28 +181,29 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 		conn = tls.Client(raw, s.tls)
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	switch conn.ConnectionState().NegotiatedProtocol {
 	case "dim-tailnet-pair/1":
 		if err := s.pairOverTLS(conn); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	case "dim-tailnet/1":
 		if s.pair != nil {
-			return nil, fmt.Errorf("%w: pairing protocol is unavailable", errTailnetIncompatible)
+			return nil, "", fmt.Errorf("%w: pairing protocol is unavailable", errTailnetIncompatible)
 		}
 	default:
-		return nil, errTailnetIncompatible
+		return nil, "", errTailnetIncompatible
 	}
+	peerID := ""
 	if s.token == nil {
 		var proof [secretSize]byte
 		if _, err := io.ReadFull(conn, proof[:]); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		st, err := readSettings(s.terminal.config.SettingsDir)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		code := byte(1)
 		switch {
@@ -194,36 +211,41 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 			code = 2
 		case st.Identity.generation() != s.terminal.config.Generation:
 			code = 3
-		case subtle.ConstantTimeCompare(st.Identity.Secret, proof[:]) != 1:
-			code = 4
+		default:
+			matchedID, matched := st.matchSecret(proof[:])
+			if !matched {
+				code = 4
+			} else {
+				peerID = matchedID
+			}
 		}
 		if _, err := conn.Write([]byte{code}); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if code != 1 {
-			return nil, errCredential
+			return nil, "", errCredential
 		}
 	} else {
 		if _, err := conn.Write(s.token.Secret); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		var ack [1]byte
 		if _, err := io.ReadFull(conn, ack[:]); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		switch ack[0] {
 		case 1:
 		case 2:
-			return nil, errors.New("sharing-disabled")
+			return nil, "", errors.New("sharing-disabled")
 		case 3:
-			return nil, errors.New("revoked")
+			return nil, "", errors.New("revoked")
 		case 4:
-			return nil, errors.New("admission-denied")
+			return nil, "", errors.New("admission-denied")
 		default:
-			return nil, errors.New("admission-malformed")
+			return nil, "", errors.New("admission-malformed")
 		}
 	}
-	return conn, raw.SetDeadline(time.Time{})
+	return conn, peerID, raw.SetDeadline(time.Time{})
 }
 
 func (s *tailnetSessions) pairOverTLS(conn *tls.Conn) error {

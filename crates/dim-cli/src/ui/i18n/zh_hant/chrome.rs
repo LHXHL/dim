@@ -20,6 +20,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "撤銷授權",
         "Device authorization" => "裝置授權",
         "Revoke access?" => "撤銷授權？",
+        "Paired computers" => "已配對電腦",
+        "Paired computer" => "已配對電腦",
+        "Pre-upgrade pairings (shared credential)" => "升級前的配對（共用憑證）",
+        "Online" => "在線",
+        "Offline" => "離線",
+        "Never" => "從未",
+        "LAN / Tailscale" => "區域網路 / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "列出透過區域網路或 Tailscale 配對的電腦。"
+        }
+        "No paired computers" => "尚無已配對電腦",
+        "Method: {method}" => "連線方式：{method}",
+        "Status: {status}" => "連線狀態：{status}",
+        "Paired: {time}" => "配對時間：{time}",
+        "Last connected: {time}" => "上次連線：{time}",
+        "Remove computer" => "移除電腦",
+        "Remove computer?" => "移除此電腦？",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "將立即中斷此電腦連線並要求重新配對，其他已配對電腦不受影響。"
+        }
         "Show QR code" => "顯示 QR 碼",
         "Account invitation" => "帳號邀請",
         "Generate a new code" => "重新產生",

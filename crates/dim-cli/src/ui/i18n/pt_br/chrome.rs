@@ -22,6 +22,28 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "Revogar acesso",
         "Device authorization" => "Autorização do dispositivo",
         "Revoke access?" => "Revogar acesso?",
+        "Paired computers" => "Computadores pareados",
+        "Paired computer" => "Computador pareado",
+        "Pre-upgrade pairings (shared credential)" => {
+            "Pareamentos anteriores à atualização (credencial compartilhada)"
+        }
+        "Online" => "Online",
+        "Offline" => "Offline",
+        "Never" => "Nunca",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "Lista computadores pareados via LAN ou Tailscale."
+        }
+        "No paired computers" => "Nenhum computador pareado",
+        "Method: {method}" => "Método: {method}",
+        "Status: {status}" => "Status: {status}",
+        "Paired: {time}" => "Pareado: {time}",
+        "Last connected: {time}" => "Última conexão: {time}",
+        "Remove computer" => "Remover computador",
+        "Remove computer?" => "Remover computador?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "Desconecta este computador e exige novo pareamento. Outros computadores pareados permanecem conectados."
+        }
         "Show QR code" => "Mostrar código QR",
         "Account invitation" => "Convite da conta",
         "Generate a new code" => "Gerar novo código",

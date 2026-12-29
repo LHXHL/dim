@@ -22,6 +22,28 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "Cabut akses",
         "Device authorization" => "Izin perangkat",
         "Revoke access?" => "Cabut akses?",
+        "Paired computers" => "Komputer terpasang",
+        "Paired computer" => "Komputer terpasang",
+        "Pre-upgrade pairings (shared credential)" => {
+            "Pemasangan sebelum pembaruan (kredensial bersama)"
+        }
+        "Online" => "Daring",
+        "Offline" => "Luring",
+        "Never" => "Belum pernah",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "Menampilkan komputer yang dipasangkan melalui LAN atau Tailscale."
+        }
+        "No paired computers" => "Belum ada komputer terpasang",
+        "Method: {method}" => "Metode: {method}",
+        "Status: {status}" => "Status: {status}",
+        "Paired: {time}" => "Dipasangkan: {time}",
+        "Last connected: {time}" => "Terakhir terhubung: {time}",
+        "Remove computer" => "Hapus komputer",
+        "Remove computer?" => "Hapus komputer?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "Memutus koneksi komputer ini dan memerlukan pemasangan ulang. Komputer terpasang lainnya tetap terhubung."
+        }
         "Show QR code" => "Tampilkan kode QR",
         "Account invitation" => "Undangan akun",
         "Generate a new code" => "Buat kode baru",

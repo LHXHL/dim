@@ -426,6 +426,8 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "environments.links.install",
     "environments.exposure.status",
     "environments.exposure.set",
+    "environments.exposure.peers",
+    "environments.exposure.revoke",
     "environments.shared.peers",
     "environments.shared.connect",
     "environments.shared.disconnect",
