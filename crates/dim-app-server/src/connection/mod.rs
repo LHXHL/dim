@@ -993,14 +993,16 @@ impl Connection {
                                                     features.push(usage);
                                                 }
                                                 let tool_live = dim_agent_types::TOOL_LIVE_FEATURE;
-                                                if dim_agent_runtime::has_part(
-                                                    &self.hub.parts,
-                                                    dim_agent_runtime::PartScope::Session,
-                                                    "ToolMethods",
-                                                ) && params
-                                                    .features
-                                                    .iter()
-                                                    .any(|f| f == tool_live)
+                                                let installed = |name| {
+                                                    dim_agent_runtime::has_part(
+                                                        &self.hub.parts,
+                                                        dim_agent_runtime::PartScope::Session,
+                                                        name,
+                                                    )
+                                                };
+                                                if params.features.iter().any(|f| f == tool_live)
+                                                    && installed("ToolMethods")
+                                                    && installed("ToolLive")
                                                 {
                                                     features.push(tool_live);
                                                 }

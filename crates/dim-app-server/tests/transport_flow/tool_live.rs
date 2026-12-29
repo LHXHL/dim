@@ -126,6 +126,25 @@ async fn step(client: &mut Client, name: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_omits_tool_live_when_only_tool_methods_are_installed() {
+    let store = Store::new();
+    let mut parts = None;
+    let (server, _) = launch_with(Arc::new(MockTools), store.config(), |builder| {
+        builder.feature(Feature::new("ToolLive")).exclude_part("ToolLive");
+        parts = Some(builder.parts());
+    })
+    .await;
+    let parts = parts.unwrap();
+    let session = dim_agent_runtime::PartScope::Session;
+    assert!(dim_agent_runtime::has_part(&parts, session, "ToolMethods"));
+    assert!(!dim_agent_runtime::has_part(&parts, session, "ToolLive"));
+    let client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    assert!(!has_feature(&client, TOOL_LIVE_FEATURE));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_live_questions_respect_opt_in_publication_answer_and_cancel() {
     let store = Store::new();
     let server = launch_live(&store).await;
