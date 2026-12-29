@@ -158,6 +158,10 @@ async fn promoted_pair(action: Action) {
         .await
         .send(Ok(()))
         .expect("other client stays running");
+    if action != Action::Close {
+        f.peer.ended(2).await;
+        assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    }
     settled("other finished", session.idle("main"))
         .await
         .unwrap();
@@ -267,7 +271,13 @@ async fn another_clients_opener_runs_or_its_deletion_unblocks_the_retry() {
             let retry = relay.next("session.stop").await;
             answer_stop(&mut relay, retry, &sid, "turnStopped").await;
         }
+        f.model.1.store(true, Ordering::SeqCst);
         gate.proceed.notify_one();
+        if !delete {
+            f.call().await.send(Ok(())).expect("other opener runs");
+        }
+        f.peer.ended(if delete { 1 } else { 2 }).await;
+        assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
         settled("natural completion", session.idle("main"))
             .await
             .unwrap();
