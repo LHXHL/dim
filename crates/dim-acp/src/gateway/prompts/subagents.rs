@@ -234,19 +234,19 @@ impl Subagents {
                     } else {
                         return;
                     };
-                if self
-                    .members
-                    .get(&session_id)
-                    .is_none_or(|member| member.current.as_deref() != Some(&data.request_event_id))
-                {
+                let Some(member) = self.members.get_mut(&session_id) else {
+                    return;
+                };
+                let missing_reason = member.current.is_none()
+                    && member.state_op.as_ref() == Some(&data.request_event_id)
+                    && matches!(&member.state, Some(StateUpdate::Idle(idle)) if idle.stop_reason.is_none());
+                if member.current.as_ref() != Some(&data.request_event_id) && !missing_reason {
                     return;
                 }
                 let state = outcome_state(&data.outcome);
-                if let Some(member) = self.members.get_mut(&session_id) {
-                    member.current = None;
-                    member.position = None;
-                    member.state_op = Some(data.request_event_id.clone());
-                }
+                member.current = None;
+                member.position = None;
+                member.state_op = Some(data.request_event_id.clone());
                 match sink {
                     Sink::Live(sent) => self.report(&session_id, state, title_update, sent),
                     Sink::Replay(_) => {
