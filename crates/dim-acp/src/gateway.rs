@@ -220,6 +220,19 @@ pub(crate) struct HistoryPage {
 
 const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
+const V2_REQUIRED_FEATURES: &[&str] = &[
+    "session.create",
+    "session.history",
+    "session.attach.expectedCwd",
+    "session.turn.get",
+    "session.history.latestTurn",
+    "session.input.acrossBranches",
+    "session.stop.turnId",
+    dim_agent_types::TOOL_LIVE_FEATURE,
+    "session.submit.requireDefault",
+    "session.branches",
+];
+
 pub(crate) struct RecoveredSession {
     prepared: Prepared,
     input: Option<String>,
@@ -1368,6 +1381,14 @@ impl Gateway {
         });
     }
 
+    fn missing_v2_features(&self) -> Vec<&'static str> {
+        V2_REQUIRED_FEATURES
+            .iter()
+            .copied()
+            .filter(|method| !self.rpc.supports(method))
+            .collect()
+    }
+
     fn request(&mut self, request: UntypedMessage, reply: Responder) -> Result<(), Error> {
         if self.recovering || !self.rpc.ready() {
             return reply.respond_with_error(rpc::unavailable());
@@ -1386,22 +1407,9 @@ impl Gateway {
                 let init = read!(v2::InitializeRequest);
                 self.declarations =
                     crate::lody::Declarations::read_v2(init.capabilities.meta.as_ref());
-                if ![
-                    "session.create",
-                    "session.history",
-                    "session.attach.expectedCwd",
-                    "session.turn.get",
-                    "session.history.latestTurn",
-                    "session.input.acrossBranches",
-                    "session.stop.turnId",
-                    dim_agent_types::TOOL_LIVE_FEATURE,
-                    "session.submit.requireDefault",
-                    "session.branches",
-                ]
-                .iter()
-                .all(|method| self.rpc.supports(method))
-                {
-                    return reply.respond_with_error(rpc::unavailable());
+                let missing = self.missing_v2_features();
+                if !missing.is_empty() {
+                    return reply.respond_with_error(rpc::missing_features(&missing));
                 }
                 self.form = init
                     .capabilities
@@ -5992,6 +6000,9 @@ impl Gateway {
                 generation,
                 deadline,
             }) if generation == self.rpc.generation() && self.rpc.ready() => {
+                if self.protocol == ProtocolVersion::V2 && !self.missing_v2_features().is_empty() {
+                    return self.fail_connection();
+                }
                 self.restore(same_instance, generation, deadline)
             }
             Some(Native::Restored { .. }) => {}

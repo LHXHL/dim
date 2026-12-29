@@ -800,3 +800,31 @@ async fn rejected_v2_question_answer_does_not_reopen_after_withdrawal() {
     expect_no_frames(&mut h, &mut c, 4).await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn reconnect_to_server_missing_tool_live_fails_connection() {
+    let (mut h, mut c) = open_live().await;
+    let form = open_waiting_question(&mut h, &mut c).await;
+
+    c.frames.send(json!("missing-tool-live")).unwrap();
+    let withdrawn = h.frame().await;
+    assert_eq!(withdrawn["method"], "$/cancel_request");
+    assert_eq!(withdrawn["params"]["requestId"], form["id"]);
+    assert_eq!(c.next_method().await, "reconnected");
+
+    let error = timeout_at(h.deadline, &mut h.finished)
+        .await
+        .expect("gateway fails before deadline")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("daemon_unavailable"), "{error}");
+    let _ = h.read_until_close().await;
+    assert!(
+        c.methods.try_recv().is_err(),
+        "gateway must not keep retrying attach after missing capability"
+    );
+    drop(c);
+    h.dispose().await;
+    h.root.shutdown().await.unwrap();
+    timeout_at(h.deadline, h.server).await.unwrap().unwrap();
+}

@@ -88,6 +88,17 @@ pub(crate) fn unavailable() -> Error {
     .data(json!({"code":"daemon_unavailable"}))
 }
 
+pub(crate) fn missing_features(missing: &[&str]) -> Error {
+    Error::new(
+        -32001,
+        format!(
+            "App Server does not support required ACP v2 capabilities: {}",
+            missing.join(", ")
+        ),
+    )
+    .data(json!({"code":"daemon_unavailable"}))
+}
+
 pub(crate) fn boundary(error: dim_client::Error) -> Error {
     if let Some(error) = error.downcast_ref::<dim_client::RpcError>() {
         let app = error

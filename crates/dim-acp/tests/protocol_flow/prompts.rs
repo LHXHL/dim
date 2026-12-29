@@ -563,6 +563,10 @@ async fn only_v2_requires_cross_branch_receipts_and_targeted_stops() {
                 .await;
             if v2 {
                 assert_eq!(frame["error"]["code"], -32001, "{frame}");
+                assert_eq!(frame["error"]["data"]["code"], "daemon_unavailable", "{frame}");
+                let message = frame["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(feature), "{frame}");
+                assert!(!message.contains("may have been accepted"), "{frame}");
             } else {
                 assert_eq!(frame["result"]["protocolVersion"], 1, "{frame}");
             }

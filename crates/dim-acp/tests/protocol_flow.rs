@@ -127,7 +127,10 @@ async fn greeted(
         list.iter()
             .any(|item| item == dim_agent_types::TOOL_LIVE_FEATURE)
     });
-    if offered_tool_live && daemon != Daemon::Missing(dim_agent_types::TOOL_LIVE_FEATURE) {
+    if instance != "missing-tool-live"
+        && offered_tool_live
+        && daemon != Daemon::Missing(dim_agent_types::TOOL_LIVE_FEATURE)
+    {
         features.push(dim_agent_types::TOOL_LIVE_FEATURE);
     }
     if matches!(
