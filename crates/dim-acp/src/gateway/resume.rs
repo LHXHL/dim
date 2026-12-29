@@ -70,6 +70,9 @@ impl Pending {
         self.held.bytes += size(&update)?;
         self.held.output.push_back(match (sequence, update) {
             (Some(seq), Update::ToolCallUpdate(tool)) => Output::Tool(seq, Box::new(tool)),
+            (Some(seq), Update::CompactionUpdate(compaction)) => {
+                Output::Compaction(seq, Box::new(compaction))
+            }
             (_, update) => Output::Update(Box::new(update)),
         });
         Ok(())
@@ -132,8 +135,20 @@ impl Pending {
         } else {
             None
         };
-        for update in state.into_iter().chain(updates) {
-            self.update(update, Some(seq))?;
+        let updates_first = matches!(
+            &notice.event.content,
+            EventContent::CompactionStart(_)
+                | EventContent::Compaction(_)
+                | EventContent::CompactionSummary(_)
+        );
+        if updates_first {
+            for update in updates.into_iter().chain(state) {
+                self.update(update, Some(seq))?;
+            }
+        } else {
+            for update in state.into_iter().chain(updates) {
+                self.update(update, Some(seq))?;
+            }
         }
         if !current {
             return Ok(true);
@@ -167,6 +182,7 @@ enum Output {
     Content(Box<Event>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
+    Compaction(u64, Box<v2::CompactionUpdate>),
     Update(Box<Update>),
 }
 
@@ -524,6 +540,7 @@ impl Session {
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
+        self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
         self.v2.turn_inputs.clear();
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
@@ -976,7 +993,37 @@ async fn prepare(
     goals: bool,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
-    let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
+    let attached = match step(attach_session(rpc, id, Some(cwd.clone()), None)).await {
+        Ok(attached) => attached,
+        Err(error)
+            if error.data.as_ref().is_some_and(|data| {
+                matches!(
+                    data["nativeAppError"].as_str(),
+                    Some("provider_route_unavailable" | "provider_route_disabled")
+                )
+            }) && rpc.supports("session.model.update.requireExpiredRoute")
+                && rpc.supports("session.model.get") =>
+        {
+            let Some(model) = args
+                .config_options
+                .iter()
+                .find(|option| option.config_id.0.as_ref() == "model")
+                .and_then(|option| option.value.as_id())
+            else {
+                return Err(error);
+            };
+            if step(Config::recover_model(rpc, id, Some(&cwd), &model.0, true))
+                .await
+                .is_err()
+            {
+                return Err(error);
+            }
+            step(attach_session(rpc, id, Some(cwd.clone()), None))
+                .await
+                .map_err(|_| error)?
+        }
+        Err(error) => return Err(error),
+    };
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
     let active_match = active.filter(|(name, _, _)| name == branch);
@@ -1181,6 +1228,7 @@ async fn snapshot(
     let (mut updates, mut questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
         updates = session.v2.tools.calls(false);
+        updates.extend(session.active_compactions(None, None));
     }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
@@ -1557,6 +1605,9 @@ impl Replay {
                 publisher.send(id, data, None).await?;
             }
             if ancestor {
+                for update in s.cancel_active_compactions("Cancelled: branch ended") {
+                    publisher.emit(id, update, None).await?;
+                }
                 s.v2.activity = Default::default();
                 s.v2.tools = Default::default();
             }
@@ -1930,8 +1981,8 @@ impl Gateway {
                     for update in s.v2.tools.release() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
-                    if let Some(idle) = s.retire_compactions() {
-                        self.update_v2(&id, idle)?;
+                    for update in s.retire_compactions() {
+                        s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
                     self.update_configured(&id).await?;
                 }
@@ -1975,9 +2026,16 @@ impl Gateway {
                         }
                         let reopening = s.v2.close_report.take().is_some();
 
-                        let old = if moved { s.switch_v2() } else { None };
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        updates
+                            .extend(session.active_compactions(None, Some(&s.v2.compaction_ended)));
+                        let old = if moved {
+                            s.switch_v2()
+                        } else {
+                            s.refresh_compactions(&session.v2.activity, &mut updates)
+                        };
+                        let old_settled = old.iter().any(|u| matches!(u, Update::StateUpdate(_)));
                         s.adopt(*session, questions);
                         if snapshot_is_current {
                             s.interaction_update(
@@ -1987,7 +2045,7 @@ impl Gateway {
                             );
                         }
                         let current = s.snapshot(None);
-                        let current = if old.is_some() {
+                        let current = if old_settled {
                             (s.active_v2() || !updates.is_empty()).then_some(current)
                         } else {
                             (reopening || before != current).then_some(current)
@@ -2042,6 +2100,7 @@ impl Gateway {
                     self.load_image(id.clone(), input, read);
                 }
             }
+            self.commands(&id)?;
         }
         if branch_moved {
             self.clear_suggestion(&id)?;
@@ -2239,6 +2298,16 @@ impl Gateway {
                 Output::Tool(sequence, tool) => {
                     if !s.v2.tools.covered(tool.tool_call_id.0.as_ref(), sequence) {
                         s.send_update(&self.cx, &self.outbox, id, Update::ToolCallUpdate(*tool))?;
+                    }
+                }
+                Output::Compaction(sequence, compaction) => {
+                    if sequence > s.projection.through {
+                        s.send_update(
+                            &self.cx,
+                            &self.outbox,
+                            id,
+                            Update::CompactionUpdate(*compaction),
+                        )?;
                     }
                 }
                 Output::Update(mut update) => {
@@ -2488,7 +2557,7 @@ impl Gateway {
                 .drain_held(&id, std::mem::take(&mut pending.held))
                 .await?;
         }
-        let mut moved_idle = None;
+        let mut moved_idle = Vec::new();
         let mut resets = Vec::new();
         let mut provider_moved = false;
         let updates = match state {
@@ -2508,7 +2577,9 @@ impl Gateway {
                 s.v2.activity.reported = false;
                 s.v2.turn_inputs.clear();
                 s.title_revision = None;
-                s.v2.tools.calls(false)
+                let mut updates = s.v2.tools.calls(false);
+                updates.extend(s.active_compactions(Some(s.projection.through), None));
+                updates
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,
@@ -2527,6 +2598,13 @@ impl Gateway {
                     );
                     if previous.projection.branch != session.projection.branch {
                         moved_idle = previous.switch_v2();
+                        moved_idle.retain(|update| match update {
+                            Update::CompactionUpdate(c) => !session
+                                .v2
+                                .compaction_ended
+                                .contains(c.compaction_id.0.as_ref()),
+                            _ => true,
+                        });
                     } else if pending.replay {
                         if previous.received_through() >= session.projection.through {
                             let cut = session.v2.activity.config_through;
@@ -2550,6 +2628,9 @@ impl Gateway {
                             .v2
                             .tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        updates.extend(
+                            session.active_compactions(None, Some(&previous.v2.compaction_ended)),
+                        );
                     }
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
@@ -2585,9 +2666,11 @@ impl Gateway {
             None if !s.v2.activity.reported => s.snapshot(None),
             state => state,
         };
+        let commands = crate::commands::v2_commands(&s.config);
+        s.v2.available_commands = commands.clone();
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
-            .available_commands(crate::commands::v2_commands(&s.config))
+            .available_commands(commands)
             .meta(crate::lody::model_capabilities_v2(
                 &s.config,
                 s.agent_id.as_deref(),
@@ -2613,4 +2696,304 @@ impl Gateway {
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
+
+    pub(super) fn fork_v2(&mut self, raw: Value, reply: Responder) -> Result<(), Error> {
+        if raw.get("cursorId").is_some_and(|value| !value.is_null()) {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let args = match params::<v2::ForkSessionRequest>(raw) {
+            Ok(args) => args,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        let mut ids = HashSet::new();
+        if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
+            return reply.respond_with_error(error);
+        }
+        if args.system_prompt.is_some()
+            || !args.config_options.is_empty() && !self.options_supported()
+            || args.config_options.iter().any(|item| {
+                !ids.insert(&item.config_id)
+                    || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
+            })
+            || !args.mcp_servers.is_empty() && !self.mcp.supported()
+        {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        let servers = match crate::mcp::v2_servers(
+            args.mcp_servers,
+            self.rpc.supports("mcp.temporary.stdio"),
+        ) {
+            Ok(servers) => servers,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if self.sessions.len() + self.resumes.len() + self.creating >= 128 {
+            return reply.respond_with_error(busy());
+        }
+        self.creating += 1;
+        let rpc = self.rpc.clone();
+        let admission = self.provider_route_admission.clone();
+        let mcp = self.mcp.clone();
+        let goals = self.goals();
+        let source = args.session_id.to_string();
+        let path = args.cwd.into_inner();
+        let options = args.config_options;
+        self.spawn(async move {
+            let mut created_id = None;
+            let result = async {
+                let cwd = canonical(&path).await?;
+                let listed: Vec<SessionInfo> = rpc
+                    .typed(
+                        if rpc.supports("session.summaries") {
+                            "session.summaries"
+                        } else {
+                            "session.list"
+                        },
+                        json!({}),
+                    )
+                    .await?;
+                let Some(found) = listed.into_iter().find(|s| s.session_id == source) else {
+                    return Err(v2::Error::session_not_found(source).into());
+                };
+                if found.cwd != cwd {
+                    return Err(Error::invalid_params());
+                }
+                let state: Value = rpc
+                    .call(
+                        "session.turn.get",
+                        json!({"sessionId": source, "branchId": ROOT_BRANCH_ID}),
+                    )
+                    .await?;
+                let at = state["through"]
+                    .as_u64()
+                    .ok_or_else(Error::internal_error)?;
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Fork {
+                    session_id: String,
+                    at: u64,
+                }
+                let _route_admission = admission.read_owned().await;
+                let created: Created = rpc
+                    .typed(
+                        "session.fork",
+                        encode_native(Fork {
+                            session_id: source,
+                            at,
+                        })?,
+                    )
+                    .await?;
+                let id = created.session_id;
+                created_id = Some(id.clone());
+                let attached = attach_session(&rpc, &id, None, None).await?;
+                let setup = async {
+                    let tree = if rpc.supports("session.branches") {
+                        Some(directory(&rpc, &id).await?)
+                    } else {
+                        None
+                    };
+                    let branch = default_branch(tree.as_ref(), &attached).to_owned();
+                    let mut config = branch_config(&rpc, &id, &branch, Some(&attached)).await?;
+                    for option in options {
+                        if let Some(value) = option.value.as_id() {
+                            match step(config.clone().set(
+                                &rpc,
+                                &id,
+                                &branch,
+                                &option.config_id.0,
+                                &value.0,
+                                true,
+                            ))
+                            .await
+                            {
+                                Ok(updated) => config = updated.config,
+                                Err(error)
+                                    if error.code
+                                        == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                                        && error.data.is_none() => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    let cut =
+                        if rpc.supports("session.model.get") || rpc.supports("session.branches") {
+                            refresh_config(&rpc, &id, &branch, &mut config, None).await?
+                        } else {
+                            let state: TurnRead = step(rpc.typed(
+                                "session.turn.get",
+                                encode_native(Target {
+                                    session_id: &id,
+                                    branch_id: &branch,
+                                })?,
+                            ))
+                            .await?;
+                            if config.preset.is_some() {
+                                config.preset = Some(
+                                    step(crate::config::permission(&rpc, &id, &branch))
+                                        .await?
+                                        .policy
+                                        .preset,
+                                );
+                            }
+                            state.through
+                        };
+                    let tree = if rpc.supports("session.branches") {
+                        Some(directory(&rpc, &id).await?)
+                    } else {
+                        tree
+                    };
+                    let staged = mcp.stage(&id, servers)?;
+                    if let Err(error) = step(staged.ensure(&id)).await {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), staged.release(&id)).await;
+                        return Err(error);
+                    }
+                    let goal = if goals && config.methods.contains("session.goal.get") {
+                        step(super::read_goal(&rpc, &id, &branch, cut)).await.ok()
+                    } else {
+                        None
+                    };
+                    let mut session = Box::new(Session {
+                        v2: prompts::State::default(),
+                        suggestion: suggestion::State::Idle,
+                        goal: goal::State::default(),
+                        grantable: attached.origin.as_deref().is_some_and(|o| o != "internal")
+                            && attached.parent_session_id.is_none(),
+                        projection: Projection::new(&branch, cwd.clone(), false),
+                        cwd,
+                        config,
+                        agent_id: attached.agent_id.clone(),
+                        prompt: None,
+                        command: None,
+                        configuring: false,
+                        config_delivery: ConfigDelivery::Live,
+                        images: Default::default(),
+                        policy_revision: 0,
+                        model_through: cut,
+                        questions: Default::default(),
+                        question_through: HashMap::new(),
+                        usage_pending: false,
+                        usage_again: false,
+                        usage_sent: false,
+                        usage_scope: None,
+                        title_revision: None,
+                        subagents: Default::default(),
+                        stopping: false,
+                        removal: None,
+                        pending_remove: None,
+                        recovery: None,
+                        chain: None,
+                        before: None,
+                    });
+                    session.projection.through = cut;
+                    session.v2.activity.config_through = cut;
+                    if let Some(tree) = &tree {
+                        session.v2.default_through = default_through(tree);
+                    }
+                    Ok(Forked {
+                        id: id.clone(),
+                        session,
+                        mcp: staged,
+                        tree,
+                        goal,
+                        title: attached.title,
+                        title_revision: attached.title_revision,
+                        title_source: attached.title_source,
+                    })
+                }
+                .await;
+                if setup.is_err() {
+                    let _ = rpc
+                        .call(
+                            "session.detach",
+                            encode_native(SessionId { session_id: &id })?,
+                        )
+                        .await;
+                }
+                setup
+            }
+            .await;
+            Work::Forked {
+                reply,
+                created: created_id,
+                result,
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) async fn finish_fork_v2(
+        &mut self,
+        reply: Responder,
+        created: Option<String>,
+        result: Result<Forked, Error>,
+    ) -> Result<(), Error> {
+        match result {
+            Ok(Forked {
+                id,
+                mut session,
+                mcp,
+                tree,
+                goal,
+                title,
+                title_revision,
+                title_source,
+            }) => {
+                let retired = self.mcp.replace(&id, mcp);
+                self.tasks.spawn(retired);
+                self.next_preparation += 1;
+                session.goal = goal::State::new(self.next_preparation);
+                if self.declarations.usage {
+                    let mut scope = crate::lody::UsageScope::new(true);
+                    scope.resume(tree, &session.projection.branch, session.projection.through);
+                    session.usage_scope = Some(scope);
+                }
+                let commands = crate::commands::v2_commands(&session.config);
+                session.v2.available_commands = commands.clone();
+                let meta = crate::lody::model_capabilities_v2(
+                    &session.config,
+                    session.agent_id.as_deref(),
+                    self.declarations.lody,
+                );
+                let response = v2::ForkSessionResponse::new(id.clone())
+                    .config_options(session.config.v2_options())
+                    .available_commands(commands)
+                    .meta(meta);
+                self.sessions.insert(id.clone(), Slot::Ready(session));
+                reply.respond(response)?;
+                if let Some(read) = goal {
+                    if read.goal.is_some() {
+                        self.goal_read(&id, Some(read))?;
+                    } else if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                        session.goal.adopt(read);
+                    }
+                }
+                if title_revision > 0 {
+                    self.title(&id, title, title_revision, title_source).await?;
+                }
+                self.usage(&id);
+                Ok(())
+            }
+            Err(mut error) => {
+                if let Some(id) = created {
+                    if let Some(Value::Object(data)) = &mut error.data {
+                        data.insert("sessionId".into(), json!(id));
+                    } else {
+                        error.data = Some(json!({"sessionId": id}));
+                    }
+                }
+                reply.respond_with_error(error)
+            }
+        }
+    }
+}
+
+pub(crate) struct Forked {
+    id: String,
+    session: Box<Session>,
+    mcp: crate::mcp::Bindings,
+    tree: Option<BranchDirectory>,
+    goal: Option<GoalRead>,
+    title: Option<String>,
+    title_revision: u64,
+    title_source: Option<String>,
 }

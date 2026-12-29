@@ -645,6 +645,7 @@ fn history(updates: &[Value]) -> &[Value] {
                 | "agent_thought"
                 | "agent_thought_chunk"
                 | "tool_call_update"
+                | "compaction_update"
         )
     )));
     assert!(
@@ -742,13 +743,18 @@ async fn replay_from_start_keeps_all_released_messages_across_display_pages_and_
     reader.initialize().await;
     reader.ok("session/resume", replay()).await;
     let messages = history(&reader.updates);
-    assert_eq!(messages.len(), ids.len() + 1);
+    assert_eq!(messages.len(), ids.len() + 2);
     for (i, id) in ids.iter().enumerate() {
         assert_eq!(messages[i]["messageId"], *id);
         assert_eq!(messages[i]["content"][0]["text"], format!("note-{i}"));
     }
     assert_eq!(messages[ids.len()]["messageId"], picture.id);
     assert_eq!(messages[ids.len()]["content"][0]["data"], png);
+    assert_eq!(
+        messages[ids.len() + 1]["sessionUpdate"],
+        "compaction_update"
+    );
+    assert_eq!(messages[ids.len() + 1]["status"], "completed");
     reader.finish().await;
 
     let start = serde_json::from_value(json!({"trigger":"manual","strategy":"summary",
@@ -779,9 +785,11 @@ async fn replay_from_start_keeps_all_released_messages_across_display_pages_and_
     reader
         .updates
         .retain(|u| u["sessionUpdate"] != "session_info_update");
-    assert_eq!(reader.updates.len(), 1);
-    assert_eq!(reader.updates[0]["sessionUpdate"], "state_update");
-    assert_eq!(reader.updates[0]["state"], "running");
+    assert_eq!(reader.updates.len(), 2, "{:?}", reader.updates);
+    assert_eq!(reader.updates[0]["sessionUpdate"], "compaction_update");
+    assert_eq!(reader.updates[0]["status"], "in_progress");
+    assert_eq!(reader.updates[1]["sessionUpdate"], "state_update");
+    assert_eq!(reader.updates[1]["state"], "running");
     reader.finish().await;
     drop((native, line, session));
     peer.finish().await;
@@ -2730,4 +2738,215 @@ async fn reconnect_resumes_a_tool_approved_elsewhere_while_another_still_waits()
     assert_eq!(observer.states(), ["running"]);
     pair.finish_observed(observer).await;
     bridge.await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_update_matches_live_and_replay_on_real_server() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-replay-");
+    let cwd = home.path().canonicalize().unwrap();
+    let opened = peer.ok("session/new", json!({"cwd":cwd})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    for n in 1..=3 {
+        peer.ok(
+            "session/prompt",
+            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
+        )
+        .await;
+        peer.ended(n).await;
+    }
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("compaction started", gate.ready.notified()).await;
+    peer.wait_update(|u| u["sessionUpdate"] == "compaction_update" && u["status"] == "in_progress")
+        .await;
+    gate.proceed.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), peer.ended(1))
+        .await
+        .unwrap();
+    let live: Vec<_> = peer
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .cloned()
+        .collect();
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(live[0]["status"], "in_progress");
+    assert_eq!(live[1]["status"], "completed");
+    assert_eq!(live[0]["compactionId"], live[1]["compactionId"]);
+    assert!(live[1].get("error").is_none(), "{live:?}");
+    let end_pos = peer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "compaction_update" && u["status"] == "completed")
+        .unwrap();
+    let idle_pos = peer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "state_update" && u["state"] == "idle")
+        .unwrap();
+    assert!(end_pos < idle_pos, "{:?}", peer.updates);
+
+    let mut observer = Peer::connect(&server).await;
+    observer.initialize().await;
+    observer
+        .ok(
+            "session/resume",
+            json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    let replay_pos = observer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let replayed: Vec<_> = observer.updates[..replay_pos]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .cloned()
+        .collect();
+    assert_eq!(replayed, live, "replayed={replayed:?} live={live:?}");
+    observer.finish().await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_copies_history_accepts_prompt_and_replays_on_real_server() {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    f.peer
+        .ok("session/prompt", prompt(&f.id, "before fork"))
+        .await;
+    f.peer.ended(1).await;
+
+    let cwd = f.store.0.canonicalize().unwrap();
+    let forked = f
+        .peer
+        .ok("session/fork", json!({"sessionId":f.id,"cwd":cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, f.id);
+
+    f.peer
+        .ok("session/prompt", prompt(&fork_id, "after fork"))
+        .await;
+    f.peer.ended(2).await;
+
+    let mut observer = Peer::connect(&f.server).await;
+    observer.initialize().await;
+    observer
+        .ok(
+            "session/resume",
+            json!({"sessionId":fork_id,"cwd":cwd,"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    let replay_pos = observer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let user_texts: Vec<_> = observer.updates[..replay_pos]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .filter_map(|u| u["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(user_texts, ["before fork", "after fork"]);
+    observer.finish().await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_real_server() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let home = temp_dir("acp-compact-return-");
+    let cwd = home.path().canonicalize().unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let opened = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":cwd,
+                "tools":["branch"],
+                "permissionPolicy":{"allowedTools":["branch"]},
+                "model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&opened);
+    let id = opened["result"]["sessionId"].as_str().unwrap();
+    let main = json!({"sessionId":id,"branchId":"main"});
+    for n in 1..=3 {
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":format!("{}-{n}","hello ".repeat(24))}),
+                )
+                .await,
+        );
+        assert_ok(&native.rpc("session.idle", main.clone()).await);
+    }
+    let at = native.rpc("session.turn.get", main.clone()).await;
+    let branch = native
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at["result"]["through"],"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = json!({"sessionId":id,"branchId":branch["result"]["branch"]["branchId"]});
+    assert_ok(&native.rpc("session.idle", child.clone()).await);
+    assert_ok(&native.rpc("session.idle", main.clone()).await);
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    peer.updates.clear();
+
+    let mut owner = Client::new_version(&server, false, 3).await;
+    let compact = owner.send("session.context.compact", main.clone()).await;
+    settled("compaction started", gate.ready.notified()).await;
+    peer.wait_update(|u| u["state"] == "running").await;
+    assert_ok(&native.rpc("session.branch_set_default", child).await);
+    peer.wait_update(|u| u["state"] == "idle").await;
+    let first = std::mem::take(&mut peer.updates);
+
+    assert_ok(&native.rpc("session.branch_set_default", main).await);
+    peer.wait_update(|u| u["state"] == "running").await;
+    gate.proceed.notify_one();
+    assert_eq!(
+        owner.response(compact).await["result"]["status"],
+        "completed"
+    );
+    peer.wait_update(|u| u["state"] == "idle").await;
+    let later = std::mem::take(&mut peer.updates);
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let first_statuses: Vec<_> = first
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .map(|u| (u["compactionId"].as_str(), u["status"].as_str()))
+        .collect();
+    assert_eq!(first_statuses.len(), 2, "{first_statuses:?}");
+    assert_eq!(first_statuses[0].1, Some("in_progress"));
+    assert_eq!(first_statuses[1].1, Some("cancelled"));
+    assert_eq!(first_statuses[0].0, first_statuses[1].0);
+    let later_compactions: Vec<_> = later
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .collect();
+    assert!(
+        later_compactions.is_empty(),
+        "unexpected compaction_update after return: {later_compactions:?}"
+    );
 }

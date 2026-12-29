@@ -107,6 +107,11 @@ pub(crate) enum Work {
         servers: crate::mcp::Servers,
         result: Result<(Created, OwnedRwLockReadGuard<()>), Error>,
     },
+    Forked {
+        reply: Responder,
+        created: Option<String>,
+        result: Result<resume::Forked, Error>,
+    },
     History {
         id: String,
         reply: Responder,
@@ -926,6 +931,8 @@ impl Gateway {
         session.delete = rpc
             .supports("session.delete")
             .then(v2::SessionDeleteCapabilities::new);
+        session.fork = (rpc.supports("session.fork") && rpc.supports("session.turn.get"))
+            .then(v2::SessionForkCapabilities::new);
         v2::InitializeResponse::new(
             self.protocol,
             v2::Implementation::new("dimcode", &self.version),
@@ -1251,10 +1258,11 @@ impl Gateway {
                 return Ok(());
             }
             let options = session.config.v2_options();
-            return self.update_v2(
+            self.update_v2(
                 id,
                 v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(options)),
-            );
+            )?;
+            return self.commands(id);
         }
         let options = session.config.options();
         self.update(
@@ -1548,6 +1556,11 @@ impl Gateway {
                 {
                     crate::lody::Controls::default()
                 }
+                "session/fork"
+                    if !rpc.supports("session.fork") || !rpc.supports("session.turn.get") =>
+                {
+                    return reply.respond_with_error(Error::method_not_found());
+                }
                 "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
                     crate::lody::Controls::default()
                 }
@@ -1555,6 +1568,7 @@ impl Gateway {
                 | "providers/set"
                 | "providers/disable"
                 | "session/new"
+                | "session/fork"
                 | "session/list"
                 | "session/close"
                 | "session/delete"
@@ -1944,6 +1958,9 @@ impl Gateway {
                 }
             }
             "session/fork" if self.rpc.supports("session.fork") => {
+                if v2 {
+                    return self.fork_v2(request.params, reply);
+                }
                 let expected_config = (controls.configuration
                     != SessionConfigExpectation::default())
                 .then_some(controls.configuration);
@@ -2317,7 +2334,7 @@ impl Gateway {
                     && rpc.supports("session.model.get")
                 {
                     self.spawn(async move {
-                        let result = Config::recover_model(&rpc, &id, &value)
+                        let result = Config::recover_model(&rpc, &id, None, &value, false)
                             .await
                             .map(|config| crate::config::UpdatedConfig {
                                 config,
@@ -2848,6 +2865,12 @@ impl Gateway {
                     }
                     return reply.respond_with_error(error);
                 }
+                Work::Forked { reply, created, .. } => {
+                    self.creating -= 1;
+                    return self
+                        .finish_fork_v2(reply, created, Err(rpc::unavailable()))
+                        .await;
+                }
                 Work::Initialized { reply, .. } => {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
@@ -3000,6 +3023,14 @@ impl Gateway {
                     }
                     Err(error) => reply.respond_with_error(error)?,
                 }
+            }
+            Work::Forked {
+                reply,
+                created,
+                result,
+            } => {
+                self.creating -= 1;
+                self.finish_fork_v2(reply, created, result).await?;
             }
             Work::History {
                 id,
@@ -3267,9 +3298,11 @@ impl Gateway {
                                 session.agent_id.as_deref(),
                                 self.declarations.lody,
                             );
+                            let commands = crate::commands::v2_commands(&session.config);
+                            session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
-                                .available_commands(crate::commands::v2_commands(&session.config))
+                                .available_commands(commands)
                                 .meta(meta)
                         });
                         let state = if opened.is_some() {
@@ -5209,8 +5242,20 @@ impl Gateway {
                 &self.interactions,
                 prompts::InteractionChange::Event(&notice.event.content),
             );
-            for update in state.into_iter().chain(updates) {
-                session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+            let updates_first = matches!(
+                &notice.event.content,
+                EventContent::CompactionStart(_)
+                    | EventContent::Compaction(_)
+                    | EventContent::CompactionSummary(_)
+            );
+            if updates_first {
+                for update in updates.into_iter().chain(state) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
+            } else {
+                for update in state.into_iter().chain(updates) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
             }
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;
@@ -5434,23 +5479,38 @@ impl Gateway {
         }
     }
 
-    fn commands(&self, id: &str) -> Result<(), Error> {
-        if self.protocol == ProtocolVersion::V2 {
+    fn commands(&mut self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
+        };
+        if self.protocol == ProtocolVersion::V2 {
+            if session.config_delivery != resume::ConfigDelivery::Live
+                || session.v2.switching.is_some()
+            {
+                return Ok(());
+            }
+            let commands = crate::commands::v2_commands(&session.config);
+            if commands == session.v2.available_commands {
+                return Ok(());
+            }
+            session.v2.available_commands = commands.clone();
+            return self.update_v2(
+                id,
+                v2::SessionUpdate::AvailableCommandsUpdate(v2::AvailableCommandsUpdate::new(
+                    commands,
+                )),
+            );
         }
-        if let Some(Slot::Ready(session)) = self.sessions.get(id) {
-            self.outbox.notify(
-                &self.cx,
-                "session/update",
-                crate::projection::notification(
-                    id,
-                    acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
-                        crate::commands::available(&session.config),
-                    )),
-                ),
-            )?;
-        }
-        Ok(())
+        self.outbox.notify(
+            &self.cx,
+            "session/update",
+            crate::projection::notification(
+                id,
+                acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
+                    crate::commands::available(&session.config),
+                )),
+            ),
+        )
     }
 
     fn goals(&self) -> bool {

@@ -1058,6 +1058,11 @@ async fn cancelled_command_settles_before_the_next_command() {
     c.event("main", compacting(10));
     c.event("main", compacted(11, 10, "cancelled"));
     c.reject(&compact, "compaction_cancelled");
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "compaction_update"
+    );
+    assert_eq!(h.frame().await["params"]["update"]["status"], "cancelled");
     let first = h.frame().await;
     assert_eq!(
         first["params"]["update"]["stopReason"], "cancelled",
@@ -2840,6 +2845,10 @@ async fn shared_compaction_finishes_with_either_reply_order() {
         }
         c.frames.send(json!({"jsonrpc":"2.0","method":"session.display","params":{"sessionId":"session","branchId":"main","item":compacted(11,10,"completed")}})).unwrap();
         if !first {
+            assert_eq!(
+                h.frame().await["params"]["update"]["sessionUpdate"],
+                "compaction_update"
+            );
             h.request(4, "session/list", json!({})).await;
             c.answer("session.list", json!([])).await;
             assert_eq!(h.frame().await["id"], 4);
@@ -2872,6 +2881,8 @@ async fn closing_filters_new_work_until_the_native_result() {
         c.event("main", compacting(10));
         c.event("main", compacted(11, 10, "cancelled"));
         c.event("main", turn("late", 12, None));
+        assert_eq!(h.frame().await["params"]["update"]["status"], "in_progress");
+        assert_eq!(h.frame().await["params"]["update"]["status"], "cancelled");
         h.request(5, "session/list", json!({})).await;
         c.answer("session.list", json!([])).await;
         let next = h.frame().await;
@@ -3818,6 +3829,11 @@ async fn compaction_end_after_attach_expires_the_pending_stop() {
         c.event("main", compacted(11, 8, "completed"));
         if known {
             assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+        } else {
+            assert_eq!(
+                h.frame().await["params"]["update"]["sessionUpdate"],
+                "compaction_update"
+            );
         }
         h.request(5, "session/list", json!({})).await;
         c.answer("session.list", json!([])).await;
@@ -3853,6 +3869,10 @@ async fn compaction_end_after_redirect_expires_the_pending_stop() {
     assert_eq!(withdraw["params"]["branchId"], "child");
     c.event("child", compacted(12, 9, "completed"));
     c.event("child", terminal("ahead", 13, "applied"));
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "compaction_update"
+    );
     assert_eq!(h.frame().await["params"]["update"]["messageId"], "ahead");
     c.ok(&withdraw, json!({"status":"deleted","sequence":14}));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);

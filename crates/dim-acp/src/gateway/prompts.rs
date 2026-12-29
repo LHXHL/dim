@@ -15,6 +15,8 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
+    pub(super) compaction_ended: HashSet<String>,
+    pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
@@ -763,9 +765,9 @@ impl Session {
         let running = report
             .as_ref()
             .map_or_else(|| self.active_v2(), |last| *last == CloseReport::Running);
+        updates.extend(self.cancel_active_compactions("Cancelled: session closed"));
         self.v2.abandon()?;
         self.projection.turn = None;
-        self.v2.activity.compacting.clear();
         self.v2.activity.pending_manual = None;
         updates.extend(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))

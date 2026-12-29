@@ -1393,6 +1393,8 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         assert_eq!(idle["stopReason"], "error");
         let tool = update(&mut h, "tool_call_update").await;
         assert_eq!(tool["status"], "in_progress");
+        let adopted = update(&mut h, "compaction_update").await;
+        assert_eq!(adopted["status"], "in_progress");
         let running = update(&mut h, "state_update").await;
         assert_eq!(running["state"], "running");
         assert_eq!(running["background"][0]["toolCallId"], tool["toolCallId"]);
@@ -2856,6 +2858,9 @@ async fn restart_retires_only_the_stop_for_the_old_manual_compaction() {
         }
         assert!(collect_stops(&mut h, &mut c, 4).await.is_empty());
         c.ok(&tail, page(12, json!([])));
+        let retired = update(&mut h, "compaction_update").await;
+        assert_eq!(retired["compactionId"], r#"["compaction",9]"#);
+        assert_eq!(retired["status"], "cancelled");
         update(&mut h, "config_option_update").await;
         let stops = collect_stops(&mut h, &mut c, 6).await;
         assert_eq!(stops, if cancel_new { vec!["main"] } else { vec![] });
@@ -3818,6 +3823,10 @@ async fn replay_discards_a_deferred_compaction_stop_when_another_turn_starts() {
     assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
     c.ok(&read, page(9, json!([compacting(9)])));
     c.directory("main").await;
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
     update(&mut h, "replay_complete").await;
     h.state("running").await;
     assert!(h.answer(4).await["result"].is_object());
@@ -3849,6 +3858,10 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
     h.barrier(&mut c, 8).await;
     c.ok(&read, page(9, json!([compacting(9)])));
     c.directory("main").await;
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
     update(&mut h, "replay_complete").await;
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     assert!(h.answer(4).await["result"].is_object());
@@ -3881,8 +3894,15 @@ async fn replay_tracks_manual_acceptance_across_the_history_cut() {
             c.event("main", ended.clone());
         }
         h.barrier(&mut c, 5).await;
+        let replayed_end = !live_end && !pending;
         c.ok(&read, history);
         c.directory("main").await;
+        if replayed_end {
+            assert_eq!(
+                update(&mut h, "compaction_update").await["status"],
+                "cancelled"
+            );
+        }
         update(&mut h, "replay_complete").await;
         h.state("running").await;
         assert!(h.answer(4).await["result"].is_object());
@@ -4212,6 +4232,14 @@ async fn replay_ends_selected_compaction(visible: bool) {
         page(12, json!([compact_command(10), compacting(11), end])),
     );
     c.directory("main").await;
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "completed"
+    );
     update(&mut h, "replay_complete").await;
     assert!(h.answer(6).await["result"].is_object());
     c.event("main", end);
@@ -4246,6 +4274,20 @@ async fn replay_keeps_a_new_cancel_only_if_it_does_not_skip_live_events() {
         }
         c.ok(&read, page(if skip { 12 } else { 10 }, json!(history)));
         c.directory("main").await;
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "in_progress"
+        );
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "completed"
+        );
+        if skip {
+            assert_eq!(
+                update(&mut h, "compaction_update").await["status"],
+                "in_progress"
+            );
+        }
         update(&mut h, "replay_complete").await;
         assert!(h.answer(4).await["result"].is_object());
         assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
@@ -4731,5 +4773,1168 @@ async fn turn_completed_during_switch_discards_unbound_compaction_stop() {
     h.cancel().await;
     assert_eq!(collect_stops(&mut h, &mut c, 9).await, ["main"]);
     c.event("main", compacted(19, 17, "cancelled"));
+    h.finish().await;
+}
+
+fn compaction_history() -> Vec<Value> {
+    vec![
+        compacting(10),
+        compacted(11, 10, "completed"),
+        compacting(12),
+        compacted(13, 12, "failed"),
+        compacting(14),
+        json!({
+            "id": "skipped",
+            "sequence": 15,
+            "create_at": 1,
+            "type": "context",
+            "name": "compaction",
+            "data": {
+                "start": 14,
+                "through": 13,
+                "status": "skipped",
+                "reason": "below_threshold",
+                "diagnostics": {
+                    "reason": "manual",
+                    "trigger": "manual",
+                    "estimatedInputTokens": 100,
+                    "entriesReplaced": 0,
+                    "modelCallCount": 0,
+                    "durationMs": 5,
+                    "strategy": {"kind": "summary"}
+                }
+            }
+        }),
+        compacting(16),
+        compacted(17, 16, "cancelled"),
+    ]
+}
+
+#[tokio::test]
+async fn live_compaction_reports_completed_and_failed_before_idle() {
+    let (mut h, mut c) = open(false).await;
+    let events = compaction_history();
+    let expected = [
+        (r#"["compaction",10]"#, "completed", None, "end_turn"),
+        (
+            r#"["compaction",12]"#,
+            "failed",
+            Some("compaction failed"),
+            "error",
+        ),
+        (r#"["compaction",14]"#, "completed", None, "end_turn"),
+        (
+            r#"["compaction",16]"#,
+            "cancelled",
+            Some("Cancelled: stopped"),
+            "cancelled",
+        ),
+    ];
+    for (pair, (id, status, error, stop_reason)) in events.as_chunks::<2>().0.iter().zip(expected) {
+        c.event("main", pair[0].clone());
+        let start = update(&mut h, "compaction_update").await;
+        assert_eq!(start["compactionId"], id);
+        assert_eq!(start["status"], "in_progress");
+        assert!(start.get("error").is_none(), "{start}");
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        c.event("main", pair[1].clone());
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], id);
+        assert_eq!(end["status"], status);
+        assert_eq!(end.get("error").and_then(Value::as_str), error, "{end}");
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["stopReason"], stop_reason);
+    }
+    c.event("main", compacted(18, 10, "completed"));
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replayed_compaction_matches_live_updates() {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(&first, page(17, Value::Array(compaction_history())));
+    c.directory("main").await;
+    for (id, status, error) in [
+        (r#"["compaction",10]"#, "completed", None),
+        (r#"["compaction",12]"#, "failed", Some("compaction failed")),
+        (r#"["compaction",14]"#, "completed", None),
+        (
+            r#"["compaction",16]"#,
+            "cancelled",
+            Some("Cancelled: stopped"),
+        ),
+    ] {
+        let start = update(&mut h, "compaction_update").await;
+        assert_eq!(start["compactionId"], id);
+        assert_eq!(start["status"], "in_progress");
+        assert!(start.get("error").is_none(), "{start}");
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], id);
+        assert_eq!(end["status"], status);
+        assert_eq!(end.get("error").and_then(Value::as_str), error, "{end}");
+    }
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    assert_eq!(h.frame().await["id"], 2);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn branch_switch_cancels_open_compaction_and_announces_target_compaction() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    assert_eq!(
+        update(&mut h, "compaction_update").await["compactionId"],
+        r#"["compaction",10]"#
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", changed("child", 11));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(5, json!([compacting(5)])))
+        .await;
+    c.directory("child").await;
+    let cancelled = update(&mut h, "compaction_update").await;
+    assert_eq!(cancelled["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["error"], "Cancelled: default branch changed");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    let target = update(&mut h, "compaction_update").await;
+    assert_eq!(target["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(target["status"], "in_progress");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", changed("main", 12));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":12,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(12, json!([]))).await;
+    c.directory("main").await;
+    let child_end = update(&mut h, "compaction_update").await;
+    assert_eq!(child_end["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(child_end["status"], "cancelled");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    c.event("main", compacted(13, 10, "completed"));
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn returning_to_still_compacting_branch_does_not_reannounce_cancelled_compaction() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    let start = update(&mut h, "compaction_update").await;
+    assert_eq!(start["status"], "in_progress");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    let cancelled = update(&mut h, "compaction_update").await;
+    assert_eq!(cancelled["compactionId"], start["compactionId"]);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+
+    c.event("main", changed("main", 12));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":12,"turn":null}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(
+            12,
+            json!([compacting(10), changed("child", 11), changed("main", 12)]),
+        ),
+    )
+    .await;
+    c.directory("main").await;
+    let running = h.frame().await["params"]["update"].clone();
+    assert_eq!(running["sessionUpdate"], "state_update", "{running}");
+    assert_eq!(running["state"], "running", "{running}");
+
+    c.event("main", compacted(13, 10, "completed"));
+    let idle = h.frame().await["params"]["update"].clone();
+    assert_eq!(idle["sessionUpdate"], "state_update", "{idle}");
+    assert_eq!(idle["state"], "idle", "{idle}");
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn closing_session_cancels_open_compaction_before_idle() {
+    let (mut h, c) = open(false).await;
+    c.event("main", compacting(10));
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+    let ended = update(&mut h, "compaction_update").await;
+    assert_eq!(ended["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(ended["status"], "cancelled");
+    assert_eq!(ended["error"], "Cancelled: session closed");
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_keeps_same_instance_compaction_and_cancels_restarted_compaction() {
+    for same_instance in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "in_progress"
+        );
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        let read = reconnect_read(
+            &mut c,
+            if same_instance {
+                "fixture"
+            } else {
+                "replacement"
+            },
+            10,
+        )
+        .await;
+        c.ok(&read, page(10, json!([])));
+        update(&mut h, "session_info_update").await;
+        if same_instance {
+            update(&mut h, "config_option_update").await;
+            c.event("main", compacted(11, 10, "completed"));
+            let done = update(&mut h, "compaction_update").await;
+            assert_eq!(done["compactionId"], r#"["compaction",10]"#);
+            assert_eq!(done["status"], "completed");
+            assert!(done.get("error").is_none(), "{done}");
+            let idle = update(&mut h, "state_update").await;
+            assert_eq!(idle["state"], "idle");
+            assert_eq!(idle["stopReason"], "end_turn");
+        } else {
+            let ended = update(&mut h, "compaction_update").await;
+            assert_eq!(ended["compactionId"], r#"["compaction",10]"#);
+            assert_eq!(ended["status"], "cancelled");
+            assert_eq!(ended["error"], "Cancelled: App Server restarted");
+            let idle = update(&mut h, "state_update").await;
+            assert_eq!(idle["state"], "idle");
+            assert_eq!(idle["stopReason"], "cancelled");
+            update(&mut h, "config_option_update").await;
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_without_replay_announces_running_compaction_before_reply() {
+    let (mut h, mut c) = initialized().await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":10,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(10, json!([compacting(10)])))
+        .await;
+    c.directory("main").await;
+    let active = update(&mut h, "compaction_update").await;
+    assert_eq!(active["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(active["status"], "in_progress");
+    assert!(active.get("error").is_none(), "{active}");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 2);
+    c.event("main", compacted(11, 10, "completed"));
+    let done = update(&mut h, "compaction_update").await;
+    assert_eq!(done["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(done["status"], "completed");
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "end_turn");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_cancels_unfinished_ancestor_compaction_and_keeps_current_running() {
+    let (mut h, mut c) = initialized().await;
+    h.request(2, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"ended","head":18},
+        {"branchId":"child","state":"open","head":5,"parentBranchId":"main","branchPoint":15}
+    ]});
+    c.answer("session.branches", tree.clone()).await;
+    let fence = c.call("session.history").await;
+    c.ok(&fence, page(5, json!([])));
+    let ancestor = c.call("session.history").await;
+    assert_eq!(ancestor["params"]["branchId"], "main");
+    c.ok(&ancestor, page(15, json!([compacting(10)])));
+    let child = c.call("session.history").await;
+    assert_eq!(child["params"]["branchId"], "child");
+    c.ok(&child, page(5, json!([compacting(5)])));
+    c.answer("session.branches", tree).await;
+    let main_start = update(&mut h, "compaction_update").await;
+    assert_eq!(main_start["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(main_start["status"], "in_progress");
+    let main_end = update(&mut h, "compaction_update").await;
+    assert_eq!(main_end["compactionId"], r#"["compaction",10]"#);
+    assert_eq!(main_end["status"], "cancelled");
+    assert_eq!(main_end["error"], "Cancelled: branch ended");
+    let child_start = update(&mut h, "compaction_update").await;
+    assert_eq!(child_start["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(child_start["status"], "in_progress");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 2);
+    c.event("child", compacted(6, 5, "completed"));
+    let child_end = update(&mut h, "compaction_update").await;
+    assert_eq!(child_end["compactionId"], r#"["compaction","child",5]"#);
+    assert_eq!(child_end["status"], "completed");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    h.finish().await;
+}
+
+async fn parity_client(usage: bool) -> (Harness, Controls, Value) {
+    let mut params = json!({"protocolVersion":2,"info":{"name":"client","version":"1"}});
+    if usage {
+        params["capabilities"] = json!({"_meta":{"lody":{"version":1,"usage":{"version":1}}}});
+    }
+    let (mut h, c) = start_with(Daemon::V2Parity, true, 64 * 1024, String::new()).await;
+    let init = h.initialize(1, params).await;
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+    (h, c, init)
+}
+
+#[tokio::test]
+async fn v2_fork_validates_cursor_source_and_cwd() {
+    let (mut h, mut c, init) = parity_client(false).await;
+    assert_eq!(init["result"]["capabilities"]["session"]["fork"], json!({}));
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let other = h._home.path().canonicalize().unwrap();
+    for (id, params) in [
+        (2, json!({"sessionId":"src","cwd":cwd,"cursorId":"cur-1"})),
+        (
+            3,
+            json!({"sessionId":"src","cwd":cwd,"additionalDirectories":[other]}),
+        ),
+        (
+            4,
+            json!({"sessionId":"src","cwd":cwd,"systemPrompt":{"mode":"append","content":[{"type":"text","text":"x"}]}}),
+        ),
+        (
+            5,
+            json!({"sessionId":"src","cwd":cwd,"configOptions":[
+                {"configId":"mode","type":"id","value":"read-only"},
+                {"configId":"mode","type":"id","value":"full-access"}
+            ]}),
+        ),
+    ] {
+        h.request(id, "session/fork", params).await;
+        assert_eq!(h.answer(id).await["error"]["code"], -32602, "id={id}");
+    }
+    h.request(6, "session/fork", json!({"sessionId":"missing","cwd":cwd}))
+        .await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"src","cwd":cwd,"createdAt":1,"updatedAt":1}]),
+    )
+    .await;
+    let missing = h.answer(6).await;
+    assert_eq!(missing["error"]["code"], -32002, "{missing}");
+    assert_eq!(missing["error"]["data"]["sessionId"], "missing");
+
+    h.request(7, "session/fork", json!({"sessionId":"src","cwd":other}))
+        .await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"src","cwd":cwd,"createdAt":1,"updatedAt":1}]),
+    )
+    .await;
+    assert_eq!(h.answer(7).await["error"]["code"], -32602);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_replay() {
+    let (mut h, mut c, _) = parity_client(true).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
+    ]});
+    h.request(
+        2,
+        "session/fork",
+        json!({
+            "sessionId":"src",
+            "cwd":cwd,
+            "cursorId":null,
+            "mcpServers":[{"type":"http","name":"docs","url":"http://127.0.0.1:9/mcp","headers":[]}],
+            "configOptions":[
+                {"configId":"model","type":"id","value":"plain/beta"},
+                {"configId":"unknown","type":"id","value":"x"},
+                {"configId":"flag","type":"boolean","value":true},
+                {"configId":"mode","type":"id","value":"not-a-mode"}
+            ]
+        }),
+    )
+    .await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"src","cwd":cwd,"createdAt":1,"updatedAt":1}]),
+    )
+    .await;
+    let turn_read = c.call("session.turn.get").await;
+    assert_eq!(turn_read["params"]["sessionId"], "src");
+    c.ok(
+        &turn_read,
+        json!({"branchId":"main","through":5,"turn":null}),
+    );
+    let fork_call = c.call("session.fork").await;
+    assert_eq!(fork_call["params"], json!({"sessionId":"src","at":5}));
+    c.ok(&fork_call, json!({"sessionId":"forked"}));
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({
+            "sequence":5,
+            "title":"Copied title",
+            "titleRevision":2,
+            "model":{"providerId":"quota","modelId":"alpha"}
+        }),
+    );
+    let branches = c.call("session.branches").await;
+    assert_eq!(branches["params"]["sessionId"], "forked");
+    c.ok(
+        &branches,
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]}),
+    );
+    c.answer(
+        "session.permission.get",
+        json!({"version":1,"policy":{"preset":"workspace-write"}}),
+    )
+    .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    let model_update = c.call("session.model.update").await;
+    assert_eq!(
+        model_update["params"],
+        json!({"sessionId":"forked","branchId":"main","providerId":"plain","modelId":"beta"})
+    );
+    c.ok(
+        &model_update,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer(
+        "session.permission.get",
+        json!({"version":1,"policy":{"preset":"workspace-write"}}),
+    )
+    .await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]}),
+    )
+    .await;
+    let mcp = c.call("session.mcp_temporary.attach").await;
+    assert_eq!(mcp["params"]["sessionId"], "forked");
+    assert_eq!(mcp["params"]["servers"]["docs"]["type"], "http");
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "no pre-reply updates expected: {reply}");
+    assert_eq!(reply["result"]["sessionId"], "forked");
+    let model_opt = reply["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model_opt["currentValue"], "plain/beta");
+    let commands: Vec<_> = reply["result"]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cmd| cmd["name"].as_str().unwrap())
+        .collect();
+    assert!(commands.contains(&"compact"));
+    assert!(!commands.contains(&"usage"));
+    let title = h.frame().await;
+    assert_eq!(title["method"], "session/update", "{title}");
+    assert_eq!(title["params"]["sessionId"], "forked");
+    assert_eq!(
+        title["params"]["update"],
+        json!({"sessionUpdate":"session_info_update","title":"Copied title","_meta":{"ai.lody/title_source":null}})
+    );
+
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main",
+            "usageSource":{"checked":true,"providerId":"plain","modelId":"beta"},
+            "event":{"id":"old-u","sequence":4,"create_at":1,"type":"model","name":"usage",
+                "data":{"request_id":"r0","turn_id":"t0","usage":{"promptTokens":100,"completionTokens":50,"totalTokens":150,"cacheReadTokens":0}}}
+        }}))
+        .unwrap();
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main",
+            "event":{"id":"old-end","sequence":5,"create_at":1,"type":"step","name":"model-output-end",
+                "data":{"request_id":"r0","turn_id":"t0","status":"completed","finish_reason":"end_turn"}}
+        }}))
+        .unwrap();
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main",
+            "usageSource":{"checked":true,"providerId":"plain","modelId":"beta"},
+            "event":{"id":"new-u","sequence":7,"create_at":1,"type":"model","name":"usage",
+                "data":{"request_id":"r1","turn_id":"t1","usage":{"promptTokens":7,"completionTokens":3,"totalTokens":10,"cacheReadTokens":0}}}
+        }}))
+        .unwrap();
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main",
+            "event":{"id":"new-end","sequence":8,"create_at":1,"type":"step","name":"model-output-end",
+                "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}}
+        }}))
+        .unwrap();
+    let usage = h.frame().await;
+    assert_eq!(usage["method"], "_lody/session/usage_update", "{usage}");
+    assert_eq!(usage["params"]["sessionId"], "forked");
+    assert_eq!(
+        usage["params"]["modelUsage"]["plain/beta"]["inputTokens"],
+        7
+    );
+    assert_eq!(
+        usage["params"]["modelUsage"]["plain/beta"]["outputTokens"],
+        3
+    );
+
+    h.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":"forked","prompt":[{"type":"text","text":"hello"}]}),
+    )
+    .await;
+    let renew = c.call("session.mcp_temporary.renew").await;
+    assert_eq!(renew["params"]["sessionId"], "forked");
+    c.ok(&renew, json!({}));
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "forked");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 9)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":terminal("m1", 10, "applied")
+        }}))
+        .unwrap();
+    assert_eq!(h.answer(3).await["result"]["messageId"], "m1");
+
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":10}]}),
+    )
+    .await;
+    c.answer(
+        "session.permission.get",
+        json!({"version":1,"policy":{"preset":"workspace-write"}}),
+    )
+    .await;
+    c.answer(
+        "provider.models.query",
+        json!({"models":[{"providerId":"plain","model":{"id":"beta","name":"Beta"}}]}),
+    )
+    .await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.history",
+        page(
+            10,
+            json!([message("prior", 1), terminal("prior", 2, "applied")]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":10,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer(
+        "session.permission.get",
+        json!({"version":1,"policy":{"preset":"workspace-write"}}),
+    )
+    .await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":10}]}),
+    )
+    .await;
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "prior");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+fn command_names(update: &Value) -> Vec<&str> {
+    update["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cmd| cmd["name"].as_str().unwrap())
+        .collect()
+}
+
+fn configured_event(seq: u64, provider: &str, model: &str) -> Value {
+    json!({
+        "id": format!("cfg-{seq}"),
+        "sequence": seq,
+        "create_at": 1,
+        "type": "context",
+        "name": "configured",
+        "data": {
+            "provider_id": provider,
+            "model_id": model
+        }
+    })
+}
+
+async fn open_quota_session() -> (Harness, Controls, String, Value) {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+    ]});
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd}),
+    )
+    .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("main").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2);
+    assert!(command_names(&reply["result"]).contains(&"usage"));
+    (h, c, cwd, models)
+}
+
+#[tokio::test]
+async fn v2_available_commands_update_tracks_quota_provider_and_skips_unchanged() {
+    let (mut h, mut c, _, models) = open_quota_session().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    c.answer(
+        "session.model.update",
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    )
+    .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models.clone()).await;
+    assert_eq!(h.frame().await["id"], 3);
+    update(&mut h, "config_option_update").await;
+    let dropped = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&dropped).contains(&"usage"));
+
+    c.event("main", configured_event(7, "plain", "gamma"));
+    update(&mut h, "config_option_update").await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+
+    c.event("main", configured_event(8, "quota", "alpha"));
+    update(&mut h, "config_option_update").await;
+    let restored = update(&mut h, "available_commands_update").await;
+    assert!(command_names(&restored).contains(&"usage"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_available_commands_update_defers_during_replay_switch_and_reconnect() {
+    let (mut h, mut c, cwd, models) = open_quota_session().await;
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    let history = c.call("session.history").await;
+    c.event("main", configured_event(6, "plain", "beta"));
+    c.event("main", configured_event(7, "plain", "gamma"));
+    c.ok(&history, page(5, json!([])));
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "config_option_update").await;
+    let after_replay = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&after_replay).contains(&"usage"));
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    assert_eq!(h.frame().await["id"], 3);
+
+    c.event("main", changed("child", 9));
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":3,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(3, json!([]))).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("child").await;
+    update(&mut h, "config_option_update").await;
+    let after_switch = update(&mut h, "available_commands_update").await;
+    assert!(command_names(&after_switch).contains(&"usage"));
+
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer("session.attach", json!({"sequence":5})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[{"branchId":"child","state":"open","head":5}]}),
+    )
+    .await;
+    let catchup = c.call("session.history").await;
+    c.ok(
+        &catchup,
+        page(
+            5,
+            json!([
+                configured_event(4, "plain", "beta"),
+                configured_event(5, "plain", "gamma")
+            ]),
+        ),
+    );
+    update(&mut h, "session_info_update").await;
+    update(&mut h, "config_option_update").await;
+    update(&mut h, "config_option_update").await;
+    update(&mut h, "config_option_update").await;
+    let after_reconnect = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&after_reconnect).contains(&"usage"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_resume_rebinds_expired_temporary_route_when_valid_model_supplied() {
+    for reason in ["provider_route_unavailable", "provider_route_disabled"] {
+        let (mut h, mut c, _) = parity_client(false).await;
+        let cwd = std::fs::canonicalize("/tmp")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let models = json!({"models":[
+            {"providerId":"plain","model":{"id":"alpha","name":"Alpha"}}
+        ]});
+
+        h.request(
+            2,
+            "session/resume",
+            json!({"sessionId":"expired","cwd":cwd}),
+        )
+        .await;
+        let failed = c.call("session.attach").await;
+        c.reject(&failed, reason);
+        let reply = h.answer(2).await;
+        assert_eq!(reply["error"]["data"]["nativeAppError"], reason, "{reply}");
+
+        h.request(
+            3,
+            "session/resume",
+            json!({
+                "sessionId":"expired",
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":"plain/missing"}]
+            }),
+        )
+        .await;
+        let failed = c.call("session.attach").await;
+        c.reject(&failed, reason);
+        c.directory("main").await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let reply = h.answer(3).await;
+        assert_eq!(reply["error"]["data"]["nativeAppError"], reason, "{reply}");
+
+        h.request(
+            4,
+            "session/resume",
+            json!({
+                "sessionId":"expired",
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":"plain/alpha"}]
+            }),
+        )
+        .await;
+        let failed = c.call("session.attach").await;
+        c.reject(&failed, reason);
+        c.directory("main").await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let preview = c.call("session.model.preview").await;
+        assert_eq!(
+            preview["params"],
+            json!({"cwd":cwd,"model":{"provider":"plain","modelId":"alpha"}})
+        );
+        c.ok(
+            &preview,
+            json!({"model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        let rebind = c.call("session.model.update").await;
+        assert_eq!(
+            rebind["params"],
+            json!({
+                "sessionId":"expired",
+                "branchId":"main",
+                "providerId":"plain",
+                "modelId":"alpha",
+                "requireExpiredRoute":true
+            })
+        );
+        c.ok(
+            &rebind,
+            json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+        )
+        .await;
+        let attached = c.call("session.attach").await;
+        c.ok(
+            &attached,
+            json!({"sequence":5,"model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        c.directory("main").await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.answer("provider.models.query", models.clone()).await;
+        c.answer("account.providers", json!([])).await;
+        let set = c.call("session.model.update").await;
+        assert!(set["params"].get("requireExpiredRoute").is_none());
+        c.ok(
+            &set,
+            json!({"outcome":"unchanged","model":{"providerId":"plain","modelId":"alpha"}}),
+        );
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+        )
+        .await;
+        c.answer("provider.models.query", models).await;
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":5,"turn":null}),
+        )
+        .await;
+        c.answer("session.history", page(5, json!([]))).await;
+        c.answer(
+            "session.model.get",
+            json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+        )
+        .await;
+        c.answer("session.permission.get", policy("workspace-write"))
+            .await;
+        c.directory("main").await;
+        assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+        let ok = h.frame().await;
+        assert_eq!(ok["id"], 4, "{ok}");
+        let model_opt = ok["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["configId"] == "model")
+            .unwrap();
+        assert_eq!(model_opt["currentValue"], "plain/alpha");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn v2_resume_keeps_original_route_error_when_target_disabled_or_retry_attach_fails() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"plain","model":{"id":"alpha","name":"Alpha"}}
+    ]});
+    let args = json!({
+        "sessionId":"expired",
+        "cwd":cwd,
+        "configOptions":[{"configId":"model","type":"id","value":"plain/alpha"}]
+    });
+
+    h.request(2, "session/resume", args.clone()).await;
+    let failed = c.call("session.attach").await;
+    c.reject(&failed, "provider_route_unavailable");
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([])).await;
+    let preview = c.call("session.model.preview").await;
+    c.reject(&preview, "provider_route_disabled");
+    let reply = h.answer(2).await;
+    assert_eq!(
+        reply["error"]["data"]["nativeAppError"], "provider_route_unavailable",
+        "{reply}"
+    );
+
+    h.request(3, "session/resume", args).await;
+    let failed = c.call("session.attach").await;
+    c.reject(&failed, "provider_route_unavailable");
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([])).await;
+    let preview = c.call("session.model.preview").await;
+    c.ok(
+        &preview,
+        json!({"model":{"providerId":"plain","modelId":"alpha"}}),
+    );
+    let rebind = c.call("session.model.update").await;
+    c.ok(
+        &rebind,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"alpha"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+    )
+    .await;
+    let retry = c.call("session.attach").await;
+    c.reject(&retry, "provider_route_disabled");
+    let reply = h.answer(3).await;
+    assert_eq!(
+        reply["error"]["data"]["nativeAppError"], "provider_route_unavailable",
+        "{reply}"
+    );
+    h.finish().await;
+}
+
+async fn fork_until_mcp() -> (Harness, Controls, Value) {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(
+        2,
+        "session/fork",
+        json!({
+            "sessionId":"src",
+            "cwd":cwd,
+            "mcpServers":[{"type":"http","name":"docs","url":"http://127.0.0.1:9/mcp","headers":[]}]
+        }),
+    )
+    .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer(
+        "provider.models.query",
+        json!({"models":[
+            {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+            {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
+        ]}),
+    )
+    .await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree).await;
+    let mcp = c.call("session.mcp_temporary.attach").await;
+    (h, c, mcp)
+}
+
+#[tokio::test]
+async fn v2_fork_post_creation_failures_include_created_session_id() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked-attach"}))
+        .await;
+    let attach = c.call("session.attach").await;
+    c.reject(&attach, "attach_failed");
+    let failed = h.answer(2).await;
+    assert_eq!(
+        failed["error"]["data"]["sessionId"], "forked-attach",
+        "{failed}"
+    );
+    assert_eq!(
+        failed["error"]["data"]["nativeAppError"], "attach_failed",
+        "{failed}"
+    );
+    h.finish().await;
+
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    c.reject(&mcp, "mcp_binding_failed");
+    let release = c.call("session.mcp_temporary.detach").await;
+    assert_eq!(release["params"]["sessionId"], "forked");
+    c.ok(&release, json!({}));
+    assert_eq!(c.next_method().await, "session.detach");
+    let failed = h.answer(2).await;
+    assert_eq!(failed["error"]["data"]["sessionId"], "forked", "{failed}");
+    assert_eq!(
+        failed["error"]["data"]["nativeAppError"], "mcp_binding_failed",
+        "{failed}"
+    );
+    h.finish().await;
+
+    let (mut h, mut c, _mcp) = fork_until_mcp().await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    let failed = h.answer(2).await;
+    assert_eq!(failed["error"]["data"]["sessionId"], "forked", "{failed}");
+    assert_eq!(
+        failed["error"]["data"]["code"], "daemon_unavailable",
+        "{failed}"
+    );
     h.finish().await;
 }
