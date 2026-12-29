@@ -408,6 +408,11 @@ pub(crate) fn run_init(params: &Value) -> Result<i32> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&full, content)?;
+        #[cfg(unix)]
+        if relative.ends_with(".sh") {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755))?;
+        }
         created.push(relative);
     }
 
@@ -628,7 +633,7 @@ export default definePlugin({{\n\
                             "hooks": [
                                 {
                                     "type": "command",
-                                    "command": "$DIM_PLUGIN_ROOT/scripts/guard.sh",
+                                    "command": "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"",
                                     "onFailure": "block"
                                 }
                             ]
@@ -2746,6 +2751,50 @@ mod tests {
             rendered.contains("Check failed: 5 errors, 0 warnings."),
             "{rendered}"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_template_guard_is_executable_and_runs_through_shell_with_spaces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("pack-guard");
+        let dir = root.join("my pack dir");
+        assert_eq!(
+            run_init(&json!({
+                "dir": dir.to_string_lossy(),
+                "template": "pack",
+                "force": false,
+            }))
+            .unwrap(),
+            0
+        );
+        let guard = dir.join("scripts/guard.sh");
+        let mode = std::fs::metadata(&guard).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "guard.sh must be executable: {mode:#o}");
+
+        let hooks: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("hooks/hooks.json")).unwrap()).unwrap();
+        let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(command, "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"");
+
+        std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", command])
+            .env("DIM_PLUGIN_ROOT", &dir)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "generated pack guard must exit 0 even without +x: {status}"
+        );
+
+        let report = check_plugin_dir(dir.to_str().unwrap());
+        assert!(report.ok, "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

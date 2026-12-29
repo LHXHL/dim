@@ -355,10 +355,6 @@ impl Manager {
         } else {
             false
         };
-        if replacing_active && let Err(failed) = self.owners.withdraw(&id, &CONTENT).await {
-            cleanup_placed(&self.state.dirs, placed);
-            return Err(withdraw_error(&failed));
-        }
         let entry_dir = entry.dir.clone();
         let entry_has_code = entry.kinds.contains(&record::Kind::Code);
         let (replaced_same_dir, replaced, change) = match self.commit(
@@ -411,6 +407,9 @@ impl Manager {
         if replaced {
             self.state.dirs.remove_python_link(&python_package(&id));
             self.state.update_errors.lock().unwrap().remove(&id);
+        }
+        if replacing_active {
+            let _ = self.owners.withdraw(&id, &CONTENT).await;
         }
         phase("load");
         let enabled = change.after == Some(Use::Installed(id.clone()));

@@ -5760,3 +5760,161 @@ async fn plugin_install_replace_and_overwrite_with_id_on_native_plugins() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pack_guard_allows_tool_call_and_failed_overwrite_preserves_active_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = home();
+    let mut cfg = config(&home);
+    cfg.unix_path = Some(home.join("ipc/server.sock"));
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let guard_ran = home.join("guard-ran");
+
+    let server = serve(hooks_builder(&home), cfg).await.unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    select_fixture_model(&mut client).await;
+
+    let pack_v1 = home.join("src/my pack v1");
+    std::fs::create_dir_all(pack_v1.join("skills/pack-v1-skill")).unwrap();
+    std::fs::create_dir_all(pack_v1.join("hooks")).unwrap();
+    std::fs::create_dir_all(pack_v1.join("scripts")).unwrap();
+    std::fs::write(
+        pack_v1.join("dim-plugin.json"),
+        json!({
+            "name": "pack-guard",
+            "skills": "skills",
+            "hooks": "hooks/hooks.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pack_v1.join("skills/pack-v1-skill/SKILL.md"),
+        "---\nname: pack-v1-skill\ndescription: v1\n---\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_v1.join("hooks/hooks.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"",
+                        "onFailure": "block"
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let guard = pack_v1.join("scripts/guard.sh");
+    std::fs::write(
+        &guard,
+        format!("#!/bin/sh\nprintf 'ran\\n' >> {:?}\nexit 0\n", guard_ran),
+    )
+    .unwrap();
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": pack_v1}, "id": "pack-guard"}),
+    )
+    .await;
+    assert_ok(&installed);
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": work,
+                "permissionPolicy": {"allowedTools": ["wait"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    submit(&mut client, &session, r#"tool:wait {"timeoutMs":1}"#).await;
+    let tool_text = last_tool_text(&server, &session).await;
+    assert!(
+        tool_text.contains("wait ended: timeout"),
+        "PreToolUse pack guard must not block tool calls: {tool_text}"
+    );
+    assert_eq!(lines(&guard_ran), ["ran"]);
+
+    let pack_v2 = home.join("src/pack-v2");
+    std::fs::create_dir_all(pack_v2.join("skills/pack-v2-skill")).unwrap();
+    std::fs::write(
+        pack_v2.join("dim-plugin.json"),
+        json!({"name": "pack-guard", "skills": "skills"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pack_v2.join("skills/pack-v2-skill/SKILL.md"),
+        "---\nname: pack-v2-skill\ndescription: v2\n---\nbody\n",
+    )
+    .unwrap();
+
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let record_backup = if std::fs::File::create(home.join(".probe-write")).is_ok() {
+        let _ = std::fs::remove_file(home.join(".probe-write"));
+        let original = std::fs::read(home.join("plugins.json")).unwrap();
+        std::fs::write(home.join("plugins.json"), r#"{"version":999}"#).unwrap();
+        Some(original)
+    } else {
+        None
+    };
+
+    let failed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": pack_v2}, "id": "pack-guard", "overwrite": true}),
+    )
+    .await;
+    assert!(
+        failed.get("error").is_some(),
+        "overwrite must fail when plugins.json cannot be replaced: {failed}"
+    );
+
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(original) = record_backup {
+        std::fs::write(home.join("plugins.json"), original).unwrap();
+    }
+
+    let listed = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(item(&listed, "pack-guard")["use"], "pack-guard", "{listed}");
+
+    let skills = call(&mut client, "skills.catalog", json!({})).await;
+    let skill_names: Vec<&str> = skills["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(
+        skill_names.contains(&"pack-v1-skill"),
+        "active skills must remain registered after failed overwrite: {skills}"
+    );
+
+    let hooks = when_served(&mut client, "hooks.catalog", json!({})).await;
+    let hook_sources: Vec<&Value> = hooks["result"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| &source["source"])
+        .collect();
+    assert!(
+        hook_sources.contains(&&json!("plugin:pack-guard")),
+        "active hooks must remain registered after failed overwrite: {hooks}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

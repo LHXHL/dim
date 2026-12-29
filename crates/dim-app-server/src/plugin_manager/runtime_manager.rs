@@ -578,6 +578,7 @@ pub struct RuntimeService {
     config: Mutex<()>,
     local: Mutex<[Option<ForeignRuntime>; 3]>,
     states: Mutex<[State; 3]>,
+    pending_persist_auto: Mutex<[bool; 3]>,
     versions: Mutex<[Option<String>; 3]>,
     record: tokio::sync::Mutex<()>,
     ctx: Ctx,
@@ -774,12 +775,16 @@ impl RuntimeService {
                 }
                 State::Installed => {
                     if changed || !installed {
+                        states[index] = State::Acquiring;
                         Step::Restart(None, true)
                     } else {
                         Step::Keep
                     }
                 }
             };
+            if persist_auto && !matches!(step, Step::Keep) {
+                self.pending_persist_auto.lock().unwrap()[index] = true;
+            }
             if !matches!(step, Step::Busy) {
                 let mut plans = self.plans.lock().unwrap();
                 plans[index] = fresh;
@@ -804,12 +809,8 @@ impl RuntimeService {
             Step::Busy | Step::Keep => Ok(()),
             Step::Acquire => {
                 let task = tokio::spawn(async move {
-                    let state = service
-                        .acquired(kind, persist_auto)
-                        .await
-                        .unwrap_or_else(|| State::Acquiring);
-                    service.states.lock().unwrap()[index] = state;
-                    service.changed(kind.name());
+                    let outcome = service.acquired(kind).await;
+                    service.finish_install(kind, outcome).await;
                 });
                 self.tasks.lock().unwrap().push(task);
                 Ok(())
@@ -821,24 +822,71 @@ impl RuntimeService {
                     {
                         tracing::warn!(runtime = kind.name(), %error, "runtime command withdrawal failed");
                     }
-                    let state = if acquire {
-                        service
-                            .acquired(kind, persist_auto)
-                            .await
-                            .unwrap_or_else(|| State::Acquiring)
+                    let outcome = if acquire {
+                        service.acquired(kind).await
                     } else {
-                        if persist_auto && let Err(error) = service.persist_auto(kind) {
-                            tracing::warn!(runtime = kind.name(), %error, "runtime auto-start was not persisted");
-                        }
-                        service.provide(kind)
+                        Some(service.provide(kind))
                     };
-                    service.states.lock().unwrap()[index] = state;
-                    service.changed(kind.name());
+                    service.finish_install(kind, outcome).await;
                 });
                 self.tasks.lock().unwrap().push(task);
                 Ok(())
             }
         }
+    }
+
+    async fn finish_install(self: &Arc<Self>, kind: Kind, outcome: Option<State>) {
+        let index = Self::index(kind);
+        let Some(next) = outcome else {
+            let mut states = self.states.lock().unwrap();
+            self.pending_persist_auto.lock().unwrap()[index] = false;
+            states[index] = State::Acquiring;
+            drop(states);
+            self.changed(kind.name());
+            return;
+        };
+        if matches!(next, State::Failed(_)) {
+            let mut states = self.states.lock().unwrap();
+            self.pending_persist_auto.lock().unwrap()[index] = false;
+            states[index] = next;
+            drop(states);
+            self.changed(kind.name());
+            return;
+        }
+        let mut next = Some(next);
+        loop {
+            let need_persist = {
+                let mut states = self.states.lock().unwrap();
+                let mut pending = self.pending_persist_auto.lock().unwrap();
+                if pending[index] {
+                    pending[index] = false;
+                    true
+                } else {
+                    states[index] = next.take().expect("install state set once");
+                    false
+                }
+            };
+            if !need_persist {
+                break;
+            }
+            if let Err(error) = self.persist_auto(kind) {
+                tracing::warn!(
+                    runtime = kind.name(),
+                    %error,
+                    "runtime auto-start was not persisted"
+                );
+                if let Some(State::Provided(Some(provided))) = next.take() {
+                    let _ = provided.dispose().await;
+                }
+                let mut states = self.states.lock().unwrap();
+                self.pending_persist_auto.lock().unwrap()[index] = false;
+                states[index] = State::Failed(format!(
+                    "runtime acquired but auto-start was not persisted: {error}"
+                ));
+                break;
+            }
+        }
+        self.changed(kind.name());
     }
 
     fn persist_auto(&self, kind: Kind) -> Result<(), String> {
@@ -990,7 +1038,7 @@ impl RuntimeService {
         self.install(kind)
     }
 
-    async fn acquired(self: &Arc<Self>, kind: Kind, persist_auto: bool) -> Option<State> {
+    async fn acquired(self: &Arc<Self>, kind: Kind) -> Option<State> {
         let result = tokio::select! {
             result = self.acquire(kind) => result,
             _ = self.stop.cancelled() => return None,
@@ -998,9 +1046,6 @@ impl RuntimeService {
         Some(match result {
             Ok(version) => {
                 self.versions.lock().unwrap()[Self::index(kind)] = Some(version);
-                if persist_auto && let Err(error) = self.persist_auto(kind) {
-                    tracing::warn!(runtime = kind.name(), %error, "runtime auto-start was not persisted");
-                }
                 self.provide(kind)
             }
             Err(reason) => {
@@ -1717,6 +1762,7 @@ impl DynPlugin for RuntimeManagerPlugin {
                 config: Mutex::new(()),
                 local: Mutex::new(self.local.clone()),
                 states: Mutex::new(Kind::ALL.map(|_| State::Off)),
+                pending_persist_auto: Mutex::new([false; 3]),
                 versions: Mutex::new(Kind::ALL.map(|_| None)),
                 record: tokio::sync::Mutex::new(()),
                 ctx: ctx.clone(),
@@ -2445,6 +2491,7 @@ mod tests {
             config: Mutex::new(()),
             local: Mutex::new(local),
             states: Mutex::new(Kind::ALL.map(|_| State::Off)),
+            pending_persist_auto: Mutex::new([false; 3]),
             versions: Mutex::new(Kind::ALL.map(|_| None)),
             record: tokio::sync::Mutex::new(()),
             ctx,
