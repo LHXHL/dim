@@ -279,8 +279,26 @@ async fn replay_writes(count: u64) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "isolated process allocation measurement"]
 async fn finished_tool_payloads_are_released_during_replay_and_after_resume() {
+    const CHILD: &str = "DIM_TEST_ACP_TOOL_ALLOCATIONS";
+    const COMPLETED: &str = "DIM_TEST_ACP_TOOL_ALLOCATIONS_COMPLETED";
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains(COMPLETED),
+            "allocation child did not complete ({}): {stdout}{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
     let short = replay_writes(8).await;
     let long = replay_writes(48).await;
     let (h, _c) = resume_with_finished_writes(8).await;
@@ -295,6 +313,7 @@ async fn finished_tool_payloads_are_released_during_replay_and_after_resume() {
     );
     assert!(long < short + 512 * 1024);
     assert!(many < few + 512 * 1024);
+    println!("{COMPLETED}");
 }
 
 type Calls = std::collections::BTreeMap<String, Value>;
