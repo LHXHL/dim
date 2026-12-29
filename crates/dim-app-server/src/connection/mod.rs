@@ -531,6 +531,7 @@ pub(crate) struct Connection {
     pub(crate) id: String,
     pub(crate) version: OnceLock<u32>,
     pub(crate) features: OnceLock<Vec<String>>,
+    tool_live: OnceLock<bool>,
     submission_authorization: OnceLock<crate::provider::managed_provider::ExecutionAuthorization>,
     pub(crate) instance: OnceLock<String>,
     client: OnceLock<ClientIdentity>,
@@ -587,6 +588,9 @@ impl DirectConnection {
         let mut features = connection.features.get().cloned().unwrap_or_default();
         if connection.version.get().copied().unwrap_or(0) < 3 {
             features.retain(|feature| feature != dim_agent_types::THREAD_REF_FEATURE);
+        }
+        if !connection.tool_live() {
+            features.retain(|feature| feature != dim_agent_types::TOOL_LIVE_FEATURE);
         }
         Arc::new(Self {
             id: connection.id.clone(),
@@ -742,6 +746,7 @@ impl Connection {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
             features: OnceLock::new(),
+            tool_live: OnceLock::new(),
             submission_authorization: OnceLock::new(),
             instance: OnceLock::new(),
             client: OnceLock::new(),
@@ -1037,6 +1042,18 @@ impl Connection {
                                                 if params.features.iter().any(|f| f == usage) {
                                                     features.push(usage);
                                                 }
+                                                let tool_live = dim_agent_types::TOOL_LIVE_FEATURE;
+                                                if dim_agent_runtime::has_part(
+                                                    &self.hub.parts,
+                                                    dim_agent_runtime::PartScope::Session,
+                                                    "ToolMethods",
+                                                ) && params
+                                                    .features
+                                                    .iter()
+                                                    .any(|f| f == tool_live)
+                                                {
+                                                    features.push(tool_live);
+                                                }
                                                 features.extend([
                                                     "session.create.envs",
                                                     crate::protocol::SESSION_ENV_ON_DEMAND_FEATURE,
@@ -1168,12 +1185,16 @@ impl Connection {
                                                     .allowed(authorized_submit)
                                             });
                                         }
+                                        let _ = self.tool_live.set(features.iter().any(|name| {
+                                            name == dim_agent_types::TOOL_LIVE_FEATURE
+                                        }));
                                         features
                                     }),
                                 })),
                             ),
                             false,
                         );
+                        let _ = self.tool_live.set(false);
                         self.version
                             .set(params.protocol_version)
                             .expect("first handshake");
@@ -1313,12 +1334,7 @@ impl Connection {
                     return None;
                 }
             }
-            if let Some(ack) = frame.written.take() {
-                let _ = ack.send(());
-            }
-            if let Some(after_write) = frame.after_write.take() {
-                after_write();
-            }
+            frame.finish();
         }
         Some(writer)
     }
@@ -1499,6 +1515,9 @@ impl Connection {
         site: CallSite,
         progress: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<(Accepted, SessionUse), RpcError> {
+        if method == dim_agent_types::TOOL_LIVE_FEATURE && !self.tool_live() {
+            return Err(RpcError::unknown_method());
+        }
         let session_id = params
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1508,6 +1527,9 @@ impl Connection {
             return Err(integration_pending());
         }
         self.authorize(rpc, &session_id)?;
+        if method == dim_agent_types::TOOL_LIVE_FEATURE {
+            self.wait_for_replay(&session_id).await?;
+        }
         let usage = rpc.index.acquire(&session_id).await?;
         if rpc.stopping.is_cancelled() {
             return Err(RpcError::reloading());
@@ -1719,6 +1741,9 @@ impl Connection {
         self.features
             .get()
             .is_some_and(|features| features.iter().any(|offered| offered == feature))
+    }
+    pub(crate) fn tool_live(&self) -> bool {
+        self.tool_live.get().copied().unwrap_or(false)
     }
     pub(crate) fn mcp_identity(&self) -> bool {
         self.offers(dim_agent_types::MCP_IDENTITY_FEATURE)

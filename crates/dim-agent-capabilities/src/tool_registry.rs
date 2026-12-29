@@ -1,4 +1,5 @@
 pub mod host_config;
+pub mod live;
 pub mod mcp_names;
 
 use crate::host::*;
