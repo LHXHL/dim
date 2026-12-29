@@ -167,6 +167,7 @@ struct Submission {
     branch: Option<String>,
     input: Option<String>,
     released: bool,
+    consumed: bool,
     stop: SubmissionStop,
 }
 enum SubmissionStop {
@@ -582,9 +583,10 @@ impl State {
             r.released = true;
         }
         if let EventContent::InputConsumed(d) = &event.content {
-            self.submissions.retain(|r| {
-                !matches!(r.stop, SubmissionStop::Idle)
-                    || r.input.as_deref() != Some(d.input_id.as_str())
+            self.submissions.retain_mut(|r| {
+                let hit = r.input.as_deref() == Some(d.input_id.as_str());
+                r.consumed |= hit;
+                !hit || !matches!(r.stop, SubmissionStop::Idle)
             });
         }
         if let EventContent::Input(d) = &event.content
@@ -638,6 +640,10 @@ impl State {
             )?;
         }
         self.observe_submission(&notice.event);
+        if matches!(notice.event.content, EventContent::TurnEnd(_)) {
+            self.submissions
+                .retain(|r| !(r.consumed && r.branch.as_deref() == Some(&notice.branch_id)));
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -1252,6 +1258,7 @@ impl Gateway {
                 branch: None,
                 input: None,
                 released: false,
+                consumed: false,
                 stop: SubmissionStop::Idle,
             });
             let managed = self.managed();
@@ -1639,6 +1646,7 @@ impl Gateway {
                                         branch: None,
                                         input: None,
                                         released: false,
+                                        consumed: false,
                                         stop: SubmissionStop::Idle,
                                     });
                                 }
