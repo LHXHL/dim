@@ -787,19 +787,13 @@ fn capped(text: &str) -> Option<String> {
     Some(text[..end].to_owned())
 }
 
-fn contribution_of(
-    event: HookEvent,
-    run: &HookRun,
-    on_truncated: Option<&dyn Fn(HookTruncationEvent)>,
-) -> Option<String> {
+fn contribution_text(event: HookEvent, run: &HookRun, report_ignored: bool) -> Option<String> {
     if run.is_retired() {
         return None;
     }
-    match &run.result {
-        HookResult::Failed { .. } | HookResult::Retired => None,
-        HookResult::Blocked { reason } => {
-            truncate_hook_output(reason, event, &run.source, on_truncated)
-        }
+    let text = match &run.result {
+        HookResult::Failed { .. } | HookResult::Retired => return None,
+        HookResult::Blocked { reason } => reason.clone(),
         HookResult::Callback(reply) => {
             let mut parts: Vec<&str> = Vec::new();
             let blocking = matches!(
@@ -818,7 +812,7 @@ fn contribution_of(
             if let Some(context) = reply.additional_context.as_deref() {
                 parts.push(context);
             }
-            truncate_hook_output(&parts.join("\n"), event, &run.source, on_truncated)
+            parts.join("\n")
         }
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
@@ -827,7 +821,9 @@ fn contribution_of(
             }
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(Value::Object(object)) => {
-                    report_ignored_fields(&object);
+                    if report_ignored {
+                        report_ignored_fields(&object);
+                    }
                     let mut parts: Vec<&str> = Vec::new();
                     let blocking = matches!(
                         event,
@@ -846,15 +842,31 @@ fn contribution_of(
                     {
                         parts.push(context);
                     }
-                    truncate_hook_output(&parts.join("\n"), event, &run.source, on_truncated)
+                    parts.join("\n")
                 }
-                _ if event == HookEvent::SessionStart => {
-                    truncate_hook_output(trimmed, event, &run.source, on_truncated)
-                }
-                _ => None,
+                _ if event == HookEvent::SessionStart => trimmed.to_owned(),
+                _ => return None,
             }
         }
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
     }
+}
+
+fn has_contribution(event: HookEvent, run: &HookRun) -> bool {
+    contribution_text(event, run, false).is_some()
+}
+
+fn contribution_of(
+    event: HookEvent,
+    run: &HookRun,
+    on_truncated: Option<&dyn Fn(HookTruncationEvent)>,
+) -> Option<String> {
+    let text = contribution_text(event, run, true)?;
+    truncate_hook_output(&text, event, &run.source, on_truncated)
 }
 
 #[derive(Default)]
@@ -2203,29 +2215,32 @@ impl Branch {
             .runtime
             .run(&matching, &payload, &fields, &self.cancel)
             .await;
-        let build_blocks = || {
-            runs.iter()
-                .enumerate()
-                .filter_map(|(index, run)| {
-                    let context = self.runtime.contribution_of(HookEvent::SessionStart, run)?;
-                    Some(raw(
-                        element(
-                            "dim-hooks",
-                            &[("kind", "session-start")],
-                            &escaped(&[context]),
-                        ),
-                        Some(format!("{SESSION_START_KEY}{}", index + 1)),
-                    ))
-                })
-                .collect::<Vec<InputBlock>>()
-        };
-        if !build_blocks().is_empty() {
+        if runs
+            .iter()
+            .any(|run| has_contribution(HookEvent::SessionStart, run))
+        {
             self.write(
                 trigger,
                 InputMode::Append,
                 Validity::Unstarted,
                 Vec::new(),
-                build_blocks,
+                || {
+                    runs.iter()
+                        .enumerate()
+                        .filter_map(|(index, run)| {
+                            let context =
+                                self.runtime.contribution_of(HookEvent::SessionStart, run)?;
+                            Some(raw(
+                                element(
+                                    "dim-hooks",
+                                    &[("kind", "session-start")],
+                                    &escaped(&[context]),
+                                ),
+                                Some(format!("{SESSION_START_KEY}{}", index + 1)),
+                            ))
+                        })
+                        .collect()
+                },
             )
             .await?;
         }
@@ -2422,34 +2437,36 @@ impl Branch {
                 .await;
             collected.push((item.call_id, name, event, runs));
         }
-        let build_blocks = || {
-            let mut blocks = Vec::new();
-            for (call_id, name, event, runs) in &collected {
-                let context: Vec<String> = runs
-                    .iter()
-                    .filter_map(|run| self.runtime.contribution_of(*event, run))
-                    .collect();
-                if context.is_empty() {
-                    continue;
-                }
-                blocks.push(raw(
-                    element(
-                        "dim-hooks",
-                        &[("kind", "post-tool"), ("call_id", call_id), ("tool", name)],
-                        &escaped(&context),
-                    ),
-                    None,
-                ));
-            }
-            blocks
-        };
-        if !build_blocks().is_empty() {
+        if collected
+            .iter()
+            .any(|(_, _, event, runs)| runs.iter().any(|run| has_contribution(*event, run)))
+        {
             self.write(
                 trigger,
                 InputMode::Append,
                 Validity::Branch,
                 Vec::new(),
-                build_blocks,
+                || {
+                    let mut blocks = Vec::new();
+                    for (call_id, name, event, runs) in &collected {
+                        let context: Vec<String> = runs
+                            .iter()
+                            .filter_map(|run| self.runtime.contribution_of(*event, run))
+                            .collect();
+                        if context.is_empty() {
+                            continue;
+                        }
+                        blocks.push(raw(
+                            element(
+                                "dim-hooks",
+                                &[("kind", "post-tool"), ("call_id", call_id), ("tool", name)],
+                                &escaped(&context),
+                            ),
+                            None,
+                        ));
+                    }
+                    blocks
+                },
             )
             .await?;
         }
@@ -2499,15 +2516,23 @@ impl Branch {
             return Ok(());
         }
         let build_blocks = || {
-            let fresh: Vec<StopOutput> = runs.iter().map(stop_output).collect();
-            let mut parts: Vec<String> = fresh
-                .iter()
-                .filter_map(|out| out.block_reason().map(str::to_owned))
-                .collect();
+            let mut parts: Vec<String> = Vec::new();
+            let mut contexts: Vec<String> = Vec::new();
+            for (run, out) in runs.iter().zip(&outputs) {
+                if run.is_retired() {
+                    continue;
+                }
+                if let Some(reason) = out.block_reason() {
+                    parts.push(reason.to_owned());
+                }
+                if let Some(context) = &out.context {
+                    contexts.push(context.clone());
+                }
+            }
             if parts.is_empty() {
                 return Vec::new();
             }
-            parts.extend(fresh.iter().filter_map(|out| out.context.clone()));
+            parts.extend(contexts);
             let follow_up = element("dim-hooks", &[("kind", "follow-up")], &escaped(&parts));
             vec![raw(follow_up, None)]
         };
@@ -2767,7 +2792,7 @@ impl Branch {
         build_blocks: F,
     ) -> dim_agent_runtime::Result<()>
     where
-        F: Fn() -> Vec<InputBlock>,
+        F: FnOnce() -> Vec<InputBlock>,
     {
         let mut checked = trigger;
         loop {
