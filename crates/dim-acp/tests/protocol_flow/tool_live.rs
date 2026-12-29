@@ -23,11 +23,13 @@ fn batch_result(seq: u64, call_event_id: &str, request_id: &str, call_ids: &[&st
         "data":{"turn_id":"turn","request_id":request_id,"call_event_id":call_event_id,"results":results}})
 }
 
+type BatchSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
 fn live_snapshot(
     branch: &str,
     revision: u64,
     waiting: &[(&str, &str)],
-    batch: Option<(&str, &str, &[(&str, &str)])>,
+    batch: Option<BatchSpec<'_>>,
 ) -> Value {
     let waiting: Vec<_> = waiting
         .iter()
