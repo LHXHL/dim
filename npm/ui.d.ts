@@ -1,9 +1,17 @@
-import type { TimelinePage, HistoryQuery, SubmitResult, StopResult, StateNotice, SubmitInput } from "./client-protocol.js"
+import type { ContextUsage, TimelinePage, HistoryQuery, SubmitResult, StopResult, StateNotice, SubmitInput } from "./client-protocol.js"
 import type { ResourceRef } from "./branch-services.js"
 export type { ResourceRef } from "./branch-services.js"
-export type { TimelinePage, HistoryQuery, SubmitResult, StopResult, StateNotice, SubmitInput, UserInput } from "./client-protocol.js"
+export type { ContextUsage, TimelinePage, HistoryQuery, SubmitResult, StopResult, StateNotice, SubmitInput, UserInput } from "./client-protocol.js"
 
 export type Dispose = () => void
+export type PanelPlacement = "session-panel"
+export type PanelCapability =
+  | "session.state"
+  | "session.history"
+  | "session.submit"
+  | "session.stop"
+  | "session.context.usage"
+  | "resources"
 export interface PanelError extends Error {
   readonly name: "PanelError"
   readonly code: "binding_closed" | "invalid_binding" | "missing_capability"
@@ -34,6 +42,7 @@ export interface PanelServices {
     history?: { read(query: HistoryQuery): Promise<TimelinePage> }
     submit?: (input: SubmitInput) => Promise<SubmitResult>
     stop?: () => Promise<StopResult>
+    context?: { usage(): Promise<ContextUsage> }
   }
   resources?: { url(reference: ResourceRef): string }
 }
@@ -42,8 +51,8 @@ export type PanelDeclaration = {
   title: { default: string; translations?: Record<string, string> }
   icon?: string
   entry: string
-  placement: string
-  requires: string[]
+  placement: PanelPlacement
+  requires: PanelCapability[]
   methods: Array<{ name: string; scope: "session" | "branch" }>
 }
 export type UiExtension = { pluginName: string; generation: string; panels: PanelDeclaration[] }

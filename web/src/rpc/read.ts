@@ -1219,8 +1219,8 @@ export function readExtensions(value: unknown): import("../../../npm/ui").Extens
             title: { default: str(title, "default", "title"), translations: translations === undefined ? undefined : Object.fromEntries(Object.entries(translations).map(([key]) => [key, str(translations, key, "translations")])) },
             icon: optStr(panel, "icon", "panel"),
             entry: str(panel, "entry", "panel"),
-            placement: str(panel, "placement", "panel"),
-            requires: arr(panel.requires, "requires").map(value => typeof value === "string" ? value : fail("requires", "strings")),
+            placement: str(panel, "placement", "panel") as import("../../../npm/ui").PanelPlacement,
+            requires: arr(panel.requires, "requires").map(value => typeof value === "string" ? value as import("../../../npm/ui").PanelCapability : fail("requires", "strings")),
             methods: arr(panel.methods, "methods").map(value => {
               const method = obj(value, "method")
               const scope = method.scope

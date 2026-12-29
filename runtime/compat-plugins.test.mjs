@@ -10,7 +10,7 @@ import compatPlugins from './plugins/compat-plugins/index.mts'
 import { checkBundleUpdate, installBundle, removeOwnedBundle } from './plugins/compat-plugins/installer.mts'
 import { discoverBundles, inspectBundleDir, readManifest } from './plugins/compat-plugins/manifest.mts'
 import { MarketplaceRegistry } from './plugins/compat-plugins/marketplace.mts'
-import { translateHooksConfig, translateMcpConfig } from './plugins/compat-plugins/translate.mts'
+import { translateHooksConfig, translateMcpConfig, translateMcpServers } from './plugins/compat-plugins/translate.mts'
 
 async function withTempDir(fn) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dim-compat-test-'))
@@ -704,5 +704,108 @@ test('inspectBundleDir and compat_plugin.inspect warn on unsupported Claude/Code
     const inspected = await call('inspect', { name: 'rich-kit' })
     assert.equal(inspected.kind, 'value')
     assert.deepEqual(inspected.value.warnings, bundle.warnings)
+  })
+})
+
+test('inline mcpServers object map in .claude-plugin/plugin.json translates and registers runtime MCP servers', async () => {
+  await withTempDir(async home => {
+    const bundleDir = path.join(home, 'ts-stack')
+    await writeJson(path.join(bundleDir, '.claude-plugin', 'plugin.json'), {
+      name: 'ts-stack',
+      version: '1.2.0',
+      mcpServers: {
+        'ts-helper': {
+          command: 'node',
+          args: ['${CLAUDE_PLUGIN_ROOT}/mcp/server.js', '--data', '${CLAUDE_PLUGIN_DATA}'],
+          env: {
+            PLUGIN_ROOT: '${CLAUDE_PLUGIN_ROOT}',
+          },
+        },
+        broken: 'not-an-object',
+      },
+    })
+    await writeJson(path.join(bundleDir, '.mcp.json'), {
+      mcpServers: {
+        shadowed: { command: 'echo', args: ['should-not-load'] },
+      },
+    })
+
+    const manifest = await readManifest(bundleDir)
+    assert.equal(manifest.format, 'claude')
+    assert.ok(manifest.mcpServers && typeof manifest.mcpServers === 'object')
+
+    const bundle = await inspectBundleDir(bundleDir, 'installed', false)
+    assert.equal(bundle.mcpPath, undefined)
+    assert.ok(bundle.inlineMcpServers)
+    assert.deepEqual(Object.keys(bundle.inlineMcpServers).sort(), ['broken', 'ts-helper'])
+
+    const dataDir = path.join(home, 'data-dir')
+    const translated = await translateMcpServers(bundle.inlineMcpServers, bundle.realRoot, dataDir)
+    assert.ok(translated.document)
+    assert.deepEqual(Object.keys(translated.document.mcpServers), ['ts-helper'])
+    assert.deepEqual(translated.document.mcpServers['ts-helper'], {
+      type: 'stdio',
+      command: 'node',
+      args: [`${bundle.realRoot}/mcp/server.js`, '--data', dataDir],
+      env: { PLUGIN_ROOT: bundle.realRoot },
+    })
+    assert.equal(translated.warnings.length, 1)
+    assert.match(translated.warnings[0], /broken/)
+
+    const badDir = path.join(home, 'bad-mcp-type')
+    await writeJson(path.join(badDir, '.claude-plugin', 'plugin.json'), {
+      name: 'bad-mcp-type',
+      mcpServers: ['not-valid'],
+    })
+    await assert.rejects(
+      () => readManifest(badDir),
+      err => err.code === 'invalid_manifest' && /mcpServers must be a string or JSON object/.test(err.message),
+    )
+
+    const registeredMcp = []
+    const state = new Map()
+    let dispatch
+    const services = {
+      hostPlatform: { info: async () => ({ home }) },
+      managementMethods: {
+        register(namespace, _, handler) {
+          if (namespace === 'compat_plugin') dispatch = handler
+        },
+      },
+      pluginFiles: {
+        async createDirectory({ name }) {
+          const dir = path.join(home, name)
+          await fs.mkdir(dir, { recursive: true })
+          return dir
+        },
+        async withLock({ name }, change) {
+          const { text, value } = await change(state.get(name) ?? null)
+          if (text !== undefined) state.set(name, text)
+          return value
+        },
+      },
+      skillsCatalog: {
+        async pluginSkills() { return [] },
+      },
+      mcpService: {
+        async registerRuntime(req) { registeredMcp.push(req) },
+        async withdrawRuntime() {},
+      },
+    }
+    await compatPlugins.apply({ use: name => services[name] })
+    const call = (action, params = {}) => dispatch({ method: `compat_plugin.${action}`, params })
+    const installed = await call('install', { source: bundleDir, enable: true })
+    assert.equal(installed.kind, 'value')
+    assert.equal(installed.value.plugin.components.mcp, true)
+    assert.equal(registeredMcp.length, 1)
+    assert.equal(registeredMcp[0].plugin, 'compat:ts-stack')
+    assert.deepEqual(Object.keys(registeredMcp[0].document.mcpServers), ['ts-helper'])
+    assert.equal(registeredMcp[0].document.mcpServers['ts-helper'].command, 'node')
+    assert.ok(registeredMcp[0].document.mcpServers['ts-helper'].args[0].endsWith('/mcp/server.js'))
+
+    const inspected = await call('inspect', { name: 'ts-stack' })
+    assert.equal(inspected.kind, 'value')
+    assert.equal(inspected.value.components.mcp, true)
+    assert.ok(inspected.value.warnings.some(w => w.includes('broken')))
   })
 })

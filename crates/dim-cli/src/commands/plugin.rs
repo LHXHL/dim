@@ -6,11 +6,13 @@ use crate::{
     sanitize::{safe, safe_line},
 };
 use dim_client::Message;
-use serde_json::{Value, json};
-use std::path::Path;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Use plugin list | slots [--json] | init <dir> [--template tool|slot|ui|pack] [--slot <SLOT>] [--force] | check [dir] [--json] | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--overwrite] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
+const USAGE: &str = "Use plugin list | slots [--json] | init <dir> [--template tool|slot|ui|pack] [--slot <SLOT>] [--force] | check [dir] [--json] | inspect <path|id> [--json] | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--overwrite] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
 const MARKETPLACE_USAGE: &str = "Use plugin marketplace add <path|git-url|owner/repo> [--name N] [--ref R] | list | upgrade [name] | remove <name> | items [marketplace] [--query Q] [--category C] | info <item@marketplace> | install <item@marketplace> [--skill S ...] [--overwrite] [--no-enable]";
 
 const COMPAT_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,6 +75,38 @@ fn detect_local_format(dir: &Path) -> (bool, bool) {
     (has_native, has_compat)
 }
 
+fn detect_metadata_subdir(target: &str, local_path: &Path, subcommand: &str) -> Option<String> {
+    if !local_path.is_dir() {
+        return None;
+    }
+    let (has_native, has_compat) = detect_local_format(local_path);
+    if has_native || has_compat {
+        return None;
+    }
+    let target_path = Path::new(target);
+    let dir_name = target_path
+        .file_name()
+        .or_else(|| local_path.file_name())
+        .and_then(|name| name.to_str())?;
+    if !matches!(dir_name, ".claude-plugin" | ".codex-plugin") {
+        return None;
+    }
+    let trimmed = target.trim_end_matches(['/', '\\']);
+    let display_target = if trimmed.is_empty() { target } else { trimmed };
+    let suggested_root = match target_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
+        _ if target_path.file_name().is_some() => ".".to_owned(),
+        _ => local_path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "..".to_owned()),
+    };
+    Some(format!(
+        "{display_target:?} is a plugin metadata subdirectory; pass the package root instead:\n  dimcode plugin {subcommand} {}",
+        safe(&suggested_root),
+    ))
+}
+
 pub(crate) fn parse(
     args: &mut dyn Iterator<Item = String>,
 ) -> std::result::Result<(String, Value), String> {
@@ -83,6 +117,7 @@ pub(crate) fn parse(
         "slots" => plugin_dev::parse_slots(rest),
         "init" => plugin_dev::parse_init(rest),
         "check" => plugin_dev::parse_check(rest),
+        "inspect" => parse_inspect(rest),
         "install" => parse_install(rest),
         "enable" => parse_enable(rest),
         "disable" | "reload" => parse_named_toggle(&command, rest),
@@ -236,6 +271,9 @@ fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), Stri
     let local_path = std::env::current_dir()
         .map_err(|error| error.to_string())?
         .join(&target);
+    if let Some(error) = detect_metadata_subdir(&target, &local_path, "install") {
+        return Err(error);
+    }
     let local_exists = local_path.is_dir();
 
     if !local_exists
@@ -757,6 +795,10 @@ pub(crate) async fn run(client: &mut Client, method: &str, mut params: Value) ->
         return plugin_dev::print_slots(&native, json_out);
     }
 
+    if method == "plugin.inspect" {
+        return run_inspect(client, params).await;
+    }
+
     if method == "plugin.list" {
         let native = send_rpc(client, "plugin.list", json!({})).await?;
         for item in native.as_array().into_iter().flatten() {
@@ -1201,9 +1243,1419 @@ fn summary(method: &str, result: &Value) -> String {
     output
 }
 
+fn parse_inspect(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut target = None;
+    let mut json_output = false;
+    let mut mode: Option<String> = None;
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            "--native" if mode.is_none() => mode = Some("native".into()),
+            "--compat" if mode.is_none() => mode = Some("compat".into()),
+            "--format" if mode.is_none() => {
+                let value = iter.next().ok_or(USAGE)?;
+                if value != "native" && value != "compat" {
+                    return Err("--format must be native or compat".into());
+                }
+                mode = Some(value);
+            }
+            value if value.starts_with("--") || target.is_some() => return Err(USAGE.into()),
+            value => target = Some(value.to_owned()),
+        }
+    }
+    let Some(target) = target else {
+        return Err(USAGE.into());
+    };
+    let local_path = std::env::current_dir()
+        .map_err(|error| error.to_string())?
+        .join(&target);
+    if let Some(error) = detect_metadata_subdir(&target, &local_path, "inspect") {
+        return Err(error);
+    }
+    let explicit_path = target == "."
+        || target == ".."
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || target.starts_with('/')
+        || target.starts_with('\\')
+        || target.contains('/')
+        || target.contains('\\');
+    let (has_native, has_compat) = if local_path.is_dir() {
+        detect_local_format(&local_path)
+    } else {
+        (false, false)
+    };
+    let mut params = if explicit_path || has_native || has_compat {
+        json!({
+            "path": local_path,
+            "displayTarget": target,
+            "json": json_output,
+        })
+    } else {
+        json!({
+            "id": target,
+            "json": json_output,
+        })
+    };
+    if let Some(mode) = mode {
+        params["__mode"] = json!(mode);
+    }
+    Ok(("plugin.inspect".into(), strip_nulls(params)))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectReport {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
+    installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    components: InspectComponents,
+    warnings: Vec<InspectWarning>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_options: Option<InspectInstallOptions>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectComponents {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<InspectCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: Option<InspectSkills>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hooks: Option<InspectHooks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp: Option<InspectMcp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui: Option<InspectUi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin: Option<InspectBin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectCode {
+    state: String,
+    entry: String,
+    isolated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectSkills {
+    state: String,
+    count: usize,
+    path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectHooks {
+    state: String,
+    handlers: usize,
+    events: Vec<String>,
+    path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectMcp {
+    state: String,
+    inline: bool,
+    source_file: String,
+    servers: Vec<InspectMcpServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectMcpServer {
+    name: String,
+    transport: String,
+    source: String,
+    source_file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectUi {
+    state: String,
+    panels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectBin {
+    state: String,
+    count: usize,
+    path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectWarning {
+    code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectInstallOptions {
+    no_enable: String,
+    default: String,
+}
+
+const KNOWN_COMPAT_FIELDS: &[&str] = &[
+    "$schema",
+    "name",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+    "interface",
+    "skills",
+    "hooks",
+    "mcpServers",
+    "lspServers",
+    "statusLine",
+    "commands",
+    "agents",
+    "outputStyles",
+];
+
+const KNOWN_NATIVE_FIELDS: &[&str] = &[
+    "$schema",
+    "name",
+    "version",
+    "description",
+    "dependencies",
+    "code",
+    "skills",
+    "mcp",
+    "hooks",
+    "ui",
+];
+
+const UNMAPPED_COMPAT_COMPONENTS: &[(&str, &str)] = &[
+    (
+        "lspServers",
+        "lspServers is not supported in compat manifests; bridge LSP via a runtime plugin",
+    ),
+    (
+        "statusLine",
+        "statusLine is not supported; use a session-panel UI extension instead",
+    ),
+    (
+        "commands",
+        "commands/ slash-command markdown files are ignored; expose workflows as skills/",
+    ),
+    (
+        "agents",
+        "agents is not supported in compat manifests; expose agent workflows via skills/",
+    ),
+    (
+        "outputStyles",
+        "outputStyles is not supported in compat manifests; expose styles via skills/",
+    ),
+];
+
+async fn run_inspect(client: &mut Client, mut params: Value) -> Result<i32> {
+    let json_output = params
+        .as_object_mut()
+        .and_then(|obj| obj.remove("json"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mode = params
+        .as_object_mut()
+        .and_then(|obj| obj.remove("__mode"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+
+    let report = if let Some(path) = params["path"].as_str() {
+        let display_target = params["displayTarget"].as_str();
+        inspect_local_dir(Path::new(path), display_target, mode.as_deref())?
+    } else if let Some(id) = params["id"].as_str() {
+        inspect_installed(client, id, mode.as_deref()).await?
+    } else {
+        return Err(USAGE.into());
+    };
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", format_inspect_report(&report));
+    }
+    Ok(0)
+}
+
+async fn inspect_installed(
+    client: &mut Client,
+    id: &str,
+    mode: Option<&str>,
+) -> Result<InspectReport> {
+    if mode == Some("compat") {
+        let result = call_compat(client, "compat_plugin.inspect", json!({"name": id})).await?;
+        return Ok(inspect_from_compat_rpc(&result));
+    }
+    if mode == Some("native") {
+        let native = send_rpc(client, "plugin.list", json!({})).await?;
+        let item = find_native_plugin(&native, id)
+            .ok_or_else(|| format!("native plugin {:?} not found", safe(id)))?;
+        return Ok(inspect_from_native_rpc(item));
+    }
+    let native = send_rpc(client, "plugin.list", json!({})).await?;
+    let native_match = find_native_plugin(&native, id);
+    let compat_list = send_rpc(client, "compat_plugin.list", json!({})).await.ok();
+    let in_compat = compat_list
+        .as_ref()
+        .is_some_and(|list| compat_owns(list, id));
+
+    if native_match.is_some() && in_compat {
+        return Err(format!(
+            "plugin {:?} exists in both native and compat registries; pass --native or --compat",
+            safe(id)
+        )
+        .into());
+    }
+    if in_compat {
+        let result = call_compat(client, "compat_plugin.inspect", json!({"name": id})).await?;
+        return Ok(inspect_from_compat_rpc(&result));
+    }
+    if let Some(item) = native_match {
+        return Ok(inspect_from_native_rpc(item));
+    }
+    Err(format!("plugin {:?} not found", safe(id)).into())
+}
+
+fn find_native_plugin<'a>(plugins: &'a Value, target: &str) -> Option<&'a Value> {
+    plugins.as_array().into_iter().flatten().find(|item| {
+        item["name"].as_str() == Some(target)
+            || item["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|candidate| candidate["id"].as_str() == Some(target))
+    })
+}
+
+fn inspect_from_compat_rpc(value: &Value) -> InspectReport {
+    let enabled = value["enabled"].as_bool();
+    let origin = if value["readOnly"] == true {
+        value["origin"]
+            .as_str()
+            .map(|origin| format!("{origin} (read-only)"))
+    } else {
+        value["origin"].as_str().map(str::to_owned)
+    };
+    let mut report = if let Some(root) = value["root"].as_str()
+        && let Ok(real_root) = std::fs::canonicalize(root)
+        && let Ok(disk_report) = inspect_compat_dir(&real_root, None, true, enabled, origin.clone())
+    {
+        disk_report
+    } else {
+        let state = if enabled == Some(false) {
+            "disabled".to_owned()
+        } else {
+            "enabled".to_owned()
+        };
+        let format = value["format"]
+            .as_str()
+            .map(|fmt| format!("compat/{fmt}"))
+            .unwrap_or_else(|| "compat".to_owned());
+        InspectReport {
+            name: value["name"].as_str().unwrap_or("-").to_owned(),
+            version: value["version"].as_str().map(str::to_owned),
+            format,
+            root: value["root"].as_str().map(str::to_owned),
+            installed: true,
+            enabled,
+            origin,
+            description: value["description"].as_str().map(str::to_owned),
+            components: InspectComponents {
+                skills: (value["components"]["skills"] == true).then(|| InspectSkills {
+                    state: state.clone(),
+                    count: value["skills"].as_array().map_or(0, Vec::len),
+                    path: "skills/".to_owned(),
+                }),
+                hooks: (value["components"]["hooks"] == true).then(|| InspectHooks {
+                    state: state.clone(),
+                    handlers: 0,
+                    events: Vec::new(),
+                    path: "hooks/hooks.json".to_owned(),
+                }),
+                mcp: (value["components"]["mcp"] == true).then(|| InspectMcp {
+                    state: state.clone(),
+                    inline: false,
+                    source_file: ".mcp.json".to_owned(),
+                    servers: Vec::new(),
+                }),
+                bin: (value["components"]["bin"] == true).then(|| InspectBin {
+                    state,
+                    count: 0,
+                    path: "bin/".to_owned(),
+                }),
+                code: None,
+                ui: None,
+            },
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            install_options: None,
+        }
+    };
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        let Some(text) = warning.as_str() else {
+            continue;
+        };
+        if text.starts_with("Unsupported component '") {
+            continue;
+        }
+        if !report.warnings.iter().any(|item| item.message == text) {
+            report.warnings.push(InspectWarning {
+                code: "runtime_warning".into(),
+                field: None,
+                message: text.to_owned(),
+            });
+        }
+    }
+    for error in value["errors"].as_array().into_iter().flatten() {
+        if let Some(text) = error.as_str() {
+            report.errors.push(text.to_owned());
+        }
+    }
+    report
+}
+
+fn inspect_from_native_rpc(item: &Value) -> InspectReport {
+    let name = item["name"].as_str().unwrap_or("-").to_owned();
+    let enabled = Some(item["off"] != true);
+    let state = if item["off"] == true {
+        "disabled".to_owned()
+    } else {
+        "enabled".to_owned()
+    };
+    let active_use = item["use"].as_str();
+    let candidate = item["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|candidate| active_use.is_some() && candidate["id"].as_str() == active_use)
+        .or_else(|| item["candidates"].as_array().and_then(|arr| arr.first()));
+    if let Some(path) = candidate.and_then(|c| c["source"]["path"].as_str())
+        && let Ok(real_root) = std::fs::canonicalize(path)
+        && let Ok(mut disk_report) = inspect_native_dir(&real_root, None, true, enabled)
+    {
+        if let Some(error) = item["error"].as_str() {
+            disk_report.errors.push(error.to_owned());
+        }
+        return disk_report;
+    }
+    let kinds: Vec<&str> = candidate
+        .and_then(|c| c["kinds"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut components = InspectComponents::default();
+    if kinds.contains(&"code") {
+        components.code = Some(InspectCode {
+            state: state.clone(),
+            entry: active_use.unwrap_or("builtin").to_owned(),
+            isolated: false,
+        });
+    }
+    if kinds.contains(&"skills") {
+        components.skills = Some(InspectSkills {
+            state: state.clone(),
+            count: 0,
+            path: "skills/".to_owned(),
+        });
+    }
+    if kinds.contains(&"hooks") {
+        components.hooks = Some(InspectHooks {
+            state: state.clone(),
+            handlers: 0,
+            events: Vec::new(),
+            path: "hooks.json".to_owned(),
+        });
+    }
+    if kinds.contains(&"mcp") {
+        components.mcp = Some(InspectMcp {
+            state: state.clone(),
+            inline: false,
+            source_file: "mcp.json".to_owned(),
+            servers: Vec::new(),
+        });
+    }
+    if kinds.contains(&"ui") {
+        components.ui = Some(InspectUi {
+            state,
+            panels: Vec::new(),
+        });
+    }
+    let mut errors = Vec::new();
+    if let Some(error) = item["error"].as_str() {
+        errors.push(error.to_owned());
+    }
+    InspectReport {
+        name,
+        version: None,
+        format: "native".into(),
+        root: None,
+        installed: true,
+        enabled,
+        origin: active_use.map(str::to_owned),
+        description: None,
+        components,
+        warnings: Vec::new(),
+        errors,
+        install_options: None,
+    }
+}
+
+fn inspect_local_dir(
+    dir: &Path,
+    display_target: Option<&str>,
+    mode: Option<&str>,
+) -> Result<InspectReport> {
+    if !dir.is_dir() {
+        let shown = display_target
+            .map(str::to_owned)
+            .unwrap_or_else(|| dir.display().to_string());
+        return Err(format!("plugin directory not found: {}", safe(&shown)).into());
+    }
+    if let Some(target) = display_target
+        && let Some(error) = detect_metadata_subdir(target, dir, "inspect")
+    {
+        return Err(error.into());
+    }
+    let real_root = std::fs::canonicalize(dir)?;
+    let (has_native, has_compat) = detect_local_format(&real_root);
+    if !has_native && !has_compat {
+        return Err(
+            "no dim-plugin.json, .codex-plugin/plugin.json, or .claude-plugin/plugin.json found in directory"
+                .into(),
+        );
+    }
+    if mode.is_none() && has_native && has_compat {
+        return Err(
+            "directory contains both dim-plugin.json and a Codex/Claude manifest; pass --format native or --format compat"
+                .into(),
+        );
+    }
+    match mode {
+        Some("native") if !has_native => Err("no dim-plugin.json found in directory".into()),
+        Some("compat") if !has_compat => Err(
+            "no .codex-plugin/plugin.json or .claude-plugin/plugin.json found in directory".into(),
+        ),
+        Some("native") => inspect_native_dir(&real_root, display_target, false, None),
+        Some("compat") => inspect_compat_dir(&real_root, display_target, false, None, None),
+        _ if has_compat => inspect_compat_dir(&real_root, display_target, false, None, None),
+        _ => inspect_native_dir(&real_root, display_target, false, None),
+    }
+}
+
+fn warn_component(field: &str, message: impl Into<String>) -> InspectWarning {
+    InspectWarning {
+        code: "invalid_component".into(),
+        field: Some(field.into()),
+        message: message.into(),
+    }
+}
+
+fn inspect_skills_component(
+    real_root: &Path,
+    rel: &str,
+    state: &str,
+    warnings: &mut Vec<InspectWarning>,
+) -> Option<InspectSkills> {
+    match resolve_inside_root(real_root, rel) {
+        Ok(dir) if dir.is_dir() => Some(InspectSkills {
+            state: state.to_owned(),
+            count: count_skills_in_dir(&dir),
+            path: ensure_trailing_slash(rel),
+        }),
+        Ok(_) => {
+            warnings.push(warn_component(
+                "skills",
+                format!("declared skills path is not a directory: {rel}"),
+            ));
+            None
+        }
+        Err(message) => {
+            warnings.push(warn_component("skills", message));
+            None
+        }
+    }
+}
+
+fn inspect_hooks_component(
+    real_root: &Path,
+    rel: &str,
+    explicit: bool,
+    state: &str,
+    warnings: &mut Vec<InspectWarning>,
+) -> Option<InspectHooks> {
+    match resolve_inside_root(real_root, rel) {
+        Ok(file) if file.is_file() => match inspect_hooks_file(&file) {
+            Ok((handlers, events)) => Some(InspectHooks {
+                state: state.to_owned(),
+                handlers,
+                events,
+                path: rel.to_owned(),
+            }),
+            Err(message) => {
+                warnings.push(warn_component("hooks", message));
+                None
+            }
+        },
+        Ok(_) if explicit => {
+            warnings.push(warn_component(
+                "hooks",
+                format!("declared hooks path is not a file: {rel}"),
+            ));
+            None
+        }
+        Ok(_) => None,
+        Err(message) => {
+            warnings.push(warn_component("hooks", message));
+            None
+        }
+    }
+}
+
+fn inspect_mcp_file_component(
+    real_root: &Path,
+    rel: &str,
+    field: &str,
+    state: &str,
+    warnings: &mut Vec<InspectWarning>,
+) -> Option<InspectMcp> {
+    let real_root_str = real_root.to_string_lossy();
+    match resolve_inside_root(real_root, rel) {
+        Ok(file) if file.is_file() => {
+            let (servers, mcp_warnings) = inspect_mcp_file(&file, rel, field, &real_root_str);
+            warnings.extend(mcp_warnings);
+            (!servers.is_empty()).then(|| InspectMcp {
+                state: state.to_owned(),
+                inline: false,
+                source_file: rel.to_owned(),
+                servers,
+            })
+        }
+        Ok(_) => {
+            warnings.push(warn_component(
+                field,
+                format!("declared {field} path is not a file: {rel}"),
+            ));
+            None
+        }
+        Err(message) => {
+            warnings.push(warn_component(field, message));
+            None
+        }
+    }
+}
+
+fn default_install_options(
+    real_root: &Path,
+    display_target: Option<&str>,
+    installed: bool,
+) -> Option<InspectInstallOptions> {
+    (!installed).then(|| {
+        let target = display_target
+            .map(str::to_owned)
+            .unwrap_or_else(|| real_root.display().to_string());
+        InspectInstallOptions {
+            no_enable: format!("dimcode plugin install {target} --no-enable"),
+            default: format!("dimcode plugin install {target}"),
+        }
+    })
+}
+
+fn inspect_compat_dir(
+    real_root: &Path,
+    display_target: Option<&str>,
+    installed: bool,
+    enabled: Option<bool>,
+    origin: Option<String>,
+) -> Result<InspectReport> {
+    let (format, manifest_rel) = if real_root
+        .join(".codex-plugin")
+        .join("plugin.json")
+        .is_file()
+    {
+        ("compat/codex", ".codex-plugin/plugin.json")
+    } else {
+        ("compat/claude", ".claude-plugin/plugin.json")
+    };
+    let manifest_path = resolve_inside_root(real_root, manifest_rel)
+        .map_err(|message| format!("invalid manifest path: {message}"))?;
+    let raw_text = std::fs::read_to_string(&manifest_path)?;
+    let parsed: Value =
+        serde_json::from_str(&raw_text).map_err(|error| format!("{manifest_rel}: {error}"))?;
+    let manifest = parsed
+        .as_object()
+        .ok_or_else(|| format!("{manifest_rel} must be a JSON object"))?;
+    let name = optional_non_empty_string(manifest, "name")?
+        .ok_or_else(|| format!("{manifest_rel}: name must be a non-empty string"))?;
+    let version = optional_non_empty_string(manifest, "version")?;
+    let description = optional_non_empty_string(manifest, "description")?.or_else(|| {
+        manifest
+            .get("interface")
+            .and_then(Value::as_object)
+            .and_then(|iface| iface.get("shortDescription"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    let state = if enabled == Some(false) {
+        "disabled"
+    } else {
+        "enabled"
+    };
+    let mut warnings = Vec::new();
+    let mut components = InspectComponents::default();
+
+    if let Some(rel) = optional_non_empty_string(manifest, "skills")? {
+        components.skills = inspect_skills_component(real_root, &rel, state, &mut warnings);
+    } else if real_root.join("skills").is_dir() {
+        components.skills = inspect_skills_component(real_root, "skills", state, &mut warnings);
+    }
+
+    let hooks_candidate = if let Some(rel) = optional_non_empty_string(manifest, "hooks")? {
+        Some((rel, true))
+    } else if real_root.join("hooks").join("hooks.json").is_file() {
+        Some(("hooks/hooks.json".to_owned(), false))
+    } else if real_root.join("hooks.json").is_file() {
+        Some(("hooks.json".to_owned(), false))
+    } else {
+        None
+    };
+    if let Some((rel, explicit)) = hooks_candidate {
+        components.hooks = inspect_hooks_component(real_root, &rel, explicit, state, &mut warnings);
+    }
+
+    let real_root_str = real_root.to_string_lossy();
+    match manifest.get("mcpServers") {
+        Some(Value::Object(inline_map)) => {
+            let (servers, mcp_warnings) =
+                inspect_mcp_server_map(inline_map, "inline", manifest_rel, &real_root_str);
+            warnings.extend(mcp_warnings);
+            if !servers.is_empty() {
+                components.mcp = Some(InspectMcp {
+                    state: state.to_owned(),
+                    inline: true,
+                    source_file: manifest_rel.to_owned(),
+                    servers,
+                });
+            }
+        }
+        Some(Value::String(raw_rel)) if !raw_rel.trim().is_empty() => {
+            components.mcp = inspect_mcp_file_component(
+                real_root,
+                raw_rel.trim(),
+                "mcpServers",
+                state,
+                &mut warnings,
+            );
+        }
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            if real_root.join(".mcp.json").is_file() {
+                components.mcp = inspect_mcp_file_component(
+                    real_root,
+                    ".mcp.json",
+                    "mcpServers",
+                    state,
+                    &mut warnings,
+                );
+            }
+        }
+        Some(_) => {
+            return Err(
+                format!("{manifest_rel}: mcpServers must be a string or JSON object").into(),
+            );
+        }
+    }
+
+    if real_root.join("bin").is_dir() {
+        match resolve_inside_root(real_root, "bin") {
+            Ok(bin_dir) => {
+                let count = count_files_in_dir(&bin_dir);
+                if count > 0 {
+                    components.bin = Some(InspectBin {
+                        state: state.to_owned(),
+                        count,
+                        path: "bin/".to_owned(),
+                    });
+                }
+            }
+            Err(message) => warnings.push(warn_component("bin", message)),
+        }
+    }
+
+    for (key, message) in UNMAPPED_COMPAT_COMPONENTS {
+        let has_field = manifest.get(*key).is_some_and(|value| !value.is_null());
+        if has_field || real_root.join(key).is_dir() {
+            warnings.push(InspectWarning {
+                code: "unmapped_field".into(),
+                field: Some((*key).to_owned()),
+                message: (*message).to_owned(),
+            });
+        }
+    }
+    for key in manifest.keys() {
+        if !KNOWN_COMPAT_FIELDS.contains(&key.as_str()) {
+            warnings.push(InspectWarning {
+                code: "unmapped_field".into(),
+                field: Some(key.clone()),
+                message: format!("{key} is not supported in compat manifests and will be ignored"),
+            });
+        }
+    }
+
+    Ok(InspectReport {
+        name,
+        version,
+        format: format.to_owned(),
+        root: Some(real_root.display().to_string()),
+        installed,
+        enabled,
+        origin,
+        description,
+        components,
+        warnings,
+        errors: Vec::new(),
+        install_options: default_install_options(real_root, display_target, installed),
+    })
+}
+
+fn inspect_native_dir(
+    real_root: &Path,
+    display_target: Option<&str>,
+    installed: bool,
+    enabled: Option<bool>,
+) -> Result<InspectReport> {
+    let manifest_path = resolve_inside_root(real_root, "dim-plugin.json")
+        .map_err(|message| format!("invalid manifest path: {message}"))?;
+    let raw_text = std::fs::read_to_string(&manifest_path)?;
+    let parsed: Value =
+        serde_json::from_str(&raw_text).map_err(|error| format!("dim-plugin.json: {error}"))?;
+    let manifest = parsed
+        .as_object()
+        .ok_or("dim-plugin.json must be a JSON object")?;
+    let name = optional_non_empty_string(manifest, "name")?
+        .ok_or("dim-plugin.json: name must be a non-empty string")?;
+    let version = optional_non_empty_string(manifest, "version")?;
+    let description = optional_non_empty_string(manifest, "description")?;
+
+    let state = if enabled == Some(false) {
+        "disabled"
+    } else {
+        "enabled"
+    };
+    let mut warnings = Vec::new();
+    let mut components = InspectComponents::default();
+
+    if let Some(code) = manifest.get("code").and_then(Value::as_object)
+        && let Some(entry) = code.get("entry").and_then(Value::as_str)
+    {
+        components.code = Some(InspectCode {
+            state: state.to_owned(),
+            entry: entry.to_owned(),
+            isolated: code
+                .get("isolated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    if let Some(rel) = optional_non_empty_string(manifest, "skills")? {
+        components.skills = inspect_skills_component(real_root, &rel, state, &mut warnings);
+    }
+    if let Some(rel) = optional_non_empty_string(manifest, "hooks")? {
+        components.hooks = inspect_hooks_component(real_root, &rel, true, state, &mut warnings);
+    }
+    if let Some(rel) = optional_non_empty_string(manifest, "mcp")? {
+        components.mcp = inspect_mcp_file_component(real_root, &rel, "mcp", state, &mut warnings);
+    }
+    if let Some(ui) = manifest.get("ui").and_then(Value::as_object) {
+        let panels = ui
+            .get("panels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|panel| panel.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        components.ui = Some(InspectUi {
+            state: state.to_owned(),
+            panels,
+        });
+    }
+    for key in manifest.keys() {
+        if !KNOWN_NATIVE_FIELDS.contains(&key.as_str()) {
+            warnings.push(InspectWarning {
+                code: "unmapped_field".into(),
+                field: Some(key.clone()),
+                message: format!("{key} is not a recognized dim-plugin.json field"),
+            });
+        }
+    }
+
+    Ok(InspectReport {
+        name,
+        version,
+        format: "native".to_owned(),
+        root: Some(real_root.display().to_string()),
+        installed,
+        enabled,
+        origin: None,
+        description,
+        components,
+        warnings,
+        errors: Vec::new(),
+        install_options: default_install_options(real_root, display_target, installed),
+    })
+}
+
+fn optional_non_empty_string(
+    object: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn ensure_trailing_slash(value: &str) -> String {
+    let trimmed = value.trim_start_matches("./");
+    if trimmed.ends_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+fn resolve_inside_root(real_root: &Path, relative: &str) -> std::result::Result<PathBuf, String> {
+    let trimmed = relative.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(format!("path must be relative to plugin root: {relative}"));
+    }
+    if rel_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!("path escapes plugin root: {relative}"));
+    }
+    let joined = real_root.join(rel_path);
+    let canonical =
+        std::fs::canonicalize(&joined).map_err(|_| format!("path does not exist: {relative}"))?;
+    if !canonical.starts_with(real_root) {
+        return Err(format!("symlink escapes plugin root: {relative}"));
+    }
+    Ok(canonical)
+}
+
+fn count_skills_in_dir(root: &Path) -> usize {
+    let mut visited = BTreeSet::new();
+    count_skills_walk(root, root, 0, &mut visited)
+}
+
+fn count_skills_walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+) -> usize {
+    if depth > 10 {
+        return 0;
+    }
+    let Ok(real) = std::fs::canonicalize(dir) else {
+        return 0;
+    };
+    if !real.starts_with(root) || !visited.insert(real) {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && entry.file_name() == "SKILL.md" {
+            count += 1;
+        } else if path.is_dir() {
+            count += count_skills_walk(root, &path, depth + 1, visited);
+        }
+    }
+    count
+}
+
+fn count_files_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .count()
+}
+
+fn inspect_hooks_file(file: &Path) -> std::result::Result<(usize, Vec<String>), String> {
+    let raw_text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
+    let parsed: Value = serde_json::from_str(&raw_text)
+        .map_err(|error| format!("invalid hooks config: {error}"))?;
+    let hooks = parsed
+        .get("hooks")
+        .and_then(Value::as_object)
+        .ok_or("invalid hooks config: expected { hooks: { ... } }")?;
+    let mut total_handlers = 0;
+    let mut events = Vec::new();
+    for (event_name, raw_groups) in hooks {
+        let Some(groups) = raw_groups.as_array() else {
+            continue;
+        };
+        let mut event_handlers = 0;
+        for group in groups {
+            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for handler in handlers {
+                let Some(obj) = handler.as_object() else {
+                    continue;
+                };
+                if obj.get("type").and_then(Value::as_str).is_some()
+                    || obj.get("command").and_then(Value::as_str).is_some()
+                {
+                    event_handlers += 1;
+                }
+            }
+        }
+        if event_handlers > 0 {
+            total_handlers += event_handlers;
+            events.push(event_name.clone());
+        }
+    }
+    Ok((total_handlers, events))
+}
+
+fn substitute_plugin_root_vars(text: &str, bundle_root: &str) -> String {
+    text.replace("${CLAUDE_PLUGIN_ROOT}", bundle_root)
+        .replace("${CODEX_PLUGIN_ROOT}", bundle_root)
+        .replace("${PLUGIN_ROOT}", bundle_root)
+}
+
+fn inspect_mcp_file(
+    file: &Path,
+    source_file: &str,
+    field: &str,
+    bundle_root: &str,
+) -> (Vec<InspectMcpServer>, Vec<InspectWarning>) {
+    let raw_text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![warn_component(
+                    field,
+                    format!("cannot read MCP config {source_file}: {error}"),
+                )],
+            );
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&raw_text) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![warn_component(
+                    field,
+                    format!("invalid MCP config {source_file}: {error}"),
+                )],
+            );
+        }
+    };
+    let Some(root_obj) = parsed.as_object() else {
+        return (
+            Vec::new(),
+            vec![warn_component(
+                field,
+                format!("invalid MCP config {source_file}: root must be a JSON object"),
+            )],
+        );
+    };
+    let servers_map = if let Some(inner) = root_obj.get("mcpServers") {
+        inner.as_object()
+    } else if !root_obj.is_empty() && root_obj.values().all(Value::is_object) {
+        Some(root_obj)
+    } else {
+        None
+    };
+    let Some(servers_map) = servers_map else {
+        return (
+            Vec::new(),
+            vec![warn_component(
+                field,
+                format!("invalid MCP config {source_file}: missing mcpServers object"),
+            )],
+        );
+    };
+    inspect_mcp_server_map(servers_map, "file", source_file, bundle_root)
+}
+
+fn inspect_mcp_server_map(
+    servers_map: &Map<String, Value>,
+    source: &str,
+    source_file: &str,
+    bundle_root: &str,
+) -> (Vec<InspectMcpServer>, Vec<InspectWarning>) {
+    let mut servers = Vec::new();
+    let mut warnings = Vec::new();
+    for (id, entry) in servers_map {
+        if id.trim().is_empty() {
+            warnings.push(InspectWarning {
+                code: "invalid_component".into(),
+                field: Some("mcpServers".into()),
+                message: "skipped MCP server with empty id".into(),
+            });
+            continue;
+        }
+        let Some(obj) = entry.as_object() else {
+            warnings.push(InspectWarning {
+                code: "invalid_component".into(),
+                field: Some("mcpServers".into()),
+                message: format!("MCP server {id}: expected JSON object"),
+            });
+            continue;
+        };
+        let command = obj
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|cmd| substitute_plugin_root_vars(cmd, bundle_root));
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let transport = match obj.get("type").and_then(Value::as_str) {
+            Some("stdio") => "stdio",
+            Some("http" | "streamable-http") => "http",
+            Some("sse") => "sse",
+            Some(other) => {
+                warnings.push(InspectWarning {
+                    code: "invalid_component".into(),
+                    field: Some("mcpServers".into()),
+                    message: format!("MCP server {id}: unsupported transport type {other:?}"),
+                });
+                continue;
+            }
+            None if command.is_some() => "stdio",
+            None if url.is_some() => "http",
+            None => {
+                warnings.push(InspectWarning {
+                    code: "invalid_component".into(),
+                    field: Some("mcpServers".into()),
+                    message: format!("MCP server {id}: missing type, command, or url"),
+                });
+                continue;
+            }
+        };
+        let args = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|arg| substitute_plugin_root_vars(arg, bundle_root))
+            .collect();
+        servers.push(InspectMcpServer {
+            name: id.clone(),
+            transport: transport.to_owned(),
+            source: source.to_owned(),
+            source_file: source_file.to_owned(),
+            command,
+            args,
+            url,
+        });
+    }
+    (servers, warnings)
+}
+
+fn format_inspect_report(report: &InspectReport) -> String {
+    let mut lines = Vec::new();
+    let version_suffix = report
+        .version
+        .as_deref()
+        .map(|version| format!(" v{}", safe(version)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "Package: {}{} (format: {})",
+        safe(&report.name),
+        version_suffix,
+        safe(&report.format),
+    ));
+    if let Some(root) = &report.root {
+        lines.push(format!("Root:    {}", safe(root)));
+    }
+    if report.installed {
+        let state = match report.enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "installed",
+        };
+        if let Some(origin) = &report.origin {
+            lines.push(format!("Status:  {state} ({})", safe(origin)));
+        } else {
+            lines.push(format!("Status:  {state}"));
+        }
+    }
+
+    let mut component_lines = Vec::new();
+    if let Some(code) = &report.components.code {
+        let mode = if code.isolated {
+            "isolated"
+        } else {
+            "in-process"
+        };
+        component_lines.push(format!(
+            "  code     {:<8}  {} ({mode})",
+            safe(&code.state),
+            safe(&code.entry),
+        ));
+    }
+    if let Some(skills) = &report.components.skills {
+        let noun = if skills.count == 1 { "skill" } else { "skills" };
+        component_lines.push(format!(
+            "  skills   {:<8}  {} {noun} ({})",
+            safe(&skills.state),
+            skills.count,
+            safe(&skills.path),
+        ));
+    }
+    if let Some(hooks) = &report.components.hooks {
+        let noun = if hooks.handlers == 1 {
+            "handler"
+        } else {
+            "handlers"
+        };
+        let events = if hooks.events.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({})",
+                hooks
+                    .events
+                    .iter()
+                    .map(|event| safe(event))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        component_lines.push(format!(
+            "  hooks    {:<8}  {} {noun}{events}",
+            safe(&hooks.state),
+            hooks.handlers,
+        ));
+    }
+    if let Some(mcp) = &report.components.mcp {
+        let count = mcp.servers.len();
+        let kind_label = if mcp.inline {
+            if count == 1 {
+                "inline server"
+            } else {
+                "inline servers"
+            }
+        } else if count == 1 {
+            "server"
+        } else {
+            "servers"
+        };
+        let names = mcp
+            .servers
+            .iter()
+            .map(|server| format!("{:?}", safe(&server.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = if names.is_empty() {
+            format!("from {}", safe(&mcp.source_file))
+        } else {
+            format!("{names} from {}", safe(&mcp.source_file))
+        };
+        component_lines.push(format!(
+            "  mcp      {:<8}  {count} {kind_label} ({detail})",
+            safe(&mcp.state),
+        ));
+        for server in &mcp.servers {
+            let target = if let Some(command) = &server.command {
+                if server.args.is_empty() {
+                    safe(command)
+                } else {
+                    let args = server
+                        .args
+                        .iter()
+                        .map(|arg| safe(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{} {args}", safe(command))
+                }
+            } else if let Some(url) = &server.url {
+                safe(url)
+            } else {
+                "-".to_owned()
+            };
+            component_lines.push(format!(
+                "                     - {} [{}]: {target}",
+                safe(&server.name),
+                safe(&server.transport),
+            ));
+        }
+    }
+    if let Some(ui) = &report.components.ui {
+        let noun = if ui.panels.len() == 1 {
+            "panel"
+        } else {
+            "panels"
+        };
+        let ids = if ui.panels.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({})",
+                ui.panels
+                    .iter()
+                    .map(|id| safe(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        component_lines.push(format!(
+            "  ui       {:<8}  {} {noun}{ids}",
+            safe(&ui.state),
+            ui.panels.len(),
+        ));
+    }
+    if let Some(bin) = &report.components.bin {
+        let noun = if bin.count == 1 {
+            "executable"
+        } else {
+            "executables"
+        };
+        component_lines.push(format!(
+            "  bin      {:<8}  {} {noun} ({})",
+            safe(&bin.state),
+            bin.count,
+            safe(&bin.path),
+        ));
+    }
+
+    let heading = if report.format.starts_with("compat/") {
+        "Translated components:"
+    } else {
+        "Components:"
+    };
+    lines.push(String::new());
+    lines.push(heading.to_owned());
+    if component_lines.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        lines.extend(component_lines);
+    }
+
+    let unmapped: Vec<&InspectWarning> = report
+        .warnings
+        .iter()
+        .filter(|warning| warning.code == "unmapped_field")
+        .collect();
+    let other_warnings: Vec<&InspectWarning> = report
+        .warnings
+        .iter()
+        .filter(|warning| warning.code != "unmapped_field")
+        .collect();
+
+    if !unmapped.is_empty() {
+        lines.push(String::new());
+        lines.push("Unmapped fields (ignored by Dim):".to_owned());
+        for warning in unmapped {
+            lines.push(format!(
+                "  WARN [{}] {}",
+                safe(&warning.code),
+                safe_line(&warning.message),
+            ));
+        }
+    }
+    if !other_warnings.is_empty() {
+        lines.push(String::new());
+        lines.push("Warnings:".to_owned());
+        for warning in other_warnings {
+            lines.push(format!(
+                "  WARN [{}] {}",
+                safe(&warning.code),
+                safe_line(&warning.message),
+            ));
+        }
+    }
+    if !report.errors.is_empty() {
+        lines.push(String::new());
+        lines.push("Errors:".to_owned());
+        for error in &report.errors {
+            lines.push(format!("  ERROR {}", safe_line(error)));
+        }
+    }
+
+    if let Some(options) = &report.install_options {
+        let width = options.no_enable.len().max(options.default.len()) + 3;
+        lines.push(String::new());
+        lines.push("Install options:".to_owned());
+        lines.push(format!(
+            "  {:<width$}(install without starting MCP servers yet)",
+            safe(&options.no_enable),
+        ));
+        lines.push(format!(
+            "  {:<width$}(install and enable immediately)",
+            safe(&options.default),
+        ));
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{list_line, parse};
+    use super::{format_inspect_report, inspect_local_dir, list_line, parse};
     use serde_json::{Value, json};
 
     fn parsed(args: &[&str]) -> Result<(String, Value), String> {
@@ -1579,5 +3031,303 @@ mod tests {
             py_install.contains("\n    enable runtime: dimcode runtime install python"),
             "{py_install}"
         );
+    }
+
+    #[test]
+    fn metadata_subdir_install_and_inspect_return_actionable_root_error() {
+        let root = std::env::temp_dir().join(format!("dim-cli-subdir-{}", uuid::Uuid::new_v4()));
+        let claude_dir = root.join(".claude-plugin");
+        let codex_dir = root.join(".codex-plugin");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(claude_dir.join("plugin.json"), r#"{"name":"ts-stack"}"#).unwrap();
+        std::fs::write(codex_dir.join("plugin.json"), r#"{"name":"ts-stack"}"#).unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let claude_str = claude_dir.to_string_lossy().into_owned();
+        let claude_trailing = format!("{claude_str}/");
+        let codex_str = codex_dir.to_string_lossy().into_owned();
+
+        let install_claude = parsed(&["install", &claude_str]).unwrap_err();
+        assert_eq!(
+            install_claude,
+            format!(
+                "{claude_str:?} is a plugin metadata subdirectory; pass the package root instead:\n  dimcode plugin install {root_str}"
+            )
+        );
+        let install_trailing = parsed(&["install", &claude_trailing]).unwrap_err();
+        assert_eq!(install_trailing, install_claude);
+
+        let install_codex = parsed(&["install", &codex_str]).unwrap_err();
+        assert_eq!(
+            install_codex,
+            format!(
+                "{codex_str:?} is a plugin metadata subdirectory; pass the package root instead:\n  dimcode plugin install {root_str}"
+            )
+        );
+
+        let inspect_claude = parsed(&["inspect", &claude_str]).unwrap_err();
+        assert_eq!(
+            inspect_claude,
+            format!(
+                "{claude_str:?} is a plugin metadata subdirectory; pass the package root instead:\n  dimcode plugin inspect {root_str}"
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_cli_parse_dispatches_paths_ids_and_json_flag() {
+        let dir = std::env::temp_dir().join(format!("dim-cli-inspect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            r#"{"name":"sample-kit"}"#,
+        )
+        .unwrap();
+        let target = dir.to_string_lossy().into_owned();
+
+        assert_eq!(
+            parsed(&["inspect", &target]),
+            Ok((
+                "plugin.inspect".to_owned(),
+                json!({"path": dir, "displayTarget": target, "json": false})
+            ))
+        );
+        assert_eq!(
+            parsed(&["inspect", &target, "--json"]),
+            Ok((
+                "plugin.inspect".to_owned(),
+                json!({"path": dir, "displayTarget": target, "json": true})
+            ))
+        );
+        assert_eq!(
+            parsed(&["inspect", "--json", "ts-stack", "--compat"]),
+            Ok((
+                "plugin.inspect".to_owned(),
+                json!({"id": "ts-stack", "json": true, "__mode": "compat"})
+            ))
+        );
+        assert!(parsed(&["inspect"]).is_err());
+        assert!(parsed(&["inspect", "a", "b"]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_compat_claude_bundle_reports_inline_mcp_components_and_unmapped_fields() {
+        let dir = std::env::temp_dir().join(format!("dim-cli-ts-stack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/a")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/b")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/c")).unwrap();
+        for skill in ["a", "b", "c"] {
+            std::fs::write(
+                dir.join("skills").join(skill).join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: Skill {skill}\n---\n"),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        std::fs::write(
+            dir.join("hooks/hooks.json"),
+            json!({
+                "hooks": {
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": "echo pre"}]}],
+                    "PostToolUse": [{"hooks": [{"type": "command", "command": "echo post"}]}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("commands")).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            json!({
+                "name": "ts-stack",
+                "version": "1.2.0",
+                "mcpServers": {
+                    "ts-helper": {
+                        "command": "node",
+                        "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.js"]
+                    }
+                },
+                "lspServers": {"ts": {"command": "typescript-language-server"}},
+                "statusLine": {"type": "command", "command": "echo status"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = inspect_local_dir(&dir, Some("./ts-stack"), None).unwrap();
+        let real_root = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(report.name, "ts-stack");
+        assert_eq!(report.version.as_deref(), Some("1.2.0"));
+        assert_eq!(report.format, "compat/claude");
+        assert!(!report.installed);
+
+        let rendered = format_inspect_report(&report);
+        assert!(
+            rendered.contains("Package: ts-stack v1.2.0 (format: compat/claude)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("Root:    {}", real_root.display())),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("skills   enabled   3 skills (skills/)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("hooks    enabled   2 handlers (PreToolUse, PostToolUse)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"mcp      enabled   1 inline server ("ts-helper" from .claude-plugin/plugin.json)"#
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "- ts-helper [stdio]: node {}/mcp/server.js",
+                real_root.display()
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "WARN [unmapped_field] lspServers is not supported in compat manifests; bridge LSP via a runtime plugin"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "WARN [unmapped_field] statusLine is not supported; use a session-panel UI extension instead"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "WARN [unmapped_field] commands/ slash-command markdown files are ignored; expose workflows as skills/"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "dimcode plugin install ./ts-stack --no-enable   (install without starting MCP servers yet)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "dimcode plugin install ./ts-stack               (install and enable immediately)"
+            ),
+            "{rendered}"
+        );
+
+        let json_value = serde_json::to_value(&report).unwrap();
+        assert_eq!(json_value["name"], "ts-stack");
+        assert_eq!(json_value["format"], "compat/claude");
+        assert_eq!(json_value["components"]["mcp"]["inline"], true);
+        assert_eq!(
+            json_value["components"]["mcp"]["sourceFile"],
+            ".claude-plugin/plugin.json"
+        );
+        assert_eq!(
+            json_value["components"]["mcp"]["servers"][0]["name"],
+            "ts-helper"
+        );
+        assert_eq!(
+            json_value["components"]["mcp"]["servers"][0]["transport"],
+            "stdio"
+        );
+        assert_eq!(
+            json_value["installOptions"]["noEnable"],
+            "dimcode plugin install ./ts-stack --no-enable"
+        );
+        assert_eq!(
+            json_value["installOptions"]["default"],
+            "dimcode plugin install ./ts-stack"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_native_and_codex_bundles_report_expected_components_and_confine_paths() {
+        let native_dir =
+            std::env::temp_dir().join(format!("dim-cli-native-inspect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::write(
+            native_dir.join("dim-plugin.json"),
+            json!({
+                "name": "context-meter",
+                "version": "0.1.0",
+                "ui": {
+                    "version": 1,
+                    "root": "ui",
+                    "panels": [{
+                        "id": "meter",
+                        "title": {"default": "Meter"},
+                        "entry": "panel.js",
+                        "placement": "session-panel",
+                        "requires": ["session.context.usage"],
+                        "methods": []
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let native_report = inspect_local_dir(&native_dir, Some("./context-meter"), None).unwrap();
+        assert_eq!(native_report.format, "native");
+        let native_rendered = format_inspect_report(&native_report);
+        assert!(
+            native_rendered.contains("Package: context-meter v0.1.0 (format: native)"),
+            "{native_rendered}"
+        );
+        assert!(
+            native_rendered.contains("ui       enabled   1 panel (meter)"),
+            "{native_rendered}"
+        );
+
+        let codex_dir =
+            std::env::temp_dir().join(format!("dim-cli-codex-inspect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(codex_dir.join(".codex-plugin")).unwrap();
+        std::fs::create_dir_all(codex_dir.join("bin")).unwrap();
+        std::fs::write(codex_dir.join("bin/tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            codex_dir.join(".mcp.json"),
+            json!({"mcpServers": {"api": {"url": "https://example.com/mcp"}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            codex_dir.join(".codex-plugin/plugin.json"),
+            json!({"name": "codex-kit", "hooks": "../outside.json"}).to_string(),
+        )
+        .unwrap();
+        let codex_report = inspect_local_dir(&codex_dir, Some("./codex-kit"), None).unwrap();
+        assert_eq!(codex_report.format, "compat/codex");
+        let codex_json = serde_json::to_value(&codex_report).unwrap();
+        assert_eq!(codex_json["components"]["mcp"]["inline"], false);
+        assert_eq!(codex_json["components"]["mcp"]["sourceFile"], ".mcp.json");
+        assert_eq!(
+            codex_json["components"]["mcp"]["servers"][0]["transport"],
+            "http"
+        );
+        assert_eq!(codex_json["components"]["bin"]["count"], 1);
+        assert!(
+            codex_report.warnings.iter().any(|w| {
+                w.code == "invalid_component" && w.message.contains("escapes plugin root")
+            }),
+            "{:?}",
+            codex_report.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&native_dir);
+        let _ = std::fs::remove_dir_all(&codex_dir);
     }
 }
