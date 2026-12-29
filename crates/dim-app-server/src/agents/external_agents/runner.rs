@@ -33,9 +33,10 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
-    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
-    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, TimelinePosition,
-    ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
+    InputAppliedData, InputConsumedData, InputDeletedData, InputMessageData, InputMode, Message,
+    MessageContent, MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role,
+    TimelinePosition, ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome,
+    TurnStartData, UserInput,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -67,7 +68,6 @@ struct Applied {
     id: String,
     sequence: u64,
     mode: InputMode,
-    disarmed: bool,
 }
 
 impl Applied {
@@ -76,7 +76,6 @@ impl Applied {
             id: data.input_id.clone(),
             sequence: event.sequence,
             mode: data.mode.unwrap_or_default(),
-            disarmed: false,
         }
     }
 }
@@ -149,6 +148,7 @@ impl RunnerState {
 
     fn stop_submission(
         &self,
+        line: &dim_agent_runtime::Line,
         input_id: &str,
         reason: String,
     ) -> dim_agent_runtime::Result<Option<StopSubmissionAction>> {
@@ -174,29 +174,27 @@ impl RunnerState {
             return Ok(None);
         }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
-        let claimed = self.claimed.lock().unwrap();
+        let mut claimed = self.claimed.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();
-        let Some(first) = pending.iter_mut().find(|input| {
+        let Some(index) = pending.iter().position(|input| {
             input.mode != InputMode::Append
                 && input.sequence > interrupted_at
-                && !input.disarmed
                 && !claimed.contains(&input.id)
         }) else {
             return Ok(None);
         };
-        if first.id != input_id {
+        if pending[index].id != input_id {
             return Ok(None);
         }
-        first.disarmed = true;
-        Ok(Some(StopSubmissionAction::Disarmed))
-    }
-
-    fn is_disarmed(&self, input_id: &str) -> bool {
-        self.pending
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|input| input.id == input_id && input.disarmed)
+        let Some(sequence) = line.append_if_active(EventKind::InputDeleted(InputDeletedData {
+            input_id: input_id.to_owned(),
+        }))?
+        else {
+            return Ok(None);
+        };
+        claimed.insert(input_id.to_owned());
+        pending.remove(index);
+        Ok(Some(StopSubmissionAction::Deleted { sequence }))
     }
 
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
@@ -227,7 +225,6 @@ impl RunnerState {
             .find(|input| {
                 input.mode != InputMode::Append
                     && input.sequence > interrupted_at
-                    && !input.disarmed
                     && !claimed.contains(&input.id)
             })
             .map(|input| input.id.clone())
@@ -543,7 +540,6 @@ impl RunnerState {
                 .find(|item| {
                     item.mode != InputMode::Append
                         && item.sequence > interrupted_at
-                        && !item.disarmed
                         && !claimed.contains(&item.id)
                 })
                 .map(|item| item.id.clone());
@@ -1608,14 +1604,14 @@ impl DynPlugin for ExternalProxyBranchPlugin {
 
             let runner = state.clone();
             let submission_runner = state.clone();
-            let disarmed_runner = state.clone();
             let loop_service = external_agent_loop(
                 state.loop_cell.clone(),
                 branch_lifecycle,
                 lifecycle,
                 move |id, reason| runner.stop_turn(id, reason),
-                move |input_id, reason| submission_runner.stop_submission(input_id, reason),
-                move |input_id| disarmed_runner.is_disarmed(input_id),
+                move |line, input_id, reason| {
+                    submission_runner.stop_submission(line, input_id, reason)
+                },
             );
 
             let teardown = state.clone();

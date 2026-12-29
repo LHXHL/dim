@@ -479,7 +479,16 @@ pub(crate) fn schema_entries(
     Ok(entries)
 }
 
-const CORE_BUILTIN_TOOLS: &[&str] = &["exec", "read", "edit", "write", "grep", "glob"];
+const CORE_BUILTIN_TOOLS: &[&str] = &[
+    "exec",
+    "read",
+    "edit",
+    "write",
+    "grep",
+    "glob",
+    "wait",
+    "exec_stop",
+];
 const CORE_TOOLS_HEADER: &str = "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):";
 const MAX_SCHEMA_DEPTH: usize = 8;
 

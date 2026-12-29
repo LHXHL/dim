@@ -601,13 +601,34 @@ async fn stop_while_submit_in_checks_and_disconnect_refuses_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_refused_persists_across_session_unload_and_reopen() {
     let store = super::deletion::Store::new();
-    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let (server, _agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let created = client
         .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
         .await;
     assert_ok(&created);
     let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "warmup",
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await,
+    );
     let submission_id = uuid::Uuid::new_v4().to_string();
 
     let stopped = client
@@ -621,8 +642,7 @@ async fn stop_refused_persists_across_session_unload_and_reopen() {
         json!({"stopped": true, "outcome": "refused"}),
         "{stopped}"
     );
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(&session_id).is_none());
+    unload_session(&server, &session_id).await;
 
     let attached = client
         .rpc("session.attach", json!({"sessionId": session_id}))
@@ -1128,13 +1148,20 @@ async fn stop_released_submission_waiting_on_manual_compaction() {
     )));
     assert!(events.iter().any(|event| matches!(
         &event.kind,
-        EventKind::InputConsumed(data) if data.input_id == released_input_id
+        EventKind::InputDeleted(data) if data.input_id == released_input_id
     )));
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == released_input_id
+        )),
+        "deleted unstarted submission must not be consumed by a later turn"
+    );
     assert!(
         !events
             .iter()
             .any(|event| matches!(event.kind, EventKind::StopInterrupt(_))),
-        "disarming an unstarted submission must not write stop/interrupt"
+        "deleting an unstarted submission must not write stop/interrupt"
     );
 
     server.shutdown();
@@ -1606,16 +1633,104 @@ async fn concurrent_stops_at_fifo_cap_preserve_linearizable_cancellations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn edit_while_stop_waits_still_withdraws_latest_version() {
-    stop_edit_race(false).await;
+async fn ordinary_withdrawal_allows_edit_before_dispatch() {
+    edit_during_ordinary_withdrawal(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn edit_after_stop_appended_withdraws_latest_version() {
-    stop_edit_race(true).await;
+async fn submission_stop_follows_edit_during_ordinary_withdrawal() {
+    edit_during_ordinary_withdrawal(true).await;
 }
 
-async fn stop_edit_race(after_append: bool) {
+async fn edit_during_ordinary_withdrawal(stop: bool) {
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, InputUpdate, Withdrawal};
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+    use dim_agent_types::{InputMode, InputWithdrawData, ROOT_BRANCH_ID};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = super::deletion::session(&mut client).await;
+    let session = agent.get_session(&sid).unwrap();
+    let mut running = hold_first_preparation(&sid, ROOT_BRANCH_ID);
+    session
+        .submit("A".into(), InputMode::Queue, ROOT_BRANCH_ID)
+        .await
+        .unwrap();
+    settled("first turn running", running.arrived()).await;
+    let submission = uuid::Uuid::new_v4().to_string();
+    let mut params = json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID,"text":"B","mode":"queue"});
+    if stop {
+        params["submissionId"] = json!(submission);
+    }
+    let queued = client.rpc("session.submit", params).await;
+    assert_ok(&queued);
+    let input = queued["result"]["event"]["id"].as_str().unwrap();
+    let line = session.line(ROOT_BRANCH_ID).unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let queue = line.service::<InputQueue>().unwrap();
+    let mut gate = hold_publication(&sid, ROOT_BRANCH_ID, "input/withdraw");
+    let withdraw = queue.withdraw(InputWithdrawData {
+        input_id: input.into(),
+        reason: None,
+        steer: None,
+    });
+    tokio::pin!(withdraw);
+    assert!(futures_util::poll!(&mut withdraw).is_pending());
+    settled("ordinary withdrawal committed", gate.arrived()).await;
+    let through = line.timeline().committed();
+    let edit = queue.update(
+        serde_json::from_value(json!({
+            "inputId":input, "user":{"content":[{"type":"text","text":"edited B"}]},
+        }))
+        .unwrap(),
+    );
+    tokio::pin!(edit);
+    tokio::select! {
+        result = &mut edit => panic!("edit finished before publication: {result:?}"),
+        committed = tokio::time::timeout(Duration::from_secs(5), async {
+            while line.timeline().committed() == through {
+                tokio::task::yield_now().await;
+            }
+        }) => committed.expect("ordinary withdrawal blocked the edit commit"),
+    }
+    gate.release();
+    let updated = settled("edit returned", edit).await.unwrap();
+    let InputUpdate::Updated { input_id, .. } = updated.update else {
+        panic!("{updated:?}")
+    };
+    assert_eq!(
+        settled("withdraw returned", withdraw)
+            .await
+            .unwrap()
+            .withdrawal,
+        Withdrawal::NotHeld
+    );
+    if stop {
+        let stopped = client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID,"submissionId":submission}),
+            )
+            .await;
+        assert_eq!(stopped["result"]["outcome"], "withdrawn", "{stopped}");
+        let events = branch_events(&session, ROOT_BRANCH_ID, ..).await.unwrap();
+        let withdrawn: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::InputWithdraw(data) => Some(data.input_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, [input, input_id.as_str()]);
+    }
+    running.release();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_while_stop_waits_still_withdraws_latest_version() {
     use dim_app_server::storage::timeline_testing::hold_publication;
     let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
     let store = super::deletion::Store::new();
@@ -1666,31 +1781,16 @@ async fn stop_edit_race(after_append: bool) {
     assert_ok(&queued);
     let original_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
     line.reached(line.timeline().committed()).await.unwrap();
-    let mut gate = hold_publication(
-        id,
-        "main",
-        if after_append {
-            "input/withdraw"
-        } else {
-            "input/message"
-        },
-    );
+    let mut gate = hold_publication(id, "main", "input/message");
     let stop = json!({"sessionId": id, "branchId": "main", "submissionId": submission});
-    let first = if after_append {
-        stopper.send("session.stop", stop.clone()).await
-    } else {
-        client
-            .send(
-                "session.submit",
-                json!({
-                    "sessionId": id,
-                    "branchId": "main",
-                    "text": "C",
-                    "mode": "queue",
-                }),
-            )
-            .await
-    };
+    client
+        .send(
+            "session.submit",
+            json!({
+                "sessionId": id, "branchId": "main", "text": "C", "mode": "queue",
+            }),
+        )
+        .await;
     settled("publication gate arrived", gate.arrived()).await;
     let through = line.timeline().committed();
     let edit = client
@@ -1710,11 +1810,7 @@ async fn stop_edit_race(after_append: bool) {
         }
     })
     .await;
-    let stopping = if after_append {
-        first
-    } else {
-        stopper.send("session.stop", stop).await
-    };
+    let stopping = stopper.send("session.stop", stop).await;
     gate.release();
     let updated = client.response(edit).await;
     assert_eq!(updated["result"]["status"], "updated", "{updated}");
@@ -1745,20 +1841,423 @@ async fn stop_edit_race(after_append: bool) {
         .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
         .count();
     assert!(!consumed, "edited B must not be consumed");
-    assert_eq!(
-        starts,
-        if after_append { 1 } else { 2 },
-        "edited B must not start a turn"
+    assert_eq!(starts, 2, "edited B must not start a turn");
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == original_id
+        )),
+        "stop after committed edit must not write a stale withdraw for the replaced id"
     );
-    if !after_append {
-        assert!(
-            !events.iter().any(|event| matches!(
-                &event.kind,
-                EventKind::InputWithdraw(data) if data.input_id == original_id
-            )),
-            "stop after committed edit must not write a stale withdraw for the replaced id"
-        );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_before_submission_withdrawal_writes_no_withdrawal() {
+    submission_end_race(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_withdrawal_before_edit_and_branch_end_wins() {
+    submission_end_race(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_before_submission_deletion_deletes_once() {
+    submission_end_race(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_deletion_before_branch_end_deletes_once() {
+    submission_end_race(true, false).await;
+}
+
+async fn held_submission_branch(
+    store: &super::deletion::Store,
+) -> (
+    RunningServer,
+    Client,
+    dim_agent_runtime::Session,
+    String,
+    StoppingHoldTool,
+) {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    let held = StoppingHoldTool::default();
+    let (server, agent) = launch_with_agent(Arc::new(held.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(), "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session = agent
+        .get_session(created["result"]["sessionId"].as_str().unwrap())
+        .unwrap();
+    let child = session
+        .branch(
+            "main".into(),
+            0,
+            dim_agent_runtime::BranchOptions {
+                prompt: "tool:hold {}".into(),
+                source: dim_agent_types::BranchSource::Host {
+                    operation_id: "open".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    settled("child in tools", held.entered.notified()).await;
+    (server, client, session, child, held)
+}
+
+async fn submission_end_race(released: bool, end_first: bool) {
+    use dim_agent_capabilities::agent_loop::testing::hold_external_stop;
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, mut client, session, child, held) = held_submission_branch(&store).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let id = session.id();
+    let line = session.line(&child).unwrap();
+    if released {
+        let interrupt = session.interrupt(&child, "stop opener".into()).unwrap();
+        line.reached(interrupt).await.unwrap();
     }
+    let submission = uuid::Uuid::new_v4().to_string();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id, "branchId": child, "submissionId": submission,
+                "text": "B", "mode": if released { "steer" } else { "queue" },
+            }),
+        )
+        .await;
+    assert_ok(&submitted);
+    let input = submitted["result"]["event"]["id"].as_str().unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let before = end_first.then(|| hold_external_stop(input.to_owned()));
+    let mut gate = hold_publication(
+        id,
+        &child,
+        if end_first {
+            "branch/end"
+        } else if released {
+            "input/deleted"
+        } else {
+            "input/withdraw"
+        },
+    );
+    let stop = stopper
+        .send(
+            "session.stop",
+            json!({
+                "sessionId": id, "branchId": child, "submissionId": submission,
+            }),
+        )
+        .await;
+    let mut edit = None;
+    let resume = if let Some((arrived, resume)) = before {
+        settled("stop before commit", arrived).await.unwrap();
+        Some(resume)
+    } else {
+        settled("stop committed", gate.arrived()).await;
+        if !released {
+            let (arrived, resume) = hold_external_stop(input.to_owned());
+            edit = Some(
+                client
+                    .send(
+                        "session.input.update",
+                        json!({
+                            "sessionId": id, "branchId": child, "inputId": input,
+                            "user": {"content": [{"type": "text", "text": "edited B"}]},
+                        }),
+                    )
+                    .await,
+            );
+            settled("edit waits for withdrawal", arrived).await.unwrap();
+            resume.send(()).unwrap();
+        }
+        None
+    };
+    let mut closed = dim_agent_capabilities::timeline_tree::testing::hold_end_record(id, &child);
+    let ending = tokio::spawn({
+        let session = session.clone();
+        let child = child.clone();
+        async move {
+            session
+                .end_branch(
+                    &child,
+                    dim_agent_types::BranchSource::Host {
+                        operation_id: "end".into(),
+                    },
+                )
+                .await
+        }
+    });
+    if let Some(resume) = resume {
+        settled("branch end committed", gate.arrived()).await;
+        let through = line.timeline().committed();
+        resume.send(()).unwrap();
+        tokio::select! {
+            reply = settled("stop response", stopper.response(stop)) => {
+                assert_eq!(reply["result"]["outcome"], "none", "{reply}");
+            }
+            _ = async {
+                while line.timeline().committed() == through {
+                    tokio::task::yield_now().await;
+                }
+            } => {
+                panic!("stop committed another event after branch end");
+            }
+        }
+    } else {
+        settled("branch end behind stop", async {
+            while !line.ended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        gate.release();
+        let reply = settled("stop response", stopper.response(stop)).await;
+        let expected = if released { "turnStopped" } else { "withdrawn" };
+        assert_eq!(reply["result"]["outcome"], expected, "{reply}");
+    }
+    gate.release();
+    if let Some(edit) = edit {
+        let updated = client.response(edit).await;
+        assert_eq!(updated["result"]["status"], "notHeld", "{updated}");
+    }
+    held.release.notify_one();
+    settled("branch closed", closed.arrived()).await;
+    closed.release();
+    settled("branch ended", ending).await.unwrap().unwrap();
+    let events = dim_agent_runtime::testing::timeline_events(
+        line.timeline(),
+        dim_agent_runtime::TimelineQueryScope::Branch,
+        ..,
+    )
+    .await
+    .unwrap();
+    let withdrawals = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == input),
+    );
+    assert_eq!(withdrawals.count(), usize::from(!end_first && !released));
+    let deletions = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input),
+    );
+    assert_eq!(deletions.count(), 1);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_stop_waits_for_withdrawal_after_waiter_drops() {
+    withdrawal_wait(WithdrawalWait::Dropped).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_reload_during_submission_stop() {
+    withdrawal_wait(WithdrawalWait::ReloadStop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_reload_during_edit() {
+    withdrawal_wait(WithdrawalWait::ReloadEdit).await;
+}
+
+enum WithdrawalWait {
+    Dropped,
+    ReloadStop,
+    ReloadEdit,
+}
+
+async fn withdrawal_wait(case: WithdrawalWait) {
+    use dim_agent_capabilities::agent_loop::{
+        SubmissionStopOutcome, input_queue::InputQueue, stop_submission,
+        testing::hold_external_stop,
+    };
+    use dim_agent_capabilities::timeline_tree::session_tree;
+    use dim_agent_runtime::AgentError;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, _client, session, child, held) = held_submission_branch(&store).await;
+    let line = session.line(&child).unwrap();
+    let tree = session_tree(&session).unwrap();
+    let queued = session
+        .submit("B".into(), dim_agent_types::InputMode::Queue, &child)
+        .await
+        .unwrap();
+    line.reached(queued.sequence).await.unwrap();
+    let mut gate = hold_publication(session.id(), &child, "input/withdraw");
+    let queue = line.service::<InputQueue>().unwrap();
+    if matches!(case, WithdrawalWait::ReloadEdit) {
+        let stop = stop_submission(&line, &tree, &queued.id, queued.sequence, None);
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        settled("stop committed", gate.arrived()).await;
+    } else {
+        let withdrawal = queue.withdraw(dim_agent_types::InputWithdrawData {
+            input_id: queued.id.clone(),
+            reason: None,
+            steer: None,
+        });
+        tokio::pin!(withdrawal);
+        assert!(futures_util::poll!(&mut withdrawal).is_pending());
+        settled("withdrawal committed", gate.arrived()).await;
+    }
+    let through = line.timeline().committed();
+    let stop = {
+        let line = line.clone();
+        let queued = queued.clone();
+        async move { stop_submission(&line, &tree, &queued.id, queued.sequence, None).await }
+    };
+    let mut stop = Box::pin(stop);
+    let runtime = tokio::runtime::Handle::current();
+    let (done, result) = tokio::sync::oneshot::channel();
+    let resume = if matches!(case, WithdrawalWait::ReloadEdit) {
+        let (arrived, resume) = hold_external_stop(queued.id.clone());
+        let request = serde_json::from_value(json!({
+            "inputId": queued.id,
+            "user": {"content": [{"type": "text", "text": "edited B"}]},
+        }))
+        .unwrap();
+        std::thread::spawn(move || {
+            let edit = runtime.block_on(queue.update(request));
+            done.send(edit).unwrap();
+        });
+        settled("edit waiting for withdrawal", arrived)
+            .await
+            .unwrap();
+        Some(resume)
+    } else {
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        None
+    };
+    assert_eq!(line.timeline().committed(), through);
+    if matches!(case, WithdrawalWait::Dropped) {
+        gate.release();
+        assert_eq!(
+            settled("stop after dropped waiter", stop).await.unwrap(),
+            SubmissionStopOutcome::None
+        );
+    } else {
+        let id = session
+            .branch_diagnostics(&child)
+            .unwrap()
+            .plugins
+            .iter()
+            .find(|part| part.name == "InputQueue")
+            .unwrap()
+            .id;
+        let view = server.root().view(id).unwrap();
+        let restart = view.restart();
+        tokio::pin!(restart);
+        tokio::select! {
+            result = &mut restart => panic!("restart finished before publication: {result:?}"),
+            _ = settled("old queue unloaded", async {
+                while line.service::<InputQueue>().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            }) => {}
+        }
+        gate.release();
+        settled("queue restarted", restart).await.unwrap();
+        line.reached(through).await.unwrap();
+        if let Some(resume) = resume {
+            resume.send(()).unwrap();
+            let edit = tokio::time::timeout(Duration::from_secs(5), result)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(edit, Err(AgentError::Closed(_))), "{edit:?}");
+        } else {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            let handle = tokio::runtime::Handle::current();
+            std::thread::spawn(move || send.send(handle.block_on(stop)).unwrap());
+            let stopped = tokio::time::timeout(Duration::from_secs(5), recv)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    stopped,
+                    Ok(SubmissionStopOutcome::None)
+                        | Err(AgentError::Closed(_) | AgentError::Reloading(_))
+                ),
+                "{stopped:?}"
+            );
+        }
+    }
+    let events = branch_events(&session, &child, ..).await.unwrap();
+    let withdrawals = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued.id),
+    );
+    assert_eq!(withdrawals.count(), 1);
+    held.release.notify_one();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_stop_interrupted_before_branch_close_never_returns_none() {
+    use dim_agent_capabilities::agent_loop::{SubmissionStopOutcome, stop_submission};
+    use dim_agent_capabilities::timeline_tree::{SessionTreeExt, session_tree};
+    let store = super::deletion::Store::new();
+    let (server, _client, session, child, held) = held_submission_branch(&store).await;
+    let line = session.line(&child).unwrap();
+    let tree = session_tree(&session).unwrap();
+    let events = branch_events(&session, &child, ..).await.unwrap();
+    let opener = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::InputMessage(_)))
+        .unwrap();
+    let stop = stop_submission(&line, &tree, &opener.id, opener.sequence, None);
+    tokio::pin!(stop);
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        session.id(),
+        &child,
+        "stop/interrupt",
+    );
+    tokio::select! {
+        _ = settled("interrupt committed", gate.arrived()) => {},
+        result = &mut stop => panic!("stop returned before interrupt publication: {result:?}"),
+    }
+    let mut closed =
+        dim_agent_capabilities::timeline_tree::testing::hold_end_record(session.id(), &child);
+    let ending = tokio::spawn(async move {
+        session
+            .end_branch(
+                &child,
+                dim_agent_types::BranchSource::Host {
+                    operation_id: "end".into(),
+                },
+            )
+            .await
+    });
+    settled("end committed", async {
+        while !line.ended() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    gate.release();
+    held.release.notify_one();
+    settled("branch closed", closed.arrived()).await;
+    closed.release();
+    settled("branch ended", ending).await.unwrap().unwrap();
+    assert!(matches!(
+        settled("stop after branch closed", stop).await,
+        Ok(SubmissionStopOutcome::TurnStopped { .. })
+            | Err(dim_agent_runtime::AgentError::PublicationUnknown(_))
+    ));
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1987,21 +2486,22 @@ async fn compaction_finishing_before_pending_stop_still_releases_queued_followup
     let mut hold = hold_publication(id, "main", "context/compaction");
     gate.proceed.notify_one();
     settled("compaction publication held", hold.arrived()).await;
-    let stopped = settled(
-        "stop B returns while compaction completion is unpublished",
-        stopper.rpc(
+    let through = line.timeline().committed();
+    let stop = stopper
+        .send(
             "session.stop",
             json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
-        ),
-    )
-    .await;
+        )
+        .await;
+    wait_committed_kind(&line, through + 1, "input/deleted").await;
+    hold.release();
+    let stopped = settled("stop B completes after release", stopper.response(stop)).await;
     assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
     assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
     assert!(
         stopped["result"]["sequence"].as_u64().is_some(),
         "{stopped}"
     );
-    hold.release();
     let completed = client.response(compact).await;
     assert_eq!(completed["result"]["status"], "completed", "{completed}");
     session.idle("main").await.unwrap();
@@ -2021,13 +2521,20 @@ async fn compaction_finishing_before_pending_stop_still_releases_queued_followup
     assert_eq!(starts, turns_before + 1, "only C should open a turn");
     assert!(events.iter().any(|event| matches!(
         &event.kind,
-        EventKind::InputConsumed(data) if data.input_id == b_id
+        EventKind::InputDeleted(data) if data.input_id == b_id
     )));
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == b_id
+        )),
+        "deleted B must not be consumed by C"
+    );
     assert!(
         !events
             .iter()
             .any(|event| matches!(event.kind, EventKind::StopInterrupt(_))),
-        "disarming B before compaction publishes must not write stop/interrupt"
+        "deleting B before compaction publishes must not write stop/interrupt"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -2614,6 +3121,16 @@ async fn input_queue_reload_preserves_disarmed_steer_and_releases_queue() {
     server.join().await.unwrap();
 }
 
+async fn unload_session(server: &RunningServer, id: &str) {
+    settled("idle session unloads", async {
+        while server.agent().unwrap().get_session(id).is_some() {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 async fn wait_committed_kind(line: &dim_agent_runtime::Line, from: u64, kind: &str) {
     settled(kind, async {
         loop {
@@ -2779,8 +3296,9 @@ async fn stop_queued_during_unpublished_turn_end_withdraws_and_runs_followup() {
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -2927,8 +3445,9 @@ async fn stop_queued_behind_pending_steer_during_unpublished_turn_end_withdraws(
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -3069,8 +3588,9 @@ async fn stop_queued_during_unpublished_compaction_withdraws_and_runs_followup()
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(server.agent().unwrap().get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -3197,8 +3717,1115 @@ async fn new_queued_message_while_only_queued_entry_is_withdrawing_opens_turn() 
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
+    let attached = settled(
+        "reattach after unload",
+        client.rpc("session.attach", json!({"sessionId": id})),
+    )
+    .await;
+    assert_ok(&attached);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+enum DurabilityBoundary {
+    UnloadReopen,
+    BranchLoopReload,
+    ServerRestartAfterCompaction,
+    ServerRestartDuringCompaction,
+}
+
+async fn verify_stopped_unstarted_steer_survives(boundary: DurabilityBoundary) {
+    use super::branch_context::{CompactionGate, launch_context_with_store};
+    let store = super::deletion::Store::new();
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let models_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .count();
+
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let submitted_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "STOPPED_STEER_B_MUST_NOT_RUN",
+                "submissionId": sub_b,
+            }),
+        )
+        .await;
+    assert_ok(&submitted_b);
+    let b_id = submitted_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let stopped = settled(
+        "stop steer B during compaction",
+        client.rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        ),
+    )
+    .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+    let repeat = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(
+        repeat["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat}"
+    );
+
+    if !matches!(boundary, DurabilityBoundary::ServerRestartDuringCompaction) {
+        gate.proceed.notify_one();
+        let completed = settled("compaction completed", client.response(compact)).await;
+        assert_eq!(completed["result"]["status"], "completed", "{completed}");
+        settled("session idle before boundary", session.idle("main"))
+            .await
+            .unwrap();
+    }
+
+    let (server, mut client) = match boundary {
+        DurabilityBoundary::UnloadReopen => {
+            drop(line);
+            drop(session);
+            unload_session(&server, &id).await;
+            assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+            (server, client)
+        }
+        DurabilityBoundary::BranchLoopReload => {
+            let loop_id = session
+                .branch_diagnostics("main")
+                .unwrap()
+                .plugins
+                .iter()
+                .find(|part| part.name == "Loop")
+                .unwrap()
+                .id;
+            drop(line);
+            drop(session);
+            settled(
+                "Loop capability reloads",
+                server.root().view(loop_id).unwrap().restart(),
+            )
+            .await
+            .unwrap();
+            (server, client)
+        }
+        DurabilityBoundary::ServerRestartAfterCompaction
+        | DurabilityBoundary::ServerRestartDuringCompaction => {
+            drop(line);
+            drop(session);
+            drop(client);
+            server.shutdown();
+            server.join().await.unwrap();
+            let restarted = launch_context_with_store(None, store.config()).await;
+            let mut reconnected = Client::new_version(&restarted, false, 3).await;
+            assert_ok(
+                &reconnected
+                    .rpc("session.attach", json!({"sessionId": id}))
+                    .await,
+            );
+            (restarted, reconnected)
+        }
+    };
+
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    settled("idle after durability boundary", session.idle("main"))
+        .await
+        .unwrap();
+    let events_after_reopen = branch_events(&session, "main", ..).await.unwrap();
+    let turns_after_reopen = events_after_reopen
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let models_after_reopen = events_after_reopen
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .count();
+    assert_eq!(
+        turns_after_reopen, turns_before,
+        "stopped steer B must not open a turn after reopen/reload/restart"
+    );
+    assert_eq!(
+        models_after_reopen, models_before,
+        "stopped steer B must not trigger a model request after reopen/reload/restart"
+    );
+    assert!(
+        events_after_reopen.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputDeleted(data) if data.input_id == b_id
+        )),
+        "stopped steer B must record input/deleted"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "NORMAL_FOLLOWUP_AFTER_REOPEN",
+                }),
+            )
+            .await,
+    );
+    settled("followup finishes", session.idle("main"))
+        .await
+        .unwrap();
+    let events_final = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events_final.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == b_id
+        )),
+        "deleted steer B must not be consumed by a later turn"
+    );
+    let last_prepare = events_final
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextPrepare(data) => Some(data),
+            _ => None,
+        })
+        .expect("followup prepared a model request");
+    let prepared_json = serde_json::to_string(&last_prepare.request).unwrap();
+    assert!(prepared_json.contains("NORMAL_FOLLOWUP_AFTER_REOPEN"));
+    assert!(
+        !prepared_json.contains("STOPPED_STEER_B_MUST_NOT_RUN"),
+        "later model request must not contain stopped steer B"
+    );
+
+    let exported = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&exported);
+    let imported = client
+        .rpc(
+            "session.import",
+            json!({
+                "archive": exported["result"]["archive"],
+                "cwd": std::env::temp_dir(),
+            }),
+        )
+        .await;
+    assert_ok(&imported);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_unload_and_reopen() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::UnloadReopen).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_branch_reload() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::BranchLoopReload).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_server_restart() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::ServerRestartAfterCompaction).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_restart_during_compaction() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::ServerRestartDuringCompaction)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_during_unpublished_end_keeps_queued_turns_separate() {
+    check_queued_turns_after_stop("turn/end", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_during_unpublished_release_keeps_queued_turns_separate() {
+    check_queued_turns_after_stop("input/applied", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_during_unpublished_end_keeps_next_submission_withdrawable() {
+    check_queued_turns_after_stop("turn/end", true).await;
+}
+
+async fn check_queued_turns_after_stop(kind: &str, withdraw_c: bool) {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let held = StoppingHoldTool::default();
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(held.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    let mut inputs = std::collections::HashMap::new();
+    let sub_c = uuid::Uuid::new_v4();
+    for text in ["tool:hold {}", "B", "C", "D"] {
+        let submission = if text == "C" {
+            sub_c
+        } else {
+            uuid::Uuid::new_v4()
+        };
+        let queued = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id, "branchId": "main", "mode": "queue", "text": text,
+                    "submissionId": submission.to_string(),
+                }),
+            )
+            .await;
+        assert_ok(&queued);
+        if text == "tool:hold {}" {
+            settled("A in tools", held.entered.notified()).await;
+        } else {
+            inputs.insert(
+                queued["result"]["event"]["id"].as_str().unwrap().to_owned(),
+                text,
+            );
+        }
+    }
+    line.reached(line.timeline().committed()).await.unwrap();
+    let mut hold = hold_publication(id, "main", kind);
+    held.release.notify_one();
+    settled(kind, hold.arrived()).await;
+    let through = line.timeline().committed();
+    let stop = peer
+        .send("session.stop", json!({"sessionId": id, "branchId": "main"}))
+        .await;
+    wait_committed_kind(&line, through + 1, "stop/interrupt").await;
+    if withdraw_c {
+        let mut opening = hold_publication(id, "main", "turn/start");
+        hold.release();
+        settled("B opening", opening.arrived()).await;
+        let through = line.timeline().committed();
+        let cancel = client
+            .send(
+                "session.stop",
+                json!({
+                    "sessionId": id, "branchId": "main", "submissionId": sub_c.to_string(),
+                }),
+            )
+            .await;
+        wait_committed_kind(&line, through + 1, "input/withdraw").await;
+        opening.release();
+        let reply = settled("withdraw C", client.response(cancel)).await;
+        assert_ok(&reply);
+        assert_eq!(reply["result"]["outcome"], "withdrawn");
+    } else {
+        hold.release();
+    }
+    assert_ok(&settled("ordinary stop", peer.response(stop)).await);
+    settled("queued turns", session.idle("main")).await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let mut ended = 0;
+    let mut releases = Vec::new();
+    let mut consumed = Vec::new();
+    for event in &events {
+        match &event.kind {
+            EventKind::TurnEnd(_) => ended += 1,
+            EventKind::InputConsumed(data) => {
+                if let Some(&text) = inputs.get(&data.input_id) {
+                    consumed.push(text);
+                }
+            }
+            EventKind::InputApplied(data) => {
+                if let Some(&text) = inputs.get(&data.input_id) {
+                    releases.push((text, ended));
+                }
+            }
+            _ => {}
+        }
+    }
+    if withdraw_c {
+        assert_eq!(releases, [("B", 1), ("D", 2)]);
+        assert_eq!(consumed, ["B", "D"]);
+        assert_eq!(ended, 3);
+    } else {
+        assert_eq!(releases, [("B", 1), ("C", 2), ("D", 3)]);
+        assert_eq!(consumed, ["B", "C", "D"]);
+        assert_eq!(ended, 4);
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_stop_before_submission_delete_releases_queued_followup() {
+    use super::branch_context::{CompactionGate, launch_context_with_store};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    let submitted_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "B",
+                "submissionId": sub_b,
+            }),
+        )
+        .await;
+    assert_ok(&submitted_b);
+    let b_id = submitted_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued_c = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "C",
+                "submissionId": sub_c,
+            }),
+        )
+        .await;
+    assert_ok(&queued_c);
+    let c_id = queued_c["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let mut hold = hold_publication(&id, "main", "context/compaction");
+    gate.proceed.notify_one();
+    settled("compaction completion held unpublished", hold.arrived()).await;
+    let through = line.timeline().committed();
+    let ordinary = peer
+        .send("session.stop", json!({"sessionId": id, "branchId": "main"}))
+        .await;
+    wait_committed_kind(&line, through + 1, "stop/interrupt").await;
+    let mut deletion = hold_publication(&id, "main", "input/deleted");
+    let stop = stopper
+        .send(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    wait_committed_kind(&line, through + 1, "input/deleted").await;
+    hold.release();
+    settled("deletion held unpublished", deletion.arrived()).await;
+    line.reached(through).await.unwrap();
+    deletion.release();
+
+    let stopped = settled("stop B reply", stopper.response(stop)).await;
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert_ok(&settled("ordinary stop reply", peer.response(ordinary)).await);
+    assert_ok(&settled("compaction reply", client.response(compact)).await);
+    settled("session idle after C", session.idle("main"))
+        .await
+        .unwrap();
+
+    let queued_d = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "D",
+            }),
+        )
+        .await;
+    assert_ok(&queued_d);
+    let d_id = queued_d["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("session idle after D", session.idle("main"))
+        .await
+        .unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let lookup_b = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_b, "acrossBranches": true}),
+        )
+        .await;
+    let lookup_c = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    let retry = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "submissionId": sub_b,
+                "acrossBranches": true,
+                "requireDefault": true,
+                "text": "B",
+            }),
+        )
+        .await;
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputDeleted(data) if data.input_id == b_id
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == b_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == c_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == d_id
+    )));
+    assert_eq!(starts - turns_before, 2, "C and D must both open turns");
+    assert_eq!(lookup_b["result"]["state"], "released", "{lookup_b}");
+    assert_eq!(lookup_c["result"]["state"], "released", "{lookup_c}");
+    assert_eq!(retry["result"]["inserted"], false, "{retry}");
+    assert_eq!(retry["result"]["state"], "released", "{retry}");
+
+    let export = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&export);
+    drop(line);
+    drop(session);
+    unload_session(&server, &id).await;
+    let attached = settled(
+        "reattach after unload",
+        client.rpc("session.attach", json!({"sessionId": id})),
+    )
+    .await;
+    assert_ok(&attached);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_withdraw_during_submission_delete_withdraws_and_runs_followup() {
+    use super::branch_context::{CompactionGate, launch_context_with_store};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    let submitted_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "B",
+                "submissionId": sub_b,
+            }),
+        )
+        .await;
+    assert_ok(&submitted_b);
+    let b_id = submitted_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued_c = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "C",
+                "submissionId": sub_c,
+            }),
+        )
+        .await;
+    assert_ok(&queued_c);
+    let c_id = queued_c["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let mut hold = hold_publication(&id, "main", "context/compaction");
+    gate.proceed.notify_one();
+    settled("compaction completion held unpublished", hold.arrived()).await;
+    let through = line.timeline().committed();
+    let mut deletion = hold_publication(&id, "main", "input/deleted");
+    let stop = stopper
+        .send(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    wait_committed_kind(&line, through + 1, "input/deleted").await;
+    hold.release();
+    settled("deletion held unpublished", deletion.arrived()).await;
+    line.reached(through).await.unwrap();
+
+    let at = line.timeline().committed();
+    let withdrawal = peer
+        .send(
+            "session.input.withdraw",
+            json!({"sessionId": id, "branchId": "main", "inputId": c_id}),
+        )
+        .await;
+    wait_committed_kind(&line, at + 1, "input/withdraw").await;
+    deletion.release();
+
+    let stopped = settled("stop B reply", stopper.response(stop)).await;
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    let withdrawn = settled("withdraw C reply", peer.response(withdrawal)).await;
+    assert_eq!(withdrawn["result"]["status"], "deleted", "{withdrawn}");
+    assert_ok(&settled("compaction reply", client.response(compact)).await);
+    settled("session idle before D", session.idle("main"))
+        .await
+        .unwrap();
+
+    let queued_d = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "D",
+            }),
+        )
+        .await;
+    assert_ok(&queued_d);
+    let d_id = queued_d["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("session idle after D", session.idle("main"))
+        .await
+        .unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let lookup_b = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_b, "acrossBranches": true}),
+        )
+        .await;
+    let lookup_c = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    let retry = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "submissionId": sub_b,
+                "acrossBranches": true,
+                "requireDefault": true,
+                "text": "B",
+            }),
+        )
+        .await;
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputDeleted(data) if data.input_id == b_id
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == b_id
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputApplied(data) if data.input_id == c_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputDeleted(data) if data.input_id == c_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == d_id
+    )));
+    assert_eq!(starts - turns_before, 1, "only D should open a turn");
+    assert_eq!(lookup_b["result"]["state"], "released", "{lookup_b}");
+    assert_eq!(lookup_c["result"]["state"], "deleted", "{lookup_c}");
+    assert_eq!(retry["result"]["inserted"], false, "{retry}");
+    assert_eq!(retry["result"]["state"], "released", "{retry}");
+
+    let export = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&export);
+    drop(line);
+    drop(session);
+    unload_session(&server, &id).await;
+    let attached = settled(
+        "reattach after unload",
+        client.rpc("session.attach", json!({"sessionId": id})),
+    )
+    .await;
+    assert_ok(&attached);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_withdraw_during_unpublished_turn_end_withdraws_and_runs_followup() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let held = StoppingHoldTool::default();
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(held.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut withdrawer = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("A in tools", held.entered.notified()).await;
+    let queued_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "B",
+            }),
+        )
+        .await;
+    assert_ok(&queued_b);
+    let b_id = queued_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queued_c = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "followup C",
+            }),
+        )
+        .await;
+    assert_ok(&queued_c);
+    let c_id = queued_c["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let mut end = hold_publication(&id, "main", "turn/end");
+    held.release.notify_one();
+    settled("A turn/end held unpublished", end.arrived()).await;
+    let through = line.timeline().committed();
+    let withdraw = withdrawer
+        .send(
+            "session.input.withdraw",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "inputId": b_id,
+            }),
+        )
+        .await;
+    wait_committed_kind(&line, through + 1, "input/withdraw").await;
+    end.release();
+
+    let reply = settled("withdraw B reply", withdrawer.response(withdraw)).await;
+    assert_eq!(reply["result"]["status"], "deleted", "{reply}");
+    settled("session idle", session.idle("main")).await.unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputApplied(data) if data.input_id == b_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputDeleted(data) if data.input_id == b_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == c_id
+    )));
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(starts, 2, "only A and C should run");
+
+    let export = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&export);
+    drop(line);
+    drop(session);
+    unload_session(&server, &id).await;
+    let attached = settled(
+        "reattach after unload",
+        client.rpc("session.attach", json!({"sessionId": id})),
+    )
+    .await;
+    assert_ok(&attached);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_withdraw_before_input_dispatch_withdraws_without_applying() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut withdrawer = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    let before = line.timeline().committed();
+
+    let mut message_hold = hold_publication(&id, "main", "input/message");
+    let submit_b = client
+        .send(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "B",
+            }),
+        )
+        .await;
+    settled("input/message held unpublished", message_hold.arrived()).await;
+    let (b_id, b_seq) = {
+        let query = line
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                from: Some(dim_agent_types::TimelinePosition {
+                    branch_id: "main".into(),
+                    sequence: before + 1,
+                }),
+                through: None,
+                include_publishing: true,
+                query: dim_agent_runtime::QuerySpec {
+                    filter: Some(dim_agent_runtime::QueryFilter::Compare {
+                        left: dim_agent_runtime::QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        comparison: dim_agent_runtime::QueryComparison::Eq,
+                        right: dim_agent_runtime::QueryOperand::Value {
+                            value: json!("input/message"),
+                        },
+                    }),
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: Vec::new(),
+                    pick: None,
+                    order_by: Vec::new(),
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: std::num::NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await
+            .unwrap();
+        let dim_agent_runtime::QueryOutput::Events { events } = query.result else {
+            unreachable!()
+        };
+        let event = events[0].event.as_ref();
+        (event.id.clone(), event.sequence)
+    };
+    let withdraw = withdrawer
+        .send(
+            "session.input.withdraw",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "inputId": b_id,
+            }),
+        )
+        .await;
+    wait_committed_kind(&line, b_seq + 1, "input/withdraw").await;
+    message_hold.release();
+
+    assert_ok(&settled("submit B reply", client.response(submit_b)).await);
+    let reply = settled("withdraw B reply", withdrawer.response(withdraw)).await;
+    assert_eq!(reply["result"]["status"], "deleted", "{reply}");
+    settled("session idle after withdraw", session.idle("main"))
+        .await
+        .unwrap();
+
+    let events_after_withdraw = branch_events(&session, "main", ..).await.unwrap();
+    assert!(!events_after_withdraw.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputApplied(data) if data.input_id == b_id
+    )));
+    assert!(events_after_withdraw.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputDeleted(data) if data.input_id == b_id
+    )));
+    assert_eq!(
+        events_after_withdraw
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .count(),
+        0,
+        "withdrawn B must not open a turn"
+    );
+
+    let followup = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "followup C",
+            }),
+        )
+        .await;
+    assert_ok(&followup);
+    let c_id = followup["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("session idle after C", session.idle("main"))
+        .await
+        .unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == c_id
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == b_id
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .count(),
+        1,
+        "followup C should run normally"
+    );
+
+    let export = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&export);
+    drop(line);
+    drop(session);
+    unload_session(&server, &id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),

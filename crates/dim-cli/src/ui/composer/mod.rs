@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::StatefulWidgetRef;
 use xai_ratatui_textarea::{ElementId, ElementKind, TextArea, TextAreaState};
 
-use crate::media::attachments::{MAX_IMAGES, file_link};
+use crate::media::attachments::{MAX_IMAGES, SentFile, file_link};
 use crate::model::session::DraftPart;
 use crate::ui::i18n::{t, tf};
 use crate::ui::render::markdown::{Cell, cells_to_ansi};
@@ -47,9 +47,19 @@ fn newline_key(key: &KeyEvent) -> bool {
 pub enum Outcome {
     Handled,
     Submit(String),
-    SubmitDraft { text: String, parts: Vec<DraftPart> },
-    Shell { command: String, shell: Shell },
-    Command { name: String, args: String },
+    SubmitDraft {
+        text: String,
+        parts: Vec<DraftPart>,
+        files: Vec<SentFile>,
+    },
+    Shell {
+        command: String,
+        shell: Shell,
+    },
+    Command {
+        name: String,
+        args: String,
+    },
     Rejected(String),
     Pass,
 }
@@ -469,6 +479,12 @@ impl Composer {
         if !self.area.text().trim().is_empty() {
             self.area.insert_str("\n");
         }
+        self.insert_message(input, &[]);
+    }
+
+    pub(super) fn insert_message(&mut self, input: dim_agent_types::UserInput, files: &[SentFile]) {
+        self.skill_query_start = None;
+        let mut files = files.iter().peekable();
         let mut previous_text = false;
         for (index, block) in input.content.into_iter().enumerate() {
             match block {
@@ -479,7 +495,28 @@ impl Composer {
                     if previous_text {
                         self.area.insert_str("\n");
                     }
-                    self.area.insert_str(&text);
+                    let mut at = 0;
+                    while let Some(file) = files.peek()
+                        && file.block == index
+                        && let Some(before) = text.get(at..file.byte_offset)
+                        && text[file.byte_offset..].starts_with(&file.link)
+                    {
+                        self.area.insert_str(before);
+                        let label = format!(
+                            "[{}]",
+                            file.path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        self.insert_token(
+                            label,
+                            file.link.clone(),
+                            None,
+                            Some(file.path.clone()),
+                            String::new(),
+                        );
+                        at = file.byte_offset + file.link.len();
+                        files.next();
+                    }
+                    self.area.insert_str(&text[at..]);
                     previous_text = true;
                 }
                 block => {
@@ -1268,21 +1305,30 @@ impl Composer {
                 return outcome;
             }
         }
-        let parts = match self.parts() {
+        let mut files = Vec::new();
+        let mut parts = match self.parts(&mut files) {
             Ok(parts) => parts,
             Err(reason) => return Outcome::Rejected(reason),
         };
         self.clear();
-        if parts.iter().any(|part| !matches!(part, DraftPart::Text(_))) {
-            return Outcome::SubmitDraft {
-                text: expanded,
-                parts,
-            };
+        if parts.iter().all(|part| matches!(part, DraftPart::Text(_))) {
+            if files.is_empty() {
+                return Outcome::Submit(expanded);
+            }
+            let leading = expanded.len() - expanded.trim_start().len();
+            for file in &mut files {
+                file.byte_offset -= leading;
+            }
+            parts = vec![DraftPart::Text(expanded.trim().to_owned())];
         }
-        Outcome::Submit(expanded)
+        Outcome::SubmitDraft {
+            text: expanded,
+            parts,
+            files,
+        }
     }
 
-    fn parts(&self) -> Result<Vec<DraftPart>, String> {
+    fn parts(&self, files: &mut Vec<SentFile>) -> Result<Vec<DraftPart>, String> {
         let text = self.area.text();
         let mut elements: Vec<_> = self.area.elements().to_vec();
         elements.sort_by_key(|e| e.range.start);
@@ -1352,12 +1398,22 @@ impl Composer {
                                     DraftPart::Block(image.block())
                                 }
                                 Ok(crate::media::images::Item::Text(_)) => {
-                                    DraftPart::Text(token.content.clone())
+                                    typed.push_str(&token.content);
+                                    at = element.range.end;
+                                    continue;
                                 }
                                 Err(error) => return Err(format!("{}: {error}", token.label)),
                             }
                         }
-                        (None, Some(_)) => {
+                        (None, Some(path)) => {
+                            if !token.content.is_empty() && path.is_file() {
+                                files.push(SentFile {
+                                    block: parts.len(),
+                                    byte_offset: typed.len(),
+                                    link: token.content.clone(),
+                                    path: path.clone(),
+                                });
+                            }
                             typed.push_str(&token.content);
                             at = element.range.end;
                             continue;
@@ -1441,7 +1497,7 @@ impl Composer {
         Ok(())
     }
 
-    fn image_count(&self) -> usize {
+    pub(super) fn image_count(&self) -> usize {
         self.tokens
             .iter()
             .filter(|t| {
@@ -2013,7 +2069,7 @@ mod tests {
         retried.restore_draft(vec![DraftPart::Block(attachment.clone())]);
         for mut composer in [appended, inserted, retried] {
             composer.accepts_images = false;
-            let Outcome::SubmitDraft { text, parts } = composer.submit() else {
+            let Outcome::SubmitDraft { text, parts, .. } = composer.submit() else {
                 panic!("a restored file must submit its original attachment");
             };
             assert_eq!(text, "[notes.txt](/files/notes.txt)");
@@ -2098,6 +2154,7 @@ mod tests {
             c.handle_key(key(KeyCode::Enter)),
             Outcome::SubmitDraft {
                 text: block.clone(),
+                files: vec![],
                 parts: vec![DraftPart::Paste(block)],
             }
         );
@@ -2149,6 +2206,7 @@ mod tests {
             c.handle_key(key(KeyCode::Enter)),
             Outcome::SubmitDraft {
                 text: format!("{block}\n\n> earlier\n\n"),
+                files: vec![],
                 parts: vec![
                     DraftPart::Paste(block),
                     DraftPart::Text("\n\n> earlier\n\n".into()),
@@ -2164,6 +2222,29 @@ mod tests {
                 command: "ls".into(),
                 shell: Shell::Recorded,
             }
+        );
+    }
+
+    #[test]
+    fn editing_a_copied_file_does_not_convert_an_identical_typed_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("notes.txt");
+        std::fs::write(&note, "plain").unwrap();
+        let link = format!("[notes.txt]({})", note.display());
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, &format!("  文 {link} then "));
+        attach(&mut c, &[note]).unwrap();
+        let Outcome::SubmitDraft { parts, files, .. } = c.submit() else {
+            panic!("expected a file draft");
+        };
+        let input = crate::model::session::submission::prepared_user(&parts);
+        c.insert_message(input, &files);
+        assert_eq!(c.display_text(), format!("文 {link} then [notes.txt]"));
+        c.handle_key(key(KeyCode::Backspace));
+        typed(&mut c, "edited");
+        assert_eq!(
+            c.submit(),
+            Outcome::Submit(format!("文 {link} then edited"))
         );
     }
 
@@ -2298,7 +2379,18 @@ mod tests {
         let link = format!("[shot.png]({})", image.display());
         assert_eq!(
             c.handle_key(key(KeyCode::Enter)),
-            Outcome::Submit(format!("{link} {link}"))
+            Outcome::SubmitDraft {
+                text: format!("{link} {link}"),
+                parts: vec![DraftPart::Text(format!("{link} {link}"))],
+                files: [0, link.len() + 1]
+                    .map(|byte_offset| SentFile {
+                        block: 0,
+                        byte_offset,
+                        link: link.clone(),
+                        path: image.clone(),
+                    })
+                    .into(),
+            }
         );
         let image = crate::media::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
         c.attach_image(image).unwrap();
@@ -2537,7 +2629,7 @@ mod tests {
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "look");
         c.attach_image(bitmap()).unwrap();
-        let Outcome::SubmitDraft { text, parts } = c.handle_key(key(KeyCode::Enter)) else {
+        let Outcome::SubmitDraft { text, parts, .. } = c.handle_key(key(KeyCode::Enter)) else {
             panic!("expected a draft")
         };
         assert!(matches!(
@@ -2650,13 +2742,29 @@ mod tests {
         assert_eq!(c.text(), "read @notes.txt @src/main.rs @x");
         let notes = dir.path().join("notes.txt");
         let main = dir.path().join("src").join("main.rs");
+        let first = format!("[@notes.txt]({})", notes.display());
+        let second = format!("[@src/main.rs]({})", main.display());
+        let text = format!("read {first} {second} @x");
         assert_eq!(
             c.handle_key(key(KeyCode::Enter)),
-            Outcome::Submit(format!(
-                "read [@notes.txt]({}) [@src/main.rs]({}) @x",
-                notes.display(),
-                main.display()
-            ))
+            Outcome::SubmitDraft {
+                text: text.clone(),
+                parts: vec![DraftPart::Text(text)],
+                files: vec![
+                    SentFile {
+                        block: 0,
+                        byte_offset: 5,
+                        link: first.clone(),
+                        path: notes
+                    },
+                    SentFile {
+                        block: 0,
+                        byte_offset: 6 + first.len(),
+                        link: second,
+                        path: main
+                    },
+                ],
+            }
         );
         typed(&mut c, "!ls @s");
         assert!(!c.mention_open());

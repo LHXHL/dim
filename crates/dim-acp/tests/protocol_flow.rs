@@ -53,7 +53,9 @@ enum Daemon {
     CloseCommands,
     ToolRead,
     ResumeConfig,
+    V2Parity,
     Questions,
+    V2Extensions,
     Script,
     HoldFirstDetach,
     Missing(&'static str),
@@ -126,9 +128,11 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ResumeConfig
+            | Daemon::V2Parity
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
+            | Daemon::V2Extensions
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
             | Daemon::Answer
@@ -143,11 +147,16 @@ async fn greeted(
         Daemon::Script
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
+        | Daemon::V2Parity
         | Daemon::CloseCommands
         | Daemon::ToolRead
-        | Daemon::Questions => {
+        | Daemon::Questions
+        | Daemon::V2Extensions => {
             features.retain(|name| name.starts_with("session."));
-            if daemon == Daemon::Script {
+            if matches!(
+                daemon,
+                Daemon::Script | Daemon::V2Parity | Daemon::V2Extensions
+            ) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
             features.push("mcp.temporary.capabilities");
@@ -156,13 +165,37 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
-            if daemon == Daemon::ResumeConfig {
+            if matches!(
+                daemon,
+                Daemon::ResumeConfig | Daemon::V2Parity | Daemon::V2Extensions
+            ) {
                 features.extend([
                     "session.permission.get",
                     "session.permission.update",
                     "session.model.preview",
                     "provider.models.query",
                     "session.model.update",
+                ]);
+            }
+            if daemon == Daemon::V2Parity {
+                features.extend([
+                    "session.fork",
+                    "session.summaries",
+                    "session.model.get",
+                    "session.model.update.requireExpiredRoute",
+                    "mcp.temporary.stdio",
+                    "account.providers",
+                    "account.usage",
+                ]);
+            }
+            if daemon == Daemon::V2Extensions {
+                features.extend([
+                    "settings.read",
+                    "session.goal",
+                    "session.rename",
+                    "account.providers",
+                    "account.status",
+                    "account.usage",
                 ]);
             }
             if daemon == Daemon::CloseCommands {
@@ -234,9 +267,11 @@ async fn start_with(
             Daemon::Script
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
+                | Daemon::V2Parity
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions
+                | Daemon::V2Extensions
         ) {
             let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
@@ -250,6 +285,21 @@ async fn start_with(
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":preset}}})).await;
+                        } else if frame["method"]=="session.permission.get" && daemon == Daemon::V2Extensions {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":"read-only"}}})).await;
+                        } else if frame["method"]=="session.question.pending" && daemon == Daemon::V2Extensions {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"branchId":frame["params"]["branchId"],"through":frame["params"]["through"].as_u64().unwrap_or(0),"batches":[]}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::V2Extensions {
+                            let methods = [
+                                "session.context.usage",
+                                "session.goal.get",
+                                "session.suggestion.request",
+                                "session.question.pending",
+                                "session.question.respond",
+                                "session.context.compact",
+                            ]
+                            .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));
@@ -2186,6 +2236,107 @@ async fn v1_idle_released_prompt_cancel_before_turn_start_still_stops() {
         );
         harness.finish().await;
     }
+}
+
+#[tokio::test]
+async fn oversized_frame_returns_frame_too_large_and_keeps_serving_session_list() {
+    let (mut harness, mut controls) = start(Daemon::Script).await;
+    let init = harness.initialize(1, json!({"protocolVersion": 1})).await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let payload = "x".repeat(16 * 1024 * 1024 + 1024);
+    let oversized = format!(
+        concat!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",",
+            "\"params\":{{\"huge\":\"{}\"}}}}\n",
+        ),
+        payload,
+    );
+    harness
+        .writer
+        .write_all(oversized.as_bytes())
+        .await
+        .unwrap();
+    harness.writer.flush().await.unwrap();
+
+    let too_large = harness.frame().await;
+    assert_eq!(
+        too_large,
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "ACP frame exceeds 16 MiB limit",
+                "data": {
+                    "code": "frame_too_large",
+                    "maxBytes": 16_777_216
+                }
+            }
+        })
+    );
+
+    harness.request(4, "session/list", json!({})).await;
+    let native = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(native["method"], "session.list");
+    controls
+        .frames
+        .send(json!({"jsonrpc": "2.0", "id": native["id"], "result": []}))
+        .unwrap();
+    let listed = harness.reply(4).await;
+    assert_eq!(listed["result"], json!({"sessions": []}), "{listed}");
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn no_available_model_returns_actionable_setup_guidance() {
+    let (mut harness, mut controls) = start(Daemon::Script).await;
+    let init = harness.initialize(1, json!({"protocolVersion": 1})).await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let cwd = harness._home.path().canonicalize().unwrap();
+    harness
+        .request(2, "session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await;
+    let create = timeout_at(controls.deadline, controls.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(create["method"], "session.create");
+    controls
+        .frames
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": create["id"],
+            "error": {
+                "code": -32000,
+                "message": "No available model",
+                "data": { "appError": "provider_failed" }
+            }
+        }))
+        .unwrap();
+
+    let reply = harness.reply(2).await;
+    let expected_message = concat!(
+        "No available model; configure a provider with 'dimcode login' ",
+        "or pass '--model-config PATH'",
+    );
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": -32001,
+            "message": expected_message,
+            "data": {
+                "code": "no_available_model",
+                "nativeAppError": "provider_failed"
+            }
+        }),
+        "{reply}"
+    );
+    harness.finish().await;
 }
 
 #[path = "protocol_flow/prompts.rs"]

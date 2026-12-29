@@ -85,7 +85,6 @@ enum EntryKind {
         mode: InputMode,
         released: bool,
         will_open: bool,
-        withdrawing: bool,
     },
     Handover {
         turn_id: String,
@@ -109,12 +108,18 @@ impl TurnSlot {
     }
 }
 
+struct InFlightWithdrawal {
+    sequence: u64,
+    by_submission_stop: bool,
+}
+
 #[derive(Default)]
 struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
     turn: TurnSlot,
     compactions: HashSet<u64>,
+    withdrawing: HashMap<String, InFlightWithdrawal>,
     ending: bool,
 }
 impl QueueState {
@@ -131,10 +136,9 @@ impl QueueState {
                 EntryKind::Input {
                     mode: InputMode::Queue,
                     released: false,
-                    withdrawing: false,
                     ..
                 }
-            )
+            ) && !self.withdrawing.contains_key(&entry.id)
         }) else {
             return Vec::new();
         };
@@ -206,7 +210,29 @@ impl QueueState {
                 }
                 Vec::new()
             }
-            EventKind::InputWithdraw(data) => self.withdraw(&data.input_id, data.steer.clone()),
+            EventKind::InputDeleted(data) => {
+                if let Some(index) = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.id == data.input_id)
+                {
+                    let entry = self.entries.remove(index);
+                    self.queued -= usize::from(matches!(entry.kind, EntryKind::Input { .. }));
+                    if matches!(entry.kind, EntryKind::Input { released: true, .. }) {
+                        if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
+                            self.turn = TurnSlot::Idle;
+                        }
+                        if !self.ending {
+                            return self.release_next_queue();
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            EventKind::InputWithdraw(data) => {
+                self.withdrawing.remove(&data.input_id);
+                self.withdraw(&data.input_id, data.steer.clone())
+            }
             _ => Vec::new(),
         }
     }
@@ -238,10 +264,9 @@ impl QueueState {
                 mode,
                 released: false,
                 will_open: false,
-                withdrawing: false,
             },
         });
-        if self.ending {
+        if self.ending || self.withdrawing.contains_key(id) {
             return Vec::new();
         }
         let held_queue = self.entries.iter().any(|entry| {
@@ -250,10 +275,10 @@ impl QueueState {
                 EntryKind::Input {
                     mode: InputMode::Queue,
                     released: false,
-                    withdrawing: false,
                     ..
                 }
             ) && entry.id != id
+                && !self.withdrawing.contains_key(&entry.id)
         });
         match mode {
             InputMode::Queue if !self.can_release_queue() || held_queue => Vec::new(),
@@ -309,22 +334,6 @@ impl QueueState {
                 }
             )
         })
-    }
-    fn disarm(&mut self, id: &str) -> Vec<Decision> {
-        for entry in &mut self.entries {
-            if entry.id == id
-                && let EntryKind::Input { will_open, .. } = &mut entry.kind
-            {
-                *will_open = false;
-            }
-        }
-        if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
-            self.turn = TurnSlot::Idle;
-            if !self.ending {
-                return self.release_next_queue();
-            }
-        }
-        Vec::new()
     }
     fn release(&mut self, id: &str) -> Vec<Decision> {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
@@ -396,10 +405,7 @@ pub struct PendingReply {
     pub pending: bool,
 }
 
-struct PendingWithdrawal {
-    input_id: String,
-    result: Option<(u64, WithdrawalAnswer)>,
-}
+type PendingWithdrawal = Option<(u64, WithdrawalAnswer)>;
 
 pub(crate) enum StopInspection {
     Ended,
@@ -421,7 +427,6 @@ pub struct InputQueue {
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
     ctx: Ctx,
-    agent_loop: Option<Key<super::AgentLoop>>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
     prompt: Key<crate::prompt::Prompt>,
@@ -513,47 +518,45 @@ pub(crate) fn inspect_for_stop(
     queue: &InputQueue,
     input_id: &str,
     reason: Option<String>,
-    ended: bool,
+    line: &dim_agent_runtime::Line,
 ) -> Result<StopInspection> {
     let mut state = queue.state.lock().unwrap();
-    if state.ending || ended {
+    if queue.lifecycle.is_cancelled() {
+        return Err(AgentError::Closed("InputQueue".into()));
+    }
+    if state.ending || line.ended() {
         return Ok(StopInspection::Ended);
     }
-    let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == input_id) else {
+    let Some(entry) = state.entries.iter().find(|entry| entry.id == input_id) else {
         return Ok(StopInspection::Missing {
             through: queue.timeline.committed(),
         });
     };
-    match &mut entry.kind {
+    match &entry.kind {
         EntryKind::Input {
-            released: false,
-            withdrawing,
-            ..
+            released: false, ..
         } => {
-            let mut answers = queue.answers.lock().unwrap();
-            if let Some((&sequence, _)) = answers
-                .iter()
-                .find(|(_, pending)| pending.input_id == input_id && pending.result.is_none())
-            {
-                return Ok(StopInspection::WaitWithdrawal(sequence));
+            if let Some(pending) = state.withdrawing.get(input_id) {
+                return Ok(StopInspection::WaitWithdrawal(pending.sequence));
             }
             let command = InputWithdrawData {
                 input_id: input_id.to_owned(),
                 reason,
                 steer: None,
             };
-            let events = queue
-                .timeline
-                .append_batch(vec![EventKind::InputWithdraw(command).into()])?;
-            let sequence = events[0].sequence;
-            *withdrawing = true;
-            answers.insert(
-                sequence,
-                PendingWithdrawal {
-                    input_id: input_id.to_owned(),
-                    result: None,
+            #[cfg(feature = "testing")]
+            super::testing::pause_if_held(input_id);
+            let Some(sequence) = line.append_if_active(EventKind::InputWithdraw(command))? else {
+                return Ok(StopInspection::Ended);
+            };
+            state.withdrawing.insert(
+                input_id.to_owned(),
+                InFlightWithdrawal {
+                    sequence,
+                    by_submission_stop: true,
                 },
             );
+            queue.answers.lock().unwrap().insert(sequence, None);
             Ok(StopInspection::AppendedWithdrawal(sequence))
         }
         EntryKind::Input { released: true, .. } | EntryKind::Handover { .. } => {
@@ -562,17 +565,6 @@ pub(crate) fn inspect_for_stop(
             })
         }
     }
-}
-
-pub(crate) fn disarm_input(queue: &InputQueue, input_id: &str) -> Result<Option<u64>> {
-    let mut state = queue.state.lock().unwrap();
-    let decisions = state.disarm(input_id);
-    if decisions.is_empty() {
-        return Ok(None);
-    }
-    let (published, _) = queue.write(&mut state, decisions, queue.timeline.sequence())?;
-    queue.publish(published, state.queued);
-    Ok(Some(published))
 }
 
 #[rutis::service]
@@ -603,10 +595,7 @@ impl InputQueue {
         }
     }
     async fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
-        if matches!(
-            event.kind,
-            EventKind::InputApplied(_) | EventKind::InputDeleted(_)
-        ) {
+        if matches!(event.kind, EventKind::InputApplied(_)) {
             self.publish_ready(&mut self.pending_snapshot.lock().unwrap());
             return Ok(());
         }
@@ -634,7 +623,7 @@ impl InputQueue {
         self.publish(published, state.queued);
         if matches!(event.kind, EventKind::InputWithdraw(_)) {
             if let Some(waiter) = self.answers.lock().unwrap().get_mut(&event.sequence) {
-                waiter.result = Some((published, answer));
+                *waiter = Some((published, answer));
             }
             self.answered.notify_waiters();
         }
@@ -827,7 +816,13 @@ impl InputQueue {
             )
             .await?;
 
+        let mut withdrawal = None;
         let (new_id, new_sequence, last_sequence) = loop {
+            if let Some(sequence) = withdrawal.take() {
+                #[cfg(feature = "testing")]
+                super::testing::pause_if_held(&request.input_id);
+                self.wait_dispatched(sequence).await?;
+            }
             self.wait_dispatched(self.timeline.sequence()).await?;
             let missing: Vec<(String, u64)> = {
                 let state = self.state.lock().unwrap();
@@ -848,13 +843,21 @@ impl InputQueue {
             }
 
             let mut state = self.state.lock().unwrap();
+            if self.lifecycle.is_cancelled() {
+                return Err(AgentError::Closed("InputQueue".into()));
+            }
             let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
                 return Ok(InputUpdateOutcome {
                     update: InputUpdate::NotHeld,
                     warnings: Vec::new(),
                 });
             };
-            if suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
+            withdrawal = suffix
+                .iter()
+                .filter_map(|(id, _)| state.withdrawing.get(id))
+                .find(|pending| pending.by_submission_stop)
+                .map(|pending| pending.sequence);
+            if withdrawal.is_some() || suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
                 continue;
             }
 
@@ -1020,7 +1023,7 @@ impl InputQueue {
                     return Ok((Withdrawal::NotHeld, None));
                 }
             }
-            let mut answers = self.answers.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             let drafts = vec![EventKind::InputWithdraw(command.clone()).into()];
             let Some(events) = (match through {
                 Some(through) => self.timeline.append_at(through, drafts)?,
@@ -1028,13 +1031,17 @@ impl InputQueue {
             }) else {
                 continue;
             };
-            answers.insert(
-                events[0].sequence,
-                PendingWithdrawal {
-                    input_id: command.input_id.clone(),
-                    result: None,
-                },
-            );
+            state
+                .withdrawing
+                .entry(command.input_id.clone())
+                .or_insert(InFlightWithdrawal {
+                    sequence: events[0].sequence,
+                    by_submission_stop: false,
+                });
+            self.answers
+                .lock()
+                .unwrap()
+                .insert(events[0].sequence, None);
             break events[0].sequence;
         };
         self.wait_withdrawal_answer(sequence).await
@@ -1056,10 +1063,7 @@ impl InputQueue {
             answered.as_mut().enable();
             let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                match answers
-                    .get(&sequence)
-                    .and_then(|pending| pending.result.as_ref())
-                {
+                match answers.get(&sequence).and_then(Option::as_ref) {
                     Some((published, answer))
                         if answer.1.is_some() || self.timeline.sequence() >= *published =>
                     {
@@ -1103,7 +1107,6 @@ pub struct InputQueuePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
-    agent_loop: Option<Key<super::AgentLoop>>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
     prompt: Key<crate::prompt::Prompt>,
@@ -1117,10 +1120,6 @@ impl InputQueuePlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             checks: names.key()?,
-            agent_loop: names
-                .registered::<super::AgentLoop>()
-                .then(|| names.key())
-                .transpose()?,
             skills_branch: Key::of().instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
             prompt: names.key()?,
@@ -1156,7 +1155,6 @@ impl DynPlugin for InputQueuePlugin {
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
                 ctx: ctx.clone(),
-                agent_loop: self.agent_loop.clone(),
                 skills_branch: self.skills_branch.clone(),
                 skills_config: self.skills_config.clone(),
                 prompt: self.prompt.clone(),

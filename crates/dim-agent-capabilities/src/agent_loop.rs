@@ -20,7 +20,7 @@ use crate::{
     workspace_tools::tool_binding::ToolBinding,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Line, LoopPhase,
     LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
     QueryPick, QuerySelect, QuerySpec, QueryValue, Result, StateCell, Timeline, TimelineQuery,
     TimelineQueryScope,
@@ -136,7 +136,6 @@ struct Applied {
     id: String,
     sequence: u64,
     mode: InputMode,
-    disarmed: bool,
 }
 impl Applied {
     fn new(event: &AgentEvent, data: &InputAppliedData) -> Self {
@@ -144,7 +143,6 @@ impl Applied {
             id: data.input_id.clone(),
             sequence: event.sequence,
             mode: data.mode.unwrap_or_default(),
-            disarmed: false,
         }
     }
 }
@@ -175,7 +173,7 @@ pub const ALREADY_IN_PROGRESS: &str = "a compaction is already in progress";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopSubmissionAction {
     Turn { turn_id: String, interrupt: u64 },
-    Disarmed,
+    Deleted { sequence: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,13 +185,6 @@ pub enum SubmissionStopOutcome {
 
 pub struct AgentLoop(LoopDriver);
 
-pub(crate) fn is_disarmed(owner: &AgentLoop, input_id: &str) -> bool {
-    match &owner.0 {
-        LoopDriver::Native(native) => native.is_disarmed(input_id),
-        LoopDriver::External(external) => (external.is_disarmed)(input_id),
-    }
-}
-
 enum LoopDriver {
     Native(Arc<NativeAgentLoop>),
     External(ExternalLoop),
@@ -201,14 +192,12 @@ enum LoopDriver {
 
 type ExternalStop = dyn Fn(&str, String) -> Result<Option<u64>> + Send + Sync;
 type ExternalSubmissionStop =
-    dyn Fn(&str, String) -> Result<Option<StopSubmissionAction>> + Send + Sync;
-type ExternalDisarmed = dyn Fn(&str) -> bool + Send + Sync;
+    dyn Fn(&Line, &str, String) -> Result<Option<StopSubmissionAction>> + Send + Sync;
 
 struct ExternalLoop {
     observable: Arc<StateCell<LoopSnapshot>>,
     stop_turn: Box<ExternalStop>,
     stop_submission: Box<ExternalSubmissionStop>,
-    is_disarmed: Box<ExternalDisarmed>,
     branch: String,
     lifecycle: CancellationToken,
     branch_lifecycle: Arc<BranchLifecycle>,
@@ -258,7 +247,7 @@ pub mod testing {
         (wait, release)
     }
 
-    pub(super) fn before_external_stop(turn_id: &str) {
+    pub(super) fn pause_if_held(turn_id: &str) {
         let mut holds = HOLDS.lock().unwrap();
         if let Some(index) = holds.iter().position(|(id, ..)| id == turn_id) {
             let (_, arrived, resume) = holds.swap_remove(index);
@@ -276,18 +265,16 @@ pub fn external_agent_loop(
     branch_lifecycle: Arc<BranchLifecycle>,
     lifecycle: CancellationToken,
     stop_turn: impl Fn(&str, String) -> Result<Option<u64>> + Send + Sync + 'static,
-    stop_submission: impl Fn(&str, String) -> Result<Option<StopSubmissionAction>>
+    stop_submission: impl Fn(&Line, &str, String) -> Result<Option<StopSubmissionAction>>
     + Send
     + Sync
     + 'static,
-    is_disarmed: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Arc<AgentLoop> {
     let branch = branch_lifecycle.identity().branch_id;
     Arc::new(AgentLoop(LoopDriver::External(ExternalLoop {
         observable,
         stop_turn: Box::new(stop_turn),
         stop_submission: Box::new(stop_submission),
-        is_disarmed: Box::new(is_disarmed),
         branch,
         lifecycle,
         branch_lifecycle,
@@ -295,19 +282,19 @@ pub fn external_agent_loop(
 }
 
 pub async fn stop_submission(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     tree: &crate::timeline_tree::TimelineTree,
     initial_input_id: &str,
     initial_sequence: u64,
     reason: Option<String>,
 ) -> Result<SubmissionStopOutcome> {
-    let queue = line.service::<input_queue::InputQueue>()?;
     let branch = line.id().to_owned();
     let mut input_id = initial_input_id.to_owned();
     let mut input_seq = initial_sequence;
     let wait_seq = loop {
+        let queue = line.service::<input_queue::InputQueue>()?;
         queue.wait_dispatched(input_seq).await?;
-        match input_queue::inspect_for_stop(&queue, &input_id, reason.clone(), line.ended())? {
+        match input_queue::inspect_for_stop(&queue, &input_id, reason.clone(), line)? {
             input_queue::StopInspection::Ended => return Ok(SubmissionStopOutcome::None),
             input_queue::StopInspection::WaitWithdrawal(seq) => {
                 queue.wait_dispatched(seq).await?;
@@ -318,7 +305,9 @@ pub async fn stop_submission(
                 if let input_queue::Withdrawal::Deleted { sequence } = withdrawal {
                     return Ok(SubmissionStopOutcome::Withdrawn { sequence });
                 }
-                input_seq = input_seq.max(seq);
+                return Err(AgentError::PublicationUnknown(format!(
+                    "withdrawal {seq} was accepted, but the input was no longer held"
+                )));
             }
             input_queue::StopInspection::Released { wait_seq } => break wait_seq,
             input_queue::StopInspection::Missing { through } => {
@@ -338,7 +327,7 @@ pub async fn stop_submission(
 }
 
 async fn stop_released(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     input_id: &str,
     wait_seq: u64,
     reason: Option<String>,
@@ -349,34 +338,38 @@ async fn stop_released(
     let action = match &owner.0 {
         LoopDriver::Native(native) => {
             native.ensure_open_agent()?;
-            native.stop_submission_inner(input_id, interrupt_reason)?
+            native.stop_submission_inner(line, input_id, interrupt_reason)?
         }
         LoopDriver::External(external) => {
             external.ensure_open_agent()?;
             #[cfg(feature = "testing")]
-            testing::before_external_stop(input_id);
-            (external.stop_submission)(input_id, interrupt_reason)?
+            testing::pause_if_held(input_id);
+            (external.stop_submission)(line, input_id, interrupt_reason)?
         }
     };
-    match action {
-        Some(StopSubmissionAction::Turn { turn_id, interrupt }) => {
-            let sequence = line.wait_turn_stopped(&turn_id, interrupt).await?;
-            Ok(SubmissionStopOutcome::TurnStopped { sequence })
+    let unknown = |error: AgentError| {
+        AgentError::PublicationUnknown(format!(
+            "stop for input {input_id} was accepted, but its outcome could not be confirmed: {error}"
+        ))
+    };
+    let sequence = match action {
+        Some(StopSubmissionAction::Turn { turn_id, interrupt }) => line
+            .wait_turn_stopped(&turn_id, interrupt)
+            .await
+            .map_err(unknown)?,
+        Some(StopSubmissionAction::Deleted { sequence }) => {
+            line.context()
+                .wait_published(sequence)
+                .await
+                .map_err(unknown)?;
+            line.reached(sequence)
+                .await
+                .map_err(|error| unknown(error.into()))?;
+            sequence
         }
-        Some(StopSubmissionAction::Disarmed) => {
-            let queue = line.service::<input_queue::InputQueue>()?;
-            let sequence = match input_queue::disarm_input(&queue, input_id)? {
-                Some(published) => {
-                    queue.wait_published(published).await?;
-                    line.reached(published).await.map_err(AgentError::from)?;
-                    published
-                }
-                None => line.dispatch().sequence,
-            };
-            Ok(SubmissionStopOutcome::TurnStopped { sequence })
-        }
-        None => Ok(SubmissionStopOutcome::None),
-    }
+        None => return Ok(SubmissionStopOutcome::None),
+    };
+    Ok(SubmissionStopOutcome::TurnStopped { sequence })
 }
 
 struct NativeAgentLoop {
@@ -431,7 +424,7 @@ impl From<AgentError> for LoopOperationError {
 }
 
 pub async fn submit_prepared(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     through: u64,
     input: InputMessageData,
     model: ModelId,
@@ -478,7 +471,7 @@ pub async fn submit_prepared(
 }
 
 fn start_prepared(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     through: u64,
     mut input: InputMessageData,
     model: ModelId,
@@ -597,7 +590,7 @@ impl AgentLoop {
             LoopDriver::External(external) => {
                 external.ensure_open()?;
                 #[cfg(feature = "testing")]
-                testing::before_external_stop(&turn_id);
+                testing::pause_if_held(&turn_id);
                 (external.stop_turn)(&turn_id, reason).map_err(LoopOperationError::from)
             }
         }
@@ -694,13 +687,6 @@ impl NativeAgentLoop {
         }
         Ok(())
     }
-    fn is_disarmed(&self, input_id: &str) -> bool {
-        self.pending
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|input| input.id == input_id && input.disarmed)
-    }
     fn clear_projection(&self) {
         *self.projection.lock().unwrap() = None;
     }
@@ -732,7 +718,6 @@ impl NativeAgentLoop {
             .find(|input| {
                 input.mode != InputMode::Append
                     && input.sequence > interrupted_at
-                    && !input.disarmed
                     && !claimed.contains(&input.id)
             })
             .map(|input| input.id.clone())
@@ -777,10 +762,12 @@ impl NativeAgentLoop {
     }
     fn stop_submission_inner(
         &self,
+        line: &Line,
         input_id: &str,
         reason: String,
     ) -> Result<Option<StopSubmissionAction>> {
         let mut slot = self.turn.lock().unwrap();
+        self.ensure_open_agent()?;
         if let Some(turn) = slot.as_mut() {
             if turn.opener.as_deref() == Some(input_id) {
                 if turn.ending || turn.interrupted.is_some() {
@@ -808,19 +795,26 @@ impl NativeAgentLoop {
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();
-        let Some(first) = pending.iter_mut().find(|input| {
+        let Some(index) = pending.iter().position(|input| {
             input.mode != InputMode::Append
                 && input.sequence > interrupted_at
-                && !input.disarmed
                 && !claimed.contains(&input.id)
         }) else {
             return Ok(None);
         };
-        if first.id != input_id {
+        if pending[index].id != input_id {
             return Ok(None);
         }
-        first.disarmed = true;
-        Ok(Some(StopSubmissionAction::Disarmed))
+        #[cfg(feature = "testing")]
+        testing::pause_if_held(input_id);
+        let Some(sequence) = line.append_if_active(EventKind::InputDeleted(InputDeletedData {
+            input_id: input_id.to_owned(),
+        }))?
+        else {
+            return Ok(None);
+        };
+        pending.remove(index);
+        Ok(Some(StopSubmissionAction::Deleted { sequence }))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
         if slot.is_some()
@@ -1311,7 +1305,6 @@ impl NativeAgentLoop {
                     sequence: sequence
                         .as_u64()
                         .expect("applied sequences are unsigned integers"),
-                    disarmed: false,
                 });
             }
             let Some(next) = reply.next else {
@@ -2774,5 +2767,167 @@ fn a_new_request_can_help(failure: &ModelFailure) -> bool {
         | ModelFailureKind::InvalidRequest
         | ModelFailureKind::ContentFiltered
         | ModelFailureKind::ContextTooLong => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults::{
+        self,
+        adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    };
+    use crate::history::HistoryRenderer;
+    use crate::host::*;
+    use dim_agent_runtime::{
+        AgentBuilder, AgentConfig, ConfigureUpdate, Feature, SessionConfig, SessionLines,
+        testing::{MinimalHost, branch_events},
+    };
+    use rutis::host::CtxHost;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct CompactionGate {
+        hold: AtomicBool,
+        ready: tokio::sync::Notify,
+    }
+
+    impl ResolveContextModel for CompactionGate {
+        fn resolve(
+            &self,
+            request: Arc<ModelRequest>,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+            Box::pin(async move {
+                if self.hold.swap(false, Ordering::SeqCst) {
+                    self.ready.notify_one();
+                    cancel.cancelled().await;
+                    return Err(HostError::Cancelled("stopped".into()));
+                }
+                Ok(crate::context::model::window_facts(16_000, 200., &request))
+            })
+        }
+    }
+
+    impl CompactionStrategy for CompactionGate {
+        fn name(&self) -> &str {
+            "gate"
+        }
+
+        fn replacement_size(&self, _: &dyn ContextModel, _: f64) -> f64 {
+            0.
+        }
+
+        fn compact(
+            &self,
+            _: CompactionInput,
+            _: CancellationToken,
+        ) -> HostFuture<'_, StrategyOutcome> {
+            Box::pin(async { Err(HostError::failed("unused")) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_native_loop_refuses_stop_submission_after_reload() {
+        let gate = Arc::new(CompactionGate::default());
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_with_prompt(
+            &mut builder,
+            Arc::new(EmptyPrompt),
+            Some(ConfigureUpdate {
+                sources: Vec::new(),
+                model: Some(ModelSelection {
+                    provider_id: "mock".into(),
+                    model_id: "echo".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+            }),
+        );
+        defaults::tool_host(&mut builder, Arc::new(MockTools));
+        builder
+            .session_value(Arc::new(HistoryRenderer::default()))
+            .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+            .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+            .session_value(Arc::new(ContextModelHost(Some(gate.clone()))))
+            .session_value(Arc::new(CompactionStrategyHost(Some(gate.clone()))))
+            .require_feature(
+                Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                    Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+                }),
+            );
+        let host = MinimalHost::start(&builder).await.unwrap();
+        let session = host
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
+        let line = session.line("main").unwrap();
+        for _ in 0..3 {
+            session
+                .submit("hello ".repeat(24), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+        }
+        gate.hold.store(true, Ordering::SeqCst);
+        line.service::<AgentLoop>().unwrap().compact().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.ready.notified())
+            .await
+            .unwrap();
+        let mut message = InputMessageData::text("PROBE_B", Some(InputMode::Steer));
+        message.submission_id = Some(uuid::Uuid::new_v4().to_string());
+        let b = session.input(message, "main").await.unwrap();
+        line.reached(b.sequence).await.unwrap();
+        line.reached(line.timeline().committed()).await.unwrap();
+        let plugin = session
+            .branch_diagnostics("main")
+            .unwrap()
+            .plugins
+            .iter()
+            .find(|part| part.name == "Loop")
+            .unwrap()
+            .id;
+        let old = line.service::<AgentLoop>().unwrap();
+        let LoopDriver::Native(native) = &old.0 else {
+            unreachable!()
+        };
+        native.ensure_open_agent().unwrap();
+        host.root().view(plugin).unwrap().restart().await.unwrap();
+        session.idle("main").await.unwrap();
+        let outcome =
+            native.stop_submission_inner(&line, &b.id, "User interrupted the run.".into());
+        if let Ok(Some(StopSubmissionAction::Deleted { sequence })) = &outcome {
+            line.context().wait_published(*sequence).await.unwrap();
+            line.reached(*sequence).await.unwrap();
+        }
+        let events = branch_events(&session, "main", b.sequence..).await.unwrap();
+        let consumed = events
+            .iter()
+            .find(|event| matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == b.id))
+            .map(|event| event.sequence);
+        let deleted = events
+            .iter()
+            .find(|event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == b.id))
+            .map(|event| event.sequence);
+        let prepared = events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ContextPrepare(data)
+                    if serde_json::to_string(&data.request).unwrap().contains("PROBE_B")
+            )
+        });
+        host.close().await.unwrap();
+        assert!(
+            matches!(outcome, Err(AgentError::Reloading(_))),
+            "stale native loop must return Reloading after reload: {outcome:?}"
+        );
+        assert!(consumed.is_some());
+        assert!(prepared);
+        assert!(deleted.is_none());
     }
 }

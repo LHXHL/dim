@@ -660,6 +660,8 @@ async fn web_entry_exposes_remote_links_and_blocks_custom_release_url() {
         "environments.links.install",
         "environments.exposure.status",
         "environments.exposure.set",
+        "environments.exposure.peers",
+        "environments.exposure.revoke",
         "environments.shared.peers",
         "environments.shared.connect",
         "environments.shared.disconnect",

@@ -946,6 +946,11 @@ impl Worker {
                             }
                         }
                         Err(error) if client::is_reconnectable_error(&error) => {
+                            if self.options.endpoint.is_some()
+                                && client::is_endpoint_unavailable(&error)
+                            {
+                                return ReconnectOutcome::Failed(error);
+                            }
                             if !client::is_endpoint_unavailable(&error) {
                                 last_error = error;
                             }

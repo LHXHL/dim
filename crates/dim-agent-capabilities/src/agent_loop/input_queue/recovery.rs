@@ -658,7 +658,6 @@ impl InputQueue {
                                 mode,
                                 released,
                                 will_open: false,
-                                withdrawing: false,
                             },
                         },
                     ));
@@ -681,7 +680,6 @@ impl InputQueue {
         } else {
             0
         };
-        let agent_loop = self.agent_loop.as_ref().and_then(|key| context.get_at(key));
         for (_, entry) in &mut entries {
             if let EntryKind::Input {
                 mode,
@@ -692,9 +690,6 @@ impl InputQueue {
                 && *mode != InputMode::Append
                 && entry.sequence > boundary
                 && entry.sequence > interrupted
-                && !agent_loop
-                    .as_ref()
-                    .is_some_and(|owner| super::super::is_disarmed(owner, &entry.id))
             {
                 *will_open = true;
             }

@@ -22,6 +22,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "Zugriff widerrufen",
         "Device authorization" => "Geräteautorisierung",
         "Revoke access?" => "Zugriff widerrufen?",
+        "Paired computers" => "Gekoppelte Computer",
+        "Paired computer" => "Gekoppelter Computer",
+        "Pre-upgrade pairings (shared credential)" => {
+            "Kopplungen vor dem Upgrade (gemeinsame Zugangsdaten)"
+        }
+        "Online" => "Online",
+        "Offline" => "Offline",
+        "Removing" => "Wird entfernt",
+        "Never" => "Nie",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "Listet über LAN oder Tailscale gekoppelte Computer auf."
+        }
+        "No paired computers" => "Keine gekoppelten Computer",
+        "Method: {method}" => "Methode: {method}",
+        "Status: {status}" => "Status: {status}",
+        "Paired: {time}" => "Gekoppelt: {time}",
+        "Last connected: {time}" => "Zuletzt verbunden: {time}",
+        "Remove computer" => "Computer entfernen",
+        "Remove computer?" => "Computer entfernen?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "Trennt diesen Computer und erfordert eine neue Kopplung. Andere gekoppelte Computer bleiben verbunden."
+        }
         "Show QR code" => "QR-Code anzeigen",
         "Account invitation" => "Kontoeinladung",
         "Generate a new code" => "Neuen Code erzeugen",
@@ -300,6 +323,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} nimmt nur Text; entferne {label} zum Senden"
         }
         "e edit · b branch · f fork" => "e bearbeiten · b Zweig · f Fork",
+        "[Copy]" => "[Kopieren]",
+        "[Copy with attachments]" => "[Mit Anhängen kopieren]",
         "e edit" => "e bearbeiten",
         "Fork the session before “{message}”?" => "Sitzung vor „{message}“ forken?",
         "Fork the session after the last turn?" => "Sitzung nach dem letzten Zug forken?",
@@ -448,6 +473,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "Nicht gestartet",
         "Reason: {reason}" => "Grund: {reason}",
         "Copied to clipboard" => "In Zwischenablage kopiert",
+        "Copy shortened for privacy." => "Kopie aus Datenschutzgründen gekürzt.",
         "Opened link" => "Link geöffnet",
         "Link: {url}" => "Link: {url}",
         "Not available" => "Nicht verfügbar",

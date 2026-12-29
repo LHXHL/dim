@@ -15,12 +15,18 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) activity: activity::Activity,
+    pub(super) compaction_ended: HashSet<String>,
+    pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
+    pub(super) after_fork: std::collections::VecDeque<(UntypedMessage, Responder)>,
+    pub(super) after_fork_configuring: bool,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
     pub(super) destination: Option<resume::Destination>,
     pub(super) submitted: HashSet<String>,
+    pub(super) turn_inputs: Vec<String>,
+    pub(super) turn_opening: bool,
     awaiting_receipt: HashMap<Uuid, Outstanding>,
     known_through: HashMap<String, Arc<AtomicU64>>,
     commands: std::collections::VecDeque<Local>,
@@ -443,8 +449,19 @@ impl State {
         ))
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn reset_turn(&mut self) {
+        self.turn_inputs.clear();
+        self.turn_opening = false;
+    }
+
     fn lost(&mut self) {
         self.switching = None;
+        self.after_fork_configuring = false;
+        self.reset_turn();
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {
@@ -705,8 +722,22 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn abandon(&mut self) -> Result<(), Error> {
+    pub(super) fn fail_after_fork(&mut self, error: Error) -> Result<(), Error> {
+        while let Some((_, reply)) = self.after_fork.pop_front() {
+            let err = if reply.cancellation().is_cancelled() {
+                Error::request_cancelled()
+            } else {
+                error.clone()
+            };
+            reply.respond_with_error(err)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn abandon(&mut self, post_fork_error: Error) -> Result<(), Error> {
+        self.after_fork_configuring = false;
         self.submissions.clear();
+        self.fail_after_fork(post_fork_error)?;
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -877,7 +908,7 @@ impl Session {
         });
     }
 
-    pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
+    pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
         let mut updates = self.v2.tools.calls(true);
         let background = self.v2.tools.release();
         let announced = !background.is_empty();
@@ -891,9 +922,9 @@ impl Session {
         let running = report
             .as_ref()
             .map_or_else(|| self.active_v2(), |last| *last == CloseReport::Running);
-        self.v2.abandon()?;
+        updates.extend(self.cancel_active_compactions("Cancelled: session closed"));
+        self.v2.abandon(v2::Error::session_not_found(id).into())?;
         self.projection.turn = None;
-        self.v2.activity.compacting.clear();
         self.v2.activity.pending_manual = None;
         updates.extend(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
@@ -946,6 +977,9 @@ impl Gateway {
         let key = r.idempotency_key;
         if let Some(mid) = key.as_ref().and_then(|key| s.v2.done.get(key)) {
             return reply.respond(v2::PromptResponse::new(mid.clone()));
+        }
+        if let Some(turn) = s.suggestion.clear() {
+            self.outbox.suggestion(&self.cx, &id, &turn, None)?;
         }
         let cancel = reply.cancellation();
         let previous =
@@ -1223,7 +1257,12 @@ impl Gateway {
                     return self.close_v2(id);
                 }
             }
-            if s.removal.is_some() || !v.stops.is_empty() || v.stopping(None) {
+            if s.removal.is_some()
+                || !v.stops.is_empty()
+                || v.stopping(None)
+                || v.after_fork_configuring
+                || !v.after_fork.is_empty()
+            {
                 return Ok(());
             }
             let Some(i) = v

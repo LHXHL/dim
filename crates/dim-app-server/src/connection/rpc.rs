@@ -1204,6 +1204,9 @@ impl RpcService {
                 &usage.expect("session.methods pins its Session").session,
             )
             .map(|mut methods| {
+                if !connection.tool_live() {
+                    methods.retain(|decl| decl.name != dim_agent_types::TOOL_LIVE_FEATURE);
+                }
                 if let Some(auth) = connection.submission_authorization.get() {
                     let writes = self.supports_submission(auth);
                     methods.retain(|decl| BoundAccess::method(&decl.name).allowed(writes));

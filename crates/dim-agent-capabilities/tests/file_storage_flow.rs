@@ -1,8 +1,8 @@
 use dim_agent_capabilities::file_storage::{
     AddRoot, Bytes, EntryKind, FileError, FileStorage, FileStoragePlugin, FileStorageRoots,
-    ImportRequest, MentionsRequest, Name, PathRequest, Permissions, ReadRequest, RemoveTarget,
-    RootRef, StatKind, UpdateRequest, WorkspaceBoundary, WorkspaceEditRequest,
-    WorkspaceResolveRequest, WorkspaceResolveRootInput, WorkspaceToolRequest,
+    ImportRequest, MentionsRequest, Name, NamedRoot, PathRequest, Permissions, ReadRequest,
+    RemoveTarget, RootId, RootRef, StatKind, UpdateRequest, WORKSPACE_ROOT, WorkspaceBoundary,
+    WorkspaceEditRequest, WorkspaceResolveRequest, WorkspaceResolveRootInput, WorkspaceToolRequest,
     WorkspaceWriteRequest, WriteRequest,
 };
 use dim_agent_capabilities::host_platform::FileToolBoundary;
@@ -1525,4 +1525,35 @@ async fn mentions_candidates_keep_unambiguous_text_paths() {
             .any(|candidate| candidate.relative_path == "plain.txt"),
         "representable files still surface: {mentions:?}"
     );
+}
+
+#[tokio::test]
+async fn root_path_accepts_named_workspace_root_and_numeric_index() {
+    let directory = Directory::new();
+    let root = directory.root();
+    let (_ctx, _plugin, storage, _roots) = mount(root.clone()).await;
+
+    let by_const = storage
+        .root_path(RootRef {
+            root: WORKSPACE_ROOT,
+        })
+        .await
+        .unwrap();
+    let by_helper = storage.root_path(RootRef::workspace()).await.unwrap();
+    let by_name: RootRef = serde_json::from_value(json!({ "root": "workspace" })).unwrap();
+    let by_number: RootRef = serde_json::from_value(json!({ "root": 0 })).unwrap();
+
+    assert_eq!(RootId::from(NamedRoot::Workspace).index(), WORKSPACE_ROOT);
+    assert_eq!(RootId::WORKSPACE.index(), WORKSPACE_ROOT);
+    assert_eq!(PathBuf::from(&by_const.path), root);
+    assert_eq!(by_helper.path, by_const.path);
+    assert_eq!(
+        storage.root_path(by_name).await.unwrap().path,
+        by_const.path
+    );
+    assert_eq!(
+        storage.root_path(by_number).await.unwrap().path,
+        by_const.path
+    );
+    assert!(serde_json::from_value::<RootRef>(json!({ "root": "unknown" })).is_err());
 }

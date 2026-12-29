@@ -3101,21 +3101,30 @@ fn loaded_skill(index: usize, block: &ContentBlock) -> Option<String> {
 }
 
 fn user_display(blocks: &[ContentBlock]) -> Option<String> {
+    blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { .. }))
+        .then(|| user_lines(blocks, |text, _| text.to_owned()))
+}
+
+pub(crate) fn user_lines(
+    blocks: &[ContentBlock],
+    attachment: impl Fn(&str, &str) -> String,
+) -> String {
     let mut images = 0;
     let mut lines = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         match block {
             ContentBlock::Text { text } if markup::runtime_context(index, text) => {}
-            ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
-                lines.push(text.clone())
-            }
+            ContentBlock::Text { text } => lines.push(text.clone()),
+            ContentBlock::Attachment { text, name, .. } => lines.push(attachment(text, name)),
             ContentBlock::Image { .. } => {
                 images += 1;
                 lines.push(crate::media::images::marker(images, ""));
             }
         }
     }
-    (images != 0).then(|| lines.join("\n"))
+    lines.join("\n")
 }
 
 fn presentation_line(presentation: &dim_agent_types::ProviderPresentation, error: &str) -> String {

@@ -1,13 +1,32 @@
-import type { Dispose, PanelActivity, PanelContext, PanelDeclaration, PanelEnvironment, PanelError as PublicPanelError, PanelServices } from "../../../../npm/ui"
+import type { Dispose, PanelActivity, PanelCapability, PanelContext, PanelDeclaration, PanelEnvironment, PanelError as PublicPanelError, PanelServices } from "../../../../npm/ui"
 import { RpcError, type RpcClient } from "../../rpc/client"
-import { readStop, readSubmit, readTimelinePage } from "../../rpc/read"
+import { readContextUsage, readStop, readSubmit, readTimelinePage } from "../../rpc/read"
 
-export const capabilities = ["session.state", "session.history", "session.submit", "session.stop", "resources"]
+export const capabilities: readonly PanelCapability[] = [
+  "session.state",
+  "session.history",
+  "session.submit",
+  "session.stop",
+  "session.context.usage",
+  "resources",
+]
+const capabilityMethods: Partial<Record<PanelCapability, string>> = {
+  "session.history": "session.history",
+  "session.submit": "session.submit",
+  "session.stop": "session.stop",
+}
+export function panelNeedsSessionMethods(panel: PanelDeclaration): boolean {
+  return panel.methods.length > 0 || panel.requires.includes("session.context.usage")
+}
 export function panelUnavailable(panel: PanelDeclaration, supports: (method: string) => boolean, methods: readonly string[]): string | undefined {
-  if (panel.placement !== "session-panel") return `Unsupported placement: ${panel.placement}`
+  if (panel.placement !== "session-panel") return `Unsupported placement: ${String(panel.placement)}`
   for (const capability of panel.requires) {
-    if (!capabilities.includes(capability)) return `Unsupported capability: ${capability}`
-    const method = { "session.history": "session.history", "session.submit": "session.submit", "session.stop": "session.stop" }[capability]
+    if (!capabilities.includes(capability)) return `Unsupported capability: ${String(capability)}`
+    if (capability === "session.context.usage") {
+      if (!supports("session.context.usage") && !methods.includes("session.context.usage")) return `Unavailable capability: ${capability}`
+      continue
+    }
+    const method = capabilityMethods[capability]
     if (method && !supports(method)) return `Unavailable capability: ${capability}`
   }
   for (const method of panel.methods) if (!methods.includes(method.name)) return `Unavailable method: ${method.name}`
@@ -66,6 +85,9 @@ export function createPanelContext(panel: PanelDeclaration, host: Host): { conte
       case "session.stop":
         (services.session ??= {}).stop = () => call("session.stop", {}, readStop, true)
         break
+      case "session.context.usage":
+        (services.session ??= {}).context = { usage: () => call("session.context.usage", {}, readContextUsage, true) }
+        break
       case "resources":
         services.resources = { url(reference) {
           active()
@@ -73,7 +95,7 @@ export function createPanelContext(panel: PanelDeclaration, host: Host): { conte
           return `/api/ui/sessions/${encodeURIComponent(bound.sessionId)}/resources/${encodeURIComponent(reference.id)}`
         } }
         break
-      default: throw new PanelError("missing_capability", `Unsupported capability: ${requirement}`)
+      default: throw new PanelError("missing_capability", `Unsupported capability: ${String(requirement)}`)
     }
   }
   const methods = Object.fromEntries(panel.methods.map(method => [method.name, (input: Record<string, unknown>) => call(method.name, input, value => value, method.scope === "branch")]))

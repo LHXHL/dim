@@ -210,14 +210,21 @@ impl Peer {
             .unwrap();
         self.mounted.dispose().await.unwrap();
         self.root.shutdown().await.unwrap();
-        let mut trailing = String::new();
-        assert_eq!(
-            settled("ACP EOF", self.stream.read_line(&mut trailing))
+        loop {
+            let mut trailing = String::new();
+            if settled("ACP EOF", self.stream.read_line(&mut trailing))
                 .await
-                .unwrap(),
-            0,
-            "unexpected trailing frame {trailing}"
-        );
+                .unwrap()
+                == 0
+            {
+                break;
+            }
+            let frame: Value = serde_json::from_str(&trailing).unwrap();
+            assert_eq!(
+                frame["params"]["update"]["sessionUpdate"], "usage_update",
+                "unexpected trailing frame {trailing}"
+            );
+        }
     }
 }
 
@@ -257,14 +264,14 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut peer = Peer::connect(&server).await;
     let init = peer.initialize().await;
     let capabilities = &init["capabilities"]["session"];
-    for feature in ["title", "delete", "options"] {
+    for feature in ["title", "delete", "options", "fork"] {
         assert_eq!(capabilities[feature], json!({}), "{init}");
     }
     assert_eq!(
         capabilities["prompt"],
         json!({"image":{},"embeddedContext":{}})
     );
-    for absent in ["resume", "fork", "systemPrompt", "additionalDirectories"] {
+    for absent in ["resume", "systemPrompt", "additionalDirectories"] {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
@@ -1189,6 +1196,87 @@ async fn v1_rebinds_an_expired_route_even_for_the_same_model_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_resume_rebinds_an_expired_route_on_real_server() {
+    let home = temp_dir("dim-acp-v2-rebind-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let route = json!({"providerId":provider,"connection":{
+        "apiFormat":"openai-compatible","baseUrl":ROUTE
+    }});
+    assert_ok(&native.rpc("provider.routes.set", route).await);
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":cwd,"model":{"provider":provider,"modelId":"alpha"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let opened = &created["result"];
+    let before = adopted_model(&mut native, opened).await;
+    assert_eq!(before["catalogProviderId"], provider);
+    assert_ne!(before["model"]["providerId"], provider);
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let session_id = opened["sessionId"].as_str().unwrap();
+
+    let unrecovered = peer
+        .error(
+            "session/resume",
+            json!({"sessionId":session_id,"cwd":cwd}),
+            -32001,
+        )
+        .await;
+    assert_eq!(unrecovered["nativeAppError"], "provider_route_unavailable");
+
+    let bad_model = peer
+        .error(
+            "session/resume",
+            json!({
+                "sessionId":session_id,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{provider}/missing")}]
+            }),
+            -32001,
+        )
+        .await;
+    assert_eq!(bad_model["nativeAppError"], "provider_route_unavailable");
+
+    let target = format!("{provider}/alpha");
+    let resumed = peer
+        .ok(
+            "session/resume",
+            json!({
+                "sessionId":session_id,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":target}]
+            }),
+        )
+        .await;
+    assert_eq!(option(&resumed, "model")["currentValue"], target);
+    let after = adopted_model(&mut native, opened).await;
+    assert_eq!(
+        after["model"],
+        json!({"providerId":provider,"modelId":"alpha"})
+    );
+    assert!(after.get("catalogProviderId").is_none());
+    peer.ok("session/close", json!({"sessionId":session_id}))
+        .await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn previewed_model_ignores_an_unrelated_project_login() {
     let home = temp_dir("dim-acp-login-");
     let cwd = home.path().canonicalize().unwrap();
@@ -1604,4 +1692,600 @@ async fn managed_model_values_survive_a_later_catalog_entry() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_route_recovery_skips_write_for_disabled_target_provider() {
+    let home = temp_dir("acp-rebind-disabled-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let route =
+        json!({"providerId":p,"connection":{"apiFormat":"openai-compatible","baseUrl":ROUTE}});
+    assert_ok(&native.rpc("provider.routes.set", route).await);
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = &created["result"]["sessionId"];
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let no_model = peer
+        .error("session/resume", json!({"sessionId":sid,"cwd":cwd}), -32001)
+        .await;
+    assert_eq!(no_model["nativeAppError"], "provider_route_unavailable");
+    peer.ok("providers/disable", json!({"providerId":p2})).await;
+    let before = adopted_model(&mut native, &created["result"]).await;
+    let failed = peer
+        .error(
+            "session/resume",
+            json!({
+                "sessionId":sid,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{p2}/alpha")}]
+            }),
+            -32001,
+        )
+        .await;
+    let after = adopted_model(&mut native, &created["result"]).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(before["catalogProviderId"], p);
+    assert_eq!(before["model"]["modelId"], "beta");
+    assert_eq!(after["model"], before["model"]);
+    assert_eq!(failed["nativeAppError"], "provider_route_unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_failure_after_creation_reports_new_session_id() {
+    let home = temp_dir("acp-fork-failure-id-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("providers/disable", json!({"providerId":p2})).await;
+    let error = peer
+        .error(
+            "session/fork",
+            json!({
+                "sessionId":sid,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{p2}/alpha")}]
+            }),
+            -32001,
+        )
+        .await;
+    let listed = peer.ok("session/list", json!({"cwd":cwd})).await;
+    let source = adopted_model(&mut native, &created["result"]).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(error["nativeAppError"], "provider_route_disabled");
+    let created_id = error["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing sessionId in {error}"));
+    assert_ne!(created_id, sid);
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == created_id),
+        "created {created_id} not in {listed}"
+    );
+    assert_eq!(source["model"]["modelId"], "beta");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    async fn mcp_rpc(State(gate): State<Arc<Gate>>, Json(body): Json<Value>) -> impl IntoResponse {
+        let Some(id) = body.get("id").cloned() else {
+            return StatusCode::ACCEPTED.into_response();
+        };
+        let result = match body["method"].as_str().unwrap_or_default() {
+            "initialize" => {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hold", "version": "1"}
+                })
+            }
+            "tools/list" => json!({"tools": []}),
+            _ => json!({}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    }
+
+    let gate = Arc::new(Gate::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", post(mcp_rpc))
+                .with_state(gate.clone()),
+        )
+        .with_graceful_shutdown(stop.clone().cancelled_owned())
+        .into_future(),
+    );
+
+    let home = temp_dir("acp-fork-mcp-race-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, true, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let req = peer
+        .send(
+            "session/fork",
+            json!({
+                "sessionId": sid,
+                "cwd": cwd,
+                "mcpServers": [{"type": "http", "name": "hold", "url": mcp_url, "headers": []}]
+            }),
+        )
+        .await;
+
+    settled("mcp bind entered", gate.entered.notified()).await;
+    let listed = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&listed);
+    let fork_id = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["sessionId"].as_str().unwrap())
+        .find(|id| *id != sid)
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": fork_id}))
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.model.update",
+                json!({
+                    "sessionId": fork_id,
+                    "branchId": "main",
+                    "providerId": p2,
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    loop {
+        let notice = native.notice("session.event").await;
+        if notice["params"]["sessionId"] == fork_id
+            && notice["params"]["event"]["type"] == "context"
+            && notice["params"]["event"]["name"] == "configured"
+        {
+            break;
+        }
+    }
+    assert_ok(
+        &native
+            .rpc(
+                "session.rename",
+                json!({"sessionId": fork_id, "title": "Renamed during MCP bind"}),
+            )
+            .await,
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    gate.release.notify_one();
+
+    let response = peer.reply(req).await;
+    assert_eq!(response["result"]["sessionId"], fork_id, "{response}");
+    assert_eq!(
+        option(&response["result"], "model")["currentValue"],
+        format!("{p}/beta"),
+        "{response}"
+    );
+    let target = format!("{p2}/alpha");
+    settled(
+        "config_option_update after fork catch-up",
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "config_option_update"
+                && u["configOptions"].as_array().is_some_and(|opts| {
+                    opts.iter()
+                        .any(|o| o["configId"] == "model" && o["currentValue"] == target)
+                })
+        }),
+    )
+    .await;
+    settled(
+        "session_info_update after fork catch-up",
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed during MCP bind"
+        }),
+    )
+    .await;
+
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    stop.cancel();
+    let _ = mcp_server.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_accepts_archived_source_session_on_real_server() {
+    let home = temp_dir("acp-fork-archived-");
+    let cwd = home.path().canonicalize().unwrap();
+    let other_dir = temp_dir("acp-fork-archived-other-");
+    let other_cwd = other_dir.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd": cwd, "model": {"provider": p, "modelId": "beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let archived = native
+        .rpc("session.archive", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&archived);
+    assert!(archived["result"]["archivedAt"].as_u64().is_some());
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let listed = peer.ok("session/list", json!({"cwd": cwd})).await;
+    assert_eq!(listed["sessions"], json!([]), "{listed}");
+
+    peer.error(
+        "session/fork",
+        json!({"sessionId": sid, "cwd": other_cwd}),
+        -32602,
+    )
+    .await;
+
+    let forked = peer
+        .ok("session/fork", json!({"sessionId": sid, "cwd": cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap();
+    assert_ne!(fork_id, sid);
+    assert_eq!(
+        option(&forked, "model")["currentValue"],
+        format!("{p}/beta"),
+        "{forked}"
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reconnect() {
+    use axum::{
+        Json, Router,
+        response::sse::{Event, Sse},
+        routing::post,
+    };
+    use dim_agent_capabilities::{
+        context::{model::ProductContextModel, summary_strategy::ProductSummaryStrategyConfig},
+        defaults::adapters::DefaultPrepareModelPlugin,
+        history::HistoryRenderer,
+        host::{IdentityContext, PrepareContextHost},
+        model_provider::ModelProviderPlugin,
+        permission::PermissionRules,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let chunk = json!({
+                "id": "ext-1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": body["model"],
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "ready"},
+                    "finish_reason": "stop"
+                }]
+            });
+            Sse::new(futures_util::stream::iter(vec![Ok::<
+                Event,
+                std::convert::Infallible,
+            >(
+                Event::default().data(chunk.to_string()),
+            )]))
+        }),
+    );
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = super::deletion::Store::new();
+    let home = store.0.join("home");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_session_title::install(&mut builder);
+    dim_goal::install(&mut builder);
+    defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::process);
+    builder
+        .require_part(dim_goal::SESSION_PART)
+        .require_part(dim_goal::BRANCH_PART)
+        .session_value(Arc::new(PermissionRules::empty()))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
+    defaults::install_compaction(
+        &mut builder,
+        Arc::new(ProductContextModel),
+        ProductSummaryStrategyConfig::default(),
+    );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    dim_app_server::collaboration::install(&mut builder);
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-acp-ext-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket_dir.path().join("server.sock")),
+            product_home: Some(home),
+            idle_unload_after: Duration::from_secs(3600),
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version(&server, false, 3).await;
+    let capabilities = dim_agent_types::CatalogCapabilities::with_limits(16_000, 1_000);
+    assert_ok(
+        &native
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000004",
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": format!("http://{mock_addr}/v1"),
+                        "auth": {"type": "anonymous"}
+                    },
+                    "models": [{
+                        "modelId": "echo",
+                        "displayName": "Echo",
+                        "status": "active",
+                        "capabilities": capabilities
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({"providerId": "018ec73f-0000-7000-8000-000000000004", "modelId": "echo"}),
+            )
+            .await,
+    );
+
+    let caps = json!({
+        "_meta": {
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/goal": {"version": 1},
+            "ai.lody/usage": {"version": 1}
+        }
+    });
+    let mut peer = Peer::connect(&server).await;
+    let init = peer
+        .ok(
+            "initialize",
+            json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": caps}),
+        )
+        .await;
+    assert_eq!(init["protocolVersion"], 2, "{init}");
+    assert!(init["capabilities"]["_meta"].get("ai.lody/goal").is_none());
+    assert!(init["capabilities"]["_meta"].get("lody").is_none());
+
+    let opened = peer.ok("session/new", json!({"cwd": store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap().to_owned();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]}),
+    )
+    .await;
+    peer.wait_update(|u| u["sessionUpdate"] == "state_update" && u["stopReason"] == "end_turn")
+        .await;
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "usage_update"
+            && u["size"] == 16_000
+            && u["used"].as_u64().is_some_and(|used| used > 0)
+    })
+    .await;
+    let live_used = peer
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u["sessionUpdate"] == "usage_update")
+        .unwrap()["used"]
+        .as_u64()
+        .unwrap();
+
+    peer.ok(
+        "session/set_title",
+        json!({"sessionId": id, "title": "Tracked Title"}),
+    )
+    .await;
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u["title"] == "Tracked Title"
+            && u["_meta"]["ai.lody/title_source"] == "explicit"
+    })
+    .await;
+
+    assert_ok(
+        &native
+            .rpc(
+                "session.goal.set",
+                json!({"sessionId": id, "branchId": "main", "objective": "Keep current state"}),
+            )
+            .await,
+    );
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u.get("title").is_none()
+            && u["_meta"]["ai.lody/goal"]["objective"] == "Keep current state"
+    })
+    .await;
+    assert_ok(
+        &native
+            .rpc(
+                "session.goal.pause",
+                json!({"sessionId": id, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc("session.idle", json!({"sessionId": id, "branchId": "main"}))
+            .await,
+    );
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u.get("title").is_none()
+            && u["_meta"]["ai.lody/goal"]["objective"] == "Keep current state"
+            && u["_meta"]["ai.lody/goal"]["status"] == "paused"
+    })
+    .await;
+    peer.ok("session/list", json!({})).await;
+    peer.finish().await;
+
+    let mut resumed = Peer::connect(&server).await;
+    resumed
+        .ok(
+            "initialize",
+            json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": caps}),
+        )
+        .await;
+    let reply = resumed
+        .ok(
+            "session/resume",
+            json!({"sessionId": id, "cwd": store.0, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    assert!(reply.is_object(), "{reply}");
+
+    let marker = resumed
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .expect("replay_complete received before resume reply");
+    for u in &resumed.updates[..marker] {
+        assert_ne!(u["sessionUpdate"], "session_info_update", "early info: {u}");
+        assert_ne!(u["sessionUpdate"], "usage_update", "early usage: {u}");
+    }
+    let after = &resumed.updates[marker + 1..];
+    let title_updates: Vec<_> = after
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "session_info_update" && u.get("title").is_some())
+        .collect();
+    assert_eq!(title_updates.len(), 1, "{after:?}");
+    assert_eq!(title_updates[0]["title"], "Tracked Title");
+    assert_eq!(
+        title_updates[0]["_meta"]["ai.lody/title_source"],
+        "explicit"
+    );
+
+    let goal_updates: Vec<_> = after
+        .iter()
+        .filter(|u| {
+            u["sessionUpdate"] == "session_info_update" && u["_meta"].get("ai.lody/goal").is_some()
+        })
+        .collect();
+    assert_eq!(goal_updates.len(), 1, "{after:?}");
+    assert!(goal_updates[0].get("title").is_none());
+    assert_eq!(
+        goal_updates[0]["_meta"]["ai.lody/goal"]["objective"],
+        "Keep current state"
+    );
+    assert_eq!(goal_updates[0]["_meta"]["ai.lody/goal"]["status"], "paused");
+
+    resumed
+        .wait_update(|u| {
+            u["sessionUpdate"] == "usage_update"
+                && u["size"] == 16_000
+                && u["used"].as_u64().is_some_and(|used| used >= live_used)
+        })
+        .await;
+
+    resumed.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    mock_server.abort();
 }

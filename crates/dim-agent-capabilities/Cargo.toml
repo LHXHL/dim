@@ -13,10 +13,23 @@ path = "src/bin/dim_windows_sandbox_helper.rs"
 [[test]]
 name = "capabilities_flow"
 path = "tests/capabilities_flow.rs"
+required-features = ["pty", "media", "search"]
 
 [[test]]
 name = "headless_embed_flow"
 path = "tests/headless_embed_flow.rs"
+
+[[example]]
+name = "host_platform_bubblewrap_spike"
+required-features = ["pty"]
+
+[[example]]
+name = "host_platform_isolation_spike"
+required-features = ["pty"]
+
+[[example]]
+name = "host_platform_landlock_spike"
+required-features = ["pty"]
 
 [dependencies]
 dim-agent-types.workspace = true
@@ -32,20 +45,20 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 encoding_rs = "0.8.35"
-globset = "0.4.18"
-grep-matcher = "0.1.8"
-grep-regex = "0.1.14"
-grep-searcher = "0.1.16"
-ignore = "0.4.25"
+globset = { version = "0.4.18", optional = true }
+grep-matcher = { version = "0.1.8", optional = true }
+grep-regex = { version = "0.1.14", optional = true }
+grep-searcher = { version = "0.1.16", optional = true }
+ignore = { version = "0.4.25", optional = true }
 regex = "1.13.1"
 sha2 = "0.10.9"
 similar = "2.7.0"
 jiff.workspace = true
 jsonschema = { version = "0.50.1", default-features = false }
 iana-time-zone = "0.1"
-portable-pty = "0.9.0"
+portable-pty = { version = "0.9.0", optional = true }
 base64 = "0.23.1"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
@@ -60,6 +73,16 @@ serde.workspace = true
 serde_json.workspace = true
 
 [features]
+default = ["pty", "media", "search"]
+pty = ["dep:portable-pty"]
+media = ["dep:image"]
+search = [
+    "dep:globset",
+    "dep:grep-matcher",
+    "dep:grep-regex",
+    "dep:grep-searcher",
+    "dep:ignore",
+]
 # Hooks that race flow tests use to hold an operation open. They read the
 # runtime's testing-only APIs, so the feature enables it for this crate's build
 # too, not just for the test that links both.
@@ -69,7 +92,7 @@ testing = ["dim-agent-runtime/testing"]
 dim-agent-runtime = { workspace = true, features = ["testing"] }
 # The flow tests drive the projection with recorded histories through the
 # `testing` module; a self dev-dependency enables the feature for them.
-dim-agent-capabilities = { path = ".", features = ["testing"] }
+dim-agent-capabilities = { path = ".", default-features = false, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

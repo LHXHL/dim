@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+func isSharingViolation(error) bool { return false }
+
 func mkdirPrivate(path string) error { return os.Mkdir(path, 0700) }
 
 func readFileShared(path string) ([]byte, error) { return os.ReadFile(path) }

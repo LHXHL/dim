@@ -338,3 +338,196 @@ fn adding_a_device_uses_the_available_method() {
         Some((_, HostAction::Invite))
     ));
 }
+
+#[test]
+fn paired_computers_flow_lists_metadata_and_revokes_individual_peer() {
+    let mut panel = RemoteAccess::fixture(status());
+    let peers = vec![
+        PairedPeer {
+            id: "peer-lan".into(),
+            name: "Work MacBook".into(),
+            transport: "lan".into(),
+            legacy: false,
+            revoking: false,
+            paired_at: Some("2026-12-29T01:00:00Z".into()),
+            last_connected_at: Some("2026-12-29T05:15:00Z".into()),
+            connected: true,
+            active_connections: 1,
+        },
+        PairedPeer {
+            id: "peer-ts".into(),
+            name: "Build Box".into(),
+            transport: "tailscale".into(),
+            legacy: false,
+            revoking: false,
+            paired_at: Some("2026-12-28T10:00:00Z".into()),
+            last_connected_at: None,
+            connected: false,
+            active_connections: 0,
+        },
+        PairedPeer {
+            id: "legacy".into(),
+            name: "Pre-upgrade pairings (shared credential)".into(),
+            transport: "legacy".into(),
+            legacy: true,
+            revoking: false,
+            paired_at: None,
+            last_connected_at: Some("2026-12-27T08:00:00Z".into()),
+            connected: false,
+            active_connections: 0,
+        },
+    ];
+    let (tx, rx) = channel();
+    panel.peers_pending = Some((rx, false));
+    tx.send(Ok(Reply::PairedPeers(peers.clone()))).unwrap();
+    assert!(panel.tick());
+
+    let home_screen = drawn(&panel, 80);
+    assert!(home_screen.contains("Paired computers"), "{home_screen}");
+    assert!(
+        home_screen
+            .lines()
+            .any(|line| line.contains("Paired computers") && line.contains('3')),
+        "{home_screen}"
+    );
+
+    panel.route(Page::PairedPeers, None);
+    let list_screen = drawn(&panel, 80);
+    assert!(list_screen.contains("Work MacBook"), "{list_screen}");
+    assert!(list_screen.contains("LAN · Online"), "{list_screen}");
+    assert!(list_screen.contains("Build Box"), "{list_screen}");
+    assert!(list_screen.contains("Tailscale · Offline"), "{list_screen}");
+    assert!(
+        list_screen.contains("Pre-upgrade pairings"),
+        "{list_screen}"
+    );
+    assert!(
+        drawn(&panel, 100).contains("Pre-upgrade pairings (shared credential)"),
+        "{}",
+        drawn(&panel, 100)
+    );
+
+    let key = |c| KeyEvent::new(c, crate::ui::terminal::Modifiers::NONE);
+    panel.handle_key(key(KeyCode::Enter));
+    let detail_screen = drawn(&panel, 80);
+    assert!(detail_screen.contains("Work MacBook"), "{detail_screen}");
+    assert!(detail_screen.contains("Method: LAN"), "{detail_screen}");
+    assert!(detail_screen.contains("Status: Online"), "{detail_screen}");
+    assert!(
+        detail_screen.contains("Paired: 2026-12-29 01:00 UTC"),
+        "{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains("Last connected: 2026-12-29 05:15 UTC"),
+        "{detail_screen}"
+    );
+    assert!(detail_screen.contains("Remove computer"), "{detail_screen}");
+
+    panel.handle_key(key(KeyCode::Enter));
+    assert_eq!(panel.list.selected_id().as_deref(), Some("cancel"));
+    let confirm_screen = drawn(&panel, 120);
+    assert!(
+        confirm_screen.contains("Remove computer?"),
+        "{confirm_screen}"
+    );
+    assert!(
+        confirm_screen.contains("Other paired computers stay connected"),
+        "{confirm_screen}"
+    );
+
+    let remaining = peers[1..].to_vec();
+    let (rtx, rrx) = channel();
+    panel.peers_pending = Some((rrx, true));
+    rtx.send(Ok(Reply::RevokedPeer(RevokePeerResult {
+        revoked: true,
+        id: "peer-lan".into(),
+        name: "Work MacBook".into(),
+        legacy: false,
+        peers: remaining,
+    })))
+    .unwrap();
+    assert!(panel.tick());
+
+    let after_screen = drawn(&panel, 100);
+    assert!(!after_screen.contains("Work MacBook"), "{after_screen}");
+    assert!(after_screen.contains("Build Box"), "{after_screen}");
+    assert!(
+        after_screen.contains("Pre-upgrade pairings (shared credential)"),
+        "{after_screen}"
+    );
+}
+
+#[test]
+fn legacy_paired_computer_uses_localized_label_in_zh_cn() {
+    let previous = crate::ui::i18n::active();
+    crate::ui::i18n::set(crate::locale::Locale::ZhCn);
+    let mut panel = RemoteAccess::fixture(status());
+    panel.paired_peers = vec![PairedPeer {
+        id: "legacy".into(),
+        name: "Pre-upgrade pairings (shared credential)".into(),
+        transport: "legacy".into(),
+        legacy: true,
+        revoking: false,
+        paired_at: None,
+        last_connected_at: None,
+        connected: false,
+        active_connections: 0,
+    }];
+    panel.paired_peers_loaded = true;
+    panel.route(Page::PairedPeers, None);
+    let screen = drawn(&panel, 80);
+    crate::ui::i18n::set(previous);
+    assert!(screen.contains("升级前的配对（共用凭据）"), "{screen}");
+    assert!(screen.contains("局域网 / Tailscale"), "{screen}");
+}
+
+#[test]
+fn paired_computer_revoke_error_survives_background_peer_refresh() {
+    let mut panel = RemoteAccess::fixture(status());
+    let peer = PairedPeer {
+        id: "peer-stuck".into(),
+        name: "Stuck Laptop".into(),
+        transport: "lan".into(),
+        legacy: false,
+        revoking: false,
+        paired_at: Some("2026-12-29T01:00:00Z".into()),
+        last_connected_at: Some("2026-12-29T05:15:00Z".into()),
+        connected: true,
+        active_connections: 1,
+    };
+    panel.paired_peers = vec![peer.clone()];
+    panel.paired_peers_loaded = true;
+    panel.route(Page::RevokePeer(peer.clone()), Some("confirm"));
+
+    let (rtx, rrx) = channel();
+    panel.peers_pending = Some((rrx, true));
+    rtx.send(Err(
+        "credential revoked for Stuck Laptop (peer-stuck), but 1 active connection(s) did not finish disconnecting".into(),
+    ))
+    .unwrap();
+    assert!(panel.tick());
+    assert!(
+        panel
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("did not finish disconnecting"))
+    );
+
+    let mut revoking_peer = peer;
+    revoking_peer.revoking = true;
+    let (ptx, prx) = channel();
+    panel.peers_pending = Some((prx, false));
+    ptx.send(Ok(Reply::PairedPeers(vec![revoking_peer])))
+        .unwrap();
+    assert!(panel.tick());
+    assert!(
+        panel
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("did not finish disconnecting"))
+    );
+    let screen = drawn(&panel, 120);
+    assert!(screen.contains("Status: Removing"), "{screen}");
+    assert!(screen.contains("Remove computer"), "{screen}");
+    assert!(screen.contains("did not finish disconnecting"), "{screen}");
+}

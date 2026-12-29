@@ -1,4 +1,5 @@
 pub mod host_config;
+pub mod live;
 pub mod mcp_names;
 
 use crate::host::*;
@@ -973,6 +974,7 @@ impl ToolRegistry {
                 });
             }
         }
+        let registered_name = name.clone();
         self.tools
             .register(ctx, name, Arc::new(tool))
             .map(|_| ())
@@ -983,7 +985,16 @@ impl ToolRegistry {
                 _ => ToolError::Closed {
                     message: error.to_string(),
                 },
-            })
+            })?;
+        if let Some(note) = hidden_tool_note(self.mode(), &registered_name) {
+            tracing::warn!(
+                session_id = %self.session_id,
+                tool = %registered_name,
+                mode = "normal",
+                "{note}"
+            );
+        }
+        Ok(())
     }
 
     fn claim_inner(
@@ -1695,6 +1706,12 @@ impl ToolHandler for CallbackTool {
     }
 }
 
+pub const RUN_JS_NORMAL_MODE_NOTE: &str = "Tool \"run_js\" is registered while ToolMode::Normal hides it; switch to \"codemode\" via session.tool_mode.update to expose it";
+
+pub fn hidden_tool_note(mode: ToolMode, name: &str) -> Option<&'static str> {
+    (mode == ToolMode::Normal && name == "run_js").then_some(RUN_JS_NORMAL_MODE_NOTE)
+}
+
 fn visible_under(mode: ToolMode, name: &str) -> bool {
     match mode {
         ToolMode::Normal => !matches!(name, "run_js" | "execute"),
@@ -2352,5 +2369,19 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "read_thread")
         );
+    }
+
+    #[test]
+    fn run_js_registration_in_normal_mode_emits_static_note() {
+        assert_eq!(
+            hidden_tool_note(ToolMode::Normal, "run_js"),
+            Some(RUN_JS_NORMAL_MODE_NOTE)
+        );
+        assert_eq!(hidden_tool_note(ToolMode::Codemode, "run_js"), None);
+        assert_eq!(hidden_tool_note(ToolMode::Shell, "run_js"), None);
+        assert_eq!(hidden_tool_note(ToolMode::Normal, "echo"), None);
+        assert!(RUN_JS_NORMAL_MODE_NOTE.contains("ToolMode::Normal"));
+        assert!(RUN_JS_NORMAL_MODE_NOTE.contains("session.tool_mode.update"));
+        assert!(RUN_JS_NORMAL_MODE_NOTE.contains("codemode"));
     }
 }

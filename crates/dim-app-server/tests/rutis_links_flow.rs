@@ -3651,3 +3651,128 @@ async fn cross_app_server_members_late_start_reply_after_abort_cancels_new_and_r
     server_a.join().await.unwrap();
     server_b.join().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exposure_peers_lists_and_revokes_paired_computers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().join("host");
+    let work = base.join("workspace");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let helper_path = scratch.path().join("fake-dim-sharing-peers.sh");
+    let state_file = scratch.path().join("revoked-id");
+    let initial_peers = json!([
+        {
+            "id": "peer-lan-1",
+            "name": "MacBook Pro",
+            "transport": "lan",
+            "pairedAt": "2026-12-29T01:00:00Z",
+            "lastConnectedAt": "2026-12-29T05:30:00Z",
+            "connected": true,
+            "activeConnections": 1
+        },
+        {
+            "id": "legacy",
+            "name": "Pre-upgrade pairings (shared credential)",
+            "transport": "legacy",
+            "legacy": true,
+            "lastConnectedAt": "2026-12-28T20:00:00Z",
+            "connected": false,
+            "activeConnections": 0
+        }
+    ]);
+    let after_revoke_peers = json!([
+        {
+            "id": "legacy",
+            "name": "Pre-upgrade pairings (shared credential)",
+            "transport": "legacy",
+            "legacy": true,
+            "lastConnectedAt": "2026-12-28T20:00:00Z",
+            "connected": false,
+            "activeConnections": 0
+        }
+    ]);
+    let revoke_reply = json!({
+        "revoked": true,
+        "id": "peer-lan-1",
+        "name": "MacBook Pro",
+        "peers": after_revoke_peers
+    });
+    let helper_script = format!(
+        "#!/bin/sh\nif [ \"$3\" = \"peers\" ]; then\n  if [ -f '{}' ]; then\n    printf '%s\\n' '{}'\n  else\n    printf '%s\\n' '{}'\n  fi\n  exit 0\nfi\nif [ \"$3\" = \"revoke\" ]; then\n  if [ \"$4\" = \"peer-lan-1\" ]; then\n    printf '%s' \"$4\" > '{}'\n    printf '%s\\n' '{}'\n    exit 0\n  fi\n  if [ \"$4\" = \"peer-stuck\" ]; then\n    echo 'credential revoked for Stuck (peer-stuck), but 1 active connection(s) did not finish disconnecting: context deadline exceeded' >&2\n    exit 1\n  fi\n  echo 'paired computer not found' >&2\n  exit 1\nfi\nexit 1\n",
+        state_file.display(),
+        after_revoke_peers,
+        initial_peers,
+        state_file.display(),
+        revoke_reply
+    );
+    std::fs::write(&helper_path, helper_script).unwrap();
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server = start_server(&base, &work, |cfg| {
+        cfg.sharing_helper = Some(helper_path.clone());
+    })
+    .await;
+    let mut client = Client::connect(&server).await;
+
+    let listed = client.rpc("environments.exposure.peers", json!({})).await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    assert_eq!(listed["result"]["available"], true);
+    assert_eq!(listed["result"]["peers"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["result"]["peers"][0]["id"], "peer-lan-1");
+    assert_eq!(listed["result"]["peers"][0]["name"], "MacBook Pro");
+    assert_eq!(listed["result"]["peers"][0]["transport"], "lan");
+    assert_eq!(listed["result"]["peers"][0]["connected"], true);
+    assert_eq!(listed["result"]["peers"][1]["id"], "legacy");
+    assert_eq!(listed["result"]["peers"][1]["legacy"], true);
+
+    let invalid = client
+        .rpc("environments.exposure.revoke", json!({ "id": "  " }))
+        .await;
+    assert!(invalid.get("error").is_some(), "{invalid}");
+
+    let missing = client
+        .rpc(
+            "environments.exposure.revoke",
+            json!({ "id": "unknown-id" }),
+        )
+        .await;
+    assert_eq!(
+        missing["error"]["data"]["appError"],
+        "exposure_peer_not_found"
+    );
+
+    let incomplete = client
+        .rpc(
+            "environments.exposure.revoke",
+            json!({ "id": "peer-stuck" }),
+        )
+        .await;
+    assert_eq!(
+        incomplete["error"]["data"]["appError"],
+        "exposure_revoke_disconnect_incomplete"
+    );
+
+    let revoked = client
+        .rpc(
+            "environments.exposure.revoke",
+            json!({ "id": "peer-lan-1" }),
+        )
+        .await;
+    assert!(revoked.get("error").is_none(), "{revoked}");
+    assert_eq!(revoked["result"]["revoked"], true);
+    assert_eq!(revoked["result"]["id"], "peer-lan-1");
+    assert_eq!(revoked["result"]["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(revoked["result"]["peers"][0]["id"], "legacy");
+
+    let listed_after = client.rpc("environments.exposure.peers", json!({})).await;
+    assert!(listed_after.get("error").is_none(), "{listed_after}");
+    assert_eq!(listed_after["result"]["peers"].as_array().unwrap().len(), 1);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

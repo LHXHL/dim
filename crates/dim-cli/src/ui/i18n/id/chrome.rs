@@ -22,6 +22,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "Cabut akses",
         "Device authorization" => "Izin perangkat",
         "Revoke access?" => "Cabut akses?",
+        "Paired computers" => "Komputer terpasang",
+        "Paired computer" => "Komputer terpasang",
+        "Pre-upgrade pairings (shared credential)" => {
+            "Pemasangan sebelum pembaruan (kredensial bersama)"
+        }
+        "Online" => "Daring",
+        "Offline" => "Luring",
+        "Removing" => "Menghapus",
+        "Never" => "Belum pernah",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "Menampilkan komputer yang dipasangkan melalui LAN atau Tailscale."
+        }
+        "No paired computers" => "Belum ada komputer terpasang",
+        "Method: {method}" => "Metode: {method}",
+        "Status: {status}" => "Status: {status}",
+        "Paired: {time}" => "Dipasangkan: {time}",
+        "Last connected: {time}" => "Terakhir terhubung: {time}",
+        "Remove computer" => "Hapus komputer",
+        "Remove computer?" => "Hapus komputer?",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "Memutus koneksi komputer ini dan memerlukan pemasangan ulang. Komputer terpasang lainnya tetap terhubung."
+        }
         "Show QR code" => "Tampilkan kode QR",
         "Account invitation" => "Undangan akun",
         "Generate a new code" => "Buat kode baru",
@@ -290,6 +313,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} hanya menerima teks; hapus {label} untuk mengirim"
         }
         "e edit · b branch · f fork" => "e ubah · b cabang · f fork",
+        "[Copy]" => "[Salin]",
+        "[Copy with attachments]" => "[Salin dengan lampiran]",
         "e edit" => "e ubah",
         "Fork the session before “{message}”?" => "Fork sesi sebelum “{message}”?",
         "Fork the session after the last turn?" => "Fork sesi setelah giliran terakhir?",
@@ -432,6 +457,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "Belum dimulai",
         "Reason: {reason}" => "Alasan: {reason}",
         "Copied to clipboard" => "Disalin ke clipboard",
+        "Copy shortened for privacy." => "Salinan dipersingkat demi privasi.",
         "Opened link" => "Tautan dibuka",
         "Link: {url}" => "Tautan: {url}",
         "Not available" => "Tak tersedia",

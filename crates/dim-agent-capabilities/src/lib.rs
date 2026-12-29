@@ -53,6 +53,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     let session = Some(SESSION_GROUP);
     register::<timeline_tree::TimelineTree>(catalog, session);
     catalog.register_shared_instance("timelineTree", SESSION_GROUP);
+    register::<tool_registry::live::ToolLive>(catalog, session);
     register::<tool_registry::ToolRegistry>(catalog, session);
     catalog.register_shared_instance("toolRegistry", SESSION_GROUP);
     register::<tool_registry::ToolSourcesView>(catalog, session);

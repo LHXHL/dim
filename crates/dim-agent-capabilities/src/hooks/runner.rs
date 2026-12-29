@@ -3,7 +3,10 @@ use crate::{
     agent_loop::input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     context::block::{element, raw},
     hooks::{
-        HookEvent, HookHandler, HookSourceId, HookSources, HookSourcesSnapshot, OnFailure, handlers,
+        CallbackHookEvent, HookCallbackCancelled, HookCallbackDecision, HookCallbackEvent,
+        HookCallbackReply, HookCallbackToolResponse, HookEvent, HookExecution, HookHandler,
+        HookSourceId, HookSources, HookSourcesSnapshot, HookTruncationEvent, OnFailure,
+        document::callback_handlers, handlers,
     },
     host::HostError,
     host_platform::{
@@ -61,6 +64,8 @@ const MANAGED_ENV: [&str; 7] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookResult {
     Success { stdout: String },
+    Callback(HookCallbackReply),
+    Retired,
     Blocked { reason: String },
     Failed { reason: String, stderr: String },
 }
@@ -69,6 +74,38 @@ pub struct HookRun {
     pub result: HookResult,
     pub on_failure: OnFailure,
     pub source: HookSourceId,
+    pub callback_lifetime: Option<CancellationToken>,
+}
+impl HookRun {
+    fn is_retired(&self) -> bool {
+        matches!(self.result, HookResult::Retired)
+            || self
+                .callback_lifetime
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+#[derive(Clone, Default)]
+struct EventFields {
+    branch: String,
+    source: Option<String>,
+    tool_name: Option<String>,
+    tool_input: Option<JsonObject>,
+    tool_use_id: Option<String>,
+    turn_id: Option<String>,
+    risk: Option<String>,
+    permission_decision: Option<String>,
+    tool_response: Option<HookCallbackToolResponse>,
+    stop_hook_active: Option<bool>,
+}
+impl EventFields {
+    fn for_branch(branch: &str) -> Self {
+        Self {
+            branch: branch.to_owned(),
+            ..Self::default()
+        }
+    }
 }
 
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
@@ -96,6 +133,23 @@ impl HooksRuntime {
         }
     }
 
+    fn matching(
+        &self,
+        snapshot: &HookSourcesSnapshot,
+        event: HookEvent,
+        name: Option<&str>,
+        aliases: &[String],
+    ) -> Vec<HookHandler> {
+        let mut matched = handlers(snapshot, event, name, aliases);
+        let callbacks = super::hook_source_callbacks(&self.sources);
+        if !callbacks.is_empty() {
+            matched.extend(callback_handlers(
+                snapshot, &callbacks, event, name, aliases,
+            ));
+        }
+        matched
+    }
+
     async fn still_in_effect(
         &self,
         event: HookEvent,
@@ -104,58 +158,104 @@ impl HooksRuntime {
         answered: &[HookHandler],
     ) -> bool {
         self.snapshot().await.is_some_and(|snapshot| {
-            let current = handlers(&snapshot, event, Some(tool), aliases);
+            let current = self.matching(&snapshot, event, Some(tool), aliases);
             answered.iter().any(|handler| current.contains(handler))
         })
     }
 
-    fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
-        let preset = match self.config.permission_policy.preset {
+    fn permission_mode_name(&self) -> &'static str {
+        match self.config.permission_policy.preset {
             PermissionPreset::ReadOnly => "read-only",
             PermissionPreset::WorkspaceWrite => "workspace-write",
             PermissionPreset::AutoReview => "auto-review",
             PermissionPreset::FullAccess => "full-access",
-        };
+        }
+    }
+
+    fn collaboration_role_name(&self) -> &'static str {
+        match self.config.collaboration_role {
+            CollaborationRole::Leader => "leader",
+            CollaborationRole::Member => "member",
+        }
+    }
+
+    fn payload(&self, event: HookEvent, branch: &str) -> JsonObject {
         json!({
             "hook_event_name": event.name(),
             "session_id": self.session_id,
             "cwd": self.config.cwd,
-            "permission_mode": preset,
+            "permission_mode": self.permission_mode_name(),
             "branch_id": branch,
-            "collaboration_role": match self.config.collaboration_role {
-                CollaborationRole::Leader => "leader",
-                CollaborationRole::Member => "member",
-            },
+            "collaboration_role": self.collaboration_role_name(),
         })
         .as_object()
         .cloned()
         .unwrap_or_default()
     }
 
+    fn callback_event(
+        &self,
+        event: CallbackHookEvent,
+        source: &HookSourceId,
+        fields: &EventFields,
+    ) -> HookCallbackEvent {
+        HookCallbackEvent {
+            event,
+            session_id: self.session_id.clone(),
+            cwd: self.config.cwd.clone(),
+            permission_mode: self.permission_mode_name().to_owned(),
+            branch_id: fields.branch.clone(),
+            collaboration_role: self.collaboration_role_name().to_owned(),
+            dim_source: source.to_string(),
+            source: fields.source.clone(),
+            tool_name: fields.tool_name.clone(),
+            tool_input: fields.tool_input.clone(),
+            tool_use_id: fields.tool_use_id.clone(),
+            turn_id: fields.turn_id.clone(),
+            risk: fields.risk.clone(),
+            permission_decision: fields.permission_decision.clone(),
+            tool_response: fields.tool_response.clone(),
+            stop_hook_active: fields.stop_hook_active,
+        }
+    }
+
+    fn contribution_of(&self, event: HookEvent, run: &HookRun) -> Option<String> {
+        let sources = &self.sources;
+        contribution_of(
+            event,
+            run,
+            Some(&|truncation| super::record_hook_truncation(sources, truncation)),
+        )
+    }
+
     async fn run(
         self: &Arc<Self>,
         handlers: &[HookHandler],
         payload: &JsonObject,
+        fields: &EventFields,
         cancel: &CancellationToken,
     ) -> Vec<HookRun> {
         let mut waiting = Vec::new();
         for handler in handlers {
-            let mut fields = payload.clone();
-            fields.insert(
+            let mut stdin_fields = payload.clone();
+            stdin_fields.insert(
                 "dim_source".into(),
                 Value::String(handler.source.to_string()),
             );
-            let stdin = serde_json::to_vec(&Value::Object(fields)).unwrap_or_default();
+            let stdin = serde_json::to_vec(&Value::Object(stdin_fields)).unwrap_or_default();
             if handler.asynchronous {
-                self.spawn_async(handler.clone(), stdin, cancel.clone());
+                self.spawn_async(handler.clone(), stdin, fields.clone(), cancel.clone());
                 continue;
             }
             let handler = handler.clone();
+            let fields = fields.clone();
             waiting.push(async move {
+                let callback_lifetime = handler.callback_lifetime().cloned();
                 HookRun {
-                    result: self.run_one(&handler, stdin, cancel, None).await,
+                    result: self.run_one(&handler, stdin, &fields, cancel, None).await,
                     on_failure: handler.on_failure,
                     source: handler.source,
+                    callback_lifetime,
                 }
             });
         }
@@ -166,6 +266,7 @@ impl HooksRuntime {
         self: &Arc<Self>,
         handler: HookHandler,
         stdin: Vec<u8>,
+        fields: EventFields,
         cancel: CancellationToken,
     ) {
         let owner = self.clone();
@@ -175,7 +276,7 @@ impl HooksRuntime {
                 biased;
                 _ = cancel.cancelled() => {}
                 _ = generation.cancelled() => {}
-                _ = owner.run_one(&handler, stdin, &generation, None) => {}
+                _ = owner.run_one(&handler, stdin, &fields, &generation, None) => {}
             }
         });
     }
@@ -212,7 +313,13 @@ impl HooksRuntime {
             return Err(interrupted());
         }
         let decisions = self
-            .run_prompt_handlers(&matching, &payload, cancel, Some(&self.cancel))
+            .run_prompt_handlers(
+                &matching,
+                &request.branch_id,
+                &payload,
+                cancel,
+                Some(&self.cancel),
+            )
             .await;
         if cancel.is_cancelled() {
             return Err(interrupted());
@@ -240,6 +347,7 @@ impl HooksRuntime {
         self: &Arc<Self>,
         handlers: &[HookHandler],
         payload: &JsonObject,
+        fields: &EventFields,
         cancel: &CancellationToken,
         unload: Option<&CancellationToken>,
         decide: impl Fn(&HookHandler, &HookRun) -> (bool, T),
@@ -248,14 +356,14 @@ impl HooksRuntime {
         let mut tokens: Vec<CancellationToken> = Vec::new();
         let mut pending: Vec<PendingRun> = Vec::new();
         for handler in handlers {
-            let mut fields = payload.clone();
-            fields.insert(
+            let mut stdin_fields = payload.clone();
+            stdin_fields.insert(
                 "dim_source".into(),
                 Value::String(handler.source.to_string()),
             );
-            let stdin = serde_json::to_vec(&Value::Object(fields)).unwrap_or_default();
+            let stdin = serde_json::to_vec(&Value::Object(stdin_fields)).unwrap_or_default();
             if handler.asynchronous {
-                self.spawn_async(handler.clone(), stdin, cancel.clone());
+                self.spawn_async(handler.clone(), stdin, fields.clone(), cancel.clone());
                 continue;
             }
             let position = running.len();
@@ -265,9 +373,10 @@ impl HooksRuntime {
             let owned = handler.clone();
             let future_handler = owned.clone();
             let gate = unload.cloned();
+            let fields = fields.clone();
             pending.push(Box::pin(async move {
                 let result = owner
-                    .run_one(&future_handler, stdin, &token, gate.as_ref())
+                    .run_one(&future_handler, stdin, &fields, &token, gate.as_ref())
                     .await;
                 (position, result)
             }));
@@ -290,6 +399,7 @@ impl HooksRuntime {
                     result,
                     on_failure: running[position].on_failure,
                     source: running[position].source.clone(),
+                    callback_lifetime: running[position].callback_lifetime().cloned(),
                 });
             }
             let run = slots[next].take().expect("the slot was just filled");
@@ -312,15 +422,24 @@ impl HooksRuntime {
     async fn run_prompt_handlers(
         self: &Arc<Self>,
         handlers: &[HookHandler],
+        branch: &str,
         payload: &JsonObject,
         cancel: &CancellationToken,
         unload: Option<&CancellationToken>,
     ) -> Vec<PromptDecision> {
-        self.run_ordered(handlers, payload, cancel, unload, |handler, run| {
-            let decision = prompt_decision(handler, run);
-            let stops = matches!(decision, PromptDecision::Blocked { .. });
-            (stops, decision)
-        })
+        let fields = EventFields::for_branch(branch);
+        self.run_ordered(
+            handlers,
+            payload,
+            &fields,
+            cancel,
+            unload,
+            |handler, run| {
+                let decision = prompt_decision(handler, run);
+                let stops = matches!(decision, PromptDecision::Blocked { .. });
+                (stops, decision)
+            },
+        )
         .await
     }
 
@@ -328,14 +447,94 @@ impl HooksRuntime {
         &self,
         handler: &HookHandler,
         stdin: Vec<u8>,
+        fields: &EventFields,
         cancel: &CancellationToken,
         gate: Option<&CancellationToken>,
     ) -> HookResult {
-        let command = handler.command(self.host.os == Os::Windows);
         let started = Instant::now();
         if gate.is_some_and(|gate| gate.is_cancelled()) {
             return unloaded_run(handler).result;
         }
+        if let HookExecution::Callback {
+            lifetime, callback, ..
+        } = &handler.execution
+        {
+            if lifetime.is_cancelled() {
+                return HookResult::Retired;
+            }
+            let event = match handler.event {
+                HookEvent::PreToolUse => CallbackHookEvent::PreToolUse,
+                HookEvent::PostToolUse => CallbackHookEvent::PostToolUse,
+                HookEvent::SessionStart => CallbackHookEvent::SessionStart,
+                HookEvent::Stop => CallbackHookEvent::Stop,
+                _ => {
+                    let result = failed("callback hook event unsupported", &[]);
+                    self.report(handler, &result, started.elapsed());
+                    return result;
+                }
+            };
+            let callback_event = self.callback_event(event, &handler.source, fields);
+            let call_cancel = CancellationToken::new();
+            let _cancel_guard = call_cancel.clone().drop_guard();
+            let future = (callback)(
+                callback_event,
+                HookCallbackCancelled::new(call_cancel.clone()),
+            );
+            let timeout = tokio::time::sleep(handler.timeout);
+            tokio::pin!(future);
+            tokio::pin!(timeout);
+            let result = tokio::select! {
+                biased;
+                _ = lifetime.cancelled() => {
+                    call_cancel.cancel();
+                    return HookResult::Retired;
+                }
+                _ = async {
+                    match gate {
+                        Some(gate) => gate.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    call_cancel.cancel();
+                    return unloaded_run(handler).result;
+                }
+                _ = cancel.cancelled() => {
+                    call_cancel.cancel();
+                    failed("cancelled", &[])
+                }
+                _ = &mut timeout => {
+                    call_cancel.cancel();
+                    if lifetime.is_cancelled() {
+                        return HookResult::Retired;
+                    }
+                    failed(timeout_reason(handler.timeout), &[])
+                }
+                reply = &mut future => {
+                    if lifetime.is_cancelled() {
+                        return HookResult::Retired;
+                    }
+                    match reply {
+                        Ok(reply) => HookResult::Callback(reply),
+                        Err(HostError::Cancelled(_))
+                            if gate.is_some_and(CancellationToken::is_cancelled) =>
+                        {
+                            return unloaded_run(handler).result;
+                        }
+                        Err(HostError::Cancelled(_)) => failed("cancelled", &[]),
+                        Err(error) => failed(error.to_string(), &[]),
+                    }
+                }
+            };
+            self.report(handler, &result, started.elapsed());
+            #[cfg(feature = "testing")]
+            super::testing::settle(Path::new(&self.config.cwd), &handler.source, &result);
+            return result;
+        }
+        let Some(command) = handler.command(self.host.os == Os::Windows) else {
+            let result = failed("hook command missing", &[]);
+            self.report(handler, &result, started.elapsed());
+            return result;
+        };
         let env = match self.environment(handler) {
             Ok(env) => env,
             Err(reason) => {
@@ -412,13 +611,17 @@ impl HooksRuntime {
         let HookResult::Failed { reason, stderr } = result else {
             return;
         };
+        let message = match handler.execution {
+            HookExecution::Command { .. } => "hook command failed",
+            HookExecution::Callback { .. } => "hook callback failed",
+        };
         tracing::warn!(
             source = %handler.source,
             event = handler.event.name(),
             reason = %reason,
             stderr = %stderr,
             duration_ms = duration.as_millis() as u64,
-            "hook command failed"
+            "{message}"
         );
     }
 
@@ -438,7 +641,7 @@ impl HooksRuntime {
             ),
             None => None,
         };
-        let plugin_root = match handler.plugin_root.as_ref() {
+        let plugin_root = match handler.plugin_root() {
             Some(root) => Some(
                 root.to_str()
                     .ok_or_else(|| "DIM_PLUGIN_ROOT is not UTF-8".to_owned())?
@@ -516,6 +719,59 @@ fn escaped(parts: &[String]) -> String {
     crate::context::block::text(&parts.join("\n"))
 }
 
+fn timeout_reason(timeout: Duration) -> String {
+    let millis = timeout.as_millis();
+    if millis > 0 && millis.is_multiple_of(1000) {
+        format!("timed out after {}s", timeout.as_secs())
+    } else {
+        format!("timed out after {millis}ms")
+    }
+}
+
+fn truncate_hook_output(
+    text: &str,
+    event: HookEvent,
+    source: &HookSourceId,
+    on_truncated: Option<&dyn Fn(HookTruncationEvent)>,
+) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() <= CONTEXT_LIMIT_BYTES {
+        return Some(text.to_owned());
+    }
+    let original_bytes = text.len();
+    let suffix = format!(
+        "\n[truncated by Dim: hook output was {original_bytes} bytes, limit is {CONTEXT_LIMIT_BYTES} bytes]"
+    );
+    let budget = CONTEXT_LIMIT_BYTES.saturating_sub(suffix.len());
+    let mut end = budget.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    tracing::warn!(
+        source = %source,
+        event = event.name(),
+        bytes = original_bytes,
+        limit_bytes = CONTEXT_LIMIT_BYTES,
+        "hook output truncated"
+    );
+    if let Some(record) = on_truncated {
+        record(HookTruncationEvent {
+            source: source.clone(),
+            event: event.name().to_owned(),
+            bytes: original_bytes,
+            limit_bytes: CONTEXT_LIMIT_BYTES,
+        });
+    }
+    let mut truncated = String::with_capacity(end + suffix.len());
+    truncated.push_str(&text[..end]);
+    truncated.push_str(&suffix);
+    debug_assert!(truncated.len() <= CONTEXT_LIMIT_BYTES);
+    Some(truncated)
+}
+
 fn capped(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -531,10 +787,33 @@ fn capped(text: &str) -> Option<String> {
     Some(text[..end].to_owned())
 }
 
-fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
-    match &run.result {
-        HookResult::Failed { .. } => None,
-        HookResult::Blocked { reason } => capped(reason),
+fn contribution_text(event: HookEvent, run: &HookRun, report_ignored: bool) -> Option<String> {
+    if run.is_retired() {
+        return None;
+    }
+    let text = match &run.result {
+        HookResult::Failed { .. } | HookResult::Retired => return None,
+        HookResult::Blocked { reason } => reason.clone(),
+        HookResult::Callback(reply) => {
+            let mut parts: Vec<&str> = Vec::new();
+            let blocking = matches!(
+                event,
+                HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+            );
+            if blocking
+                && matches!(
+                    reply.decision,
+                    Some(HookCallbackDecision::Block | HookCallbackDecision::Deny)
+                )
+                && let Some(reason) = reply.reason.as_deref()
+            {
+                parts.push(reason);
+            }
+            if let Some(context) = reply.additional_context.as_deref() {
+                parts.push(context);
+            }
+            parts.join("\n")
+        }
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
@@ -542,7 +821,9 @@ fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
             }
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(Value::Object(object)) => {
-                    report_ignored_fields(&object);
+                    if report_ignored {
+                        report_ignored_fields(&object);
+                    }
                     let mut parts: Vec<&str> = Vec::new();
                     let blocking = matches!(
                         event,
@@ -561,13 +842,31 @@ fn contribution_of(event: HookEvent, run: &HookRun) -> Option<String> {
                     {
                         parts.push(context);
                     }
-                    capped(&parts.join("\n"))
+                    parts.join("\n")
                 }
-                _ if event == HookEvent::SessionStart => capped(trimmed),
-                _ => None,
+                _ if event == HookEvent::SessionStart => trimmed.to_owned(),
+                _ => return None,
             }
         }
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
     }
+}
+
+fn has_contribution(event: HookEvent, run: &HookRun) -> bool {
+    contribution_text(event, run, false).is_some()
+}
+
+fn contribution_of(
+    event: HookEvent,
+    run: &HookRun,
+    on_truncated: Option<&dyn Fn(HookTruncationEvent)>,
+) -> Option<String> {
+    let text = contribution_text(event, run, true)?;
+    truncate_hook_output(&text, event, &run.source, on_truncated)
 }
 
 #[derive(Default)]
@@ -599,7 +898,17 @@ impl StopOutput {
 }
 
 fn stop_output(run: &HookRun) -> StopOutput {
+    if run.is_retired() {
+        return StopOutput::default();
+    }
     match &run.result {
+        HookResult::Retired => StopOutput::default(),
+        HookResult::Failed { .. } if run.on_failure == OnFailure::Block => StopOutput {
+            decision: StopDecision::Block {
+                reason: Some(format!("Hook {} did not finish", run.source)),
+            },
+            context: None,
+        },
         HookResult::Failed { .. } => StopOutput::default(),
         HookResult::Blocked { reason } => StopOutput {
             decision: StopDecision::Block {
@@ -607,6 +916,20 @@ fn stop_output(run: &HookRun) -> StopOutput {
             },
             context: None,
         },
+        HookResult::Callback(reply) => {
+            let decision = if matches!(
+                reply.decision,
+                Some(HookCallbackDecision::Block | HookCallbackDecision::Deny)
+            ) {
+                StopDecision::Block {
+                    reason: reply.reason.as_deref().and_then(capped),
+                }
+            } else {
+                StopDecision::Allow
+            };
+            let context = reply.additional_context.as_deref().and_then(capped);
+            StopOutput { decision, context }
+        }
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
@@ -665,6 +988,7 @@ fn unloaded_run(handler: &HookHandler) -> HookRun {
         },
         on_failure: handler.on_failure,
         source: handler.source.clone(),
+        callback_lifetime: handler.callback_lifetime().cloned(),
     }
 }
 
@@ -707,6 +1031,7 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     };
     match &run.result {
         HookResult::Blocked { reason } => blocked(reason),
+        HookResult::Callback(_) | HookResult::Retired => PromptDecision::None,
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => {
             PromptDecision::Blocked {
                 message: format!("Hook {} did not finish", handler.source),
@@ -748,10 +1073,24 @@ fn hook_message(source: &HookSourceId, reason: &str) -> String {
 }
 
 fn advice_of(run: &HookRun) -> AdviceReply {
+    if run.is_retired() {
+        return AdviceReply::None;
+    }
     let named = |reason: &str| hook_message(&run.source, &capped(reason).unwrap_or_default());
     match &run.result {
+        HookResult::Retired => AdviceReply::None,
         HookResult::Blocked { reason } => AdviceReply::Deny {
             reason: named(reason),
+        },
+        HookResult::Callback(reply) => match reply.decision {
+            Some(HookCallbackDecision::Deny | HookCallbackDecision::Block) => AdviceReply::Deny {
+                reason: named(reply.reason.as_deref().unwrap_or_default()),
+            },
+            Some(HookCallbackDecision::Ask) => AdviceReply::Ask {
+                reason: named(reply.reason.as_deref().unwrap_or_default()),
+            },
+            Some(HookCallbackDecision::Allow | HookCallbackDecision::Approve) => AdviceReply::Allow,
+            Some(HookCallbackDecision::Defer) | None => AdviceReply::None,
         },
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => AdviceReply::Deny {
             reason: format!("Hook {} did not finish", run.source),
@@ -836,7 +1175,7 @@ fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
 fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
     let stdout = match &run.result {
         HookResult::Success { stdout } => stdout,
-        HookResult::Blocked { .. } => return None,
+        HookResult::Blocked { .. } | HookResult::Callback(_) | HookResult::Retired => return None,
         HookResult::Failed { .. } => {
             return (run.on_failure == OnFailure::Block).then_some(ApprovalDecision::Deny);
         }
@@ -1451,6 +1790,8 @@ impl Branch {
         if after >= through {
             return Ok(false);
         }
+        #[cfg(feature = "testing")]
+        super::testing::wait_operator_consumed(Path::new(&self.runtime.config.cwd)).await;
         let mut request = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: Some(TimelinePosition {
@@ -1855,7 +2196,9 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::SessionStart, None, &[]);
+        let matching = self
+            .runtime
+            .matching(&snapshot, HookEvent::SessionStart, None, &[]);
         if matching.is_empty() || self.session_started(trigger).await? {
             return Ok(());
         }
@@ -1863,29 +2206,41 @@ impl Branch {
             .runtime
             .payload(HookEvent::SessionStart, &self.branch_id);
         payload.insert("source".into(), Value::String("startup".into()));
-        let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
-        let blocks: Vec<InputBlock> = runs
+        let fields = EventFields {
+            branch: self.branch_id.clone(),
+            source: Some("startup".into()),
+            ..EventFields::default()
+        };
+        let runs = self
+            .runtime
+            .run(&matching, &payload, &fields, &self.cancel)
+            .await;
+        if runs
             .iter()
-            .enumerate()
-            .filter_map(|(index, run)| {
-                let context = contribution_of(HookEvent::SessionStart, run)?;
-                Some(raw(
-                    element(
-                        "dim-hooks",
-                        &[("kind", "session-start")],
-                        &escaped(&[context]),
-                    ),
-                    Some(format!("{SESSION_START_KEY}{}", index + 1)),
-                ))
-            })
-            .collect();
-        if !blocks.is_empty() {
+            .any(|run| has_contribution(HookEvent::SessionStart, run))
+        {
             self.write(
                 trigger,
                 InputMode::Append,
-                blocks,
                 Validity::Unstarted,
                 Vec::new(),
+                || {
+                    runs.iter()
+                        .enumerate()
+                        .filter_map(|(index, run)| {
+                            let context =
+                                self.runtime.contribution_of(HookEvent::SessionStart, run)?;
+                            Some(raw(
+                                element(
+                                    "dim-hooks",
+                                    &[("kind", "session-start")],
+                                    &escaped(&[context]),
+                                ),
+                                Some(format!("{SESSION_START_KEY}{}", index + 1)),
+                            ))
+                        })
+                        .collect()
+                },
             )
             .await?;
         }
@@ -1972,8 +2327,14 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, &[]).is_empty();
-        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, &[]).is_empty();
+        let success = !self
+            .runtime
+            .matching(&snapshot, HookEvent::PostToolUse, None, &[])
+            .is_empty();
+        let failure = !self
+            .runtime
+            .matching(&snapshot, HookEvent::PostToolUseFailure, None, &[])
+            .is_empty();
         if !results.iter().any(|item| {
             if item.result.is_error == Some(true) {
                 failure
@@ -2037,7 +2398,7 @@ impl Branch {
         let aliases = self
             .tool_aliases(Some(&data.request_id), trigger, bound)
             .await?;
-        let mut blocks = Vec::new();
+        let mut collected = Vec::new();
         for item in results {
             let Some((name, input)) = calls.remove(&item.call_id) else {
                 continue;
@@ -2048,44 +2409,64 @@ impl Branch {
                 HookEvent::PostToolUse
             };
             let alias = self.alias(&aliases, &name);
-            let matching = handlers(&snapshot, event, Some(&name), &alias);
+            let matching = self.runtime.matching(&snapshot, event, Some(&name), &alias);
             if matching.is_empty() {
                 continue;
             }
+            let fields = EventFields {
+                branch: self.branch_id.clone(),
+                tool_name: Some(name.clone()),
+                tool_input: Some(input.clone()),
+                tool_use_id: Some(item.call_id.clone()),
+                turn_id: Some(data.turn_id.clone()),
+                tool_response: Some(HookCallbackToolResponse {
+                    content: item.result.content.clone(),
+                    is_error: item.result.is_error == Some(true),
+                }),
+                ..EventFields::default()
+            };
             let mut payload = self.runtime.payload(event, &self.branch_id);
             payload.insert("tool_name".into(), Value::String(name.clone()));
             payload.insert("tool_input".into(), Value::Object(input));
             payload.insert("tool_use_id".into(), Value::String(item.call_id.clone()));
             payload.insert("turn_id".into(), Value::String(data.turn_id.clone()));
             payload.insert("tool_response".into(), json!({"content":item.result.content,"is_error":item.result.is_error == Some(true)}));
-            let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
-            let context: Vec<String> = runs
-                .iter()
-                .filter_map(|run| contribution_of(event, run))
-                .collect();
-            if context.is_empty() {
-                continue;
-            }
-            blocks.push(raw(
-                element(
-                    "dim-hooks",
-                    &[
-                        ("kind", "post-tool"),
-                        ("call_id", &item.call_id),
-                        ("tool", &name),
-                    ],
-                    &escaped(&context),
-                ),
-                None,
-            ));
+            let runs = self
+                .runtime
+                .run(&matching, &payload, &fields, &self.cancel)
+                .await;
+            collected.push((item.call_id, name, event, runs));
         }
-        if !blocks.is_empty() {
+        if collected
+            .iter()
+            .any(|(_, _, event, runs)| runs.iter().any(|run| has_contribution(*event, run)))
+        {
             self.write(
                 trigger,
                 InputMode::Append,
-                blocks,
                 Validity::Branch,
                 Vec::new(),
+                || {
+                    let mut blocks = Vec::new();
+                    for (call_id, name, event, runs) in &collected {
+                        let context: Vec<String> = runs
+                            .iter()
+                            .filter_map(|run| self.runtime.contribution_of(*event, run))
+                            .collect();
+                        if context.is_empty() {
+                            continue;
+                        }
+                        blocks.push(raw(
+                            element(
+                                "dim-hooks",
+                                &[("kind", "post-tool"), ("call_id", call_id), ("tool", name)],
+                                &escaped(&context),
+                            ),
+                            None,
+                        ));
+                    }
+                    blocks
+                },
             )
             .await?;
         }
@@ -2100,7 +2481,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::Stop, None, &[]);
+        let matching = self.runtime.matching(&snapshot, HookEvent::Stop, None, &[]);
         if matching.is_empty() {
             return Ok(());
         }
@@ -2111,18 +2492,22 @@ impl Branch {
         }
         let mut payload = self.runtime.payload(HookEvent::Stop, &self.branch_id);
         payload.insert("stop_hook_active".into(), Value::Bool(round > 0));
-        let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
+        let fields = EventFields {
+            branch: self.branch_id.clone(),
+            stop_hook_active: Some(round > 0),
+            ..EventFields::default()
+        };
+        let runs = self
+            .runtime
+            .run(&matching, &payload, &fields, &self.cancel)
+            .await;
         let outputs: Vec<StopOutput> = runs.iter().map(stop_output).collect();
         for (run, output) in runs.iter().zip(&outputs) {
             if matches!(output.decision, StopDecision::Block { reason: None }) {
                 tracing::warn!(source = %run.source, event = HookEvent::Stop.name(), "Stop block carried no reason; it writes no follow-up");
             }
         }
-        let mut parts: Vec<String> = outputs
-            .iter()
-            .filter_map(|out| out.block_reason().map(str::to_owned))
-            .collect();
-        if parts.is_empty() {
+        if !outputs.iter().any(|out| out.block_reason().is_some()) {
             if !outputs.iter().any(StopOutput::is_blocked)
                 && outputs.iter().any(|out| out.context.is_some())
             {
@@ -2130,14 +2515,33 @@ impl Branch {
             }
             return Ok(());
         }
-        parts.extend(outputs.iter().filter_map(|out| out.context.clone()));
-        let follow_up = element("dim-hooks", &[("kind", "follow-up")], &escaped(&parts));
+        let build_blocks = || {
+            let mut parts: Vec<String> = Vec::new();
+            let mut contexts: Vec<String> = Vec::new();
+            for (run, out) in runs.iter().zip(&outputs) {
+                if run.is_retired() {
+                    continue;
+                }
+                if let Some(reason) = out.block_reason() {
+                    parts.push(reason.to_owned());
+                }
+                if let Some(context) = &out.context {
+                    contexts.push(context.clone());
+                }
+            }
+            if parts.is_empty() {
+                return Vec::new();
+            }
+            parts.extend(contexts);
+            let follow_up = element("dim-hooks", &[("kind", "follow-up")], &escaped(&parts));
+            vec![raw(follow_up, None)]
+        };
         self.write(
             trigger,
             InputMode::Queue,
-            vec![raw(follow_up, None)],
             Validity::Branch,
             vec![format!("{FOLLOW_UP_TAG}{}", round + 1)],
+            build_blocks,
         )
         .await?;
         Ok(())
@@ -2230,7 +2634,11 @@ impl Branch {
                 run: AdvisorRun::HooksIdle,
             });
         };
-        if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
+        if self
+            .runtime
+            .matching(&snapshot, HookEvent::PreToolUse, None, &[])
+            .is_empty()
+        {
             return Ok(AdvisorOutcome {
                 reply: AdviceReply::None,
                 run: AdvisorRun::HooksIdle,
@@ -2248,7 +2656,7 @@ impl Branch {
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let alias = self.alias(&aliases, &request.call.name);
-        let matching = handlers(
+        let matching = self.runtime.matching(
             &snapshot,
             HookEvent::PreToolUse,
             Some(&request.call.name),
@@ -2260,6 +2668,18 @@ impl Branch {
                 run: AdvisorRun::HooksIdle,
             });
         }
+        let permission_decision = match request.decision {
+            Decision::Allow => "allow",
+            _ => "ask",
+        };
+        let mut fields = EventFields {
+            branch: self.branch_id.clone(),
+            tool_name: Some(request.call.name.clone()),
+            tool_input: Some(request.call.input.clone()),
+            risk: request.risk.clone(),
+            permission_decision: Some(permission_decision.to_owned()),
+            ..EventFields::default()
+        };
         let mut payload = self.runtime.payload(HookEvent::PreToolUse, &self.branch_id);
         payload.insert("tool_name".into(), Value::String(request.call.name.clone()));
         payload.insert(
@@ -2272,13 +2692,7 @@ impl Branch {
         );
         payload.insert(
             "permission_decision".into(),
-            Value::String(
-                match request.decision {
-                    Decision::Allow => "allow",
-                    _ => "ask",
-                }
-                .into(),
-            ),
+            Value::String(permission_decision.into()),
         );
         if let BranchSource::Tool {
             call_id, turn_id, ..
@@ -2286,6 +2700,8 @@ impl Branch {
         {
             payload.insert("tool_use_id".into(), Value::String(call_id.clone()));
             payload.insert("turn_id".into(), Value::String(turn_id.clone()));
+            fields.tool_use_id = Some(call_id.clone());
+            fields.turn_id = Some(turn_id.clone());
         }
         let unload = async {
             tokio::select! {
@@ -2298,6 +2714,7 @@ impl Branch {
         let mut run = Box::pin(self.runtime.run_ordered(
             &matching,
             &payload,
+            &fields,
             &token,
             None,
             |handler, run| {
@@ -2324,6 +2741,9 @@ impl Branch {
         let mut ask = None;
         let mut allowed = Vec::new();
         for (reply, handler) in replies {
+            if handler.is_retired() {
+                continue;
+            }
             match reply {
                 AdviceReply::Deny { reason } => {
                     return Ok(AdvisorOutcome {
@@ -2363,14 +2783,17 @@ impl Branch {
         })
     }
 
-    async fn write(
+    async fn write<F>(
         &self,
         trigger: u64,
         mode: InputMode,
-        blocks: Vec<InputBlock>,
         validity: Validity,
         tags: Vec<String>,
-    ) -> dim_agent_runtime::Result<()> {
+        build_blocks: F,
+    ) -> dim_agent_runtime::Result<()>
+    where
+        F: FnOnce() -> Vec<InputBlock>,
+    {
         let mut checked = trigger;
         loop {
             let consumed = {
@@ -2393,6 +2816,11 @@ impl Branch {
             }
             if view.consumed > checked {
                 continue;
+            }
+            let blocks = build_blocks();
+            if blocks.is_empty() {
+                tracing::warn!("hook output dropped: all contributing callbacks retired");
+                return Ok(());
             }
             if let Err(error) = append_own(
                 &self.timeline,
@@ -2455,8 +2883,9 @@ async fn approval_point(
         payload.insert("message".into(), Value::String(data.reason.clone()));
         let owner = runtime.clone();
         let cancel = runtime.cancel.clone();
+        let notify_fields = EventFields::for_branch(branch_id);
         runtime.tasks.spawn(async move {
-            let _ = owner.run(&noticed, &payload, &cancel).await;
+            let _ = owner.run(&noticed, &payload, &notify_fields, &cancel).await;
         });
     }
 
@@ -2468,7 +2897,8 @@ async fn approval_point(
     for (key, value) in fields {
         payload.insert(key, value);
     }
-    let runs = runtime.run(&asking, &payload, cancel).await;
+    let ask_fields = EventFields::for_branch(branch_id);
+    let runs = runtime.run(&asking, &payload, &ask_fields, cancel).await;
     let expected = runs.len();
     let paired: Vec<(HookHandler, HookRun)> = asking
         .into_iter()
@@ -2646,12 +3076,14 @@ mod tests {
         let handler = HookHandler {
             event: HookEvent::UserPromptSubmit,
             source: HookSourceId::User,
-            plugin_root: None,
-            command: String::new(),
-            command_windows: None,
             timeout: Duration::from_secs(30),
             on_failure: OnFailure::Continue,
             asynchronous: false,
+            execution: HookExecution::Command {
+                plugin_root: None,
+                command: String::new(),
+                command_windows: None,
+            },
         };
         let run = HookRun {
             result: HookResult::Success {
@@ -2659,6 +3091,7 @@ mod tests {
             },
             on_failure: OnFailure::Continue,
             source: handler.source.clone(),
+            callback_lifetime: None,
         };
         let PromptDecision::Context(context) = prompt_decision(&handler, &run) else {
             panic!("a JSON array on stdout is context");
@@ -2685,10 +3118,17 @@ mod tests {
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
             let run = HookRun {
                 result: runtime
-                    .run_one(&matching[0], Vec::new(), &runtime.cancel, None)
+                    .run_one(
+                        &matching[0],
+                        Vec::new(),
+                        &EventFields::for_branch("main"),
+                        &runtime.cancel,
+                        None,
+                    )
                     .await,
                 on_failure: matching[0].on_failure,
                 source: matching[0].source.clone(),
+                callback_lifetime: None,
             };
             assert!(
                 matches!(&run.result, HookResult::Failed { stderr, .. } if stderr.as_str() == "bad config\n"),
@@ -2697,7 +3137,7 @@ mod tests {
                 run.result
             );
             assert_eq!(
-                contribution_of(event, &run),
+                contribution_of(event, &run, None),
                 None,
                 "{} wrote a block",
                 event.name()
@@ -2728,10 +3168,17 @@ mod tests {
         unload.cancel();
         let run = HookRun {
             result: runtime
-                .run_one(handler, Vec::new(), &cancel, Some(&unload))
+                .run_one(
+                    handler,
+                    Vec::new(),
+                    &EventFields::for_branch("main"),
+                    &cancel,
+                    Some(&unload),
+                )
                 .await,
             on_failure: handler.on_failure,
             source: handler.source.clone(),
+            callback_lifetime: None,
         };
         assert!(
             matches!(
@@ -2752,6 +3199,7 @@ mod tests {
             result,
             on_failure: OnFailure::Continue,
             source: HookSourceId::User,
+            callback_lifetime: None,
         };
         let blocks = [
             HookResult::Blocked {
@@ -2785,6 +3233,34 @@ mod tests {
             !failed.is_blocked() && failed.block_reason().is_none(),
             "a failure counted as a block"
         );
+        let blocking_failure = stop_output(&HookRun {
+            result: HookResult::Failed {
+                reason: "timed out after 50ms".into(),
+                stderr: String::new(),
+            },
+            on_failure: OnFailure::Block,
+            source: HookSourceId::Plugin("stop-guard".into()),
+            callback_lifetime: None,
+        });
+        assert!(blocking_failure.is_blocked());
+        assert_eq!(
+            blocking_failure.block_reason(),
+            Some("Hook plugin:stop-guard did not finish")
+        );
+        let retired_lifetime = CancellationToken::new();
+        retired_lifetime.cancel();
+        let retired_stop = stop_output(&HookRun {
+            result: HookResult::Callback(HookCallbackReply {
+                decision: Some(HookCallbackDecision::Block),
+                reason: Some("stale stop block".into()),
+                ..HookCallbackReply::default()
+            }),
+            on_failure: OnFailure::Block,
+            source: HookSourceId::Plugin("stop-guard".into()),
+            callback_lifetime: Some(retired_lifetime),
+        });
+        assert!(!retired_stop.is_blocked());
+        assert!(retired_stop.block_reason().is_none());
     }
 
     #[test]
@@ -2793,6 +3269,7 @@ mod tests {
             result,
             on_failure,
             source: HookSourceId::User,
+            callback_lifetime: None,
         };
         let stdout = |text: &str| HookResult::Success {
             stdout: text.into(),
@@ -2932,20 +3409,136 @@ mod tests {
             },
             on_failure: OnFailure::Continue,
             source: HookSourceId::User,
+            callback_lifetime: None,
         };
         assert_eq!(
-            contribution_of(HookEvent::SessionStart, &run(object)).as_deref(),
+            contribution_of(HookEvent::SessionStart, &run(object), None).as_deref(),
             Some("start context"),
             "a SessionStart hook contributed its decision"
         );
         assert_eq!(
-            contribution_of(HookEvent::SessionStart, &run("plain text")).as_deref(),
+            contribution_of(HookEvent::SessionStart, &run("plain text"), None).as_deref(),
             Some("plain text"),
             "plain text stopped being the SessionStart context"
         );
-        let both = contribution_of(HookEvent::PostToolUse, &run(object)).expect("a contribution");
+        let both =
+            contribution_of(HookEvent::PostToolUse, &run(object), None).expect("a contribution");
         assert!(both.contains("blocking reason"), "{both}");
         assert!(both.contains("start context"), "{both}");
+    }
+
+    #[test]
+    fn oversized_hook_output_truncates_on_utf8_boundary_with_marker_and_warn() {
+        type CapturedEvent = (tracing::Level, std::collections::BTreeMap<String, String>);
+        #[derive(Clone, Default)]
+        struct CapturedLog {
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+        struct CapturedFields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for CapturedFields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().into(), value.to_string());
+            }
+        }
+        impl tracing::Subscriber for CapturedLog {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = std::collections::BTreeMap::new();
+                event.record(&mut CapturedFields(&mut fields));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), fields));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let exact = "a".repeat(CONTEXT_LIMIT_BYTES);
+        let recorded = Mutex::new(Vec::new());
+        let untouched = truncate_hook_output(
+            &exact,
+            HookEvent::SessionStart,
+            &HookSourceId::Plugin("superpowers".into()),
+            Some(&|event| recorded.lock().unwrap().push(event)),
+        )
+        .expect("exact limit output kept");
+        assert_eq!(untouched.len(), CONTEXT_LIMIT_BYTES);
+        assert!(!untouched.contains("[truncated by Dim:"));
+        assert!(recorded.lock().unwrap().is_empty());
+
+        let log = CapturedLog::default();
+        let multibyte = "汉".repeat(6000) + &"🚀".repeat(620);
+        let original_bytes = multibyte.len();
+        assert_eq!(original_bytes, 20_480);
+        let run = HookRun {
+            result: HookResult::Callback(HookCallbackReply {
+                additional_context: Some(multibyte),
+                ..HookCallbackReply::default()
+            }),
+            on_failure: OnFailure::Continue,
+            source: HookSourceId::Plugin("superpowers".into()),
+            callback_lifetime: None,
+        };
+        let truncated = tracing::subscriber::with_default(log.clone(), || {
+            contribution_of(
+                HookEvent::SessionStart,
+                &run,
+                Some(&|event| recorded.lock().unwrap().push(event)),
+            )
+            .expect("oversized output truncated")
+        });
+        let expected_suffix =
+            "\n[truncated by Dim: hook output was 20480 bytes, limit is 16384 bytes]";
+        assert!(
+            truncated.ends_with(expected_suffix),
+            "missing truncation suffix: {truncated:?}"
+        );
+        assert!(
+            truncated.len() <= CONTEXT_LIMIT_BYTES,
+            "truncated output {} exceeded limit {}",
+            truncated.len(),
+            CONTEXT_LIMIT_BYTES
+        );
+        let prefix = truncated.strip_suffix(expected_suffix).unwrap();
+        assert!(prefix.chars().all(|ch| ch == '汉' || ch == '🚀'));
+        assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+
+        let entries = recorded.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].source,
+            HookSourceId::Plugin("superpowers".into())
+        );
+        assert_eq!(entries[0].event, "SessionStart");
+        assert_eq!(entries[0].bytes, 20_480);
+        assert_eq!(entries[0].limit_bytes, CONTEXT_LIMIT_BYTES);
+
+        let events = log.events.lock().unwrap();
+        assert!(
+            events.iter().any(|(level, fields)| {
+                *level == tracing::Level::WARN
+                    && fields.get("message").map(String::as_str) == Some("hook output truncated")
+                    && fields.get("source").map(String::as_str) == Some("plugin:superpowers")
+                    && fields.get("event").map(String::as_str) == Some("SessionStart")
+                    && fields.get("bytes").map(String::as_str) == Some("20480")
+                    && fields.get("limit_bytes").map(String::as_str) == Some("16384")
+            }),
+            "expected WARN hook output truncated event, got {events:?}"
+        );
     }
 
     #[cfg(unix)]
