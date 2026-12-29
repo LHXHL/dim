@@ -1634,15 +1634,6 @@ async fn concurrent_stops_at_fifo_cap_preserve_linearizable_cancellations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edit_while_stop_waits_still_withdraws_latest_version() {
-    stop_edit_race(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn edit_after_stop_appended_withdraws_latest_version() {
-    stop_edit_race(true).await;
-}
-
-async fn stop_edit_race(after_append: bool) {
     use dim_app_server::storage::timeline_testing::hold_publication;
     let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
     let store = super::deletion::Store::new();
@@ -1693,31 +1684,16 @@ async fn stop_edit_race(after_append: bool) {
     assert_ok(&queued);
     let original_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
     line.reached(line.timeline().committed()).await.unwrap();
-    let mut gate = hold_publication(
-        id,
-        "main",
-        if after_append {
-            "input/withdraw"
-        } else {
-            "input/message"
-        },
-    );
+    let mut gate = hold_publication(id, "main", "input/message");
     let stop = json!({"sessionId": id, "branchId": "main", "submissionId": submission});
-    let first = if after_append {
-        stopper.send("session.stop", stop.clone()).await
-    } else {
-        client
-            .send(
-                "session.submit",
-                json!({
-                    "sessionId": id,
-                    "branchId": "main",
-                    "text": "C",
-                    "mode": "queue",
-                }),
-            )
-            .await
-    };
+    client
+        .send(
+            "session.submit",
+            json!({
+                "sessionId": id, "branchId": "main", "text": "C", "mode": "queue",
+            }),
+        )
+        .await;
     settled("publication gate arrived", gate.arrived()).await;
     let through = line.timeline().committed();
     let edit = client
@@ -1737,11 +1713,7 @@ async fn stop_edit_race(after_append: bool) {
         }
     })
     .await;
-    let stopping = if after_append {
-        first
-    } else {
-        stopper.send("session.stop", stop).await
-    };
+    let stopping = stopper.send("session.stop", stop).await;
     gate.release();
     let updated = client.response(edit).await;
     assert_eq!(updated["result"]["status"], "updated", "{updated}");
@@ -1772,20 +1744,323 @@ async fn stop_edit_race(after_append: bool) {
         .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
         .count();
     assert!(!consumed, "edited B must not be consumed");
-    assert_eq!(
-        starts,
-        if after_append { 1 } else { 2 },
-        "edited B must not start a turn"
+    assert_eq!(starts, 2, "edited B must not start a turn");
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == original_id
+        )),
+        "stop after committed edit must not write a stale withdraw for the replaced id"
     );
-    if !after_append {
-        assert!(
-            !events.iter().any(|event| matches!(
-                &event.kind,
-                EventKind::InputWithdraw(data) if data.input_id == original_id
-            )),
-            "stop after committed edit must not write a stale withdraw for the replaced id"
-        );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_before_submission_withdrawal_writes_no_withdrawal() {
+    submission_end_race(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_withdrawal_before_edit_and_branch_end_wins() {
+    submission_end_race(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_end_before_submission_deletion_deletes_once() {
+    submission_end_race(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_deletion_before_branch_end_deletes_once() {
+    submission_end_race(true, false).await;
+}
+
+async fn held_submission_branch(
+    store: &super::deletion::Store,
+) -> (
+    RunningServer,
+    Client,
+    dim_agent_runtime::Session,
+    String,
+    StoppingHoldTool,
+) {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    let held = StoppingHoldTool::default();
+    let (server, agent) = launch_with_agent(Arc::new(held.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(), "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session = agent
+        .get_session(created["result"]["sessionId"].as_str().unwrap())
+        .unwrap();
+    let child = session
+        .branch(
+            "main".into(),
+            0,
+            dim_agent_runtime::BranchOptions {
+                prompt: "tool:hold {}".into(),
+                source: dim_agent_types::BranchSource::Host {
+                    operation_id: "open".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    settled("child in tools", held.entered.notified()).await;
+    (server, client, session, child, held)
+}
+
+async fn submission_end_race(released: bool, end_first: bool) {
+    use dim_agent_capabilities::agent_loop::testing::hold_external_stop;
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, mut client, session, child, held) = held_submission_branch(&store).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let id = session.id();
+    let line = session.line(&child).unwrap();
+    if released {
+        let interrupt = session.interrupt(&child, "stop opener".into()).unwrap();
+        line.reached(interrupt).await.unwrap();
     }
+    let submission = uuid::Uuid::new_v4().to_string();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id, "branchId": child, "submissionId": submission,
+                "text": "B", "mode": if released { "steer" } else { "queue" },
+            }),
+        )
+        .await;
+    assert_ok(&submitted);
+    let input = submitted["result"]["event"]["id"].as_str().unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let before = end_first.then(|| hold_external_stop(input.to_owned()));
+    let mut gate = hold_publication(
+        id,
+        &child,
+        if end_first {
+            "branch/end"
+        } else if released {
+            "input/deleted"
+        } else {
+            "input/withdraw"
+        },
+    );
+    let stop = stopper
+        .send(
+            "session.stop",
+            json!({
+                "sessionId": id, "branchId": child, "submissionId": submission,
+            }),
+        )
+        .await;
+    let mut edit = None;
+    let resume = if let Some((arrived, resume)) = before {
+        settled("stop before commit", arrived).await.unwrap();
+        Some(resume)
+    } else {
+        settled("stop committed", gate.arrived()).await;
+        if !released {
+            let (arrived, resume) = hold_external_stop(input.to_owned());
+            edit = Some(
+                client
+                    .send(
+                        "session.input.update",
+                        json!({
+                            "sessionId": id, "branchId": child, "inputId": input,
+                            "user": {"content": [{"type": "text", "text": "edited B"}]},
+                        }),
+                    )
+                    .await,
+            );
+            settled("edit waits for withdrawal", arrived).await.unwrap();
+            resume.send(()).unwrap();
+        }
+        None
+    };
+    let mut closed = dim_agent_capabilities::timeline_tree::testing::hold_end_record(id, &child);
+    let ending = tokio::spawn({
+        let session = session.clone();
+        let child = child.clone();
+        async move {
+            session
+                .end_branch(
+                    &child,
+                    dim_agent_types::BranchSource::Host {
+                        operation_id: "end".into(),
+                    },
+                )
+                .await
+        }
+    });
+    if let Some(resume) = resume {
+        settled("branch end committed", gate.arrived()).await;
+        let through = line.timeline().committed();
+        resume.send(()).unwrap();
+        tokio::select! {
+            reply = settled("stop response", stopper.response(stop)) => {
+                assert_eq!(reply["result"]["outcome"], "none", "{reply}");
+            }
+            _ = async {
+                while line.timeline().committed() == through {
+                    tokio::task::yield_now().await;
+                }
+            } => {
+                panic!("stop committed another event after branch end");
+            }
+        }
+    } else {
+        settled("branch end behind stop", async {
+            while !line.ended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        gate.release();
+        let reply = settled("stop response", stopper.response(stop)).await;
+        let expected = if released { "turnStopped" } else { "withdrawn" };
+        assert_eq!(reply["result"]["outcome"], expected, "{reply}");
+    }
+    gate.release();
+    if let Some(edit) = edit {
+        let updated = client.response(edit).await;
+        assert_eq!(updated["result"]["status"], "notHeld", "{updated}");
+    }
+    held.release.notify_one();
+    settled("branch closed", closed.arrived()).await;
+    closed.release();
+    settled("branch ended", ending).await.unwrap().unwrap();
+    let events = dim_agent_runtime::testing::timeline_events(
+        line.timeline(),
+        dim_agent_runtime::TimelineQueryScope::Branch,
+        ..,
+    )
+    .await
+    .unwrap();
+    let withdrawals = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == input),
+    );
+    assert_eq!(withdrawals.count(), usize::from(!end_first && !released));
+    let deletions = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input),
+    );
+    assert_eq!(deletions.count(), 1);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_stop_waits_for_withdrawal_after_waiter_drops() {
+    use dim_agent_capabilities::agent_loop::{
+        SubmissionStopOutcome, input_queue::InputQueue, stop_submission,
+    };
+    use dim_agent_capabilities::timeline_tree::session_tree;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, _client, session, child, held) = held_submission_branch(&store).await;
+    let line = session.line(&child).unwrap();
+    let tree = session_tree(&session).unwrap();
+    let queued = session
+        .submit("B".into(), dim_agent_types::InputMode::Queue, &child)
+        .await
+        .unwrap();
+    line.reached(queued.sequence).await.unwrap();
+    let mut gate = hold_publication(session.id(), &child, "input/withdraw");
+    {
+        let queue = line.service::<InputQueue>().unwrap();
+        let withdrawal = queue.withdraw(dim_agent_types::InputWithdrawData {
+            input_id: queued.id.clone(),
+            reason: None,
+            steer: None,
+        });
+        tokio::pin!(withdrawal);
+        assert!(futures_util::poll!(&mut withdrawal).is_pending());
+        settled("withdrawal committed", gate.arrived()).await;
+    }
+    let through = line.timeline().committed();
+    let stop = stop_submission(&line, &tree, &queued.id, queued.sequence, None);
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    assert_eq!(line.timeline().committed(), through);
+    gate.release();
+    assert_eq!(
+        settled("stop after dropped waiter", stop).await.unwrap(),
+        SubmissionStopOutcome::None
+    );
+    let events = branch_events(&session, &child, ..).await.unwrap();
+    let withdrawals = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputWithdraw(data) if data.input_id == queued.id),
+    );
+    assert_eq!(withdrawals.count(), 1);
+    held.release.notify_one();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_stop_interrupted_before_branch_close_never_returns_none() {
+    use dim_agent_capabilities::agent_loop::{SubmissionStopOutcome, stop_submission};
+    use dim_agent_capabilities::timeline_tree::{SessionTreeExt, session_tree};
+    let store = super::deletion::Store::new();
+    let (server, _client, session, child, held) = held_submission_branch(&store).await;
+    let line = session.line(&child).unwrap();
+    let tree = session_tree(&session).unwrap();
+    let events = branch_events(&session, &child, ..).await.unwrap();
+    let opener = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::InputMessage(_)))
+        .unwrap();
+    let stop = stop_submission(&line, &tree, &opener.id, opener.sequence, None);
+    tokio::pin!(stop);
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        session.id(),
+        &child,
+        "stop/interrupt",
+    );
+    tokio::select! {
+        _ = settled("interrupt committed", gate.arrived()) => {},
+        result = &mut stop => panic!("stop returned before interrupt publication: {result:?}"),
+    }
+    let mut closed =
+        dim_agent_capabilities::timeline_tree::testing::hold_end_record(session.id(), &child);
+    let ending = tokio::spawn(async move {
+        session
+            .end_branch(
+                &child,
+                dim_agent_types::BranchSource::Host {
+                    operation_id: "end".into(),
+                },
+            )
+            .await
+    });
+    settled("end committed", async {
+        while !line.ended() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    gate.release();
+    held.release.notify_one();
+    settled("branch closed", closed.arrived()).await;
+    closed.release();
+    settled("branch ended", ending).await.unwrap().unwrap();
+    assert!(matches!(
+        settled("stop after branch closed", stop).await,
+        Ok(SubmissionStopOutcome::TurnStopped { .. })
+            | Err(dim_agent_runtime::AgentError::PublicationUnknown(_))
+    ));
     server.shutdown();
     server.join().await.unwrap();
 }

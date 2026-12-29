@@ -20,7 +20,7 @@ use crate::{
     workspace_tools::tool_binding::ToolBinding,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Line, LoopPhase,
     LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
     QueryPick, QuerySelect, QuerySpec, QueryValue, Result, StateCell, Timeline, TimelineQuery,
     TimelineQueryScope,
@@ -192,7 +192,7 @@ enum LoopDriver {
 
 type ExternalStop = dyn Fn(&str, String) -> Result<Option<u64>> + Send + Sync;
 type ExternalSubmissionStop =
-    dyn Fn(&str, String) -> Result<Option<StopSubmissionAction>> + Send + Sync;
+    dyn Fn(&Line, &str, String) -> Result<Option<StopSubmissionAction>> + Send + Sync;
 
 struct ExternalLoop {
     observable: Arc<StateCell<LoopSnapshot>>,
@@ -247,7 +247,7 @@ pub mod testing {
         (wait, release)
     }
 
-    pub(super) fn before_external_stop(turn_id: &str) {
+    pub(super) fn pause_if_held(turn_id: &str) {
         let mut holds = HOLDS.lock().unwrap();
         if let Some(index) = holds.iter().position(|(id, ..)| id == turn_id) {
             let (_, arrived, resume) = holds.swap_remove(index);
@@ -265,7 +265,7 @@ pub fn external_agent_loop(
     branch_lifecycle: Arc<BranchLifecycle>,
     lifecycle: CancellationToken,
     stop_turn: impl Fn(&str, String) -> Result<Option<u64>> + Send + Sync + 'static,
-    stop_submission: impl Fn(&str, String) -> Result<Option<StopSubmissionAction>>
+    stop_submission: impl Fn(&Line, &str, String) -> Result<Option<StopSubmissionAction>>
     + Send
     + Sync
     + 'static,
@@ -282,7 +282,7 @@ pub fn external_agent_loop(
 }
 
 pub async fn stop_submission(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     tree: &crate::timeline_tree::TimelineTree,
     initial_input_id: &str,
     initial_sequence: u64,
@@ -294,7 +294,7 @@ pub async fn stop_submission(
     let mut input_seq = initial_sequence;
     let wait_seq = loop {
         queue.wait_dispatched(input_seq).await?;
-        match input_queue::inspect_for_stop(&queue, &input_id, reason.clone(), line.ended())? {
+        match input_queue::inspect_for_stop(&queue, &input_id, reason.clone(), line)? {
             input_queue::StopInspection::Ended => return Ok(SubmissionStopOutcome::None),
             input_queue::StopInspection::WaitWithdrawal(seq) => {
                 queue.wait_dispatched(seq).await?;
@@ -305,7 +305,9 @@ pub async fn stop_submission(
                 if let input_queue::Withdrawal::Deleted { sequence } = withdrawal {
                     return Ok(SubmissionStopOutcome::Withdrawn { sequence });
                 }
-                input_seq = input_seq.max(seq);
+                return Err(AgentError::PublicationUnknown(format!(
+                    "withdrawal {seq} was accepted, but the input was no longer held"
+                )));
             }
             input_queue::StopInspection::Released { wait_seq } => break wait_seq,
             input_queue::StopInspection::Missing { through } => {
@@ -325,7 +327,7 @@ pub async fn stop_submission(
 }
 
 async fn stop_released(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     input_id: &str,
     wait_seq: u64,
     reason: Option<String>,
@@ -336,27 +338,38 @@ async fn stop_released(
     let action = match &owner.0 {
         LoopDriver::Native(native) => {
             native.ensure_open_agent()?;
-            native.stop_submission_inner(input_id, interrupt_reason)?
+            native.stop_submission_inner(line, input_id, interrupt_reason)?
         }
         LoopDriver::External(external) => {
             external.ensure_open_agent()?;
             #[cfg(feature = "testing")]
-            testing::before_external_stop(input_id);
-            (external.stop_submission)(input_id, interrupt_reason)?
+            testing::pause_if_held(input_id);
+            (external.stop_submission)(line, input_id, interrupt_reason)?
         }
     };
-    match action {
-        Some(StopSubmissionAction::Turn { turn_id, interrupt }) => {
-            let sequence = line.wait_turn_stopped(&turn_id, interrupt).await?;
-            Ok(SubmissionStopOutcome::TurnStopped { sequence })
-        }
+    let unknown = |error: AgentError| {
+        AgentError::PublicationUnknown(format!(
+            "stop for input {input_id} was accepted, but its outcome could not be confirmed: {error}"
+        ))
+    };
+    let sequence = match action {
+        Some(StopSubmissionAction::Turn { turn_id, interrupt }) => line
+            .wait_turn_stopped(&turn_id, interrupt)
+            .await
+            .map_err(unknown)?,
         Some(StopSubmissionAction::Deleted { sequence }) => {
-            line.context().wait_published(sequence).await?;
-            line.reached(sequence).await.map_err(AgentError::from)?;
-            Ok(SubmissionStopOutcome::TurnStopped { sequence })
+            line.context()
+                .wait_published(sequence)
+                .await
+                .map_err(unknown)?;
+            line.reached(sequence)
+                .await
+                .map_err(|error| unknown(error.into()))?;
+            sequence
         }
-        None => Ok(SubmissionStopOutcome::None),
-    }
+        None => return Ok(SubmissionStopOutcome::None),
+    };
+    Ok(SubmissionStopOutcome::TurnStopped { sequence })
 }
 
 struct NativeAgentLoop {
@@ -411,7 +424,7 @@ impl From<AgentError> for LoopOperationError {
 }
 
 pub async fn submit_prepared(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     through: u64,
     input: InputMessageData,
     model: ModelId,
@@ -458,7 +471,7 @@ pub async fn submit_prepared(
 }
 
 fn start_prepared(
-    line: &dim_agent_runtime::Line,
+    line: &Line,
     through: u64,
     mut input: InputMessageData,
     model: ModelId,
@@ -577,7 +590,7 @@ impl AgentLoop {
             LoopDriver::External(external) => {
                 external.ensure_open()?;
                 #[cfg(feature = "testing")]
-                testing::before_external_stop(&turn_id);
+                testing::pause_if_held(&turn_id);
                 (external.stop_turn)(&turn_id, reason).map_err(LoopOperationError::from)
             }
         }
@@ -749,6 +762,7 @@ impl NativeAgentLoop {
     }
     fn stop_submission_inner(
         &self,
+        line: &Line,
         input_id: &str,
         reason: String,
     ) -> Result<Option<StopSubmissionAction>> {
@@ -791,16 +805,16 @@ impl NativeAgentLoop {
         if pending[index].id != input_id {
             return Ok(None);
         }
-        let event = self.timeline.append(
-            EventKind::InputDeleted(InputDeletedData {
-                input_id: input_id.to_owned(),
-            })
-            .into(),
-        )?;
+        #[cfg(feature = "testing")]
+        testing::pause_if_held(input_id);
+        let Some(sequence) = line.append_if_active(EventKind::InputDeleted(InputDeletedData {
+            input_id: input_id.to_owned(),
+        }))?
+        else {
+            return Ok(None);
+        };
         pending.remove(index);
-        Ok(Some(StopSubmissionAction::Deleted {
-            sequence: event.sequence,
-        }))
+        Ok(Some(StopSubmissionAction::Deleted { sequence }))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
         if slot.is_some()
@@ -2885,7 +2899,8 @@ mod tests {
         native.ensure_open_agent().unwrap();
         host.root().view(plugin).unwrap().restart().await.unwrap();
         session.idle("main").await.unwrap();
-        let outcome = native.stop_submission_inner(&b.id, "User interrupted the run.".into());
+        let outcome =
+            native.stop_submission_inner(&line, &b.id, "User interrupted the run.".into());
         if let Ok(Some(StopSubmissionAction::Deleted { sequence })) = &outcome {
             line.context().wait_published(*sequence).await.unwrap();
             line.reached(*sequence).await.unwrap();

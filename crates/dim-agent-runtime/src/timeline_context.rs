@@ -441,7 +441,7 @@ impl BranchRuntime {
         data.validate()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))
     }
-    fn admit_input(&self) -> Result<()> {
+    pub(crate) fn admit_input(&self) -> Result<()> {
         if self.ended() {
             return Err(AgentError::BranchEnded(self.id.clone()));
         }

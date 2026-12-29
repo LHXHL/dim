@@ -148,6 +148,7 @@ impl RunnerState {
 
     fn stop_submission(
         &self,
+        line: &dim_agent_runtime::Line,
         input_id: &str,
         reason: String,
     ) -> dim_agent_runtime::Result<Option<StopSubmissionAction>> {
@@ -185,17 +186,15 @@ impl RunnerState {
         if pending[index].id != input_id {
             return Ok(None);
         }
-        let event = self.timeline.append(
-            EventKind::InputDeleted(InputDeletedData {
-                input_id: input_id.to_owned(),
-            })
-            .into(),
-        )?;
+        let Some(sequence) = line.append_if_active(EventKind::InputDeleted(InputDeletedData {
+            input_id: input_id.to_owned(),
+        }))?
+        else {
+            return Ok(None);
+        };
         claimed.insert(input_id.to_owned());
         pending.remove(index);
-        Ok(Some(StopSubmissionAction::Deleted {
-            sequence: event.sequence,
-        }))
+        Ok(Some(StopSubmissionAction::Deleted { sequence }))
     }
 
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
@@ -1610,7 +1609,9 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 branch_lifecycle,
                 lifecycle,
                 move |id, reason| runner.stop_turn(id, reason),
-                move |input_id, reason| submission_runner.stop_submission(input_id, reason),
+                move |line, input_id, reason| {
+                    submission_runner.stop_submission(line, input_id, reason)
+                },
             );
 
             let teardown = state.clone();

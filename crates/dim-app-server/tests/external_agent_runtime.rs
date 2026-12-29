@@ -2774,6 +2774,115 @@ async fn external_steer_during_running_turn_is_disarmed_without_stopping_running
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_branch_end_before_submission_deletion_deletes_once() {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    use dim_agent_types::{BranchSource, EventKind};
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: Arc::new(Notify::new()),
+            release_turn: Arc::new(Notify::new()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let (_, session) = server
+        .service::<dim_app_server::agents::AgentIndex>()
+        .unwrap()
+        .session(&id)
+        .unwrap();
+    let child = session
+        .branch(
+            ROOT_BRANCH_ID.into(),
+            0,
+            dim_agent_runtime::BranchOptions {
+                prompt: "external opener".into(),
+                source: BranchSource::Host {
+                    operation_id: "open".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_recorded_turns(&state, 1).await;
+    let line = session.line(&child).unwrap();
+    let submission = uuid::Uuid::new_v4().to_string();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id, "branchId": child, "submissionId": submission,
+                "mode": "steer", "text": "pending",
+            }),
+        )
+        .await;
+    assert_ok(&submitted);
+    let input = submitted["result"]["event"]["id"].as_str().unwrap();
+    let (arrived, resume) =
+        dim_agent_capabilities::agent_loop::testing::hold_external_stop(input.to_owned());
+    let mut gate =
+        dim_app_server::storage::timeline_testing::hold_publication(&id, &child, "branch/end");
+    let target = json!({"sessionId": id, "branchId": child, "submissionId": submission});
+    let stop = tokio::spawn(async move { client.rpc("session.stop", target).await });
+    let timeout = Duration::from_secs(30);
+    tokio::time::timeout(timeout, arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut closed = dim_agent_capabilities::timeline_tree::testing::hold_end_record(&id, &child);
+    let ending = tokio::spawn(async move {
+        session
+            .end_branch(
+                &child,
+                BranchSource::Host {
+                    operation_id: "end".into(),
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(timeout, gate.arrived()).await.unwrap();
+    let through = line.timeline().committed();
+    resume.send(()).unwrap();
+    let reply = tokio::time::timeout(timeout, stop).await.unwrap().unwrap();
+    assert_eq!(
+        reply["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{reply}"
+    );
+    assert_eq!(line.timeline().committed(), through);
+    gate.release();
+    tokio::time::timeout(timeout, closed.arrived())
+        .await
+        .unwrap();
+    closed.release();
+    tokio::time::timeout(timeout, ending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let events = dim_agent_runtime::testing::timeline_events(
+        line.timeline(),
+        dim_agent_runtime::TimelineQueryScope::Branch,
+        ..,
+    )
+    .await
+    .unwrap();
+    let deletions = events.iter().filter(
+        |event| matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input),
+    );
+    assert_eq!(deletions.count(), 1);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_stopped_unstarted_steer_does_not_run_after_reload_or_reopen() {
     let (dir, server) = start_server(false).await;
     let mut client = RpcClient::connect_local(&server).await;

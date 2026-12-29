@@ -114,7 +114,7 @@ struct QueueState {
     queued: usize,
     turn: TurnSlot,
     compactions: HashSet<u64>,
-    withdrawing: HashSet<String>,
+    withdrawing: HashMap<String, u64>,
     ending: bool,
 }
 impl QueueState {
@@ -133,7 +133,7 @@ impl QueueState {
                     released: false,
                     ..
                 }
-            ) && !self.withdrawing.contains(&entry.id)
+            ) && !self.withdrawing.contains_key(&entry.id)
         }) else {
             return Vec::new();
         };
@@ -261,7 +261,7 @@ impl QueueState {
                 will_open: false,
             },
         });
-        if self.ending || self.withdrawing.contains(id) {
+        if self.ending || self.withdrawing.contains_key(id) {
             return Vec::new();
         }
         let held_queue = self.entries.iter().any(|entry| {
@@ -273,7 +273,7 @@ impl QueueState {
                     ..
                 }
             ) && entry.id != id
-                && !self.withdrawing.contains(&entry.id)
+                && !self.withdrawing.contains_key(&entry.id)
         });
         match mode {
             InputMode::Queue if !self.can_release_queue() || held_queue => Vec::new(),
@@ -400,10 +400,7 @@ pub struct PendingReply {
     pub pending: bool,
 }
 
-struct PendingWithdrawal {
-    input_id: String,
-    result: Option<(u64, WithdrawalAnswer)>,
-}
+type PendingWithdrawal = Option<(u64, WithdrawalAnswer)>;
 
 pub(crate) enum StopInspection {
     Ended,
@@ -516,10 +513,10 @@ pub(crate) fn inspect_for_stop(
     queue: &InputQueue,
     input_id: &str,
     reason: Option<String>,
-    ended: bool,
+    line: &dim_agent_runtime::Line,
 ) -> Result<StopInspection> {
     let mut state = queue.state.lock().unwrap();
-    if state.ending || ended {
+    if state.ending || line.ended() {
         return Ok(StopInspection::Ended);
     }
     let Some(entry) = state.entries.iter().find(|entry| entry.id == input_id) else {
@@ -531,11 +528,7 @@ pub(crate) fn inspect_for_stop(
         EntryKind::Input {
             released: false, ..
         } => {
-            let mut answers = queue.answers.lock().unwrap();
-            if let Some((&sequence, _)) = answers
-                .iter()
-                .find(|(_, pending)| pending.input_id == input_id && pending.result.is_none())
-            {
+            if let Some(&sequence) = state.withdrawing.get(input_id) {
                 return Ok(StopInspection::WaitWithdrawal(sequence));
             }
             let command = InputWithdrawData {
@@ -543,18 +536,13 @@ pub(crate) fn inspect_for_stop(
                 reason,
                 steer: None,
             };
-            let events = queue
-                .timeline
-                .append_batch(vec![EventKind::InputWithdraw(command).into()])?;
-            let sequence = events[0].sequence;
-            state.withdrawing.insert(input_id.to_owned());
-            answers.insert(
-                sequence,
-                PendingWithdrawal {
-                    input_id: input_id.to_owned(),
-                    result: None,
-                },
-            );
+            #[cfg(feature = "testing")]
+            super::testing::pause_if_held(input_id);
+            let Some(sequence) = line.append_if_active(EventKind::InputWithdraw(command))? else {
+                return Ok(StopInspection::Ended);
+            };
+            state.withdrawing.insert(input_id.to_owned(), sequence);
+            queue.answers.lock().unwrap().insert(sequence, None);
             Ok(StopInspection::AppendedWithdrawal(sequence))
         }
         EntryKind::Input { released: true, .. } | EntryKind::Handover { .. } => {
@@ -621,7 +609,7 @@ impl InputQueue {
         self.publish(published, state.queued);
         if matches!(event.kind, EventKind::InputWithdraw(_)) {
             if let Some(waiter) = self.answers.lock().unwrap().get_mut(&event.sequence) {
-                waiter.result = Some((published, answer));
+                *waiter = Some((published, answer));
             }
             self.answered.notify_waiters();
         }
@@ -814,7 +802,13 @@ impl InputQueue {
             )
             .await?;
 
+        let mut withdrawal = None;
         let (new_id, new_sequence, last_sequence) = loop {
+            if let Some(sequence) = withdrawal.take() {
+                #[cfg(feature = "testing")]
+                super::testing::pause_if_held(&request.input_id);
+                self.wait_dispatched(sequence).await?;
+            }
             self.wait_dispatched(self.timeline.sequence()).await?;
             let missing: Vec<(String, u64)> = {
                 let state = self.state.lock().unwrap();
@@ -841,7 +835,10 @@ impl InputQueue {
                     warnings: Vec::new(),
                 });
             };
-            if suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
+            withdrawal = suffix
+                .iter()
+                .find_map(|(id, _)| state.withdrawing.get(id).copied());
+            if withdrawal.is_some() || suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
                 continue;
             }
 
@@ -1008,7 +1005,6 @@ impl InputQueue {
                 }
             }
             let mut state = self.state.lock().unwrap();
-            let mut answers = self.answers.lock().unwrap();
             let drafts = vec![EventKind::InputWithdraw(command.clone()).into()];
             let Some(events) = (match through {
                 Some(through) => self.timeline.append_at(through, drafts)?,
@@ -1016,14 +1012,14 @@ impl InputQueue {
             }) else {
                 continue;
             };
-            state.withdrawing.insert(command.input_id.clone());
-            answers.insert(
-                events[0].sequence,
-                PendingWithdrawal {
-                    input_id: command.input_id.clone(),
-                    result: None,
-                },
-            );
+            state
+                .withdrawing
+                .entry(command.input_id.clone())
+                .or_insert(events[0].sequence);
+            self.answers
+                .lock()
+                .unwrap()
+                .insert(events[0].sequence, None);
             break events[0].sequence;
         };
         self.wait_withdrawal_answer(sequence).await
@@ -1045,10 +1041,7 @@ impl InputQueue {
             answered.as_mut().enable();
             let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                match answers
-                    .get(&sequence)
-                    .and_then(|pending| pending.result.as_ref())
-                {
+                match answers.get(&sequence).and_then(Option::as_ref) {
                     Some((published, answer))
                         if answer.1.is_some() || self.timeline.sequence() >= *published =>
                     {
