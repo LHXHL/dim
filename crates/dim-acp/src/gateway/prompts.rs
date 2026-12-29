@@ -20,6 +20,7 @@ pub(super) struct State {
     pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
     pub(super) after_fork: std::collections::VecDeque<(UntypedMessage, Responder)>,
+    pub(super) after_fork_configuring: bool,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
     pub(super) destination: Option<resume::Destination>,
@@ -405,6 +406,7 @@ impl State {
 
     fn lost(&mut self) {
         self.switching = None;
+        self.after_fork_configuring = false;
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {
@@ -599,15 +601,21 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn abandon(&mut self, post_fork_error: Error) -> Result<(), Error> {
+    pub(super) fn fail_after_fork(&mut self, error: Error) -> Result<(), Error> {
         while let Some((_, reply)) = self.after_fork.pop_front() {
-            let error = if reply.cancellation().is_cancelled() {
+            let err = if reply.cancellation().is_cancelled() {
                 Error::request_cancelled()
             } else {
-                post_fork_error.clone()
+                error.clone()
             };
-            reply.respond_with_error(error)?;
+            reply.respond_with_error(err)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn abandon(&mut self, post_fork_error: Error) -> Result<(), Error> {
+        self.after_fork_configuring = false;
+        self.fail_after_fork(post_fork_error)?;
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -1048,7 +1056,7 @@ impl Gateway {
             }
             if s.removal.is_some()
                 || !v.stops.is_empty()
-                || s.configuring
+                || v.after_fork_configuring
                 || !v.after_fork.is_empty()
             {
                 return Ok(());

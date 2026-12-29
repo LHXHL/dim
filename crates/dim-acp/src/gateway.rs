@@ -3612,11 +3612,15 @@ impl Gateway {
                     return reply.respond_with_error(self.missing(id));
                 };
                 session.configuring = false;
+                let drive_after_fork = std::mem::take(&mut session.v2.after_fork_configuring);
                 if self.protocol == ProtocolVersion::V2
                     && cursor.branch != session.projection.branch
                 {
                     reply.respond_with_error(busy())?;
-                    return self.drive_prompts_v2(id);
+                    if drive_after_fork {
+                        return self.drive_prompts_v2(id);
+                    }
+                    return Ok(());
                 }
                 let (mut config, through, error) = match result {
                     Ok(updated) => (updated.config, updated.model_through, None),
@@ -3626,7 +3630,7 @@ impl Gateway {
                         else {
                             reply.respond_with_error(error)?;
                             self.commands(&id)?;
-                            if self.protocol == ProtocolVersion::V2 {
+                            if drive_after_fork {
                                 self.drive_prompts_v2(id)?;
                             }
                             return Ok(());
@@ -3676,7 +3680,7 @@ impl Gateway {
                     self.rate_limits_refresh(&id);
                 }
                 self.commands(&id)?;
-                if self.protocol == ProtocolVersion::V2 {
+                if drive_after_fork {
                     self.drive_prompts_v2(id)?;
                 }
             }

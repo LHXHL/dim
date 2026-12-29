@@ -5508,7 +5508,8 @@ async fn open_quota_session() -> (Harness, Controls, String, Value) {
         .into_owned();
     let models = json!({"models":[
         {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
-        {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
     ]});
     h.request(
         2,
@@ -6719,6 +6720,13 @@ async fn v2_fork_close_rejects_queued_resume_without_reattaching() {
     h.request(4, "session/close", json!({"sessionId":"forked"}))
         .await;
 
+    let rejected = h.frame().await;
+    assert_eq!(rejected["id"], 3, "{rejected}");
+    assert_eq!(
+        rejected["error"]["code"], -32800,
+        "queued resume must fail with -32800 before catch-up settles: {rejected}"
+    );
+
     c.ok(
         &catchup_attach,
         json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
@@ -6732,24 +6740,9 @@ async fn v2_fork_close_rejects_queued_resume_without_reattaching() {
     )
     .await;
     assert_eq!(c.next_method().await, "session.detach");
-
-    let mut replies = std::collections::HashMap::new();
-    for _ in 0..2 {
-        let frame = h.frame().await;
-        if let Some(id) = frame["id"].as_u64() {
-            replies.insert(id, frame);
-        }
-    }
-    assert!(
-        replies[&3]["error"].is_object(),
-        "queued resume must fail on close: {:?}",
-        replies[&3]
-    );
-    assert!(
-        replies[&4]["result"].is_object(),
-        "close must succeed: {:?}",
-        replies[&4]
-    );
+    let closed = h.frame().await;
+    assert_eq!(closed["id"], 4, "{closed}");
+    assert!(closed["result"].is_object(), "close must succeed: {closed}");
 
     h.request(5, "session/list", json!({})).await;
     c.answer("session.summaries", json!([])).await;
@@ -6789,11 +6782,18 @@ async fn v2_fork_later_config_does_not_overtake_queued_config() {
     let mut resume_attach = None;
     let mut model_update = None;
     while resume_attach.is_none() {
-        let call = c.native.recv().await.expect("daemon call");
-        match call["method"].as_str() {
-            Some("session.attach") => resume_attach = Some(call),
-            Some("session.model.update") => model_update = Some(call),
-            other => panic!("unexpected daemon call {other:?}: {call}"),
+        tokio::select! {
+            call = c.native.recv() => {
+                let call = call.expect("daemon call");
+                match call["method"].as_str() {
+                    Some("session.attach") => resume_attach = Some(call),
+                    Some("session.model.update") => model_update = Some(call),
+                    other => panic!("unexpected daemon call {other:?}: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                panic!("unexpected early client frame before resume attach: {frame}");
+            }
         }
     }
     h.request(
@@ -6803,15 +6803,26 @@ async fn v2_fork_later_config_does_not_overtake_queued_config() {
     )
     .await;
 
-    let update_call = match model_update {
-        Some(call) => call,
-        None => c.call("session.model.update").await,
-    };
+    let mut late = None;
+    while model_update.is_none() || late.is_none() {
+        tokio::select! {
+            call = c.native.recv(), if model_update.is_none() => {
+                let call = call.expect("daemon call");
+                assert_eq!(call["method"], "session.model.update", "{call}");
+                model_update = Some(call);
+            }
+            frame = h.frame(), if late.is_none() => {
+                assert_eq!(frame["id"], 5, "unexpected client frame while waiting for late config: {frame}");
+                late = Some(frame);
+            }
+        }
+    }
+    let update_call = model_update.unwrap();
     assert_eq!(
         update_call["params"]["modelId"], "beta",
         "later C overtook queued B: {update_call}"
     );
-    let late = h.answer(5).await;
+    let late = late.unwrap();
     assert_eq!(late["error"]["code"], -32001, "{late}");
 
     c.ok(
@@ -6868,5 +6879,138 @@ async fn v2_fork_later_config_does_not_overtake_queued_config() {
         .find(|o| o["configId"] == "model")
         .unwrap();
     assert_eq!(r_model["currentValue"], "plain/beta", "{r_reply}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn ordinary_v2_config_update_does_not_block_following_prompt() {
+    let (mut h, mut c, _, models) = open_quota_session().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"while configuring"}]}),
+    )
+    .await;
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "session");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 6)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"session","branchId":"main","event":terminal("m1", 7, "applied")
+        }}))
+        .unwrap();
+    let accepted = h.answer(4).await;
+    assert_eq!(accepted["result"]["messageId"], "m1", "{accepted}");
+
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":8,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    assert!(h.answer(3).await["result"].is_object());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_catchup_failure_replies_to_queued_requests_and_retries() {
+    let (mut h, mut c, cwd, models, tree, catchup_attach) = fork_holding_catchup().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(
+        5,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/gamma"}),
+    )
+    .await;
+    h.cancel_request(5).await;
+    h.request(7, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 7);
+
+    c.frames
+        .send(json!({
+            "jsonrpc":"2.0",
+            "id":catchup_attach["id"],
+            "error":{"code":-32602,"message":"Invalid cwd","data":{"appError":"invalid_params"}}
+        }))
+        .unwrap();
+
+    let mut failed = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let frame = h.frame().await;
+        failed.insert(
+            frame["id"].as_u64().unwrap(),
+            frame["error"]["code"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(failed.get(&3), Some(&-32602), "{failed:?}");
+    assert_eq!(failed.get(&4), Some(&-32602), "{failed:?}");
+    assert_eq!(failed.get(&5), Some(&-32800), "{failed:?}");
+
+    let retry_attach = c.call("session.attach").await;
+    assert_eq!(retry_attach["params"]["sessionId"], "forked");
+
+    h.request(
+        6,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(8, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 8);
+    c.ok(
+        &retry_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    let configured = h.answer(6).await;
+    let model = configured["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta", "{configured}");
     h.finish().await;
 }
