@@ -290,6 +290,7 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
             .await
             .unwrap()
     });
+    std::fs::write(home.join("model-log.json"), r#"{"enabled":true}"#).unwrap();
     let server = start(&home).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let before = client.rpc("provider.list", json!({})).await;
@@ -329,10 +330,6 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
                 .await;
             assert_ok(&created);
             let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
-            dim_agent_aimux::recording::set_request_recording(Some(
-                &home.join("startup-recordings"),
-            ))
-            .unwrap();
             let session = server.agent().unwrap().get_session(&sid).unwrap();
             let mut selection = session.config().model.clone();
             selection
@@ -555,9 +552,7 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
     assert_eq!(before["result"], after["result"]);
     server.shutdown();
     server.join().await.unwrap();
-    dim_agent_aimux::recording::set_request_recording(None).unwrap();
-    let recordings =
-        std::fs::read_to_string(home.join("startup-recordings/recordings.jsonl")).unwrap();
+    let recordings = std::fs::read_to_string(home.join("model-log/recordings.jsonl")).unwrap();
     assert!(
         recordings.contains("startup-fixture"),
         "requests must still be recorded"

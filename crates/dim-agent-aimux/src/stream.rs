@@ -37,6 +37,7 @@ type ProviderCall = (String, serde_json::Map<String, serde_json::Value>);
 pub(crate) struct StreamStops {
     pub cancel: CancellationToken,
     pub abort: AbortSignal,
+    pub recording: Option<crate::recording::Capture>,
 }
 
 #[cfg(test)]
@@ -53,7 +54,11 @@ pub(crate) fn convert(
         result,
         tool_names,
         protocol,
-        StreamStops { cancel, abort },
+        StreamStops {
+            cancel,
+            abort,
+            recording: None,
+        },
         generation,
         lease,
         false,
@@ -69,7 +74,11 @@ pub(crate) fn convert_on_route(
     lease: tokio_util::task::task_tracker::TaskTrackerToken,
     deepseek_web_search: bool,
 ) -> ModelStream {
-    let StreamStops { cancel, abort } = stops;
+    let StreamStops {
+        cancel,
+        abort,
+        mut recording,
+    } = stops;
     let mut stream = result
         .stream
         .filter(|part| std::future::ready(!matches!(part, Ok(StreamPart::Ping))));
@@ -515,6 +524,9 @@ pub(crate) fn convert_on_route(
                             Err(failure) => break Some(Err(failure)),
                         }
                     }
+                    if let Some(capture) = &mut recording {
+                        capture.success(finish_reason.unified, &usage);
+                    }
                     break Some(Ok((usage_chunk(protocol, usage), reason)));
                 }
                 StreamPart::Error { error: failure } => break Some(Err(error(failure, &cancel))),
@@ -575,6 +587,13 @@ pub(crate) fn convert_on_route(
             abort.abort();
         }
         drop(stream);
+        if let Some(capture) = &mut recording
+            && !matches!(terminal, Some(Ok(_)) | Some(Err(HostError::Cancelled(_))))
+            && !generation.is_cancelled()
+        {
+            capture.failed();
+        }
+        drop(recording);
         drop(calls);
         drop(thinking);
         drop(tool_names);

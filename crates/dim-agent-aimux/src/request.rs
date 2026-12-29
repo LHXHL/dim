@@ -39,7 +39,6 @@ pub(crate) struct PreparedRequest {
     pub options: CallOptions,
     pub tool_names: ToolNames,
     pub omit_effort: bool,
-    pub recording: Option<crate::recording::Capture>,
 }
 
 pub(crate) type BodyRewrite = Arc<dyn Fn(Value) -> Value + Send + Sync>;
@@ -384,7 +383,10 @@ pub(crate) fn convert_on_route(
         omit_effort = *kind == ProviderKind::OpenaiChat
             && !capabilities.supports_chat_function_tools_with_reasoning
             && options.tools.is_some()
-            && !options.provider_options.as_ref().and_then(|p| p.get("openai"))
+            && !options
+                .provider_options
+                .as_ref()
+                .and_then(|p| p.get("openai"))
                 .is_some_and(|p| p.contains_key("reasoningEffort"));
     }
     if *kind == ProviderKind::Xai
@@ -484,24 +486,10 @@ pub(crate) fn convert_on_route(
             }
         }
     }
-    let call_id = request
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.extensions.get(crate::plugin::REQUEST_ID_EXTENSION))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let startup = request
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.startup.as_ref())
-        .is_some_and(|startup| startup.connection.is_some());
-    let recording = crate::recording::capture(call_id, startup);
     Ok(PreparedRequest {
         options,
         tool_names,
         omit_effort,
-        recording,
     })
 }
 

@@ -267,10 +267,13 @@ struct ResponseWatch {
 impl Fetch for ResponseWatch {
     async fn fetch(&self, mut request: FetchRequest) -> Result<FetchResponse, FetchError> {
         if self.omit_effort {
-            let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&request.body)
-                .map_err(|error| FetchError::Other(error.into()))?;
+            let mut body: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&request.body)
+                    .map_err(|error| FetchError::Other(error.to_string().into()))?;
             body.retain(|key, _| key != "reasoning_effort");
-            request.body = serde_json::to_vec(&body).map_err(|error| FetchError::Other(error.into()))?.into();
+            request.body = serde_json::to_vec(&body)
+                .map_err(|error| FetchError::Other(error.to_string().into()))?
+                .into();
         }
         let response = self.inner.fetch(request).await?;
         let received = tokio::time::Instant::now();
@@ -823,7 +826,6 @@ impl ModelDriver for AimuxDriver {
                 mut options,
                 tool_names,
                 omit_effort,
-                recording,
             } = request::convert_on_route(
                 &request,
                 &protocol,
@@ -832,9 +834,9 @@ impl ModelDriver for AimuxDriver {
                     official_deepseek: official_deepseek.is_some(),
                 },
             )?;
-            let recording = match &self.recording {
-                Some(instance) if instance.is_enabled() => {
-                    let call_id = request
+            let mut pending = self.recording.as_ref().and_then(|instance| {
+                instance.capture(|| {
+                    request
                         .metadata
                         .as_ref()
                         .and_then(|metadata| {
@@ -842,16 +844,9 @@ impl ModelDriver for AimuxDriver {
                         })
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned)
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    let startup = request
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.startup.as_ref())
-                        .is_some_and(|startup| startup.connection.is_some());
-                    instance.capture(call_id, startup).or(recording)
-                }
-                _ => recording,
-            };
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+                })
+            });
             let model_id = request.model_id.clone();
             drop(request);
             if preset == Some(OPENAI_CODEX_PRESET) {
@@ -896,7 +891,10 @@ impl ModelDriver for AimuxDriver {
             let abort = AbortSignal::new();
             options.abort_signal = Some(abort.clone());
             let fetch: FetchFunction = Arc::new(ResponseWatch {
-                inner: transport.clone(),
+                inner: match &pending {
+                    Some(capture) => capture.observe(transport.clone()),
+                    None => transport.clone(),
+                },
                 omit_effort,
                 status: Mutex::new(Some(report)),
             });
@@ -917,12 +915,15 @@ impl ModelDriver for AimuxDriver {
                     return Err(stream::error(name_redirect_target(error), &cancel));
                 }
             };
-            let mut pending = recording.as_ref().map(|capture| {
+            if let Some(capture) = &mut pending {
                 capture.input(&options, model.provider(), &model_id);
-                capture.pending()
-            });
+            }
             if omit_effort {
-                options.provider_options.get_or_insert_default().entry("openai".into()).or_default()
+                options
+                    .provider_options
+                    .get_or_insert_default()
+                    .entry("openai".into())
+                    .or_default()
                     .insert("reasoningEffort".into(), "medium".into());
             }
             let result = {
@@ -931,24 +932,17 @@ impl ModelDriver for AimuxDriver {
                 let mut bounded = true;
                 let mut deadline_at = tokio::time::Instant::now() + stream::STREAM_IDLE_TIMEOUT;
                 let mut deadline = Box::pin(tokio::time::sleep_until(deadline_at));
-                let exchange = async {
-                    match &recording {
-                        Some(capture) => capture.scope(model.do_stream(&options)).await,
-                        None => model.do_stream(&options).await,
-                    }
-                };
+                let exchange = model.do_stream(&options);
                 tokio::pin!(exchange);
                 loop {
                     tokio::select! {
                         biased;
                         _ = self.generation.cancelled() => {
                             abort.abort();
-                            if let Some(pending) = pending.as_mut() { pending.cancelled(); }
                             return Err(HostError::classified(HostErrorKind::OwnerClosed, "Aimux owner is closed"));
                         }
                         _ = cancel.cancelled() => {
                             abort.abort();
-                            if let Some(pending) = pending.as_mut() { pending.cancelled(); }
                             return Err(HostError::Cancelled("Model invocation cancelled".into()));
                         }
                         _ = &mut deadline, if bounded => {
@@ -976,7 +970,7 @@ impl ModelDriver for AimuxDriver {
                                 )
                             });
                             if let Some(pending) = pending.as_mut() {
-                                pending.failed(&error.to_string());
+                                pending.failed();
                             }
                             return Err(error);
                         }
@@ -990,7 +984,7 @@ impl ModelDriver for AimuxDriver {
                                         stream::STREAM_IDLE_TIMEOUT.as_secs()
                                     ));
                                     if let Some(pending) = pending.as_mut() {
-                                        pending.failed(&error.to_string());
+                                        pending.failed();
                                     }
                                     return Err(error);
                                 }
@@ -1014,7 +1008,7 @@ impl ModelDriver for AimuxDriver {
                                     stream::STREAM_IDLE_TIMEOUT.as_secs()
                                 ));
                                 if let Some(pending) = pending.as_mut() {
-                                    pending.failed(&error.to_string());
+                                    pending.failed();
                                 }
                                 return Err(error);
                             }
@@ -1031,7 +1025,7 @@ impl ModelDriver for AimuxDriver {
                                 Ok(result) => break result,
                                 Err(error) => {
                                     if let Some(pending) = pending.as_mut() {
-                                        pending.failed(&error.to_string());
+                                        pending.failed();
                                     }
                                     return Err(error);
                                 }
@@ -1040,27 +1034,15 @@ impl ModelDriver for AimuxDriver {
                     }
                 }
             };
-            let result = match recording {
-                Some(capture) => {
-                    let mut result = result;
-                    let stream = capture.scope_stream(result.stream);
-                    result.stream = Box::pin(aimux_core::recording::RecordingOutcomeStream::new(
-                        stream,
-                        Some(capture.recorder.clone()),
-                        capture.call_id.clone(),
-                    ));
-                    result
-                }
-                None => result,
-            };
-            if let Some(pending) = pending.as_mut() {
-                pending.disarm();
-            }
             let stream = stream::convert_on_route(
                 result,
                 tool_names,
                 protocol,
-                stream::StreamStops { cancel, abort },
+                stream::StreamStops {
+                    cancel,
+                    abort,
+                    recording: pending,
+                },
                 self.generation.clone(),
                 lease,
                 official_deepseek.is_some(),
