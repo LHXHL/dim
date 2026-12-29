@@ -1502,7 +1502,16 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
         "plain client failed: {:?}",
         plain_result.err()
     );
-    let (mut slow, live_snapshots) = live_result.expect("slow live observer must not disconnect");
+    let (mut slow, mut live_snapshots) = live_result.expect("slow live observer must not disconnect");
+    settled("slow observer received the final live snapshot", async {
+        while live_snapshots
+            .last()
+            .is_none_or(|snapshot| snapshot.batch.is_some() || !snapshot.waiting.is_empty())
+        {
+            live_snapshots.push(next_live_notice(&mut slow).await);
+        }
+    })
+    .await;
     for pair in live_snapshots.windows(2) {
         assert!(
             pair[1].revision > pair[0].revision,
@@ -1510,6 +1519,7 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
         );
     }
     let settled_live = read_live(&mut slow, &sid, "main").await;
+    assert_eq!(live_snapshots.last(), Some(&settled_live));
     assert!(settled_live.batch.is_none());
     assert!(settled_live.waiting.is_empty());
 
