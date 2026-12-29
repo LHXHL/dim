@@ -1605,3 +1605,277 @@ async fn managed_model_values_survive_a_later_catalog_entry() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reconnect() {
+    use axum::{
+        Json, Router,
+        response::sse::{Event, Sse},
+        routing::post,
+    };
+    use dim_agent_capabilities::{
+        context::{model::ProductContextModel, summary_strategy::ProductSummaryStrategyConfig},
+        defaults::adapters::DefaultPrepareModelPlugin,
+        history::HistoryRenderer,
+        host::{IdentityContext, PrepareContextHost},
+        model_provider::ModelProviderPlugin,
+        permission::PermissionRules,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let chunk = json!({
+                "id": "ext-1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": body["model"],
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "ready"},
+                    "finish_reason": "stop"
+                }]
+            });
+            Sse::new(futures_util::stream::iter(vec![
+                Ok::<Event, std::convert::Infallible>(Event::default().data(chunk.to_string())),
+            ]))
+        }),
+    );
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = super::deletion::Store::new();
+    let home = store.0.join("home");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_session_title::install(&mut builder);
+    dim_goal::install(&mut builder);
+    defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::process);
+    builder
+        .require_part(dim_goal::SESSION_PART)
+        .require_part(dim_goal::BRANCH_PART)
+        .session_value(Arc::new(PermissionRules::empty()))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    dim_agent_capabilities::prompt::sources::install_empty(&mut builder);
+    defaults::install_compaction(
+        &mut builder,
+        Arc::new(ProductContextModel),
+        ProductSummaryStrategyConfig::default(),
+    );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    dim_app_server::collaboration::install(&mut builder);
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-acp-ext-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket_dir.path().join("server.sock")),
+            product_home: Some(home),
+            idle_unload_after: Duration::from_secs(3600),
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version(&server, false, 3).await;
+    let capabilities = dim_agent_types::CatalogCapabilities::with_limits(16_000, 1_000);
+    assert_ok(
+        &native
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000004",
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": format!("http://{mock_addr}/v1"),
+                        "auth": {"type": "anonymous"}
+                    },
+                    "models": [{
+                        "modelId": "echo",
+                        "displayName": "Echo",
+                        "status": "active",
+                        "capabilities": capabilities
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({"providerId": "018ec73f-0000-7000-8000-000000000004", "modelId": "echo"}),
+            )
+            .await,
+    );
+
+    let caps = json!({
+        "_meta": {
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/usage": {"version": 1}
+        }
+    });
+    let mut peer = Peer::connect(&server).await;
+    let init = peer
+        .ok(
+            "initialize",
+            json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": caps}),
+        )
+        .await;
+    assert_eq!(init["protocolVersion"], 2, "{init}");
+    assert!(init["capabilities"]["_meta"].get("ai.lody/goal").is_none());
+    assert!(init["capabilities"]["_meta"].get("lody").is_none());
+
+    let opened = peer.ok("session/new", json!({"cwd": store.0})).await;
+    let id = opened["sessionId"].as_str().unwrap().to_owned();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}]}),
+    )
+    .await;
+    peer.wait_update(|u| u["sessionUpdate"] == "state_update" && u["stopReason"] == "end_turn")
+        .await;
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "usage_update"
+            && u["size"] == 16_000
+            && u["used"].as_u64().is_some_and(|used| used > 0)
+    })
+    .await;
+    let live_used = peer
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u["sessionUpdate"] == "usage_update")
+        .unwrap()["used"]
+        .as_u64()
+        .unwrap();
+
+    peer.ok(
+        "session/set_title",
+        json!({"sessionId": id, "title": "Tracked Title"}),
+    )
+    .await;
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u["title"] == "Tracked Title"
+            && u["_meta"]["ai.lody/title_source"] == "explicit"
+    })
+    .await;
+
+    assert_ok(
+        &native
+            .rpc(
+                "session.goal.set",
+                json!({"sessionId": id, "branchId": "main", "objective": "Keep current state"}),
+            )
+            .await,
+    );
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u.get("title").is_none()
+            && u["_meta"]["ai.lody/goal"]["objective"] == "Keep current state"
+    })
+    .await;
+    assert_ok(
+        &native
+            .rpc(
+                "session.goal.pause",
+                json!({"sessionId": id, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc("session.idle", json!({"sessionId": id, "branchId": "main"}))
+            .await,
+    );
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "session_info_update"
+            && u.get("title").is_none()
+            && u["_meta"]["ai.lody/goal"]["objective"] == "Keep current state"
+            && u["_meta"]["ai.lody/goal"]["status"] == "paused"
+    })
+    .await;
+    peer.ok("session/list", json!({})).await;
+    peer.finish().await;
+
+    let mut resumed = Peer::connect(&server).await;
+    resumed
+        .ok(
+            "initialize",
+            json!({"protocolVersion": 2, "info": {"name": "test", "version": "1"}, "capabilities": caps}),
+        )
+        .await;
+    let reply = resumed
+        .ok(
+            "session/resume",
+            json!({"sessionId": id, "cwd": store.0, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    assert!(reply.is_object(), "{reply}");
+
+    let marker = resumed
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .expect("replay_complete received before resume reply");
+    for u in &resumed.updates[..marker] {
+        assert_ne!(u["sessionUpdate"], "session_info_update", "early info: {u}");
+        assert_ne!(u["sessionUpdate"], "usage_update", "early usage: {u}");
+    }
+    let after = &resumed.updates[marker + 1..];
+    let title_updates: Vec<_> = after
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "session_info_update" && u.get("title").is_some())
+        .collect();
+    assert_eq!(title_updates.len(), 1, "{after:?}");
+    assert_eq!(title_updates[0]["title"], "Tracked Title");
+    assert_eq!(
+        title_updates[0]["_meta"]["ai.lody/title_source"],
+        "explicit"
+    );
+
+    let goal_updates: Vec<_> = after
+        .iter()
+        .filter(|u| {
+            u["sessionUpdate"] == "session_info_update"
+                && u["_meta"].get("ai.lody/goal").is_some()
+        })
+        .collect();
+    assert_eq!(goal_updates.len(), 1, "{after:?}");
+    assert!(goal_updates[0].get("title").is_none());
+    assert_eq!(
+        goal_updates[0]["_meta"]["ai.lody/goal"]["objective"],
+        "Keep current state"
+    );
+    assert_eq!(goal_updates[0]["_meta"]["ai.lody/goal"]["status"], "paused");
+
+    resumed
+        .wait_update(|u| {
+            u["sessionUpdate"] == "usage_update"
+                && u["size"] == 16_000
+                && u["used"].as_u64().is_some_and(|used| used >= live_used)
+        })
+        .await;
+
+    resumed.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    mock_server.abort();
+}

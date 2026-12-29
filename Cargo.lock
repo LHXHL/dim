@@ -1332,6 +1332,7 @@ dependencies = [
  "dim-client",
  "dim-codemode",
  "dim-endpoint",
+ "dim-goal",
  "dim-modality",
  "dim-session-title",
  "encoding_rs",
