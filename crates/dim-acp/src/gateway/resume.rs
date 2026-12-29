@@ -2553,6 +2553,7 @@ impl Gateway {
         let path = args.cwd.into_inner();
         let options = args.config_options;
         self.spawn(async move {
+            let mut created_id = None;
             let result = async {
                 let cwd = canonical(&path).await?;
                 let listed: Vec<SessionInfo> = rpc
@@ -2597,6 +2598,7 @@ impl Gateway {
                     )
                     .await?;
                 let id = created.session_id;
+                created_id = Some(id.clone());
                 let attached = attach_session(&rpc, &id, None, None).await?;
                 let setup = async {
                     let tree = if rpc.supports("session.branches") {
@@ -2715,7 +2717,11 @@ impl Gateway {
                 setup
             }
             .await;
-            Work::Forked { reply, result }
+            Work::Forked {
+                reply,
+                created: created_id,
+                result,
+            }
         });
         Ok(())
     }
@@ -2723,6 +2729,7 @@ impl Gateway {
     pub(super) fn finish_fork_v2(
         &mut self,
         reply: Responder,
+        created: Option<String>,
         result: Result<Forked, Error>,
     ) -> Result<(), Error> {
         match result {
@@ -2747,7 +2754,16 @@ impl Gateway {
                 self.sessions.insert(id, Slot::Ready(session));
                 reply.respond(response)
             }
-            Err(error) => reply.respond_with_error(error),
+            Err(mut error) => {
+                if let Some(id) = created {
+                    if let Some(Value::Object(data)) = &mut error.data {
+                        data.insert("sessionId".into(), json!(id));
+                    } else {
+                        error.data = Some(json!({"sessionId": id}));
+                    }
+                }
+                reply.respond_with_error(error)
+            }
         }
     }
 }
@@ -2757,10 +2773,4 @@ pub(crate) struct Forked {
     session: Box<Session>,
     mcp: crate::mcp::Bindings,
     tree: Option<BranchDirectory>,
-}
-
-impl Forked {
-    pub(super) fn session_id(&self) -> &str {
-        &self.id
-    }
 }

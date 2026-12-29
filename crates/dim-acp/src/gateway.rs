@@ -109,6 +109,7 @@ pub(crate) enum Work {
     },
     Forked {
         reply: Responder,
+        created: Option<String>,
         result: Result<resume::Forked, Error>,
     },
     History {
@@ -2811,15 +2812,9 @@ impl Gateway {
                     }
                     return reply.respond_with_error(error);
                 }
-                Work::Forked { reply, result } => {
+                Work::Forked { reply, created, .. } => {
                     self.creating -= 1;
-                    let mut error = rpc::unavailable();
-                    if let Ok(forked) = result {
-                        error = error.data(
-                            json!({"code":"daemon_unavailable","sessionId":forked.session_id()}),
-                        );
-                    }
-                    return reply.respond_with_error(error);
+                    return self.finish_fork_v2(reply, created, Err(rpc::unavailable()));
                 }
                 Work::Initialized { reply, .. } => {
                     self.initializing = false;
@@ -2969,9 +2964,13 @@ impl Gateway {
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Forked { reply, result } => {
+            Work::Forked {
+                reply,
+                created,
+                result,
+            } => {
                 self.creating -= 1;
-                self.finish_fork_v2(reply, result)?;
+                self.finish_fork_v2(reply, created, result)?;
             }
             Work::History {
                 id,

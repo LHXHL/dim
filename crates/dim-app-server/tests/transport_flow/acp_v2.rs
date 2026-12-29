@@ -1740,3 +1740,56 @@ async fn expired_route_recovery_skips_write_for_disabled_target_provider() {
     assert_eq!(after["model"], before["model"]);
     assert_eq!(failed["nativeAppError"], "provider_route_unavailable");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_failure_after_creation_reports_new_session_id() {
+    let home = temp_dir("acp-fork-failure-id-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("providers/disable", json!({"providerId":p2})).await;
+    let error = peer
+        .error(
+            "session/fork",
+            json!({
+                "sessionId":sid,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{p2}/alpha")}]
+            }),
+            -32001,
+        )
+        .await;
+    let listed = peer.ok("session/list", json!({"cwd":cwd})).await;
+    let source = adopted_model(&mut native, &created["result"]).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(error["nativeAppError"], "provider_route_disabled");
+    let created_id = error["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing sessionId in {error}"));
+    assert_ne!(created_id, sid);
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == created_id),
+        "created {created_id} not in {listed}"
+    );
+    assert_eq!(source["model"]["modelId"], "beta");
+}

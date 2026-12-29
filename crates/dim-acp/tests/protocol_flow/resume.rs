@@ -5775,3 +5775,111 @@ async fn v2_resume_keeps_original_route_error_when_target_disabled_or_retry_atta
     );
     h.finish().await;
 }
+
+async fn fork_until_mcp() -> (Harness, Controls, Value) {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(
+        2,
+        "session/fork",
+        json!({
+            "sessionId":"src",
+            "cwd":cwd,
+            "mcpServers":[{"type":"http","name":"docs","url":"http://127.0.0.1:9/mcp","headers":[]}]
+        }),
+    )
+    .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer(
+        "provider.models.query",
+        json!({"models":[
+            {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+            {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
+        ]}),
+    )
+    .await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree).await;
+    let mcp = c.call("session.mcp_temporary.attach").await;
+    (h, c, mcp)
+}
+
+#[tokio::test]
+async fn v2_fork_post_creation_failures_include_created_session_id() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked-attach"}))
+        .await;
+    let attach = c.call("session.attach").await;
+    c.reject(&attach, "attach_failed");
+    let failed = h.answer(2).await;
+    assert_eq!(
+        failed["error"]["data"]["sessionId"], "forked-attach",
+        "{failed}"
+    );
+    assert_eq!(
+        failed["error"]["data"]["nativeAppError"], "attach_failed",
+        "{failed}"
+    );
+    h.finish().await;
+
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    c.reject(&mcp, "mcp_binding_failed");
+    let release = c.call("session.mcp_temporary.detach").await;
+    assert_eq!(release["params"]["sessionId"], "forked");
+    c.ok(&release, json!({}));
+    assert_eq!(c.next_method().await, "session.detach");
+    let failed = h.answer(2).await;
+    assert_eq!(failed["error"]["data"]["sessionId"], "forked", "{failed}");
+    assert_eq!(
+        failed["error"]["data"]["nativeAppError"], "mcp_binding_failed",
+        "{failed}"
+    );
+    h.finish().await;
+
+    let (mut h, mut c, _mcp) = fork_until_mcp().await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    let failed = h.answer(2).await;
+    assert_eq!(failed["error"]["data"]["sessionId"], "forked", "{failed}");
+    assert_eq!(
+        failed["error"]["data"]["code"], "daemon_unavailable",
+        "{failed}"
+    );
+    h.finish().await;
+}
