@@ -48,6 +48,17 @@ pub struct SqliteStorage {
     pub(super) format: u32,
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn configure_fullfsync(connection: &Connection) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let enabled = std::env::var("DIM_TEST_DISABLE_SQLITE_FULLFSYNC").as_deref() != Ok("1");
+    #[cfg(not(debug_assertions))]
+    let enabled = true;
+    connection
+        .pragma_update(None, "fullfsync", enabled)
+        .map_err(storage)
+}
+
 impl SqliteStorage {
     pub fn open(path: PathBuf) -> Result<Arc<Self>> {
         Self::open_reporting(path, None, None, None)
@@ -245,9 +256,7 @@ impl SqliteStorage {
                 .pragma_update(None, "foreign_keys", true)
                 .map_err(storage)?;
             #[cfg(target_os = "macos")]
-            connection
-                .pragma_update(None, "fullfsync", true)
-                .map_err(storage)?;
+            configure_fullfsync(&connection)?;
         }
         drop(migration_heartbeat);
         let _ = std::fs::remove_file(startup_note_path(&path));
@@ -639,9 +648,7 @@ impl SqliteStorage {
                 .pragma_update(None, "foreign_keys", false)
                 .map_err(storage)?;
             #[cfg(target_os = "macos")]
-            connection
-                .pragma_update(None, "fullfsync", true)
-                .map_err(storage)?;
+            configure_fullfsync(&connection)?;
             let result = catch_unwind(AssertUnwindSafe(|| operation(&mut connection)));
             outcome(&connection, result)
         })
