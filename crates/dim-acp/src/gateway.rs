@@ -1119,6 +1119,19 @@ impl Gateway {
                     },
                     detail = crate::interaction::member_approval_detail(&rpc, &approval) => detail,
                 };
+                if matches!(detail, Ok(dim_agent_types::MemberApprovalDetail::Ended)) {
+                    return Work::Answer {
+                        stop: token.stop.clone(),
+                        key,
+                        method: "approval.respond",
+                        args: Some(json!({
+                            "sessionId": approval.session_id,
+                            "branchId": approval.branch_id,
+                            "requestId": approval.request_id,
+                            "decision": "deny",
+                        })),
+                    };
+                }
                 return Work::MemberApprovalDetail(Box::new(MemberApprovalReady {
                     stop: token.stop.clone(),
                     key,
@@ -1147,23 +1160,6 @@ impl Gateway {
         };
         let token = interaction.token.clone();
         if token.stop.is_cancelled() {
-            return Ok(());
-        }
-        if matches!(
-            ready.detail,
-            Ok(dim_agent_types::MemberApprovalDetail::Ended)
-        ) {
-            let rpc = self.rpc.clone();
-            let args = json!({
-                "sessionId": ready.approval.session_id,
-                "branchId": ready.approval.branch_id,
-                "requestId": ready.approval.request_id,
-                "decision": "deny",
-            });
-            token.cancel();
-            self.tasks.spawn(async move {
-                let _ = rpc.call("approval.respond", args).await;
-            });
             return Ok(());
         }
         let root = ready.approval.session_id.clone();
