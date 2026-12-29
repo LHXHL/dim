@@ -17,7 +17,7 @@ impl Withdrawal {
         c.event("main", compact_command(9));
         c.event("main", compacting(10));
         h.unkeyed(4, "held").await;
-        c.queued("held", 11).await;
+        let held = c.queued("held", 11).await;
         c.event(
             "main",
             json!({"id":"edited","sequence":12,"create_at":1,"type":"input","name":"message",
@@ -27,6 +27,10 @@ impl Withdrawal {
         h.barrier(&mut c, 5).await;
         h.cancel().await;
         let withdraw = c.stop_submission().await;
+        assert_eq!(
+            withdraw["params"]["submissionId"],
+            held["data"]["submission_id"]
+        );
         c.event("main", terminal("edited", 15, "deleted"));
         h.barrier(&mut c, 6).await;
         Self {

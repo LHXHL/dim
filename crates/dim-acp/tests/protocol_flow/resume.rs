@@ -2286,13 +2286,6 @@ async fn a_missing_submit_receipt_bounds_close_and_allows_retry() {
         }
         h.request(4, "session/close", json!({"sessionId":"session"}))
             .await;
-        if !released {
-            let stop = c.stop_submission().await;
-            assert_eq!(
-                stop["params"]["submissionId"],
-                submit["params"]["submissionId"]
-            );
-        }
         h.barrier(&mut c, 5).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30)).await;
@@ -2325,12 +2318,6 @@ async fn a_keyed_lookup_after_submit_cannot_prove_shared_ownership() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    let stop = c.stop_submission().await;
-    assert_eq!(
-        stop["params"]["submissionId"],
-        submit["params"]["submissionId"]
-    );
-    c.ok(&stop, stop_none());
     h.barrier(&mut c, 5).await;
     c.reject(&submit, "operation_interrupted");
     c.answer(
@@ -2752,11 +2739,6 @@ async fn late_private_receipt_is_counted_by_a_second_shared_close() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    let stop = c.stop_submission().await;
-    assert_eq!(
-        stop["params"]["submissionId"],
-        submit["params"]["submissionId"]
-    );
     h.barrier(&mut c, 5).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -3118,11 +3100,6 @@ async fn private_timeout_then_disconnect_recovers_input() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    let stop = c.stop_submission().await;
-    assert_eq!(
-        stop["params"]["submissionId"],
-        submit["params"]["submissionId"]
-    );
     h.barrier(&mut c, 5).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -3438,11 +3415,6 @@ async fn replay_recognizes_private_input_after_change_away_and_back() {
     let submit = c.call("session.submit").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    let stop = c.stop_submission().await;
-    assert_eq!(
-        stop["params"]["submissionId"],
-        submit["params"]["submissionId"]
-    );
     h.barrier(&mut c, 5).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -4037,7 +4009,7 @@ async fn cancel_while_withdrawing_edited_input(start: bool) -> (Harness, Control
         c.event("main", compacting(10));
     }
     h.unkeyed(4, "held").await;
-    c.queued("held", 11).await;
+    let held = c.queued("held", 11).await;
     c.event(
         "main",
         json!({"id":"edited","sequence":12,"create_at":1,"type":"input","name":"message",
@@ -4047,6 +4019,10 @@ async fn cancel_while_withdrawing_edited_input(start: bool) -> (Harness, Control
     h.barrier(&mut c, 5).await;
     h.cancel().await;
     let withdraw = c.stop_submission().await;
+    assert_eq!(
+        withdraw["params"]["submissionId"],
+        held["data"]["submission_id"]
+    );
     (h, c, compact, withdraw)
 }
 
