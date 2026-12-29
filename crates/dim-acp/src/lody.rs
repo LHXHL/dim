@@ -18,6 +18,7 @@ pub(crate) struct Declarations {
     pub(crate) model_capabilities: bool,
     pub(crate) rate_limits: bool,
     pub(crate) goal: bool,
+    pub(crate) fork_at_turn: bool,
     pub(crate) usage: bool,
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
@@ -40,6 +41,7 @@ impl Declarations {
             model_capabilities: declared,
             rate_limits: declared,
             goal: declared,
+            fork_at_turn: declared,
             usage: declared && version("usage").is_none_or(|v| v == 1),
             subagents: version("subagentEvents") == Some(&json!(1)),
             elicitation: version("elicitation") == Some(&json!(1))
@@ -85,6 +87,7 @@ impl Declarations {
             ),
             rate_limits: feature(crate::protocol::RATE_LIMITS, "rateLimits", true),
             goal: feature(crate::protocol::GOAL, "goal", true),
+            fork_at_turn: feature(crate::protocol::FORK_AT_TURN, "forkAtTurn", true),
             usage: feature(crate::protocol::USAGE_V2, "usage", true),
             subagents: false,
             elicitation: feature(crate::protocol::ELICITATION_NAME, "elicitation", false),
@@ -476,7 +479,7 @@ pub(crate) fn capabilities_v2(
     if declarations.usage {
         entries.push((crate::protocol::USAGE_V2, json!({"version":1})));
     }
-    if declarations.goal && fork {
+    if declarations.fork_at_turn && fork {
         entries.push((crate::protocol::FORK_AT_TURN, json!({"version":1})));
     }
     if declarations.rate_limits && rate_limits {

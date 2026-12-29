@@ -3161,7 +3161,7 @@ impl Gateway {
                         }
                         let mut session = Session {
                             v2: prompts::State::default(),
-                            turn_ids: self.declarations.goal,
+                            turn_ids: self.declarations.fork_at_turn,
                             suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
                             cwd: loading.cwd.clone(),

@@ -1515,7 +1515,7 @@ impl Gateway {
                                     {
                                         let message = v2::UserMessage::new(mid.clone())
                                             .content(std::mem::take(&mut p.blocks));
-                                        if self.declarations.goal {
+                                        if self.declarations.fork_at_turn {
                                             v.activity.user_messages.insert(mid.clone());
                                         }
                                         notify(v2::SessionUpdate::UserMessage(message))?;

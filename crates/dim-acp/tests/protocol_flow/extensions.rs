@@ -415,8 +415,6 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     assert_eq!(
         meta,
         &json!({
-            "ai.lody/goal": goal_cap,
-            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/session_title": {"version": 1},
             "ai.lody/usage": {"version": 1},
             "ai.lody/prompt_suggestions": {"version": 1},
@@ -424,6 +422,7 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     );
     assert!(meta.get("ai.lody/rate_limits").is_none());
     assert!(meta.get("ai.lody/goal").is_none());
+    assert!(meta.get("ai.lody/fork_at_turn").is_none());
     assert!(meta.get("lody").is_none());
     drop(c);
     h.finish().await;
@@ -434,6 +433,7 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
             "ai.lody/model_capabilities": {"version": 1},
             "ai.lody/rate_limits": {"version": 1},
             "ai.lody/goal": {"version": 1},
+            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/usage": {"version": 1},
             "ai.lody/prompt_suggestions": {"version": 1},
         })),
@@ -445,6 +445,8 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     assert_eq!(
         meta,
         &json!({
+            "ai.lody/goal": goal_cap,
+            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/session_title": {"version": 1},
             "ai.lody/usage": {"version": 1},
             "ai.lody/rate_limits": {"version": 1, "query": true},
@@ -513,7 +515,11 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     .await;
     assert_eq!(
         init["result"]["capabilities"]["_meta"],
-        json!({"ai.lody/usage": {"version": 1}})
+        json!({
+            "ai.lody/goal": goal_cap,
+            "ai.lody/fork_at_turn": {"version": 1},
+            "ai.lody/usage": {"version": 1},
+        })
     );
     drop(c);
     h.finish().await;
@@ -2506,7 +2512,10 @@ async fn v2_fork_catchup_delivers_final_goal_title_and_usage_without_duplicates(
         ..Default::default()
     };
     let (mut h, mut c, _) = init_ext(
-        Some(json!({"ai.lody/goal": {"version": 1}})),
+        Some(json!({
+            "ai.lody/goal": {"version": 1},
+            "ai.lody/session_title": {"version": 1},
+        })),
         false,
         &server,
     )
@@ -3730,6 +3739,7 @@ struct DeclaredFlags {
     model_capabilities: bool,
     rate_limits: bool,
     goal: bool,
+    fork_at_turn: bool,
     usage: bool,
     suggestions: bool,
     elicitation: bool,
@@ -3747,11 +3757,25 @@ async fn verify_declaration_isolation(meta: Value, expected: DeclaredFlags) {
     let (mut h, mut c, init) = init_ext(Some(meta.clone()), true, &server).await;
 
     let mut expected_init = serde_json::Map::new();
+    if expected.goal {
+        expected_init.insert(
+            "ai.lody/goal".into(),
+            json!({
+                "version": 1,
+                "actions": ["set", "pause", "resume", "clear"],
+                "controlActions": ["pause", "clear"],
+                "promptActions": ["set", "pause", "resume", "clear"],
+            }),
+        );
+    }
     if expected.session_title {
         expected_init.insert("ai.lody/session_title".into(), json!({"version": 1}));
     }
     if expected.usage {
         expected_init.insert("ai.lody/usage".into(), json!({"version": 1}));
+    }
+    if expected.fork_at_turn {
+        expected_init.insert("ai.lody/fork_at_turn".into(), json!({"version": 1}));
     }
     if expected.rate_limits {
         expected_init.insert(
@@ -4172,6 +4196,13 @@ async fn v2_single_key_and_unknown_declarations_isolate_handshake_live_and_repla
             },
         ),
         (
+            json!({"ai.lody/fork_at_turn": {"version": 1}}),
+            DeclaredFlags {
+                fork_at_turn: true,
+                ..Default::default()
+            },
+        ),
+        (
             json!({"ai.lody/usage": {"version": 1}}),
             DeclaredFlags {
                 usage: true,
@@ -4207,6 +4238,7 @@ async fn v2_single_key_and_unknown_declarations_isolate_handshake_live_and_repla
                 model_capabilities: true,
                 rate_limits: true,
                 goal: true,
+                fork_at_turn: true,
                 usage: true,
                 suggestions: true,
                 elicitation: true,
@@ -4223,6 +4255,7 @@ async fn v2_single_key_and_unknown_declarations_isolate_handshake_live_and_repla
             DeclaredFlags {
                 model_capabilities: true,
                 goal: true,
+                fork_at_turn: true,
                 usage: true,
                 ..Default::default()
             },
@@ -4628,6 +4661,207 @@ async fn v2_cold_resume_clears_unconfigured_usage_and_null_goal_while_new_sessio
             .chain(&after_open)
             .any(|f| f["params"]["update"]["sessionUpdate"] == "usage_update"),
         "new session with unconfigured context must not emit null usage"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_goal_and_fork_at_turn_declarations_isolate_each_other_and_other_keys() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let server = ExtServer::default();
+
+    let (mut h, mut c, init) = init_ext(
+        Some(json!({"ai.lody/goal": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    assert!(
+        init["result"]["capabilities"]["_meta"]
+            .get("ai.lody/goal")
+            .is_some()
+    );
+    assert!(
+        init["result"]["capabilities"]["_meta"]
+            .get("ai.lody/fork_at_turn")
+            .is_none(),
+        "{init}"
+    );
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    c.event("main", turn("t1", 1, None));
+    c.event(
+        "main",
+        json!({
+            "id": "tx1",
+            "sequence": 2,
+            "create_at": 1,
+            "type": "step",
+            "name": "text",
+            "data": {"turn_id": "t1", "request_id": "r1", "delta": "hi"}
+        }),
+    );
+    let (chunk, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+    })
+    .await;
+    assert!(
+        chunk["params"]["update"].get("_meta").is_none(),
+        "goal-only client must not receive turn_id metadata: {chunk}"
+    );
+    h.request(
+        3,
+        "session/fork",
+        json!({
+            "sessionId": "session",
+            "cwd": cwd,
+            "_meta": {"ai.lody/fork_at_turn": {"version": 1, "turnId": "t1"}}
+        }),
+    )
+    .await;
+    let (forked, _) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| match call["method"]
+        .as_str()
+        .unwrap_or_default()
+    {
+        "session.summaries" | "session.list" => {
+            c.ok(&call, json!([{"sessionId": "session", "cwd": cwd}]));
+            true
+        }
+        "session.turn.get" => {
+            assert!(
+                call["params"].get("turnId").is_none(),
+                "goal-only client must ignore ai.lody/fork_at_turn: {call}"
+            );
+            c.ok(
+                &call,
+                json!({"branchId": "main", "through": 2, "turn": null}),
+            );
+            true
+        }
+        "session.fork" => {
+            c.ok(&call, json!({"sessionId": "fork-no-turn"}));
+            true
+        }
+        "session.attach" => {
+            c.ok(
+                &call,
+                json!({"sequence": 2, "model": {"providerId": "p1", "modelId": "shared"}}),
+            );
+            true
+        }
+        "session.branches" => {
+            c.ok(&call, single_branch_directory(2));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert_eq!(forked["result"]["sessionId"], "fork-no-turn");
+    h.finish().await;
+
+    let (mut h, mut c, init) = init_ext(
+        Some(json!({"ai.lody/fork_at_turn": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    assert!(
+        init["result"]["capabilities"]["_meta"]
+            .get("ai.lody/fork_at_turn")
+            .is_some(),
+        "{init}"
+    );
+    assert!(
+        init["result"]["capabilities"]["_meta"]
+            .get("ai.lody/goal")
+            .is_none(),
+        "{init}"
+    );
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    h.request(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "clear"}),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["error"]["code"], -32601);
+    h.request(
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [{"type": "text", "text": "keep me"}],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "clear"}}
+        }),
+    )
+    .await;
+    let submit = loop {
+        let call = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(call["method"], "session.goal.clear", "{call}");
+        if call["method"] == "session.submit" {
+            break call;
+        }
+        assert!(server.answer_call(&c, &call), "{call}");
+    };
+    assert_eq!(submit["params"]["user"]["content"][0]["text"], "keep me");
+    let ev = input(&submit, "u1", 1);
+    c.ok(&submit, inserted(&submit, ev.clone()));
+    c.event("main", ev);
+    c.event("main", terminal("u1", 2, "applied"));
+    c.event("main", turn("t1", 3, None));
+    c.event("main", consumed_event(4, "u1"));
+    assert_eq!(h.answer(4).await["result"]["messageId"], "u1");
+    let (patched, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "user_message"
+            && f["params"]["update"]["messageId"] == "u1"
+            && f["params"]["update"]["_meta"]
+                .get("ai.lody/turn_id")
+                .is_some()
+    })
+    .await;
+    assert_eq!(
+        patched["params"]["update"]["_meta"],
+        json!({"ai.lody/turn_id": "t1", "lody": {"turnId": "t1"}})
+    );
+    h.finish().await;
+
+    let (mut h, mut c, init) = init_ext(
+        Some(json!({
+            "ai.lody/fork_at_turn": null,
+            "lody": {"forkAtTurn": {"version": 1}},
+        })),
+        false,
+        &server,
+    )
+    .await;
+    assert!(
+        init["result"]["capabilities"]["_meta"]
+            .get("ai.lody/fork_at_turn")
+            .is_none(),
+        "top-level null must override legacy lody.forkAtTurn: {init}"
+    );
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    c.event("main", turn("t1", 1, None));
+    c.event(
+        "main",
+        json!({
+            "id": "tx1",
+            "sequence": 2,
+            "create_at": 1,
+            "type": "step",
+            "name": "text",
+            "data": {"turn_id": "t1", "request_id": "r1", "delta": "hi"}
+        }),
+    );
+    let (chunk, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+    })
+    .await;
+    assert!(
+        chunk["params"]["update"].get("_meta").is_none(),
+        "overridden fork_at_turn must omit turn_id metadata: {chunk}"
     );
     h.finish().await;
 }

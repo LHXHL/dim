@@ -2265,7 +2265,7 @@ impl Gateway {
         );
         let rpc = self.rpc.clone();
         let goals = self.goals();
-        let turn_ids = self.declarations.goal;
+        let turn_ids = self.declarations.fork_at_turn;
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
                 s.config_delivery = ConfigDelivery::Held;
@@ -2781,11 +2781,11 @@ impl Gateway {
             Ok(args) => args,
             Err(error) => return reply.respond_with_error(error),
         };
-        let fork_turn = match crate::lody::fork_turn_v2(args.meta.as_ref(), self.declarations.goal)
-        {
-            Ok(turn) => turn,
-            Err(error) => return reply.respond_with_error(error),
-        };
+        let fork_turn =
+            match crate::lody::fork_turn_v2(args.meta.as_ref(), self.declarations.fork_at_turn) {
+                Ok(turn) => turn,
+                Err(error) => return reply.respond_with_error(error),
+            };
         let mut ids = HashSet::new();
         if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
             return reply.respond_with_error(error);
@@ -2814,7 +2814,7 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let admission = self.provider_route_admission.clone();
         let mcp = self.mcp.clone();
-        let turn_ids = self.declarations.goal;
+        let turn_ids = self.declarations.fork_at_turn;
         let source = args.session_id.to_string();
         let path = args.cwd.into_inner();
         let options = args.config_options;

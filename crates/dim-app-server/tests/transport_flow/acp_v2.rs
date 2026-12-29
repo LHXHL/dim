@@ -1819,6 +1819,7 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
         "_meta": {
             "ai.lody/session_title": {"version": 1},
             "ai.lody/goal": {"version": 1},
+            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/usage": {"version": 1}
         }
     });
