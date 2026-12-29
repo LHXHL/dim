@@ -4865,3 +4865,94 @@ async fn v2_goal_and_fork_at_turn_declarations_isolate_each_other_and_other_keys
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_fork_and_goal_control_reject_subagent_child_session_ids() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({
+            "ai.lody/goal": {"version": 1},
+            "ai.lody/fork_at_turn": {"version": 1},
+        })),
+        false,
+        &server,
+    )
+    .await;
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+
+    let child = json!(["subagent", "session", "member-1"]).to_string();
+    c.event(
+        "main",
+        json!({
+            "id": "req-child",
+            "sequence": 1,
+            "create_at": 1,
+            "type": "collaboration",
+            "name": "request",
+            "data": {
+                "turn_id": "t1",
+                "request_id": "r1",
+                "call_id": "req-child",
+                "target": {"kind": "agent", "agent_id": "helper"},
+                "prompt": "do work",
+                "title": "Helper"
+            }
+        }),
+    );
+    c.event(
+        "main",
+        json!({
+            "id": "del-child",
+            "sequence": 2,
+            "create_at": 1,
+            "type": "collaboration",
+            "name": "delivered",
+            "data": {
+                "op_event_id": "req-child",
+                "status": "ok",
+                "agent_id": "helper",
+                "session_id": "member-1"
+            }
+        }),
+    );
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["sessionId"] == "session"
+            && f["params"]["update"]["sessionUpdate"] == "subagent_update"
+            && f["params"]["update"]["sessionId"] == child
+    })
+    .await;
+
+    let requests = [
+        (3, "session/fork", json!({"sessionId": child, "cwd": cwd})),
+        (
+            4,
+            "session/fork",
+            json!({
+                "sessionId": child,
+                "cwd": cwd,
+                "_meta": {"ai.lody/fork_at_turn": {"turnId": "t1"}}
+            }),
+        ),
+        (
+            5,
+            "_lody/session/goal",
+            json!({"sessionId": child, "action": "set", "objective": "Nope"}),
+        ),
+        (
+            6,
+            "_lody/session/goal",
+            json!({"sessionId": child, "action": "clear"}),
+        ),
+    ];
+    for (id, method, params) in requests {
+        h.request(id, method, params).await;
+        let (reply, _) = drive_until_reply(&mut h, &mut c, id, &server, |_, call| {
+            panic!("child session {method} must not invoke backend RPC: {call}");
+        })
+        .await;
+        assert_eq!(reply["error"]["code"], -32602, "{method}: {reply}");
+    }
+
+    h.finish().await;
+}

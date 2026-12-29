@@ -2691,7 +2691,10 @@ impl Gateway {
                     Err(error) => return reply.respond_with_error(error),
                 };
                 let id = args.session_id;
-                if id.trim().is_empty() || args.action.driving() {
+                if id.trim().is_empty()
+                    || args.action.driving()
+                    || self.protocol == ProtocolVersion::V2 && self.is_child_session(&id)
+                {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let session = match self.sessions.get(&id) {

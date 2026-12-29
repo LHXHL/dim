@@ -3078,6 +3078,9 @@ impl Gateway {
             Ok(args) => args,
             Err(error) => return reply.respond_with_error(error),
         };
+        if self.is_child_session(args.session_id.0.as_ref()) {
+            return reply.respond_with_error(Error::invalid_params());
+        }
         let fork_turn =
             match crate::lody::fork_turn_v2(args.meta.as_ref(), self.declarations.fork_at_turn) {
                 Ok(turn) => turn,
