@@ -2901,6 +2901,11 @@ impl Gateway {
                 let Some(at) = state.reading.take() else {
                     return Ok(());
                 };
+                if self.protocol == ProtocolVersion::V2
+                    && (session.v2.switching.is_some() || self.resumes.contains_key(&id))
+                {
+                    return Ok(());
+                }
                 if let Err(error) = &result
                     && (state.stale() || state.retry)
                 {
@@ -3284,16 +3289,26 @@ impl Gateway {
                             self.rate_limits_refresh(&id);
                         }
                         self.commands(&id)?;
-                        self.goal_read(&id, prepared.goal)?;
-                        if prepared.title_revision > 0 {
-                            self.title(
-                                &id,
+                        let v2_initial = if opened.is_some() {
+                            Some((
+                                prepared.goal,
                                 prepared.title,
                                 prepared.title_revision,
                                 prepared.title_source,
-                            )
-                            .await?;
-                        }
+                            ))
+                        } else {
+                            self.goal_read(&id, prepared.goal)?;
+                            if prepared.title_revision > 0 {
+                                self.title(
+                                    &id,
+                                    prepared.title,
+                                    prepared.title_revision,
+                                    prepared.title_source,
+                                )
+                                .await?;
+                            }
+                            None
+                        };
                         let mut meta = if before.is_some() || !complete {
                             history(chain_through, before, complete, false)
                         } else {
@@ -3335,6 +3350,20 @@ impl Gateway {
                                         .config_options(state.config_options.clone())
                                         .meta(meta.clone()),
                                 )?,
+                            }
+                        }
+                        if let Some((goal, title, title_revision, title_source)) = v2_initial {
+                            if let Some(read) = goal {
+                                if read.goal.is_some() {
+                                    self.goal_read(&id, Some(read))?;
+                                } else if let Some(Slot::Ready(session)) =
+                                    self.sessions.get_mut(&id)
+                                {
+                                    session.goal.adopt(read);
+                                }
+                            }
+                            if title_revision > 0 {
+                                self.title(&id, title, title_revision, title_source).await?;
                             }
                         }
                         for (method, params) in loading.buffered {
@@ -4633,10 +4662,11 @@ impl Gateway {
         {
             session.title_revision = Some(revision);
             if self.protocol == ProtocolVersion::V2 {
-                return self.update_v2(
-                    id,
-                    v2::SessionUpdate::SessionInfoUpdate(v2::SessionInfoUpdate::new().title(title)),
-                );
+                let mut update = v2::SessionInfoUpdate::new().title(title);
+                if self.declarations.lody {
+                    update = update.meta(crate::lody::title_source_meta(source));
+                }
+                return self.update_v2(id, v2::SessionUpdate::SessionInfoUpdate(update));
             }
             let mut update = acp::SessionInfoUpdate::new().title(title);
             if let Some(source) = source {
@@ -4722,6 +4752,9 @@ impl Gateway {
             }
             session.usage_pending = false;
             session.usage_again = false;
+            if self.protocol == ProtocolVersion::V2 {
+                session.goal.reading = None;
+            }
             if let Some(turn) = session.suggestion.clear() {
                 self.outbox.suggestion(&self.cx, &id, &turn, None)?;
             }
@@ -5167,6 +5200,7 @@ impl Gateway {
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);
             }
+            self.goal_read(&notice.session_id, None)?;
             if matches!(&notice.event.content, EventContent::TurnEnd(_)) {
                 self.usage(&notice.session_id);
             }
@@ -5374,12 +5408,52 @@ impl Gateway {
         self.declarations.lody && self.rpc.supports("session.goal")
     }
 
-    fn goal_read(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
+    fn goal_settle(
+        &mut self,
+        id: &str,
+        read: Option<GoalRead>,
+        fetch: bool,
+    ) -> Result<(), Error> {
         let goals = self.goals();
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
-        if session.recovery.is_some() {
+        if !goals || !session.config.methods.contains("session.goal.get") {
+            return Ok(());
+        }
+        self.next_preparation += 1;
+        session.goal.owner = self.next_preparation;
+        session.goal.reading = None;
+        session.goal.floor = 0;
+        if read.is_some() {
+            session.goal.retry = false;
+        } else if fetch {
+            session.goal.dirty = session.goal.dirty.max(session.projection.through);
+            session.goal.retry = true;
+        } else {
+            session.goal.read = None;
+            session.goal.retry = false;
+        }
+        self.goal_read_at(id, read, true)
+    }
+
+    fn goal_read(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
+        self.goal_read_at(id, read, false)
+    }
+
+    fn goal_read_at(&mut self, id: &str, read: Option<GoalRead>, settle: bool) -> Result<(), Error> {
+        let goals = self.goals();
+        let settled = settle && self.protocol == ProtocolVersion::V2;
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if session.recovery.is_some()
+            || (!settled
+                && self.protocol == ProtocolVersion::V2
+                && (session.v2.switching.is_some()
+                    || self.resumes.contains_key(id)
+                    || session.config_delivery != resume::ConfigDelivery::Live))
+        {
             return Ok(());
         }
         if !goals || !session.config.methods.contains("session.goal.get") {
@@ -5388,12 +5462,18 @@ impl Gateway {
             }
             return Ok(());
         }
-        if let Some(read) = read
-            && session.goal.adopt(read)
-        {
-            let update = crate::lody::goal_update(session.goal.read.as_ref().unwrap());
-            let message = crate::projection::notification(id, update);
-            self.outbox.notify(&self.cx, "session/update", message)?;
+        if let Some(read) = read {
+            let changed = session.goal.adopt(read);
+            if changed || settled {
+                if self.protocol == ProtocolVersion::V2 {
+                    let update = crate::lody::goal_update_v2(session.goal.read.as_ref());
+                    session.send_update(&self.cx, &self.outbox, id, update)?;
+                } else if changed {
+                    let update = crate::lody::goal_update(session.goal.read.as_ref().unwrap());
+                    let message = crate::projection::notification(id, update);
+                    self.outbox.notify(&self.cx, "session/update", message)?;
+                }
+            }
         }
         if let Some(prompt) = &session.prompt
             && let Some(run) = &prompt.goal
@@ -6011,7 +6091,7 @@ async fn input_turn(
     }
 }
 
-async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
+pub(super) async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
     let query = GoalQuery {
         session_id: id,
         branch_id: branch,

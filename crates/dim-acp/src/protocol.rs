@@ -11,6 +11,7 @@ pub(crate) const MODEL_CAPABILITIES: &str = "model_capabilities";
 pub(crate) const PROMPT_SUGGESTIONS_V2: &str = "prompt_suggestions";
 pub(crate) const RATE_LIMITS: &str = "rate_limits";
 pub(crate) const SESSION_TITLE: &str = "session_title";
+pub(crate) const TITLE_SOURCE: &str = "title_source";
 pub(crate) const USAGE_V2: &str = "usage";
 pub(crate) const ELICITATION_NAME: &str = "elicitation";
 

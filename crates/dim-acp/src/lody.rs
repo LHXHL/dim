@@ -452,6 +452,13 @@ pub(crate) fn title_source(source: Option<&str>) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn title_source_meta(source: Option<&str>) -> acp::Meta {
+    crate::protocol::named([(
+        crate::protocol::TITLE_SOURCE,
+        source.map_or(Value::Null, |source| json!(source)),
+    )])
+}
+
 const SESSION_TITLE_SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) async fn announces_session_title(rpc: &Rpc, declared: bool) -> bool {
@@ -631,7 +638,7 @@ impl Subagents {
     }
 }
 
-pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+fn goal_snapshot(read: &dim_agent_types::GoalRead) -> Value {
     use dim_agent_types::GoalViewStatus::*;
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -655,12 +662,26 @@ pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
             last_reason,
         }
     });
-    json!({(crate::protocol::GOAL):snapshot})
+    json!(snapshot)
+}
+
+pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+    json!({(crate::protocol::GOAL): goal_snapshot(read)})
 }
 
 pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdate {
     acp::SessionUpdate::SessionInfoUpdate(
         acp::SessionInfoUpdate::new().meta(crate::protocol::lody(goal(read))),
+    )
+}
+
+pub(crate) fn goal_update_v2(read: Option<&dim_agent_types::GoalRead>) -> v2::SessionUpdate {
+    let snapshot = read.map_or(Value::Null, goal_snapshot);
+    v2::SessionUpdate::SessionInfoUpdate(
+        v2::SessionInfoUpdate::new().meta(crate::protocol::named([(
+            crate::protocol::GOAL,
+            snapshot,
+        )])),
     )
 }
 

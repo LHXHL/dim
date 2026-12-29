@@ -182,7 +182,66 @@ fn size(value: &impl Serialize) -> Result<usize, Error> {
         .map_err(|_| Error::internal_error())
 }
 
+#[derive(Clone)]
+struct HeldTitle {
+    title: Option<String>,
+    revision: u64,
+    source: Option<String>,
+}
+
+impl HeldTitle {
+    fn from_notice(params: &Value) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            title: Option<String>,
+            title_revision: u64,
+            title_source: Option<String>,
+        }
+        let data: Data = serde_json::from_value(params.get("data")?.clone()).ok()?;
+        Some(Self {
+            title: data.title,
+            revision: data.title_revision,
+            source: data.title_source,
+        })
+    }
+
+    fn update(slot: &mut Option<Self>, next: Self) {
+        if next.revision > 0 && slot.as_ref().is_none_or(|old| next.revision > old.revision) {
+            *slot = Some(next);
+        }
+    }
+}
+
+fn is_title_notice(method: &str, params: &Value) -> bool {
+    method == "session.notice" && params["source"] == "SessionStore" && params["kind"] == "title"
+}
+
 impl Held {
+    fn take_title(&mut self) -> Option<HeldTitle> {
+        let mut latest = None;
+        let mut i = 0;
+        while i < self.output.len() {
+            let is_title = matches!(
+                &self.output[i],
+                Output::Notice(method, params) if is_title_notice(method, params)
+            );
+            if is_title {
+                if let Some(Output::Notice(_, params)) = self.output.remove(i) {
+                    if let Ok(bytes) = size(&params) {
+                        self.bytes = self.bytes.saturating_sub(bytes);
+                    }
+                    if let Some(title) = HeldTitle::from_notice(&params) {
+                        HeldTitle::update(&mut latest, title);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        latest
+    }
+
     pub(super) fn settle(&mut self, params: &Value) -> Result<(), Error> {
         while let Some(i) = self.output.iter().position(|item| {
             matches!(item,
@@ -203,6 +262,26 @@ impl Held {
 
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
         let bytes = size(params)?;
+        if is_title_notice(method, params)
+            && let Some(pos) = self.output.iter().position(|item| {
+                matches!(item, Output::Notice(m, p) if is_title_notice(m, p))
+            })
+        {
+            let next_rev = params["data"]["titleRevision"].as_u64().unwrap_or(0);
+            if let Output::Notice(_, prev) = &mut self.output[pos] {
+                let prev_rev = prev["data"]["titleRevision"].as_u64().unwrap_or(0);
+                if next_rev <= prev_rev {
+                    return Ok(true);
+                }
+                let total = self.bytes + bytes - size(prev)?;
+                if total > HELD_BYTES {
+                    return Ok(false);
+                }
+                *prev = params.clone();
+                self.bytes = total;
+                return Ok(true);
+            }
+        }
         if method == "session.model.progress"
             && let Some(Output::Notice(last, prev)) = self.output.back_mut()
             && last == method
@@ -233,6 +312,7 @@ pub(super) struct Switch {
     reconnect: Option<Reconnect>,
     token: u64,
     held: Held,
+    title: Option<HeldTitle>,
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
@@ -348,7 +428,8 @@ impl prompts::State {
         if !matches!(
             method,
             "session.event" | "session.display" | "session.model.progress"
-        ) {
+        ) && !is_title_notice(method, params)
+        {
             return Ok(false);
         }
         let event = notice_event(method, params);
@@ -377,6 +458,9 @@ impl prompts::State {
             return Ok(true);
         }
         if !switch.held.push(method, params)? {
+            if let Some(title) = switch.held.take_title() {
+                HeldTitle::update(&mut switch.title, title);
+            }
             for item in std::mem::take(&mut switch.held).output {
                 if let Output::Notice(method, params) = item
                     && method == "approval.request"
@@ -394,6 +478,7 @@ impl prompts::State {
 pub(crate) struct Ready {
     state: ResumeState,
     attached: Attached,
+    goal: Option<dim_agent_types::GoalRead>,
 }
 
 enum ResumeState {
@@ -884,22 +969,31 @@ async fn prepare(
     id: &str,
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
-    active: Option<(String, u64)>,
+    active: Option<(String, u64, bool)>,
     receipts: prompts::State,
+    goals: bool,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
     let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
-    let delivered = active
-        .filter(|(name, _)| name == branch)
-        .map(|(_, seq)| seq);
+    let active_match = active.filter(|(name, _, _)| name == branch);
+    let delivered = active_match.as_ref().map(|(_, seq, _)| *seq);
+    let active_goal = active_match.is_some_and(|(_, _, goal)| goal);
     let live = replay.is_none() && delivered.is_some();
     let configuring = !args.config_options.is_empty();
     if live && !configuring {
+        let goal = if goals && active_goal {
+            super::read_goal(rpc, id, branch, delivered.unwrap_or(0))
+                .await
+                .ok()
+        } else {
+            None
+        };
         return Ok(Box::new(Ready {
             state: ResumeState::Live(None),
             attached,
+            goal,
         }));
     }
     let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
@@ -922,9 +1016,17 @@ async fn prepare(
     }
     if live {
         let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
+        let goal = if goals && config.methods.contains("session.goal.get") {
+            super::read_goal(rpc, id, branch, cut.max(delivered.unwrap_or(0)))
+                .await
+                .ok()
+        } else {
+            None
+        };
         return Ok(Box::new(Ready {
             state: ResumeState::Live(Some((Box::new(config), cut))),
             attached,
+            goal,
         }));
     }
     let replay = if let Some(replay) = replay {
@@ -979,9 +1081,17 @@ async fn prepare(
     snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
         && attached.parent_session_id.is_none();
     snapshot.session.agent_id = attached.agent_id.clone();
+    let goal = if goals && snapshot.session.config.methods.contains("session.goal.get") {
+        super::read_goal(rpc, id, branch, snapshot.session.projection.through)
+            .await
+            .ok()
+    } else {
+        None
+    };
     Ok(Box::new(Ready {
         state: ResumeState::Snapshot(snapshot),
         attached,
+        goal,
     }))
 }
 
@@ -1885,6 +1995,12 @@ impl Gateway {
                 }
             }
         }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+            && let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token)
+            && let Some(title) = switch.held.take_title()
+        {
+            HeldTitle::update(&mut switch.title, title);
+        }
         while let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
             let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token) else {
                 return Ok(());
@@ -1901,9 +2017,11 @@ impl Gateway {
             }
             self.dispatch_notice(method, params).await?;
         }
+        let mut title = None;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-            && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
+            && let Some(mut finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
+            title = finished.title.take();
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -1918,6 +2036,11 @@ impl Gateway {
                 }
             }
         }
+        if let Some(title) = title {
+            self.title(&id, title.title, title.revision, title.source)
+                .await?;
+        }
+        self.goal_settle(&id, None, true)?;
         self.usage(&id);
         self.questions(&id);
         self.drive_prompts_v2(id)
@@ -1995,11 +2118,16 @@ impl Gateway {
             },
         );
         let rpc = self.rpc.clone();
+        let goals = self.goals();
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
                 s.config_delivery = ConfigDelivery::Held;
                 (
-                    Some((s.projection.branch.clone(), s.projection.through)),
+                    Some((
+                        s.projection.branch.clone(),
+                        s.projection.through,
+                        s.config.methods.contains("session.goal.get"),
+                    )),
                     s.v2.for_snapshot(),
                 )
             }
@@ -2015,7 +2143,7 @@ impl Gateway {
                 _=stop.cancelled()=>Err(rpc::unavailable()),
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
-                    let ready=prepare(&rpc,&id,args,replay,active,receipts).await?;
+                    let ready=prepare(&rpc,&id,args,replay,active,receipts,goals).await?;
                     step(staged.ensure(&id)).await?;
                     Ok(ready)
                 }=>result,
@@ -2221,6 +2349,7 @@ impl Gateway {
             self.begin_switch(id.into(), branch);
         }
         self.interaction_state(id)?;
+        self.goal_read(id, None)?;
         self.usage(id);
         self.questions(id);
         self.drive_prompts_v2(id.into())
@@ -2323,7 +2452,20 @@ impl Gateway {
         };
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
-        let Ready { state, attached } = *ready;
+        let Ready {
+            state,
+            attached,
+            goal,
+        } = *ready;
+        let mut latest_title = pending.held.take_title();
+        HeldTitle::update(
+            &mut latest_title,
+            HeldTitle {
+                title: attached.title,
+                revision: attached.title_revision,
+                source: attached.title_source,
+            },
+        );
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
@@ -2427,15 +2569,11 @@ impl Gateway {
         if let Some(update) = state {
             self.update_v2(&id, update)?;
         }
-        if attached.title_revision > 0 {
-            self.title(
-                &id,
-                attached.title,
-                attached.title_revision,
-                attached.title_source,
-            )
-            .await?;
+        if let Some(title) = latest_title {
+            self.title(&id, title.title, title.revision, title.source)
+                .await?;
         }
+        self.goal_settle(&id, goal, false)?;
         pending.reply.respond(response)?;
         self.usage(&id);
         for request in requests {
