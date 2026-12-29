@@ -53,6 +53,7 @@ enum Daemon {
     ToolRead,
     ResumeConfig,
     Questions,
+    V2Extensions,
     Script,
     HoldFirstDetach,
     Missing(&'static str),
@@ -128,6 +129,7 @@ async fn greeted(
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
+            | Daemon::V2Extensions
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
             | Daemon::Answer
@@ -144,9 +146,10 @@ async fn greeted(
         | Daemon::ResumeConfig
         | Daemon::CloseCommands
         | Daemon::ToolRead
-        | Daemon::Questions => {
+        | Daemon::Questions
+        | Daemon::V2Extensions => {
             features.retain(|name| name.starts_with("session."));
-            if daemon == Daemon::Script {
+            if matches!(daemon, Daemon::Script | Daemon::V2Extensions) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
             features.push("mcp.temporary.capabilities");
@@ -155,13 +158,23 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
-            if daemon == Daemon::ResumeConfig {
+            if matches!(daemon, Daemon::ResumeConfig | Daemon::V2Extensions) {
                 features.extend([
                     "session.permission.get",
                     "session.permission.update",
                     "session.model.preview",
                     "provider.models.query",
                     "session.model.update",
+                ]);
+            }
+            if daemon == Daemon::V2Extensions {
+                features.extend([
+                    "settings.read",
+                    "session.goal",
+                    "session.rename",
+                    "account.providers",
+                    "account.status",
+                    "account.usage",
                 ]);
             }
             if daemon == Daemon::CloseCommands {
@@ -236,6 +249,7 @@ async fn start_with(
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions
+                | Daemon::V2Extensions
         ) {
             let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
@@ -249,6 +263,21 @@ async fn start_with(
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":preset}}})).await;
+                        } else if frame["method"]=="session.permission.get" && daemon == Daemon::V2Extensions {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":"read-only"}}})).await;
+                        } else if frame["method"]=="session.question.pending" && daemon == Daemon::V2Extensions {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"branchId":frame["params"]["branchId"],"through":frame["params"]["through"].as_u64().unwrap_or(0),"batches":[]}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::V2Extensions {
+                            let methods = [
+                                "session.context.usage",
+                                "session.goal.get",
+                                "session.suggestion.request",
+                                "session.question.pending",
+                                "session.question.respond",
+                                "session.context.compact",
+                            ]
+                            .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));

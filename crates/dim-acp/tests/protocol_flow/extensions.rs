@@ -1,0 +1,1493 @@
+use super::resume::changed;
+use super::*;
+
+fn model_entry(provider: &str, id: &str, efforts: &[&str]) -> Value {
+    json!({
+        "providerId": provider,
+        "model": {
+            "id": id,
+            "name": format!("{provider} {id}"),
+            "capabilities": {"reasoning": !efforts.is_empty()},
+            "metadata": {
+                "reasoning": {
+                    "supported": !efforts.is_empty(),
+                    "effortOptions": efforts,
+                }
+            }
+        }
+    })
+}
+
+fn rate_limit_providers() -> Value {
+    json!([{"providerId":"p1","displayName":"Provider 1","supportsUsage":true}])
+}
+
+fn rate_limit_usage(used: u64) -> Value {
+    json!({
+        "windows": [{
+            "tokenUsed": used,
+            "tokenCap": 100,
+            "durationHours": 5,
+            "expiresAt": "2027-01-01T00:00:00Z"
+        }]
+    })
+}
+
+fn goal_input(seq: u64, text: &str) -> Value {
+    json!({
+        "id": format!("g-{seq}"),
+        "sequence": seq,
+        "create_at": 1,
+        "type": "input",
+        "name": "message",
+        "data": {
+            "blocks": [{"type": "raw", "key": "goal:state", "text": text}]
+        }
+    })
+}
+
+fn title_notice(revision: u64, title: Option<&str>, source: Option<&str>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session.notice",
+        "params": {
+            "sessionId": "session",
+            "source": "SessionStore",
+            "kind": "title",
+            "data": {
+                "title": title,
+                "titleRevision": revision,
+                "titleSource": source,
+            }
+        }
+    })
+}
+
+fn suggestion_notice(turn_id: &str, kind: &str, text: Option<&str>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session.notice",
+        "params": {
+            "sessionId": "session",
+            "source": "PromptSuggestion",
+            "kind": kind,
+            "data": {
+                "turnId": turn_id,
+                "text": text,
+            }
+        }
+    })
+}
+
+fn configured_event(seq: u64, provider: &str, model: &str) -> Value {
+    json!({
+        "id": format!("cfg-{seq}"),
+        "sequence": seq,
+        "create_at": 1,
+        "type": "context",
+        "name": "configured",
+        "data": {
+            "provider_id": provider,
+            "model_id": model
+        }
+    })
+}
+
+fn consumed_event(seq: u64, input_id: &str) -> Value {
+    json!({
+        "id": format!("cons-{seq}"),
+        "sequence": seq,
+        "create_at": 1,
+        "type": "input",
+        "name": "consumed",
+        "data": {
+            "input_id": input_id
+        }
+    })
+}
+
+fn ask_user_event(seq: u64, call_id: &str) -> Value {
+    json!({
+        "id": format!("ask-{seq}"),
+        "sequence": seq,
+        "create_at": 1,
+        "type": "step",
+        "name": "tool-call",
+        "data": {
+            "turn_id": "t",
+            "request_id": "req",
+            "calls": [{
+                "id": call_id,
+                "name": "ask_user",
+                "input": {
+                    "questions": [{
+                        "header": "Choice",
+                        "question": "Pick one",
+                        "options": [{"label": "A"}, {"label": "B"}],
+                        "allowCustom": true
+                    }]
+                }
+            }]
+        }
+    })
+}
+
+struct ExtServer {
+    title_enabled: bool,
+    models: Value,
+    selected_provider: String,
+    selected_model: String,
+    providers: Value,
+    goal: Option<Result<Value, &'static str>>,
+    usage: Option<Result<Value, &'static str>>,
+    rate_usage: u64,
+}
+
+impl Default for ExtServer {
+    fn default() -> Self {
+        Self {
+            title_enabled: true,
+            models: json!([
+                model_entry("p1", "shared", &["low", "high"]),
+                model_entry("p2", "shared", &["medium"]),
+            ]),
+            selected_provider: "p1".into(),
+            selected_model: "shared".into(),
+            providers: rate_limit_providers(),
+            goal: Some(Ok(json!({"branchId": "main", "through": 0, "goal": null}))),
+            usage: Some(Ok(
+                json!({"estimatedInputTokens": 120.0, "contextWindow": 1000.0}),
+            )),
+            rate_usage: 25,
+        }
+    }
+}
+
+impl ExtServer {
+    fn answer_call(&self, c: &Controls, call: &Value) -> bool {
+        match call["method"].as_str().unwrap_or_default() {
+            "settings.read" => {
+                c.ok(call, json!({"document": {"enabled": self.title_enabled}}));
+                true
+            }
+            "account.providers" => {
+                c.ok(call, self.providers.clone());
+                true
+            }
+            "account.status" => {
+                c.ok(call, json!({"account": {"id": "acct"}}));
+                true
+            }
+            "account.usage" => {
+                c.ok(call, rate_limit_usage(self.rate_usage));
+                true
+            }
+            "provider.models.query" => {
+                c.ok(call, json!({"models": self.models}));
+                true
+            }
+            "session.model.preview" => {
+                c.ok(
+                    call,
+                    json!({
+                        "model": {
+                            "providerId": self.selected_provider,
+                            "modelId": self.selected_model,
+                        }
+                    }),
+                );
+                true
+            }
+            "session.goal.get" => match &self.goal {
+                Some(Ok(value)) => {
+                    let mut reply = value.clone();
+                    if let Some(branch) = call["params"]["branchId"].as_str() {
+                        reply["branchId"] = json!(branch);
+                    }
+                    if let Some(at) = call["params"]["through"].as_u64()
+                        && reply["through"].as_u64().unwrap_or(0) == 0
+                        && reply["goal"].is_null()
+                    {
+                        reply["through"] = json!(at);
+                    }
+                    c.ok(call, reply);
+                    true
+                }
+                Some(Err(code)) => {
+                    c.reject(call, code);
+                    true
+                }
+                None => false,
+            },
+            "session.context.usage" => match &self.usage {
+                Some(Ok(value)) => {
+                    c.ok(call, value.clone());
+                    true
+                }
+                Some(Err(code)) => {
+                    c.reject(call, code);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+async fn init_ext(
+    meta: Option<Value>,
+    elicitation: bool,
+    server: &ExtServer,
+) -> (Harness, Controls, Value) {
+    let (mut h, mut c) = start_with(Daemon::V2Extensions, true, 64 * 1024, String::new()).await;
+    let mut caps = json!({});
+    if elicitation {
+        caps["elicitation"] = json!({"form": {}});
+    }
+    if let Some(meta) = meta {
+        caps["_meta"] = meta;
+    }
+    h.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 2,
+            "info": {"name": "client", "version": "1"},
+            "capabilities": caps,
+        }),
+    )
+    .await;
+    let init = loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert!(server.answer_call(&c, &call), "unexpected call during init: {call}");
+            }
+            frame = h.frame() => {
+                assert_eq!(frame["id"], 1, "{frame}");
+                break frame;
+            }
+        }
+    };
+    (h, c, init)
+}
+
+async fn drive_until_reply(
+    h: &mut Harness,
+    c: &mut Controls,
+    id: u64,
+    server: &ExtServer,
+    mut on_call: impl FnMut(&Controls, Value) -> bool,
+) -> (Value, Vec<Value>) {
+    let mut frames = Vec::new();
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if !on_call(c, call.clone()) {
+                    assert!(server.answer_call(c, &call), "unexpected call: {call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame.get("id") == Some(&json!(id)) {
+                    return (frame, frames);
+                }
+                frames.push(frame);
+            }
+        }
+    }
+}
+
+async fn drive_until_frame(
+    h: &mut Harness,
+    c: &mut Controls,
+    server: &ExtServer,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> (Value, Vec<Value>) {
+    let mut seen = Vec::new();
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert!(server.answer_call(c, &call), "unexpected call: {call}");
+            }
+            frame = h.frame() => {
+                if predicate(&frame) {
+                    return (frame, seen);
+                }
+                seen.push(frame);
+            }
+        }
+    }
+}
+
+async fn open_new_ext(
+    h: &mut Harness,
+    c: &mut Controls,
+    req_id: u64,
+    server: &ExtServer,
+) -> (Value, Vec<Value>) {
+    h.request(req_id, "session/new", json!({"cwd": "/tmp"})).await;
+    drive_until_reply(h, c, req_id, server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.create" => {
+                c.ok(&call, json!({"sessionId": "session"}));
+                true
+            }
+            "session.attach" => {
+                c.ok(
+                    &call,
+                    json!({
+                        "sequence": 0,
+                        "model": {
+                            "providerId": server.selected_provider,
+                            "modelId": server.selected_model,
+                        }
+                    }),
+                );
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "main", "branches": [{"branchId": "main", "head": 0, "state": "open"}]}),
+                );
+                true
+            }
+            "session.history" => {
+                c.ok(&call, page(0, json!([])));
+                true
+            }
+            "session.turn.get" => {
+                c.ok(&call, json!({"branchId": "main", "through": 0, "turn": null}));
+                true
+            }
+            _ => false,
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
+    let server = ExtServer::default();
+
+    let (mut h, c, init) = init_ext(None, false, &server).await;
+    assert!(init["result"]["capabilities"].get("_meta").is_none(), "{init}");
+    h.request(2, "_lody/rate_limits/get", json!({})).await;
+    let err = h.frame().await;
+    assert_eq!(err["id"], 2);
+    assert_eq!(err["error"]["code"], -32601, "{err}");
+    drop(c);
+    h.finish().await;
+
+    let (h, c, init) = init_ext(
+        Some(json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/usage": {"version": 1},
+            "ai.lody/prompt_suggestions": {"version": 1},
+        })),
+        false,
+        &server,
+    )
+    .await;
+    let meta = &init["result"]["capabilities"]["_meta"];
+    assert_eq!(
+        meta,
+        &json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/usage": {"version": 1},
+            "ai.lody/rate_limits": {"version": 1, "query": true},
+            "ai.lody/prompt_suggestions": {"version": 1},
+        })
+    );
+    assert!(meta.get("ai.lody/goal").is_none());
+    assert!(meta.get("lody").is_none());
+    drop(c);
+    h.finish().await;
+
+    let (h, c, init) = init_ext(
+        Some(json!({"lody": {"promptSuggestions": {"version": 1}}})),
+        false,
+        &server,
+    )
+    .await;
+    let meta = &init["result"]["capabilities"]["_meta"];
+    assert_eq!(
+        meta,
+        &json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/usage": {"version": 1},
+            "ai.lody/rate_limits": {"version": 1, "query": true},
+            "ai.lody/prompt_suggestions": {"version": 1},
+        })
+    );
+    assert!(meta.get("ai.lody/goal").is_none());
+    assert!(meta.get("lody").is_none());
+    drop(c);
+    h.finish().await;
+
+    let (h, c, init) = init_ext(
+        Some(json!({
+            "ai.lody/usage": null,
+            "ai.lody/prompt_suggestions": {"version": 2},
+            "lody": {
+                "usage": {"version": 1},
+                "promptSuggestions": {"version": 1},
+            }
+        })),
+        false,
+        &server,
+    )
+    .await;
+    let meta = &init["result"]["capabilities"]["_meta"];
+    assert_eq!(
+        meta,
+        &json!({
+            "ai.lody/session_title": {"version": 1},
+            "ai.lody/rate_limits": {"version": 1, "query": true},
+        })
+    );
+    assert!(meta.get("ai.lody/usage").is_none());
+    assert!(meta.get("ai.lody/prompt_suggestions").is_none());
+    drop(c);
+    h.finish().await;
+
+    let (h, c, init) = init_ext(
+        Some(json!({"ai.lody/usage": null, "ai.lody/prompt_suggestions": {"version": 2}})),
+        false,
+        &server,
+    )
+    .await;
+    assert!(init["result"]["capabilities"].get("_meta").is_none(), "{init}");
+    drop(c);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_model_capabilities_keep_duplicate_ids_under_v2_values_only_in_responses() {
+    let server = ExtServer::default();
+    let expected = json!({
+        "ai.lody/model_capabilities": {
+            "version": 1,
+            "models": {
+                "p1/shared": {"effortValues": ["provider-default", "low", "high"]},
+                "p2/shared": {"effortValues": ["provider-default", "medium"]},
+            }
+        }
+    });
+
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+
+    h.request(2, "session/options", json!({"cwd": "/tmp"})).await;
+    let (opts, _) = drive_until_reply(&mut h, &mut c, 2, &server, |_, _| false).await;
+    assert_eq!(opts["result"]["_meta"], expected, "{opts}");
+
+    let (opened, _) = open_new_ext(&mut h, &mut c, 3, &server).await;
+    assert_eq!(opened["result"]["_meta"], expected, "{opened}");
+    let (usage_frame, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    assert_eq!(usage_frame["params"]["update"]["used"], 120);
+
+    h.request(
+        4,
+        "session/set_config_option",
+        json!({"sessionId": "session", "configId": "model", "type": "id", "value": "p2/shared"}),
+    )
+    .await;
+    let (configured, updates) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        if call["method"] == "session.model.update" {
+            c.ok(
+                &call,
+                json!({
+                    "outcome": "adopted",
+                    "model": {"providerId": "p2", "modelId": "shared"}
+                }),
+            );
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(configured["result"].is_object(), "{configured}");
+    assert!(configured["result"].get("_meta").is_none(), "{configured}");
+    for frame in &updates {
+        if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+            assert!(frame["params"]["update"].get("_meta").is_none(), "{frame}");
+        }
+    }
+
+    h.request(
+        5,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (resumed, _) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(&call, json!({"sequence": 1}));
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "main", "branches": [{"branchId": "main", "head": 1, "state": "open"}]}),
+                );
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert_eq!(resumed["result"]["_meta"], expected, "{resumed}");
+    h.finish().await;
+
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    h.request(2, "session/options", json!({"cwd": "/tmp"})).await;
+    let (opts, _) = drive_until_reply(&mut h, &mut c, 2, &server, |_, _| false).await;
+    assert!(opts["result"].get("_meta").is_none(), "{opts}");
+    let (opened, _) = open_new_ext(&mut h, &mut c, 3, &server).await;
+    assert!(opened["result"].get("_meta").is_none(), "{opened}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_title_source_and_goal_clear_with_null_across_branch_switch_and_reload() {
+    let mut server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string());
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+
+    c.frames.send(title_notice(1, Some("Auto"), Some("auto"))).unwrap();
+    let (f, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+    })
+    .await;
+    assert_eq!(f["params"]["update"]["title"], "Auto");
+    assert_eq!(f["params"]["update"]["_meta"]["ai.lody/title_source"], "generated");
+
+    c.frames.send(title_notice(2, Some("Manual"), Some("manual"))).unwrap();
+    let (f, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+    })
+    .await;
+    assert_eq!(f["params"]["update"]["title"], "Manual");
+    assert_eq!(f["params"]["update"]["_meta"]["ai.lody/title_source"], "explicit");
+
+    c.frames.send(title_notice(3, Some("Plain"), None)).unwrap();
+    let (f, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+    })
+    .await;
+    assert_eq!(f["params"]["update"]["title"], "Plain");
+    assert_eq!(f["params"]["update"]["_meta"]["ai.lody/title_source"], Value::Null);
+
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 10,
+        "goal": {"objective": "Ship v2", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event("main", goal_input(10, "<dim-goal kind=\"state\" status=\"active\">Ship v2</dim-goal>"));
+    let (f, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+    })
+    .await;
+    assert!(f["params"]["update"].get("title").is_none(), "{f}");
+    assert_eq!(
+        f["params"]["update"]["_meta"]["ai.lody/goal"],
+        json!({"objective": "Ship v2", "status": "active"})
+    );
+
+    server.goal = Some(Ok(json!({"branchId": "child", "through": 2, "goal": null})));
+    c.event("main", changed("child", 11));
+    let f = loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.turn.get" => c.ok(&call, json!({"branchId": "child", "through": 2, "turn": null})),
+                    "session.history" => c.ok(&call, page(2, json!([]))),
+                    "session.branches" => c.ok(&call, json!({"defaultBranchId": "child", "branches": [{"branchId": "child", "head": 2, "state": "open"}]})),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame["params"]["update"]["sessionUpdate"] == "session_info_update" {
+                    break frame;
+                }
+            }
+        }
+    };
+    assert!(f["params"]["update"].get("title").is_none(), "{f}");
+    assert_eq!(f["params"]["update"]["_meta"]["ai.lody/goal"], Value::Null);
+
+    server.goal = Some(Ok(json!({
+        "branchId": "child",
+        "through": 3,
+        "goal": {"objective": "Keep going", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event("child", goal_input(3, "<dim-goal kind=\"state\" status=\"active\">Keep going</dim-goal>"));
+    let (f, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+    })
+    .await;
+    assert_eq!(
+        f["params"]["update"]["_meta"]["ai.lody/goal"]["status"],
+        "active"
+    );
+
+    server.goal = Some(Ok(json!({
+        "branchId": "child",
+        "through": 3,
+        "goal": {"objective": "Keep going", "status": {"kind": "paused", "reason": "interrupted_reload"}, "evaluator": false}
+    })));
+    c.frames.send(json!("restarted-instance")).unwrap();
+    let mut got_paused = false;
+    while !got_paused {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.attach" => c.ok(&call, json!({"sequence": 3, "title": "Plain", "titleRevision": 3})),
+                    "session.branches" => c.ok(&call, json!({"defaultBranchId": "child", "branches": [{"branchId": "child", "head": 3, "state": "open"}]})),
+                    "session.history" => c.ok(&call, page(3, json!([]))),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame["params"]["update"]["sessionUpdate"] == "session_info_update"
+                    && frame["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+                {
+                    assert_eq!(
+                        frame["params"]["update"]["_meta"]["ai.lody/goal"],
+                        json!({"objective": "Keep going", "status": "paused", "lastReason": "interrupted_reload"})
+                    );
+                    got_paused = true;
+                }
+            }
+        }
+    }
+    h.finish().await;
+
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string());
+    c.frames.send(title_notice(1, Some("Plain"), Some("manual"))).unwrap();
+    let (f, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+    })
+    .await;
+    assert_eq!(f["params"]["update"]["title"], "Plain");
+    assert!(f["params"]["update"].get("_meta").is_none(), "{f}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_replay_holds_title_goal_and_usage_until_after_replay_complete_and_places_goal_before_reply() {
+    let mut server = ExtServer::default();
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 5,
+        "goal": {"objective": "Current goal", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/session_title": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp", "replayFrom": {"type": "start"}}),
+    )
+    .await;
+
+    let mut sent_live_titles = false;
+    let (reply, frames) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(
+                    &call,
+                    json!({
+                        "sequence": 5,
+                        "title": "Old",
+                        "titleRevision": 1,
+                        "titleSource": "auto",
+                        "model": {"providerId": "p1", "modelId": "shared"}
+                    }),
+                );
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "main", "branches": [{"branchId": "main", "head": 5, "state": "open"}]}),
+                );
+                true
+            }
+            "session.history" => {
+                if !sent_live_titles {
+                    sent_live_titles = true;
+                    c.frames.send(title_notice(2, Some("Mid"), Some("auto"))).unwrap();
+                    c.frames.send(title_notice(3, Some("Final"), Some("manual"))).unwrap();
+                }
+                c.ok(
+                    &call,
+                    page(
+                        5,
+                        json!([
+                            goal_input(2, "<dim-goal kind=\"state\" status=\"active\">Old goal</dim-goal>"),
+                            configured_event(3, "p1", "shared"),
+                            turn("t1", 4, Some("done")),
+                            goal_input(5, "<dim-goal kind=\"state\" status=\"active\">Current goal</dim-goal>")
+                        ]),
+                    ),
+                );
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert!(reply["result"].is_object(), "{reply}");
+
+    let marker = frames
+        .iter()
+        .position(|f| f["params"]["update"]["sessionUpdate"] == "replay_complete")
+        .expect("replay_complete sent");
+    for f in &frames[..marker] {
+        let kind = f["params"]["update"]["sessionUpdate"].as_str();
+        assert_ne!(kind, Some("session_info_update"), "early info update: {f}");
+        assert_ne!(kind, Some("usage_update"), "early usage update: {f}");
+    }
+    let after = &frames[marker + 1..];
+    let titles: Vec<_> = after
+        .iter()
+        .filter(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"].get("title").is_some()
+        })
+        .collect();
+    assert_eq!(titles.len(), 1, "expected single current title: {after:?}");
+    assert_eq!(titles[0]["params"]["update"]["title"], "Final");
+    assert_eq!(
+        titles[0]["params"]["update"]["_meta"]["ai.lody/title_source"],
+        "explicit"
+    );
+
+    let goals: Vec<_> = after
+        .iter()
+        .filter(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        })
+        .collect();
+    assert_eq!(goals.len(), 1, "expected goal before resume reply: {after:?}");
+    assert!(goals[0]["params"]["update"].get("title").is_none());
+    assert_eq!(
+        goals[0]["params"]["update"]["_meta"]["ai.lody/goal"],
+        json!({"objective": "Current goal", "status": "active"})
+    );
+
+    let (usage_frame, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    assert_eq!(usage_frame["params"]["update"]["used"], 120);
+    assert_eq!(usage_frame["params"]["update"]["size"], 1000);
+
+    server.goal = Some(Err("service_reloading"));
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (reply, frames) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(&call, json!({"sequence": 5, "title": "Final", "titleRevision": 3, "titleSource": "manual"}));
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "main", "branches": [{"branchId": "main", "head": 5, "state": "open"}]}),
+                );
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert!(reply["result"].is_object(), "{reply}");
+    assert!(
+        !frames.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal").is_some()
+        }),
+        "failed goal read must not emit fake null: {frames:?}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_undeclared_usage_updates_handle_concurrent_model_change_and_not_configured_clear() {
+    let mut server = ExtServer::default();
+    server.usage = None;
+    let (mut h, mut c, init) = init_ext(None, false, &server).await;
+    assert!(init["result"]["capabilities"].get("_meta").is_none());
+
+    let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string());
+
+    let first_usage = c.call("session.context.usage").await;
+    assert_eq!(first_usage["params"]["branchId"], "main");
+    c.ok(
+        &first_usage,
+        json!({"estimatedInputTokens": 100.0, "contextWindow": 2000.0}),
+    );
+    let f = h.frame().await;
+    assert_eq!(f["params"]["update"]["sessionUpdate"], "usage_update");
+    assert_eq!(f["params"]["update"]["used"], 100);
+    assert_eq!(f["params"]["update"]["size"], 2000);
+    assert!(f["params"]["update"].get("_meta").is_none(), "{f}");
+
+    c.event("main", turn("t1", 1, Some("done")));
+    let in_flight = c.call("session.context.usage").await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId": "session", "configId": "model", "type": "id", "value": "p2/shared"}),
+    )
+    .await;
+    let (configured, _) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        if call["method"] == "session.model.update" {
+            c.ok(
+                &call,
+                json!({"outcome": "adopted", "model": {"providerId": "p2", "modelId": "shared"}}),
+            );
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(configured["result"].is_object(), "{configured}");
+
+    c.ok(
+        &in_flight,
+        json!({"estimatedInputTokens": 150.0, "contextWindow": 2000.0}),
+    );
+    let second_usage = c.call("session.context.usage").await;
+    c.ok(
+        &second_usage,
+        json!({"estimatedInputTokens": 250.0, "contextWindow": 4000.0}),
+    );
+    let mut updates = Vec::new();
+    while updates.len() < 2 {
+        let frame = h.frame().await;
+        if frame["params"]["update"]["sessionUpdate"] == "usage_update" {
+            updates.push(frame["params"]["update"].clone());
+        }
+    }
+    assert_eq!(updates[1]["used"], 250);
+    assert_eq!(updates[1]["size"], 4000);
+
+    c.event("main", turn("t2", 3, Some("done")));
+    let err_call = c.call("session.context.usage").await;
+    c.reject(&err_call, "service_reloading");
+
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (resumed, _) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(&call, json!({"sequence": 3}));
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "main", "branches": [{"branchId": "main", "head": 3, "state": "open"}]}),
+                );
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert!(resumed["result"].is_object());
+    let cleared_call = c.call("session.context.usage").await;
+    c.reject(&cleared_call, "context_not_configured");
+    loop {
+        let frame = h.frame().await;
+        if frame["params"]["update"]["sessionUpdate"] == "usage_update" {
+            assert_eq!(frame["params"]["update"]["used"], Value::Null, "{frame}");
+            assert_eq!(frame["params"]["update"]["size"], Value::Null, "{frame}");
+            break;
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_cold_resume_usage_scope_seeds_at_cutoff() {
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/usage": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp", "replayFrom": {"type": "start"}}),
+    )
+    .await;
+    let (reply, _) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(&call, json!({"sequence": 5}));
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "main", "branches": [{"branchId": "main", "head": 5, "state": "open"}]}),
+                );
+                true
+            }
+            "session.history" => {
+                c.ok(&call, page(5, json!([])));
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert!(reply["result"].is_object(), "{reply}");
+
+    for (seq, total_in) in [(4, 99), (6, 6)] {
+        let usage = json!({
+            "id": format!("u{seq}"),
+            "sequence": seq,
+            "create_at": 1,
+            "type": "model",
+            "name": "usage",
+            "data": {
+                "turn_id": "t",
+                "request_id": seq.to_string(),
+                "usage": {
+                    "promptTokens": total_in + 1,
+                    "completionTokens": 2,
+                    "totalTokens": total_in + 3,
+                    "cacheReadTokens": 1
+                }
+            }
+        });
+        let end = json!({
+            "id": format!("e{seq}"),
+            "sequence": seq + 1,
+            "create_at": 1,
+            "type": "step",
+            "name": "model-output-end",
+            "data": {
+                "turn_id": "t",
+                "request_id": seq.to_string(),
+                "status": "completed",
+                "finish_reason": "end_turn"
+            }
+        });
+        c.frames
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": "session",
+                    "branchId": "main",
+                    "event": usage,
+                    "usageSource": {"providerId": "p1", "modelId": "shared", "checked": true}
+                }
+            }))
+            .unwrap();
+        c.event("main", end);
+    }
+
+    let (frame, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["method"] == "_lody/session/usage_update"
+    })
+    .await;
+    assert_eq!(frame["params"]["usage"]["inputTokens"], 6, "{frame}");
+    assert_eq!(
+        frame["params"]["modelUsage"]["p1/shared"]["inputTokens"], 6,
+        "{frame}"
+    );
+    assert!(
+        frame["params"]["_meta"]["ai.lody/usage_scope_id"]
+            .as_str()
+            .is_some(),
+        "{frame}"
+    );
+    assert!(frame["params"]["_meta"].get("lody").is_none(), "{frame}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_rate_limits_query_and_refresh_on_turn_end_and_provider_change() {
+    let mut server = ExtServer::default();
+    server.providers = json!([
+        {"providerId":"p1","displayName":"Provider 1","supportsUsage":true},
+        {"providerId":"p2","displayName":"Provider 2","supportsUsage":true}
+    ]);
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/rate_limits": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string());
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+
+    h.request(3, "_lody/rate_limits/get", json!({})).await;
+    let (limits, _) = drive_until_reply(&mut h, &mut c, 3, &server, |_, _| false).await;
+    assert_eq!(limits["result"]["rateLimits"][0]["limitId"], "p1", "{limits}");
+    assert_eq!(
+        limits["result"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        25.0
+    );
+
+    server.rate_usage = 50;
+    c.event("main", turn("t1", 1, Some("done")));
+    let (update, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["method"] == "_lody/rate_limits/update"
+    })
+    .await;
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        50.0
+    );
+
+    server.rate_usage = 75;
+    server.providers = json!([
+        {"providerId":"p1","displayName":"Provider 1","supportsUsage":true},
+        {"providerId":"p2","displayName":"Provider 2","supportsUsage":true}
+    ]);
+    c.event("main", configured_event(2, "p2", "shared"));
+    let (update, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["method"] == "_lody/rate_limits/update"
+    })
+    .await;
+    assert_eq!(
+        update["params"]["rateLimits"][0]["windows"][0]["usedPercent"],
+        75.0
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_elicitation_uses_top_level_meta_only_when_declared() {
+    let server = ExtServer::default();
+    for (declared, meta) in [
+        (true, Some(json!({"ai.lody/elicitation": {"version": 1}}))),
+        (false, None),
+    ] {
+        let (mut h, mut c, _) = init_ext(meta, true, &server).await;
+        let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+        assert!(opened["result"]["sessionId"].is_string());
+        drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["params"]["update"]["sessionUpdate"] == "usage_update"
+        })
+        .await;
+
+        c.event("main", ask_user_event(1, "qcall"));
+        let (req, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["method"] == "elicitation/create"
+        })
+        .await;
+        let custom = &req["params"]["requestedSchema"]["properties"]["custom0"];
+        if declared {
+            assert_eq!(
+                req["params"]["_meta"]["ai.lody/elicitation"],
+                json!({"version": 1}),
+                "{req}"
+            );
+            assert!(req["params"]["_meta"].get("lody").is_none(), "{req}");
+            assert_eq!(
+                custom["_meta"]["ai.lody/elicitation"],
+                json!({"version": 1, "customAnswerFor": "q0"}),
+                "{custom}"
+            );
+            assert!(custom["_meta"].get("lody").is_none(), "{custom}");
+        } else {
+            assert!(req["params"].get("_meta").is_none(), "{req}");
+            assert!(custom.get("_meta").is_none(), "{custom}");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn v2_prompt_suggestions_require_owned_turn_suppress_busy_and_clear_on_new_message_and_switch() {
+    let mut server = ExtServer::default();
+    server.goal = Some(Ok(json!({"branchId": "main", "through": 100, "goal": null})));
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/prompt_suggestions": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    let (opened, _) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string());
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+
+    c.event("main", turn("other", 1, None));
+    c.event("main", consumed_event(2, "foreign-input"));
+    c.event("main", turn("other", 3, Some("done")));
+    h.request(3, "session/list", json!({})).await;
+    let (list, _) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.suggestion.request",
+            "foreign turn must not request suggestion"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "hello"}]}),
+    )
+    .await;
+    let (prompt_reply, _) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        if call["method"] == "session.submit" {
+            let ev = input(&call, "mine-1", 4);
+            c.ok(&call, inserted(&call, ev.clone()));
+            c.event("main", ev);
+            c.event("main", terminal("mine-1", 5, "applied"));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert_eq!(prompt_reply["result"]["messageId"], "mine-1");
+
+    c.event("main", turn("own-1", 6, None));
+    c.event("main", consumed_event(7, "mine-1"));
+    c.event("main", turn("own-1", 8, Some("done")));
+
+    let mut requested = false;
+    let (offered, _) = loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.suggestion.request" {
+                    assert_eq!(call["params"]["turnId"], "own-1");
+                    requested = true;
+                    c.ok(&call, json!({"accepted": true}));
+                    c.frames.send(suggestion_notice("own-1", "offer", Some("Next step?"))).unwrap();
+                } else {
+                    assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame["method"] == "_lody/session/prompt_suggestion" {
+                    break (frame, Vec::<Value>::new());
+                }
+            }
+        }
+    };
+    assert!(requested);
+    assert_eq!(offered["params"]["sourceTurnId"], "own-1");
+    assert_eq!(offered["params"]["result"]["text"], "Next step?");
+
+    h.request(
+        5,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "follow up"}]}),
+    )
+    .await;
+    let (cleared, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["method"] == "_lody/session/prompt_suggestion"
+    })
+    .await;
+    assert_eq!(cleared["params"]["sourceTurnId"], "own-1");
+    assert_eq!(cleared["params"]["result"]["text"], Value::Null);
+
+    let (prompt2, _) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        if call["method"] == "session.submit" {
+            let ev = input(&call, "mine-2", 9);
+            c.ok(&call, inserted(&call, ev.clone()));
+            c.event("main", ev);
+            c.event("main", terminal("mine-2", 10, "applied"));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert_eq!(prompt2["result"]["messageId"], "mine-2");
+
+    c.event("main", turn("own-2", 11, None));
+    c.event("main", consumed_event(12, "mine-2"));
+    c.event("main", turn("own-2", 13, Some("done")));
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.suggestion.request" {
+                    assert_eq!(call["params"]["turnId"], "own-2");
+                    c.ok(&call, json!({"accepted": true}));
+                    c.frames.send(suggestion_notice("own-2", "offer", Some("Branch check?"))).unwrap();
+                } else {
+                    assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame["method"] == "_lody/session/prompt_suggestion" {
+                    assert_eq!(frame["params"]["result"]["text"], "Branch check?");
+                    break;
+                }
+            }
+        }
+    }
+
+    c.event("main", changed("child", 14));
+    let (cleared, _) = loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.turn.get" => c.ok(&call, json!({"branchId": "child", "through": 1, "turn": null})),
+                    "session.history" => c.ok(&call, page(1, json!([]))),
+                    "session.branches" => c.ok(&call, json!({"defaultBranchId": "child", "branches": [{"branchId": "child", "head": 1, "state": "open"}]})),
+                    _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame["method"] == "_lody/session/prompt_suggestion" {
+                    break (frame, Vec::<Value>::new());
+                }
+            }
+        }
+    };
+    assert_eq!(cleared["params"]["sourceTurnId"], "own-2");
+    assert_eq!(cleared["params"]["result"]["text"], Value::Null);
+
+    h.request(
+        6,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "on child"}]}),
+    )
+    .await;
+    let (prompt3, _) = drive_until_reply(&mut h, &mut c, 6, &server, |c, call| {
+        if call["method"] == "session.submit" {
+            let ev = input(&call, "mine-3", 2);
+            c.ok(&call, inserted(&call, ev.clone()));
+            c.event("child", ev);
+            c.event("child", terminal("mine-3", 3, "applied"));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert_eq!(prompt3["result"]["messageId"], "mine-3");
+
+    c.event("child", turn("own-3", 4, None));
+    c.event("child", consumed_event(5, "mine-3"));
+    c.event("child", turn("own-3", 6, Some("done")));
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.suggestion.request" {
+                    assert_eq!(call["params"]["turnId"], "own-3");
+                    c.ok(&call, json!({"accepted": true}));
+                    c.frames.send(suggestion_notice("own-3", "offer", Some("Before resume?"))).unwrap();
+                } else {
+                    assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame["method"] == "_lody/session/prompt_suggestion" {
+                    assert_eq!(frame["params"]["result"]["text"], "Before resume?");
+                    break;
+                }
+            }
+        }
+    }
+
+    h.request(
+        7,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (resumed, frames) = drive_until_reply(&mut h, &mut c, 7, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => {
+                c.ok(&call, json!({"sequence": 6}));
+                true
+            }
+            "session.branches" => {
+                c.ok(
+                    &call,
+                    json!({"defaultBranchId": "child", "branches": [{"branchId": "child", "head": 6, "state": "open"}]}),
+                );
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert!(resumed["result"].is_object());
+    assert!(
+        frames.iter().any(|f| {
+            f["method"] == "_lody/session/prompt_suggestion"
+                && f["params"]["sourceTurnId"] == "own-3"
+                && f["params"]["result"]["text"].is_null()
+        }),
+        "resume must clear shown suggestion: {frames:?}"
+    );
+
+    h.request(
+        8,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "busy turn"}]}),
+    )
+    .await;
+    let (prompt4, _) = drive_until_reply(&mut h, &mut c, 8, &server, |c, call| {
+        if call["method"] == "session.submit" {
+            let ev = input(&call, "mine-4", 7);
+            c.ok(&call, inserted(&call, ev.clone()));
+            c.event("child", ev);
+            c.event("child", terminal("mine-4", 8, "applied"));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert_eq!(prompt4["result"]["messageId"], "mine-4");
+
+    c.event("child", turn("own-4", 9, None));
+    c.event("child", consumed_event(10, "mine-4"));
+    h.request(
+        9,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "queued"}]}),
+    )
+    .await;
+    let held_submit = loop {
+        let call = timeout_at(c.deadline, c.native.recv()).await.unwrap().unwrap();
+        if call["method"] == "session.submit" {
+            break call;
+        }
+        assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+    };
+    c.event("child", turn("own-4", 11, Some("done")));
+    h.request(10, "session/list", json!({})).await;
+    let (list, _) = drive_until_reply(&mut h, &mut c, 10, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.suggestion.request",
+            "queued prompt must suppress suggestion"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    let ev = input(&held_submit, "mine-5", 12);
+    c.ok(&held_submit, inserted(&held_submit, ev.clone()));
+    c.event("child", ev);
+    c.event("child", terminal("mine-5", 13, "applied"));
+    let (prompt5, _) = drive_until_reply(&mut h, &mut c, 9, &server, |_, _| false).await;
+    assert_eq!(prompt5["result"]["messageId"], "mine-5");
+
+    c.frames.send(json!("fixture")).unwrap();
+    let mut history_done = false;
+    while !history_done {
+        let call = timeout_at(c.deadline, c.native.recv()).await.unwrap().unwrap();
+        assert_ne!(
+            call["method"], "session.suggestion.request",
+            "reconnect history replay must not request suggestion"
+        );
+        match call["method"].as_str().unwrap_or_default() {
+            "session.attach" => c.ok(&call, json!({"sequence": 16})),
+            "session.branches" => c.ok(
+                &call,
+                json!({"defaultBranchId": "child", "branches": [{"branchId": "child", "head": 16, "state": "open"}]}),
+            ),
+            "session.history" => {
+                c.ok(
+                    &call,
+                    page(
+                        16,
+                        json!([
+                            turn("reconnect-turn", 14, None),
+                            consumed_event(15, "mine-5"),
+                            turn("reconnect-turn", 16, Some("done"))
+                        ]),
+                    ),
+                );
+                history_done = true;
+            }
+            _ => assert!(server.answer_call(&c, &call), "unexpected call: {call}"),
+        }
+    }
+    h.request(11, "session/list", json!({})).await;
+    let (list, _) = drive_until_reply(&mut h, &mut c, 11, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.suggestion.request",
+            "reconnect catch-up turn end must not request suggestion"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    h.finish().await;
+}
