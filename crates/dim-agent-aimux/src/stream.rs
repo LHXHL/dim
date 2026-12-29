@@ -720,7 +720,7 @@ fn usage_chunk(
                 field("output_tokens_details").and_then(|v| v.get("reasoning_tokens")),
             );
         }
-        ModelProtocol::OpenaiCompatible if route != StreamRoute::Alibaba => {
+        ModelProtocol::Xai | ModelProtocol::OpenaiCompatible if route != StreamRoute::Alibaba => {
             usage.input_tokens.cache_write = None;
         }
         ModelProtocol::OpenaiCompatible if usage.input_tokens.cache_write == Some(0) => {
