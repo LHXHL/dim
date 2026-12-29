@@ -6,10 +6,12 @@
   "repository": { "type": "git", "url": "git+https://github.com/arcships/dim.git" },
   "type": "module",
   "bin": { "dim": "bin/dimcode.mjs", "dimcode": "bin/dimcode.mjs" },
-  "files": ["bin", "schemas", "README.md", "LICENSE", "NOTICE", "plugin.d.ts", "branch-services.d.ts", "ui.d.ts", "client-protocol.d.ts"],
+  "files": ["bin", "schemas", "README.md", "LICENSE", "NOTICE", "plugin.d.ts", "branch-services.d.ts", "ui.d.ts", "client-protocol.d.ts", "acp.d.ts"],
   "exports": {
     "./plugin": { "types": "./plugin.d.ts" },
     "./ui": { "types": "./ui.d.ts" },
+    "./acp": { "types": "./acp.d.ts" },
+    "./acp.js": { "types": "./acp.d.ts" },
     "./branch-services": { "types": "./branch-services.d.ts" },
     "./branch-services.js": { "types": "./branch-services.d.ts" },
     "./client-protocol": { "types": "./client-protocol.d.ts" },
@@ -19,6 +21,7 @@
     "*": {
       "plugin": ["plugin.d.ts"],
       "ui": ["ui.d.ts"],
+      "acp": ["acp.d.ts"],
       "branch-services": ["branch-services.d.ts"],
       "client-protocol": ["client-protocol.d.ts"]
     }

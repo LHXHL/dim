@@ -561,6 +561,15 @@ export type EnvironmentManifest = import('./branch-services.js').EnvironmentMani
 export type EnvManifestService = import('./branch-services.js').EnvManifestService;
 export type EnvironmentWake = import('./branch-services.js').EnvironmentWake;
 export type ExternalTurnSink = import('./branch-services.js').ExternalTurnSink;
+
+/** Remote endpoint services registered per mounted target name `<target>` by `dim-endpoint`. */
+export type RemoteTargetServices<T extends string> = {
+  [K in T as `env@${K}`]: import('./branch-services.js').EnvManifestService;
+} & {
+  [K in T as `hostPlatform@${K}`]: import('./branch-services.js').HostPlatform;
+} & {
+  [K in T as `fileStorage@${K}`]: import('./branch-services.js').FileStorage;
+};
 export type {
   AdviceRequest,
   AdviceReply,

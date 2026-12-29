@@ -92,6 +92,75 @@ fn rpc_line(
     index.line(session, line).map_err(RpcError::from)
 }
 
+fn map_exec_stop_error(error: TaskError) -> RpcError {
+    match error {
+        TaskError::Unknown => RpcError::app(
+            -32000,
+            "exec_task_unknown",
+            "Command is not a task of this branch",
+        ),
+        TaskError::EnvOffline { .. } => RpcError::app(-32000, "env_offline", error.to_string()),
+        TaskError::Closed => RpcError::reloading(),
+        TaskError::Read(_) => {
+            RpcError::app(-32603, "exec_task_read", "Task facts could not be read")
+        }
+        TaskError::Running => RpcError::app(
+            -32000,
+            "exec_task_running",
+            "The stop was requested; the command is still running and its release is not confirmed",
+        ),
+    }
+}
+
+async fn running_background_task_ids(
+    line: &dim_agent_runtime::Line,
+) -> Result<Vec<String>, RpcError> {
+    let through = line.timeline().committed();
+    if through == 0 {
+        return Ok(Vec::new());
+    }
+    let filter = crate::agents::running_background_filter(None);
+    let mut task_ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let reply = line
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: true,
+                query: dim_agent_runtime::QuerySpec {
+                    filter: Some(filter.clone()),
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: std::num::NonZeroU64::new(128).expect("nonzero page size"),
+                    after: cursor,
+                }),
+            })
+            .await
+            .map_err(RpcError::from)?;
+        let dim_agent_runtime::QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events");
+        };
+        for row in events {
+            if let dim_agent_types::EventKind::ExecStarted(data) = &row.event.kind
+                && seen.insert(data.task_id.clone())
+            {
+                task_ids.push(data.task_id.clone());
+            }
+        }
+        cursor = reply.next;
+        if cursor.is_none() {
+            return Ok(task_ids);
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct CreateModelSelection<'a> {
     provider: &'a Option<String>,
@@ -768,7 +837,13 @@ impl Connection {
             };
             let request = match decode_checked(&frame, bound_writes) {
                 Ok(request) => request,
-                Err((id, error)) => {
+                Err((id, mut error)) => {
+                    if self.entry == Entry::Bare
+                        && error.code == -32602
+                        && let Some(data) = &mut error.data
+                    {
+                        data.details.clear();
+                    }
                     let _ = self.sender.send(
                         Outbound::Error {
                             jsonrpc: "2.0",
@@ -2089,7 +2164,7 @@ impl Connection {
                 }
                 Some(p.branch_id.as_str())
             }
-            Call::ExecStop(p) => Some(p.branch_id.as_str()),
+            Call::ExecStop(p) => p.branch_id.as_deref(),
             Call::ModelUpdate(p) => p.branch_id.as_deref(),
             _ => None,
         };
@@ -2338,35 +2413,87 @@ impl Connection {
                 })
             }
             Call::ExecStop(p) => {
-                if p.task_id.is_empty() {
-                    return Err(RpcError::invalid("taskId must not be empty"));
+                if p.all {
+                    let targets = match p.branch_id {
+                        Some(branch_id) => {
+                            let _ = session.line(&branch_id)?;
+                            vec![branch_id]
+                        }
+                        None => crate::agents::session_tree::directory(session)?
+                            .lines
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.state == dim_agent_runtime::BranchDirectoryState::Open
+                            })
+                            .map(|entry| entry.info.id)
+                            .collect(),
+                    };
+                    let mut pending = Vec::new();
+                    for branch_id in targets {
+                        let line = match rpc_line(rpc.index.as_ref(), session.id(), &branch_id) {
+                            Ok(line) => line,
+                            Err(error)
+                                if error.data.as_ref().is_some_and(|data| {
+                                    matches!(
+                                        data.app_error.as_str(),
+                                        "branch_ended" | "session_invalid_input"
+                                    )
+                                }) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        for task_id in running_background_task_ids(&line).await? {
+                            pending.push((branch_id.clone(), task_id));
+                        }
+                    }
+                    let stops = pending.into_iter().map(|(branch_id, task_id)| async move {
+                        let exec = match session
+                            .line(&branch_id)
+                            .and_then(|owner| owner.service::<BackgroundExec>())
+                        {
+                            Ok(exec) => exec,
+                            Err(AgentError::UnknownBranch(_) | AgentError::BranchEnded(_)) => {
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(RpcError::from(error)),
+                        };
+                        match exec.stop(task_id.clone()).await {
+                            Ok(ended)
+                                if matches!(
+                                    ended.status,
+                                    dim_agent_types::ExecStatus::Cancelled
+                                ) =>
+                            {
+                                Ok(Some(task_id))
+                            }
+                            Ok(_) | Err(TaskError::Unknown) => Ok(None),
+                            Err(error) => Err(map_exec_stop_error(error)),
+                        }
+                    });
+                    let mut stopped_task_ids = Vec::new();
+                    for result in futures_util::future::join_all(stops).await {
+                        if let Some(task_id) = result? {
+                            stopped_task_ids.push(task_id);
+                        }
+                    }
+                    Reply::ExecStoppedAll(StopExecAllResult { stopped_task_ids })
+                } else {
+                    let task_id = p.task_id.expect("validated single-task exec stop");
+                    if task_id.is_empty() {
+                        return Err(RpcError::invalid("taskId must not be empty"));
+                    }
+                    let branch_id = match p.branch_id {
+                        Some(branch_id) => branch_id,
+                        None => self.unnamed_branch(session).map_err(RpcError::from)?,
+                    };
+                    let exec = session
+                        .line(&branch_id)
+                        .and_then(|owner| owner.service::<BackgroundExec>())?;
+                    let result = exec.stop(task_id).await.map_err(map_exec_stop_error)?;
+                    Reply::ExecEnded(result)
                 }
-                let exec = session
-                    .line(&p.branch_id)
-                    .and_then(|owner| owner.service::<BackgroundExec>())?;
-                let result = exec
-                    .stop(p.task_id)
-                    .await
-                    .map_err(|error| match error {
-                        TaskError::Unknown => RpcError::app(
-                            -32000,
-                            "exec_task_unknown",
-                            "Command is not a task of this branch",
-                        ),
-                        TaskError::EnvOffline { .. } => {
-                            RpcError::app(-32000, "env_offline", error.to_string())
-                        }
-                        TaskError::Closed => RpcError::reloading(),
-                        TaskError::Read(_) => {
-                            RpcError::app(-32603, "exec_task_read", "Task facts could not be read")
-                        }
-                        TaskError::Running => RpcError::app(
-                            -32000,
-                            "exec_task_running",
-                            "The stop was requested; the command is still running and its release is not confirmed",
-                        ),
-                    })?;
-                Reply::ExecEnded(result)
             }
             Call::SessionSkills(p) => {
                 let skills = session

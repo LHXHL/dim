@@ -890,6 +890,10 @@ pub fn prepare() -> Result<CliEntry> {
         print!("{}", args::HELP);
         return Ok(CliEntry::Done);
     }
+    if matches!(options.action, Action::AcpHelp) {
+        print!("{}", args::ACP_HELP);
+        return Ok(CliEntry::Done);
+    }
     if matches!(options.action, Action::Version) {
         println!("dimcode {}", dim_agent_capabilities::build::current());
         return Ok(CliEntry::Done);
@@ -1523,6 +1527,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::Migration(_)
         | Action::Import(_)
         | Action::Help
+        | Action::AcpHelp
         | Action::Version
         | Action::Update { .. }
         | Action::DaemonStart

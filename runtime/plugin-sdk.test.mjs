@@ -529,6 +529,129 @@ const _createValid: import('dimcode/client-protocol').CreateParams = {
   worktree: { base: 'main', branch: 'experiment' },
   modelPreferences: { reasoningEffort: { action: 'clear' }, serviceTier: 'flex' },
 };
+const _execStopSingleWithBranch: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  branchId: 'main',
+  taskId: 'exec_01',
+};
+const _execStopSingleDefaultBranch: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  taskId: 'exec_01',
+};
+const _execStopAll: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  all: true,
+};
+const _execStopAllBranch: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  branchId: 'main',
+  all: true,
+};
+const _execStopAllResult: import('dimcode/client-protocol').ExecStopAllResult = {
+  stoppedTaskIds: ['exec_01', 'exec_02'],
+};
+// @ts-expect-error all: true cannot be combined with taskId.
+const _execStopConflict: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+  all: true,
+  taskId: 'exec_01',
+};
+// @ts-expect-error session.exec.stop requires either taskId or all: true.
+const _execStopIncomplete: import('dimcode/client-protocol').ExecStopParams = {
+  sessionId: 's1',
+};
+const _remotePluginSpec: ProcessPluginSpec<unknown, import('dimcode/plugin').RemoteTargetServices<'gpu-box' | 'worker-a'>> = {
+  name: 'RemoteTargetCheck',
+  inject: ['env@gpu-box', 'hostPlatform@gpu-box', 'fileStorage@gpu-box', 'env@worker-a'],
+  apply(ctx) {
+    const envSvc: import('dimcode/plugin').EnvManifestService = ctx.use('env@gpu-box');
+    const hostSvc: import('dimcode/plugin').HostPlatform = ctx.use('hostPlatform@gpu-box');
+    const fileSvc: import('dimcode/plugin').FileStorage = ctx.use('fileStorage@gpu-box');
+    const workerEnv: import('dimcode/plugin').EnvManifestService | undefined = ctx.get('env@worker-a');
+    // @ts-expect-error undeclared target name is rejected by RemoteTargetServices.
+    void ctx.use('env@other-box');
+    // @ts-expect-error env@<target> maps to EnvManifestService, not HostPlatform.
+    const wrongService: import('dimcode/plugin').HostPlatform = ctx.use('env@gpu-box');
+    void [envSvc, hostSvc, fileSvc, workerEnv, wrongService];
+  },
+};
+const _acpMetaDim: import('dimcode/acp').AcpMeta = {
+  dim: {
+    tool: { name: 'exec', risk: 'execute_process' },
+    nativeCancellation: 'unconfirmed',
+  },
+  'dim/history': { through: 42, before: 10, complete: false, replace: true },
+  fileId: 'file_1',
+  'terminal-auth': true,
+  lody: {
+    turnId: 'turn_1',
+    titleSource: 'generated',
+    goal: { objective: 'ship', status: 'active' },
+    goalControl: { version: 1, action: 'set', objective: 'ship' },
+    sessionConfig: {
+      version: 1,
+      modelId: 'provider/model',
+      configOptionValues: { mode: 'workspace-write', effort: 'high' },
+    },
+    forkAtTurn: { version: 1, turnId: 'turn_1' },
+    modelCapabilities: { version: 1, models: { 'provider/model': { effortValues: ['low', 'high'] } } },
+    elicitation: { version: 1, customAnswerFor: 'q0' },
+    usageScopeId: 'scope_1',
+    task: {
+      version: 1,
+      taskId: 'exec_01',
+      kind: 'background',
+      status: 'in_progress',
+      description: 'build',
+      parentToolCallId: 'tool_1',
+      startedAtEpochSeconds: 1700000000,
+    },
+    activity: {
+      version: 1,
+      kind: 'context_compaction',
+      automatic: true,
+      usedTokensBefore: 50000,
+      usedTokensAfter: 12000,
+      durationMs: 320,
+    },
+  },
+  'ai.lody/elicitation': { version: 1 },
+};
+const _acpErrors: import('dimcode/acp').AcpGatewayErrorData[] = [
+  { code: 'frame_too_large', maxBytes: 16777216 },
+  { code: 'no_available_model', nativeAppError: 'provider_failed' },
+  { code: 'native_error', nativeAppError: 'session_closed' },
+  { code: 'unsupported_control', field: 'steer' },
+];
+const _acpBadCancellation: import('dimcode/acp').DimAcpMeta = {
+  // @ts-expect-error nativeCancellation only accepts 'unconfirmed'.
+  nativeCancellation: 'confirmed',
+};
+// @ts-expect-error set requires an objective.
+const _acpBadGoalControl: import('dimcode/acp').LodyGoalControl = {
+  version: 1,
+  action: 'set',
+};
+const _acpBadFrameError: import('dimcode/acp').AcpFrameTooLargeErrorData = {
+  // @ts-expect-error AcpFrameTooLargeErrorData code is fixed to 'frame_too_large'.
+  code: 'request_too_large',
+  maxBytes: 16777216,
+};
+void [
+  _execStopSingleWithBranch,
+  _execStopSingleDefaultBranch,
+  _execStopAll,
+  _execStopAllBranch,
+  _execStopAllResult,
+  _execStopConflict,
+  _execStopIncomplete,
+  _remotePluginSpec,
+  _acpMetaDim,
+  _acpErrors,
+  _acpBadCancellation,
+  _acpBadGoalControl,
+  _acpBadFrameError,
+];
 const _createInvalidWorktree: import('dimcode/client-protocol').CreateParams = {
   // @ts-expect-error CreateWorktree accepts only base and branch.
   worktree: { name: 'experiment' },
@@ -1150,7 +1273,8 @@ void panel;
   const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
   const declarations = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    path.join(packageRoot, 'plugin.d.ts')], { encoding: 'utf8' });
+    path.join(packageRoot, 'plugin.d.ts'),
+    path.join(packageRoot, 'acp.d.ts')], { encoding: 'utf8' });
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',

@@ -416,6 +416,21 @@ Exit codes:
   3 interactive approval or answer required, 130 interrupted.
 "#;
 
+pub const ACP_HELP: &str = r#"Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]
+
+Run the Agent Client Protocol (ACP) stdio NDJSON gateway for editors and IDEs.
+
+Protocol & framing:
+  - Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (logs go to stderr only)
+  - Negotiated version: ACP v1 (initialize -> session/new or session/load -> session/prompt)
+  - Max single frame size: 16 MiB (oversized lines return JSON-RPC -32600 frame_too_large)
+
+Options:
+  --agent ID             Default agent profile ID for new ACP sessions
+  --home PATH            Isolated Dim state directory (defaults to ~/.dimcode)
+  --model-config PATH    Explicit model configuration JSON for this daemon profile
+"#;
+
 const USAGE_TASK: &str = "Use modality task list | status ID | wait ID [--out DIR] | cancel ID";
 
 const USAGE_MODALITY: &str = "Use modality, modality set-default \
@@ -612,6 +627,7 @@ pub enum Action {
         fullscreen: bool,
     },
     Help,
+    AcpHelp,
     Version,
 }
 
@@ -747,7 +763,11 @@ impl Options {
             };
             match arg.as_str() {
                 "-h" | "--help" => {
-                    options.action = Action::Help;
+                    options.action = if matches!(options.action, Action::Acp { .. }) {
+                        Action::AcpHelp
+                    } else {
+                        Action::Help
+                    };
                     return Ok(options);
                 }
                 "-V" | "--version" => {
@@ -2712,6 +2732,7 @@ impl Options {
             | Action::WebInstall
             | Action::DefaultTerminalMode { .. }
             | Action::Help
+            | Action::AcpHelp
             | Action::Version => false,
         }
     }
@@ -3635,5 +3656,50 @@ mod worktree_tests {
         ));
 
         assert!(parse(&["--json", "plugin", "list"]).is_err());
+    }
+
+    #[test]
+    fn acp_help_parses_to_dedicated_help_without_affecting_top_level_help() {
+        let parse_raw = |arguments: &[&str]| {
+            Options::parse(arguments.iter().map(|argument| (*argument).to_owned()))
+        };
+        assert!(matches!(
+            parse_raw(&["acp", "--help"]).unwrap().action,
+            Action::AcpHelp
+        ));
+        assert!(matches!(
+            parse_raw(&["acp", "-h"]).unwrap().action,
+            Action::AcpHelp
+        ));
+        assert!(matches!(
+            parse_raw(&[
+                "--home",
+                "/tmp/isolated-acp-home",
+                "--model-config",
+                "/tmp/nonexistent-model.json",
+                "acp",
+                "--agent",
+                "ops",
+                "--help",
+            ])
+            .unwrap()
+            .action,
+            Action::AcpHelp
+        ));
+        assert!(matches!(
+            parse_raw(&["--help"]).unwrap().action,
+            Action::Help
+        ));
+        assert!(
+            ACP_HELP.starts_with(
+                "Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]\n"
+            )
+        );
+        assert!(ACP_HELP.contains("Protocol & framing:"));
+        assert!(ACP_HELP.contains("Max single frame size: 16 MiB"));
+        assert!(ACP_HELP.contains("frame_too_large"));
+        assert!(ACP_HELP.contains("--agent ID"));
+        assert!(ACP_HELP.contains("--home PATH"));
+        assert!(ACP_HELP.contains("--model-config PATH"));
     }
 }
