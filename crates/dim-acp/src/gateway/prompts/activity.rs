@@ -2,16 +2,19 @@ use super::*;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
 
 #[derive(Default)]
-pub(super) struct Activity {
+pub(in crate::gateway) struct Activity {
+    pub(in crate::gateway) reported: bool,
+    pub(in crate::gateway) config_through: u64,
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, Option<u64>>,
-    background: BTreeSet<String>,
+    retire_through: Option<u64>,
+    background: BTreeMap<String, String>,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
@@ -20,6 +23,15 @@ pub(super) struct Activity {
 impl Activity {
     pub(super) fn manual(&self) -> Option<u64> {
         self.compacting.values().flatten().copied().max()
+    }
+
+    pub(in crate::gateway) fn mark_compactions_for_retirement(&mut self) {
+        self.retire_through = self
+            .compacting
+            .keys()
+            .copied()
+            .chain(self.pending_manual)
+            .max();
     }
 }
 
@@ -68,9 +80,13 @@ fn external(user: UserInput) -> Vec<Block> {
             ContentBlock::Text { text: value } | ContentBlock::Attachment { text: value, .. } => {
                 Some(text(value))
             }
-            ContentBlock::Image { source } => source
-                .data
-                .map(|data| Block::Image(v2::ImageContent::new(data, source.media_type))),
+            ContentBlock::Image { source } if source.url.is_some() => source
+                .url
+                .map(|url| Block::ResourceLink(v2::ResourceLink::new(source.media_type, url))),
+            ContentBlock::Image { source } => Some(match source.data {
+                Some(data) => Block::Image(v2::ImageContent::new(data, source.media_type)),
+                None => text("[Loading image…]".into()),
+            }),
         })
         .collect()
 }
@@ -84,7 +100,86 @@ fn started(id: String, title: String) -> Update {
     )
 }
 
+fn image_input(event: &Event) -> Option<&str> {
+    match &event.content {
+        EventContent::InputApplied(d) => Some(&d.input_id),
+        EventContent::InputConsumed(d) => Some(&d.input_id),
+        _ => None,
+    }
+}
+
+fn stored_image(block: &ContentBlock) -> bool {
+    matches!(block,ContentBlock::Image {source} if source.data.is_none() && source.url.is_none())
+}
+
+async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) -> Result<(), Error> {
+    for block in &mut user.content {
+        if !stored_image(block) {
+            continue;
+        }
+        let ContentBlock::Image { source } = block else {
+            unreachable!()
+        };
+        let data = match source.file_id.as_deref() {
+            Some(file) => image_data(rpc, id, file).await,
+            None => Err(Error::internal_error()),
+        };
+        match data {
+            Ok(data) => source.data = Some(data),
+            Err(e) if replay => return Err(e),
+            Err(_) => {
+                *block = ContentBlock::Text {
+                    text: UNAVAILABLE_IMAGE.into(),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::gateway) async fn loaded_message(
+    rpc: &Rpc,
+    id: &str,
+    input: String,
+    mut user: UserInput,
+) -> Update {
+    let _ = load_images(rpc, id, &mut user, false).await;
+    Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+}
+
 impl Session {
+    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, UserInput)> {
+        let input = image_input(event)?;
+        let user = self.projection.inputs.get(input)?;
+        if self.v2.activity.echoed.contains(input)
+            || self.v2.pending.iter().any(|p| {
+                p.input
+                    .as_ref()
+                    .is_some_and(|i| i.id == input && i.origin != Origin::Replacement)
+            })
+        {
+            return None;
+        }
+        user.content
+            .iter()
+            .any(stored_image)
+            .then(|| (input.to_owned(), user.clone()))
+    }
+
+    pub(in crate::gateway) async fn hydrate_v2(
+        &mut self,
+        rpc: &Rpc,
+        id: &str,
+        event: &Event,
+    ) -> Result<(), Error> {
+        if let Some(input) = image_input(event)
+            && let Some(user) = self.projection.inputs.get_mut(input)
+        {
+            load_images(rpc, id, user, true).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
         let reason = match (self.v2.activity.deferred.take(), reason) {
             (Some(previous @ Reason::Error(_)), _) => previous,
@@ -133,23 +228,17 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn replay_from(&self) -> (u64, HashSet<u64>) {
-        (
-            self.projection.through,
-            self.v2.activity.compacting.keys().copied().collect(),
-        )
-    }
-    pub(in crate::gateway) fn retire_compactions(
-        &mut self,
-        starts: HashSet<u64>,
-    ) -> Option<Update> {
-        if starts.is_empty() {
+    pub(in crate::gateway) fn retire_compactions(&mut self) -> Option<Update> {
+        let activity = &mut self.v2.activity;
+        let through = activity.retire_through.take()?;
+        activity.pending_manual = activity.pending_manual.filter(|&id| id > through);
+        if activity.compacting.is_empty() {
             return None;
         }
-        self.v2
-            .activity
-            .compacting
-            .retain(|start, _| !starts.contains(start));
+        activity.compacting.retain(|&start, _| start > through);
+        if !activity.compacting.is_empty() {
+            return None;
+        }
         self.settle_v2(Reason::Cancelled)
     }
 
@@ -157,7 +246,6 @@ impl Session {
         &mut self,
         tasks: &[dim_agent_types::PendingExec],
         turn: Option<String>,
-        moved: bool,
     ) -> Vec<Update> {
         let active = self.active_v2();
         if self.projection.turn != turn {
@@ -165,15 +253,15 @@ impl Session {
             self.projection.turn = turn;
         }
         let mut updates = Vec::new();
-        let mut current = BTreeSet::new();
+        let mut current = BTreeMap::new();
         for task in tasks {
             let id = json!(["background", task.task_id]).to_string();
-            if !self.v2.activity.background.contains(&id) {
+            if !self.v2.activity.background.contains_key(&id) {
                 updates.push(started(id.clone(), task.description.clone()));
             }
-            current.insert(id);
+            current.insert(id, task.description.clone());
         }
-        if moved || self.v2.activity.background != current || active != self.active_v2() {
+        if self.v2.activity.background != current || active != self.active_v2() {
             self.v2.activity.background = current;
             if active && !self.active_v2() {
                 let reason = self.v2.activity.deferred.take();
@@ -203,24 +291,38 @@ impl Session {
         let (id, delta) = self.projection.progress_text(progress)?;
         chunk(id, delta, false)
     }
-    pub(super) fn active_v2(&self) -> bool {
+    pub(in crate::gateway) fn active_v2(&self) -> bool {
         self.projection.turn.is_some()
             || !self.v2.activity.compacting.is_empty()
             || !self.v2.commands.is_empty()
     }
-    pub(super) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
+    pub(in crate::gateway) fn current_background(&self) -> Vec<Update> {
+        self.v2
+            .activity
+            .background
+            .iter()
+            .map(|(id, title)| started(id.clone(), title.clone()))
+            .collect()
+    }
+    fn background_changed(&mut self) -> Option<Update> {
+        if self.v2.close_report == Some(CloseReport::Idle) {
+            self.v2.close_report = Some(CloseReport::BackgroundChanged);
+        }
+        self.snapshot(None)
+    }
+    pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
         let running = self.active_v2();
-        if let Some(reported) = &mut self.v2.running_at_close {
-            if running || !*reported {
+        if let Some(reported) = &mut self.v2.close_report {
+            if running || *reported != CloseReport::Running {
                 return None;
             }
-            *reported = false;
+            *reported = CloseReport::Idle;
         }
         let background: Vec<_> = self
             .v2
             .activity
             .background
-            .iter()
+            .keys()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
         Some(Update::StateUpdate(if running {
@@ -233,17 +335,40 @@ impl Session {
             )
         }))
     }
+    pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
+        std::mem::take(&mut self.v2.activity)
+            .background
+            .into_keys()
+            .map(|id| Update::ToolCallUpdate(v2::ToolCallUpdate::new(id).status(Status::Cancelled)))
+            .collect()
+    }
+
     pub(in crate::gateway) fn project_v2(&mut self, event: &Event) -> Vec<Update> {
-        let active = self.active_v2();
+        let mut updates = self.content_v2(event);
+        updates.extend(self.activity_v2(event));
+        updates
+    }
+
+    pub(in crate::gateway) fn content_v2(&mut self, event: &Event) -> Vec<Update> {
         let mut updates = Vec::new();
-        let mut settled = None;
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
-        activity.model.event(&event.content, None);
         match &event.content {
             EventContent::Input(d) => {
                 if let Some(user) = &d.user {
                     projection.inputs.insert(event.id.clone(), user.clone());
+                }
+            }
+            EventContent::InputConsumed(d) => {
+                if let Some(content) = projection
+                    .inputs
+                    .remove(&d.input_id)
+                    .map(external)
+                    .filter(|b| !b.is_empty())
+                {
+                    updates.push(Update::UserMessage(
+                        v2::UserMessage::new(d.input_id.clone()).content(content),
+                    ));
                 }
             }
             EventContent::InputDeleted(d) => {
@@ -282,9 +407,24 @@ impl Session {
                 true,
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
+            _ => {}
+        }
+        updates
+    }
+
+    pub(in crate::gateway) fn activity_v2(&mut self, event: &Event) -> Vec<Update> {
+        let active = self.active_v2();
+        let mut updates = Vec::new();
+        let mut settled = None;
+        let activity = &mut self.v2.activity;
+        let projection = &mut self.projection;
+        activity.model.event(&event.content, None);
+        match &event.content {
             EventContent::TurnStart(d) => {
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
+                self.v2
+                    .discard_compaction_stop(&projection.branch, |_| true);
             }
             EventContent::StopInterrupt if projection.turn.is_some() => {
                 activity.interrupted = true;
@@ -318,14 +458,18 @@ impl Session {
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();
-                if activity.background.insert(id.clone()) {
+                if activity
+                    .background
+                    .insert(id.clone(), d.description.clone())
+                    .is_none()
+                {
                     updates.push(started(id, d.description.clone()));
-                    updates.extend(self.snapshot(None));
+                    updates.extend(self.background_changed());
                 }
             }
             EventContent::ExecEnded(d) => {
                 let id = json!(["background", d.task_id]).to_string();
-                if activity.background.remove(&id) {
+                if activity.background.remove(&id).is_some() {
                     let status = match d.status {
                         ExecStatus::Completed => Status::Completed,
                         ExecStatus::Failed => Status::Failed,
@@ -338,7 +482,7 @@ impl Session {
                             .status(status)
                             .content(vec![v2::ToolCallContent::Content(Box::new(content))]),
                     ));
-                    updates.extend(self.snapshot(None));
+                    updates.extend(self.background_changed());
                 }
             }
             _ => {}
@@ -350,87 +494,4 @@ impl Session {
         }
         updates
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Page<'a> {
-    #[serde(flatten)]
-    target: Target<'a>,
-    after: u64,
-    through: u64,
-}
-pub(in crate::gateway) async fn recover_gap(
-    rpc: &Rpc,
-    session_id: &str,
-    prepared: &mut Prepared,
-    (mut after, mut outstanding): (u64, HashSet<u64>),
-    same_instance: bool,
-) -> Result<HashSet<u64>, Error> {
-    let child = prepared.history.last_mut().expect("a history window");
-    let start = |event: &Event| match &event.content {
-        EventContent::Compaction(end) => end.start,
-        EventContent::CompactionSummary(end) => end.start,
-        _ => None,
-    };
-    for sequence in child.events.iter().filter_map(start) {
-        outstanding.remove(&sequence);
-    }
-    let original = child.events.len();
-    let gap = child
-        .events
-        .first()
-        .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
-    let through = if prepared.turn.is_some()
-        && DisplayMode::negotiate(|feature| rpc.supports(feature)).is_transcript()
-    {
-        prepared.through
-    } else {
-        child
-            .events
-            .iter()
-            .rev()
-            .take_while(|event| event.sequence > after)
-            .find(|event| {
-                matches!(&event.content, EventContent::TurnEnd(end)
-                if matches!(end.outcome, TurnOutcome::Failed { .. }))
-            })
-            .map_or(gap, |event| event.sequence)
-    };
-    while after < through {
-        let query = Page {
-            target: Target {
-                session_id,
-                branch_id: &prepared.branch,
-            },
-            after,
-            through,
-        };
-        let page: dim_client::wire::History =
-            rpc.typed("session.history", encode_native(query)?).await?;
-        let next = page.next(after, Some(through)).map_err(cursor_error)?;
-        for raw in page.events {
-            let event = decode_native::<Event>(raw)?;
-            let include = match &event.content {
-                EventContent::StopInterrupt => true,
-                _ if event.sequence > gap => false,
-                EventContent::TurnStart(_) | EventContent::TurnEnd(_) => true,
-                EventContent::ModelEnd(m) => matches!(m.outcome, ModelOutputOutcome::Failed { .. }),
-                _ => start(&event).is_some_and(|sequence| outstanding.remove(&sequence)),
-            };
-            if include {
-                child.events.push(event);
-            }
-        }
-        let Some(next) = next else { break };
-        after = next;
-    }
-    if original != child.events.len() {
-        child.events.sort_by_key(|event| event.sequence);
-        child.events.dedup_by_key(|event| event.sequence);
-    }
-    if same_instance {
-        outstanding.clear();
-    }
-    Ok(outstanding)
 }

@@ -43,7 +43,11 @@ enum Daemon {
     Answer,
     V2Auth,
     V2Close,
+    CloseCommands,
+    ResumeConfig,
+    Questions,
     Script,
+    HoldFirstDetach,
     Missing(&'static str),
     HoldProviders,
     RecordAndReject,
@@ -111,22 +115,56 @@ async fn greeted(
     let mut features = FEATURES.to_vec();
     if matches!(
         daemon,
-        Daemon::V2Close | Daemon::Script | Daemon::V2Auth | Daemon::Answer
+        Daemon::V2Close
+            | Daemon::Script
+            | Daemon::ResumeConfig
+            | Daemon::CloseCommands
+            | Daemon::Questions
+            | Daemon::HoldFirstDetach
+            | Daemon::V2Auth
+            | Daemon::Answer
     ) {
-        features.push("session.branches");
+        features.extend(["session.branches", "session.turn.get"]);
     }
     match daemon {
         Daemon::Missing(feature) => {
-            features.push("session.branches");
+            features.extend(["session.branches", "session.turn.get"]);
             features.retain(|name| *name != feature);
         }
-        Daemon::Script => {
+        Daemon::Script
+        | Daemon::HoldFirstDetach
+        | Daemon::ResumeConfig
+        | Daemon::CloseCommands
+        | Daemon::Questions => {
             features.retain(|name| name.starts_with("session."));
+            if daemon == Daemon::Script {
+                features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
+            }
+            features.push("mcp.temporary.capabilities");
             features.extend([
                 "session.methods",
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if daemon == Daemon::ResumeConfig {
+                features.extend([
+                    "session.permission.get",
+                    "session.permission.update",
+                    "session.model.preview",
+                    "provider.models.query",
+                    "session.model.update",
+                ]);
+            }
+            if daemon == Daemon::Questions {
+                features.push("_test.questionForms");
+            }
+            if daemon == Daemon::CloseCommands {
+                features.extend([
+                    "session.exec.stop",
+                    "session.permission.get",
+                    "session.permission.update",
+                ]);
+            }
         }
         Daemon::V2Auth => {
             features.retain(|name| !name.starts_with("provider.routes."));
@@ -184,16 +222,38 @@ async fn start_with(
     let (frames, mut responses) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {
         let (mut read, mut write) = greeted(daemon, "fixture", &listener, deadline).await;
-        if daemon == Daemon::Script {
+        if matches!(
+            daemon,
+            Daemon::Script
+                | Daemon::HoldFirstDetach
+                | Daemon::ResumeConfig
+                | Daemon::CloseCommands
+                | Daemon::Questions
+        ) {
+            let mut hold_detach = daemon == Daemon::HoldFirstDetach;
             let mut lines = read.lines();
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="session.methods" {
+                        if frame["method"]=="provider.models.query" && daemon == Daemon::ResumeConfig {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
+                        } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
+                            let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":preset}}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
+                            let methods = ["session.exec.pending","session.goal.get","session.goal.pause","shell.list","shell.stop"]
+                                .map(|name|json!({"name":name,"mutating":name.ends_with("pause")||name.ends_with("stop")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::Questions {
+                            let methods = ["session.question.pending", "session.question.respond"]
+                                .map(|name|json!({"name":name,"mutating":name.ends_with("respond")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true}]}})).await;
-                        } else if frame["method"]=="session.detach" {
+                        } else if frame["method"]=="session.detach" && !std::mem::take(&mut hold_detach) {
+                            let _=method_sink.send("session.detach".into());
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
                         } else {calls.send(frame).unwrap();}
                     }
@@ -203,6 +263,7 @@ async fn start_with(
                             drop((lines,write));
                             (read,write)=greeted(daemon,instance,&listener,deadline).await;
                             lines=read.lines();
+                            let _=method_sink.send("reconnected".into());
                         }else{send(&mut write,frame).await;}
                     }
                 }
@@ -287,22 +348,22 @@ async fn start_with(
                                 binding = Some(frame["params"]["bindingId"].clone());
                                 json!({})
                             }
-                            "session.mcp_temporary.renew" | "session.detach" => json!({}),
+                            "session.mcp_temporary.renew" => json!({}),
                             "session.mcp_temporary.detach" => {
                                 assert_eq!(binding.take(), Some(frame["params"]["bindingId"].clone()));
                                 method_sink.send(method.into()).unwrap();
                                 json!({})
                             }
-                            "session.close" | "session.delete" => {
+                            "session.detach" | "session.delete" => {
                                 assert!(binding.is_none());
                                 closing = true;
                                 method_sink.send(method.into()).unwrap();
                                 json!({})
                             }
+                            "session.list" if requested && binding.is_some() => json!([{"sessionId":"session","attachedClients":2}]),
                             "session.list" => json!([]),
                             other => panic!("unexpected native call {other}"),
                         };
-                        send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":result})).await;
                         if method == "session.list" && !requested {
                             assert!(binding.is_some());
                             requested = true;
@@ -310,14 +371,17 @@ async fn start_with(
                             send(&mut write, json!({"jsonrpc":"2.0","method":"approval.request","params":{
                                 "sessionId":"session","branchId":"main","requestId":"approval",
                                 "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
-                        } else if method == "session.list" && closing {
+                        } else if closing {
                             closing = false;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"session.event","params":{
                                 "sessionId":"session","branchId":"main","event":{
                                     "id":"end","sequence":10,"create_at":1,"type":"turn","name":"end",
                                     "data":{"turn_id":"turn","status":"cancelled","reason":"Session closed"}}}})).await;
-                            send(&mut write, json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).await;
+                            if method == "session.delete" {
+                                send(&mut write, json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}})).await;
+                            }
                         }
+                        send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":result})).await;
                         continue;
                     }
                     match method {
@@ -1062,7 +1126,6 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
         for method in [
             "session/load",
             "session/set_mode",
-            "session/resume",
             "session/fork",
             "authenticate",
             "auth/login",
@@ -1561,7 +1624,14 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
         assert_eq!(cancelled["method"], "$/cancel_request");
         assert_eq!(cancelled["params"]["requestId"], permission["id"]);
         assert_eq!(controls.next_method().await, "session.mcp_temporary.detach");
-        assert_eq!(controls.next_method().await, method.replace('/', "."));
+        assert_eq!(
+            controls.next_method().await,
+            if method == "session/close" {
+                "session.detach"
+            } else {
+                "session.delete"
+            }
+        );
         harness.request(6, "session/list", json!({})).await;
         let mut updated = false;
         let mut closed = false;

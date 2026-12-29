@@ -1,24 +1,40 @@
 mod activity;
 mod receipts;
 use super::*;
-pub(super) use activity::recover_gap;
+pub(super) use activity::loaded_message;
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use uuid::Uuid;
 use v2::ContentBlock as Block;
 
 #[derive(Default)]
 pub(super) struct State {
-    activity: activity::Activity,
-    stops: Vec<Stop>,
-    known_through: HashMap<String, u64>,
+    pub(super) activity: activity::Activity,
+    pub(super) switching: Option<resume::Switch>,
+    pub(super) delivery: resume::Delivery,
+    pub(super) default_through: u64,
+    pub(super) destination: Option<resume::Destination>,
+    pub(super) submitted: HashSet<String>,
+    awaiting_receipt: HashMap<Uuid, Outstanding>,
+    known_through: HashMap<String, Arc<AtomicU64>>,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
     seen: HashMap<String, Notice>,
+    stops: Vec<Stop>,
     close_error: Option<Error>,
-    running_at_close: Option<bool>,
+    pub(super) close_report: Option<CloseReport>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum CloseReport {
+    Running,
+    Idle,
+    BackgroundChanged,
 }
 
 #[derive(PartialEq)]
@@ -43,11 +59,11 @@ struct Stop {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StopRequest<'a> {
+pub(super) struct StopRequest<'a> {
     #[serde(flatten)]
-    target: Target<'a>,
+    pub(super) target: Target<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a str>,
+    pub(super) turn_id: Option<&'a str>,
 }
 
 struct Local {
@@ -84,6 +100,25 @@ enum Notice {
     Deleted(Option<String>),
 }
 
+#[derive(Clone)]
+struct Outstanding {
+    keyed: bool,
+    input: Option<String>,
+    submission: String,
+    timed_out: bool,
+}
+
+impl Outstanding {
+    fn private(token: Uuid) -> Self {
+        Self {
+            keyed: false,
+            input: None,
+            submission: token.to_string(),
+            timed_out: true,
+        }
+    }
+}
+
 struct Pending {
     token: Uuid,
     key: Option<v2::IdempotencyKey>,
@@ -94,6 +129,7 @@ struct Pending {
     stage: Stage,
     cancelled: bool,
     sent: bool,
+    recheck: bool,
     redirected: bool,
     input: Option<Input>,
     withdraw_failed: Option<Error>,
@@ -174,6 +210,7 @@ pub(crate) enum Action {
 }
 pub(crate) enum Delivery {
     Found(Receipt),
+    Submitted(Receipt),
     Rejected(Error),
     Redirect(String),
     Command(String, String),
@@ -197,20 +234,25 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
         .to_string()
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Target<'a> {
-    session_id: &'a str,
-    branch_id: &'a str,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionId<'a> {
-    session_id: &'a str,
-}
-
 impl State {
-    fn discard_compaction_stop(&mut self, branch: &str, expired: impl Fn(Option<u64>) -> bool) {
+    pub(super) fn recheck(&mut self) {
+        for p in &mut self.pending {
+            match p.stage {
+                Stage::Held | Stage::Retry(_) => {
+                    p.input.as_mut().unwrap().unchecked = true;
+                    p.stage = Stage::Held;
+                }
+                Stage::Sending(..) | Stage::Reading(_) | Stage::Withdrawing(_) => p.recheck = true,
+                Stage::Queued => {}
+            }
+        }
+    }
+
+    pub(super) fn discard_compaction_stop(
+        &mut self,
+        branch: &str,
+        expired: impl Fn(Option<u64>) -> bool,
+    ) {
         self.stops.retain(|stop| {
             stop.branch != branch
                 || matches!(stop.stage, StopStage::Sent(_))
@@ -221,9 +263,39 @@ impl State {
         });
     }
 
-    pub(super) fn observe_through(&mut self, branch: String, through: u64) {
+    fn observe_through(&mut self, branch: String, through: u64) {
         let known = self.known_through.entry(branch).or_default();
-        *known = (*known).max(through);
+        known.fetch_max(through, Ordering::Relaxed);
+    }
+
+    pub(super) fn replay_events(
+        &self,
+        branch: &str,
+        events: Vec<Value>,
+    ) -> Result<Vec<Event>, Error> {
+        let events = events
+            .into_iter()
+            .map(decode_native)
+            .collect::<Result<Vec<Event>, _>>()?;
+        if events
+            .windows(2)
+            .any(|pair| pair[0].sequence >= pair[1].sequence)
+        {
+            return Err(Error::internal_error());
+        }
+        if let Some(known) = self.known_through.get(branch)
+            && let Some(event) = events.iter().rev().find(|event| {
+                matches!(
+                    event.content,
+                    EventContent::TurnStart(_)
+                        | EventContent::Compaction(_)
+                        | EventContent::CompactionSummary(_)
+                )
+            })
+        {
+            known.fetch_max(event.sequence, Ordering::Relaxed);
+        }
+        Ok(events)
     }
 
     fn command_cancelled(&self, local: &Local, closing: bool) -> bool {
@@ -252,7 +324,9 @@ impl State {
         &'a mut self,
         session_id: &'a str,
         projection: &Projection,
+        received: u64,
     ) -> Option<(Uuid, StopRequest<'a>)> {
+        let switching = self.switching.is_some() || self.destination.is_some();
         let manual = self.activity.manual().or(self.activity.pending_manual);
         let cmd = self
             .commands
@@ -268,17 +342,18 @@ impl State {
                 stopping_command |= local;
                 return true;
             }
-            if stop.branch != projection.branch || projection.turn.is_some() {
+            if stop.branch != projection.branch || !switching && projection.turn.is_some() {
                 return false;
             }
             operation.map_or(local, |id| Some(id) == manual)
         });
-        let defer_compaction = stopping_command
+        let defer_compaction = switching
+            || stopping_command
             || manual.is_none()
             || self
                 .known_through
                 .get(&projection.branch)
-                .is_some_and(|&end| end > projection.through);
+                .is_some_and(|end| end.load(Ordering::Relaxed) > received);
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
@@ -315,7 +390,9 @@ impl State {
     }
 
     fn lost(&mut self) {
-        self.activity.pending_manual = None;
+        self.switching = None;
+        self.awaiting_receipt
+            .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -335,7 +412,12 @@ impl State {
             if let Stage::Sending(sent, abort) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);
                 abort.cancel();
+                if p.sent && p.key.is_none() {
+                    self.awaiting_receipt
+                        .insert(p.token, Outstanding::private(p.token));
+                }
             }
+            p.recheck = false;
             p.stage = if let Some(input) = &mut p.input {
                 p.withdraw_failed = None;
                 input.unchecked = true;
@@ -345,10 +427,10 @@ impl State {
             };
         }
     }
-    fn observe(&mut self, i: usize) -> Result<(), Error> {
-        let p = &mut self.pending[i];
-        let input = p.input.as_mut().unwrap();
-        while let Some(notice) = self.seen.remove(&input.id) {
+    fn observe(&mut self, i: usize, mut notice: Notice) -> Result<(), Error> {
+        loop {
+            let p = &mut self.pending[i];
+            let input = p.input.as_mut().unwrap();
             match notice {
                 Notice::Released => {
                     let id = input.id.clone();
@@ -359,6 +441,10 @@ impl State {
                     input.origin = Origin::Replacement;
                     p.withdraw_failed = None;
                     p.stage = Stage::Held;
+                    let Some(early) = self.seen.remove(&input.id) else {
+                        return Ok(());
+                    };
+                    notice = early;
                 }
                 Notice::Deleted(None) if input.unchecked || input.origin != Origin::Inserted => {
                     input.unchecked = true;
@@ -372,53 +458,118 @@ impl State {
                 Notice::Deleted(None) => return self.finish(i, Err(Error::request_cancelled())),
             }
         }
-        Ok(())
+    }
+
+    pub(super) fn for_snapshot(&mut self, replay: Option<&str>) -> Self {
+        let mut state = Self::default();
+        if let Some(branch) = replay {
+            let known = self.known_through.entry(branch.into()).or_default();
+            state.known_through.insert(branch.into(), known.clone());
+        }
+        state.awaiting_receipt.extend(
+            self.awaiting_receipt
+                .iter()
+                .filter(|(_, r)| !r.keyed && r.input.is_none())
+                .map(|(op, r)| (*op, r.clone())),
+        );
+        for p in &self.pending {
+            if p.key.is_none() && p.written() && p.input.is_none() {
+                state
+                    .awaiting_receipt
+                    .insert(p.token, Outstanding::private(p.token));
+            }
+        }
+        state
+    }
+
+    pub(super) fn observe_submission(&mut self, event: &Event) {
+        if let EventContent::InputDeleted(d) = &event.content {
+            let submitted = self.submitted.remove(&d.input_id);
+            if let Some(next) = &d.replaced_by {
+                if submitted {
+                    self.submitted.insert(next.clone());
+                }
+                for receipt in self.awaiting_receipt.values_mut() {
+                    if receipt.input.as_ref() == Some(&d.input_id) {
+                        receipt.input = Some(next.clone());
+                    }
+                }
+            }
+        }
+        if let EventContent::Input(d) = &event.content
+            && let Some(sid) = &d.submission_id
+        {
+            for receipt in self
+                .awaiting_receipt
+                .values_mut()
+                .filter(|r| r.submission == *sid && r.input.is_none())
+            {
+                receipt.input = Some(event.id.clone());
+                if !receipt.keyed {
+                    self.submitted.insert(event.id.clone());
+                }
+            }
+        }
     }
 
     pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
+        if let EventContent::Input(d) = &notice.event.content
+            && let Some(sid) = &d.submission_id
+            && let Some(i) = self.pending.iter().position(|p| {
+                matches!(&p.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
+                    && p.sid(&notice.session_id) == *sid
+            })
+        {
+            let p = &self.pending[i];
+            self.awaiting_receipt.insert(
+                p.token,
+                Outstanding {
+                    keyed: p.key.is_some(),
+                    input: None,
+                    submission: sid.clone(),
+                    timed_out: false,
+                },
+            );
+            self.bind(
+                i,
+                notice.branch_id.clone(),
+                notice.event.id.clone(),
+                Origin::Inserted,
+            )?;
+        }
+        self.observe_submission(&notice.event);
         if self.pending.is_empty() {
             return Ok(());
         }
         let (id, notice) = match &notice.event.content {
-            EventContent::Input(d) => {
-                if let Some(sid) = &d.submission_id
-                    && let Some(i) = self.pending.iter().position(|p| {
-                        matches!(&p.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
-                            && p.sid(&notice.session_id) == *sid
-                    })
-                {
-                    self.bind(
-                        i,
-                        notice.branch_id.clone(),
-                        notice.event.id.clone(),
-                        Origin::Inserted,
-                    )?;
-                }
-                return Ok(());
-            }
             EventContent::InputApplied(d) => (&d.input_id, Notice::Released),
             EventContent::InputDeleted(d) => (&d.input_id, Notice::Deleted(d.replaced_by.clone())),
             _ => return Ok(()),
         };
-        self.seen.entry(id.clone()).or_insert(notice);
         if let Some(i) = self.pending.iter().position(|p| p.holds(id)) {
-            self.observe(i)?;
+            self.observe(i, notice)
+        } else {
+            self.seen.entry(id.clone()).or_insert(notice);
+            Ok(())
         }
-        Ok(())
     }
     fn bind(&mut self, i: usize, branch: String, id: String, origin: Origin) -> Result<(), Error> {
         let p = &mut self.pending[i];
         if !p.holds(&id) {
             p.withdraw_failed = None;
         }
+        let early = self.seen.remove(&id);
         p.input = Some(Input {
             branch,
             id,
             origin,
-            unchecked: false,
+            unchecked: std::mem::take(&mut p.recheck),
         });
         p.stage = Stage::Held;
-        self.observe(i)
+        if let Some(notice) = early {
+            self.observe(i, notice)?;
+        }
+        Ok(())
     }
     fn finish(&mut self, i: usize, result: Result<String, Error>) -> Result<(), Error> {
         let p = self.pending.remove(i);
@@ -449,6 +600,29 @@ impl State {
         }
         Ok(())
     }
+    pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
+        for receipt in self.awaiting_receipt.values_mut() {
+            receipt.timed_out = true;
+        }
+        for i in (0..self.pending.len()).rev() {
+            let p = &self.pending[i];
+            if p.operation().is_some() {
+                if matches!(p.stage, Stage::Sending(..)) && p.written() {
+                    self.awaiting_receipt.insert(
+                        p.token,
+                        Outstanding {
+                            keyed: p.key.is_some(),
+                            input: None,
+                            submission: p.sid(id),
+                            timed_out: true,
+                        },
+                    );
+                }
+                self.finish(i, Err(submission_unknown(id, &p.sid(id))))?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn close(&mut self) {
         self.close_error = None;
         self.cancel_pending();
@@ -468,8 +642,19 @@ impl Session {
         let v = &mut self.v2;
         let branch = &self.projection.branch;
         v.cancel_pending();
-        let target = if let Some(turn) = &self.projection.turn {
-            StopTarget::Turn(turn.clone())
+        let (branch, target) = if let Some(next) = &v.destination {
+            let (Some(branch), Some(turn)) = (&next.branch, &next.turn) else {
+                return;
+            };
+            (branch, StopTarget::Turn(turn.clone()))
+        } else if v
+            .switching
+            .as_ref()
+            .is_some_and(|switch| !switch.reconnecting())
+        {
+            return;
+        } else if let Some(turn) = &self.projection.turn {
+            (branch, StopTarget::Turn(turn.clone()))
         } else {
             let running = v.activity.manual();
             let command = v
@@ -479,10 +664,13 @@ impl Session {
             if command.is_none() && running.is_none() {
                 return;
             }
-            StopTarget::Compaction {
-                operation: running.or(v.activity.pending_manual),
-                command,
-            }
+            (
+                branch,
+                StopTarget::Compaction {
+                    operation: running.or(v.activity.pending_manual),
+                    command,
+                },
+            )
         };
         let waiting = v
             .pending
@@ -529,23 +717,25 @@ impl Session {
     }
 
     pub(super) fn closed_v2(&mut self) -> Result<Option<v2::SessionUpdate>, Error> {
-        let running = self
-            .v2
-            .running_at_close
-            .take()
-            .unwrap_or_else(|| self.active_v2());
+        let report = self.v2.close_report.take();
+        let running = report
+            .as_ref()
+            .map_or_else(|| self.active_v2(), |last| *last == CloseReport::Running);
         self.v2.abandon()?;
         self.projection.turn = None;
         self.v2.activity.compacting.clear();
+        self.v2.activity.pending_manual = None;
         Ok(if running {
             self.snapshot(Some(v2::StopReason::Cancelled))
+        } else if report == Some(CloseReport::BackgroundChanged) {
+            self.snapshot(None)
         } else {
             None
         })
     }
 
     pub(super) fn reopen_v2(&mut self) -> Option<v2::SessionUpdate> {
-        self.v2.running_at_close = None;
+        self.v2.close_report = None;
         self.snapshot(None)
     }
 
@@ -575,7 +765,7 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return reply.respond_with_error(self.missing(id));
         };
-        if s.removing {
+        if s.removal.is_some() {
             return reply.respond_with_error(self.missing(id));
         }
         if r.prompt.is_empty() {
@@ -614,6 +804,7 @@ impl Gateway {
                 done: done.clone(),
                 cancelled: false,
                 sent: false,
+                recheck: false,
                 redirected: false,
                 input: None,
                 withdraw_failed: None,
@@ -642,6 +833,9 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
+        if s.removal == Some(Removal::Closed) {
+            return;
+        }
         let Some(local) = s.v2.commands.front_mut() else {
             return;
         };
@@ -694,9 +888,17 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                 return Ok(());
             };
-            if s.recovery.is_some() || !rpc.ready() {
+            if self.recovering
+                || !rpc.ready()
+                || s.v2
+                    .switching
+                    .as_ref()
+                    .is_some_and(|switch| switch.reconnecting() || switch.refresh)
+                || s.removal == Some(Removal::Closed)
+            {
                 return Ok(());
             }
+            let received = s.received_through();
             let v = &mut s.v2;
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
@@ -755,8 +957,21 @@ impl Gateway {
                 });
                 continue 'drive;
             }
-            if s.removing
+            if let Some((token, request)) = v.next_stop(&id, &s.projection, received) {
+                let args = encode_native(request)?;
+                let session = id.clone();
+                self.spawn(async move {
+                    let _ = rpc.call("session.stop", args).await;
+                    Work::PromptV2(session, Action::Stopped(token))
+                });
+                continue;
+            }
+            if v.switching.is_some() || s.config_delivery != resume::ConfigDelivery::Live {
+                return Ok(());
+            }
+            if s.removal.is_some()
                 && self.closing[&id].stage == CloseStage::Waiting
+                && v.awaiting_receipt.values().all(|r| r.timed_out)
                 && v.pending.iter().all(|p| p.operation().is_none())
             {
                 if let Some(error) = v
@@ -768,36 +983,16 @@ impl Gateway {
                     continue;
                 }
                 if v.pending.is_empty() {
-                    let close = self.closing.get_mut(&id).unwrap();
-                    s.v2.running_at_close = Some(s.active_v2());
-                    close.stage = CloseStage::Sent;
-                    let method = close.method;
-                    let approvals = s.approvals.clone();
-                    let detach = self.mcp.release(&id);
-                    let args = encode_native(SessionId { session_id: &id })?;
-                    let session = id.clone();
-                    self.spawn(async move {
-                        approvals.close();
-                        tokio::join!(approvals.wait(), detach);
-                        let result = rpc.call(method, args).await;
-                        Work::Closed {
-                            id: session,
-                            result,
-                        }
+                    s.v2.close_report = Some(if s.active_v2() {
+                        CloseReport::Running
+                    } else {
+                        CloseReport::Idle
                     });
-                    continue;
+                    self.closing.get_mut(&id).unwrap().stage = CloseStage::Sent;
+                    return self.close_v2(id);
                 }
             }
-            if let Some((token, request)) = v.next_stop(&id, &s.projection) {
-                let args = encode_native(request)?;
-                let session = id.clone();
-                self.spawn(async move {
-                    let _ = rpc.call("session.stop", args).await;
-                    Work::PromptV2(session, Action::Stopped(token))
-                });
-                continue;
-            }
-            if !v.stops.is_empty() || s.removing {
+            if s.removal.is_some() || !v.stops.is_empty() {
                 return Ok(());
             }
             let Some(i) = v
@@ -880,11 +1075,12 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
-        if s.recovery.is_some() && !matches!(action, Action::Cancel(_)) {
-            return Ok(());
-        }
+        let received = s.received_through();
         let v = &mut s.v2;
-        let notify = |update| {
+        let mut notify = |update| {
+            if let Some(pending) = self.resumes.get_mut(&id) {
+                return pending.update(update, None);
+            }
             self.outbox.notify(
                 &self.cx,
                 "session/update",
@@ -922,7 +1118,10 @@ impl Gateway {
                                 {
                                     Some("compaction_cancelled" | "session_closed") => true,
                                     Some("compaction_failed") => false,
-                                    _ => sent.is_some() && v.command_cancelled(&local, s.removing),
+                                    _ => {
+                                        sent.is_some()
+                                            && v.command_cancelled(&local, s.removal.is_some())
+                                    }
                                 } =>
                         {
                             v2::StopReason::Cancelled
@@ -938,7 +1137,7 @@ impl Gateway {
                 }
                 let idle = s.settle_v2(reason);
                 for update in output.into_iter().chain(idle) {
-                    self.update_v2(&id, update)?;
+                    notify(update)?;
                 }
                 self.start_command(id.clone());
             }
@@ -961,8 +1160,33 @@ impl Gateway {
                 }
             }
             Action::Delivered(op, result) => {
-                let Some(i) = v.pending.iter().position(|p| p.operation() == Some(op)) else {
-                    return Ok(());
+                let pending = v.pending.iter().position(|p| p.operation() == Some(op));
+                let early = v.awaiting_receipt.remove(&op);
+                let sending = pending.map(|i| &v.pending[i]).filter(|p| {
+                    p.written() && (p.key.is_none() || matches!(p.stage, Stage::Sending(..)))
+                });
+                let keyed = early
+                    .as_ref()
+                    .map(|r| r.keyed)
+                    .or_else(|| sending.map(|p| p.key.is_some()));
+                if let Some(keyed) = keyed {
+                    match &result {
+                        Ok(Delivery::Submitted(r) | Delivery::Found(r)) if r.inserted || !keyed => {
+                            let input = early
+                                .and_then(|r| r.input)
+                                .unwrap_or_else(|| r.input().to_owned());
+                            v.submitted.insert(input);
+                        }
+                        Ok(Delivery::Found(_) | Delivery::Missing) | Err(_)
+                            if s.removal.is_some() && keyed =>
+                        {
+                            v.close_error = Some(busy());
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(i) = pending else {
+                    return self.drive_v2(id);
                 };
                 let p = &mut v.pending[i];
                 p.sent = p.written();
@@ -974,7 +1198,13 @@ impl Gateway {
                     Ok(Delivery::Redirect(_)) if cancelled => {
                         v.finish(i, Err(Error::request_cancelled()))?
                     }
-                    Ok(Delivery::Command(..)) if cancelled => p.stage = Stage::Queued,
+                    Ok(Delivery::Command(..))
+                        if cancelled
+                            || s.removal == Some(Removal::Closed)
+                            || s.config_delivery != resume::ConfigDelivery::Live =>
+                    {
+                        p.stage = Stage::Queued
+                    }
                     Ok(Delivery::Command(name, words)) => {
                         let token = p.token;
                         let local = Local {
@@ -995,7 +1225,7 @@ impl Gateway {
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
                         if !active && let Some(update) = s.snapshot(None) {
-                            self.update_v2(&id, update)?;
+                            notify(update)?;
                         }
                         if first {
                             self.start_command(id.clone());
@@ -1006,15 +1236,18 @@ impl Gateway {
                         p.stage = Stage::Queued;
                         p.redirected = true;
                         p.sent = false;
-                        if branch != s.projection.branch {
-                            if let Some(update) = s.switch_v2() {
-                                notify(update)?;
+                        if branch != s.projection.branch
+                            && v.switching.is_none()
+                            && s.removal.is_none()
+                        {
+                            if s.config_delivery != resume::ConfigDelivery::Live {
+                                v.destination = Some(resume::Destination::new(branch));
+                            } else {
+                                self.begin_switch(id, Some(branch));
                             }
-                            s.projection.enter_branch(branch);
-                            s.projection.through = 0;
+                            return Ok(());
                         }
                     }
-
                     Ok(Delivery::Removed) => v.finish(i, Err(Error::request_cancelled()))?,
                     Ok(Delivery::DeletedSlot) if !cancelled && p.key.is_some() => {
                         p.sent = false;
@@ -1022,7 +1255,7 @@ impl Gateway {
                         p.stage = Stage::Queued;
                     }
                     Ok(Delivery::DeletedSlot) => v.finish(i, Err(Error::request_cancelled()))?,
-                    Ok(Delivery::Found(r)) => {
+                    Ok(Delivery::Found(r) | Delivery::Submitted(r)) => {
                         let mid = r.input().to_owned();
                         match r.state {
                             Some(Disposition::Deleted)
@@ -1048,9 +1281,7 @@ impl Gateway {
                                         ))?;
                                     }
                                     v.discard_compaction_stop(&r.branch_id, |operation| {
-                                        unseen
-                                            || r.event.sequence
-                                                > operation.unwrap_or(s.projection.through)
+                                        unseen || r.event.sequence > operation.unwrap_or(received)
                                     });
                                 }
                                 v.finish(i, Ok(mid))?;
@@ -1073,7 +1304,9 @@ impl Gateway {
                     Ok(Delivery::FailedWithdrawal(e, unchecked)) => {
                         p.withdraw_failed = Some(e);
                         let input = p.input.as_mut().unwrap();
-                        input.unchecked = unchecked || v.seen.contains_key(&input.id);
+                        input.unchecked = unchecked
+                            || std::mem::take(&mut p.recheck)
+                            || v.seen.contains_key(&input.id);
                         p.stage = Stage::Held;
                         if input.unchecked {
                             self.retry_read(id.clone(), i);
@@ -1091,7 +1324,7 @@ impl Gateway {
                             Err(e) if !p.sent => e,
                             _ => submission_unknown(&id, &p.sid(&id)),
                         };
-                        if s.removing {
+                        if s.removal.is_some() {
                             v.close_error = Some(e.clone());
                         }
                         v.finish(i, Err(e))?;

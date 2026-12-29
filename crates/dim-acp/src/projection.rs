@@ -1106,6 +1106,36 @@ impl Projection {
         };
         cursors.entry(id.to_owned()).or_default().committed(delta)
     }
+    pub(crate) fn replayed_text(&mut self, id: &str, thought: bool, characters: u64) {
+        let cursors = if thought {
+            &mut self.thoughts
+        } else {
+            &mut self.texts
+        };
+        cursors.entry(id.to_owned()).or_default().emitted = characters;
+    }
+    pub(crate) fn missing_progress<'a>(
+        &'a self,
+        replay: &'a Self,
+    ) -> impl Iterator<Item = (&'a str, bool)> {
+        [
+            (&self.texts, &replay.texts, false),
+            (&self.thoughts, &replay.thoughts, true),
+        ]
+        .into_iter()
+        .flat_map(move |(old, new, thought)| {
+            old.iter().filter_map(move |(id, cursor)| {
+                (cursor.emitted > 0
+                    && !self.closed_requests.contains(id)
+                    && !replay.closed_requests.contains(id)
+                    && !new.contains_key(id))
+                .then_some((id.as_str(), thought))
+            })
+        })
+    }
+    pub(crate) fn output_closed(&self, id: &str) -> bool {
+        self.closed_requests.contains(id)
+    }
     pub(crate) fn close_output(&mut self, id: String) {
         self.closed_requests.insert(id);
     }

@@ -94,6 +94,7 @@ pub struct DeletedInput {
 }
 
 pub enum EventContent {
+    BranchDefault(BranchDefaultData),
     BranchCreate(BranchCreateData),
     BranchStart(BranchStartData),
     BranchCreateFailed(BranchCreateFailedData),
@@ -173,6 +174,9 @@ impl<'de> Deserialize<'de> for Event {
         }
         let content = match (wire.r#type.as_str(), wire.name.as_str()) {
             ("display", "compaction") => EventContent::CompactionSummary(
+                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
+            ),
+            ("branch", "default") => EventContent::BranchDefault(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("branch", "create") => {

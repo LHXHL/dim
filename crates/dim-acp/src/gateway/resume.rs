@@ -1,0 +1,2118 @@
+use super::*;
+use dim_agent_types::PendingQuestionBatch;
+use dim_client::wire::BranchDirectory;
+use std::{collections::VecDeque, time::Duration};
+use v2::SessionUpdate as Update;
+
+const HELD_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(PartialEq)]
+pub(super) enum ConfigDelivery {
+    Live,
+    Held,
+    Changed,
+}
+
+pub(super) struct Pending {
+    pub(super) token: u64,
+    reply: Responder,
+    phase: Phase,
+    stop: CancellationToken,
+    pub(super) held: Held,
+    replay: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Destination {
+    pub(super) branch: Option<String>,
+    through: u64,
+    pub(super) turn: Option<String>,
+}
+
+impl Destination {
+    pub(super) fn new(branch: String) -> Self {
+        Self {
+            branch: Some(branch),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn observe(&mut self, notice: &EventNotice) {
+        if self.branch.as_ref() == Some(&notice.branch_id) && notice.event.sequence > self.through {
+            self.through = notice.event.sequence;
+            match &notice.event.content {
+                EventContent::TurnStart(d) => self.turn = Some(d.turn_id.clone()),
+                EventContent::TurnEnd(_) => self.turn = None,
+                _ => {}
+            }
+        }
+    }
+}
+
+enum Phase {
+    Preparing(crate::mcp::Bindings),
+    Cleaning(Error),
+}
+
+impl Pending {
+    pub(super) fn preparing(&self, token: u64) -> bool {
+        self.token == token && matches!(self.phase, Phase::Preparing(_))
+    }
+
+    pub(super) fn interrupt(&self) {
+        if matches!(self.phase, Phase::Preparing(_)) {
+            self.stop.cancel();
+        }
+    }
+
+    pub(super) fn update(&mut self, update: Update, sequence: Option<u64>) -> Result<(), Error> {
+        self.held.bytes += size(&update)?;
+        self.held.output.push_back(match (sequence, update) {
+            (Some(seq), Update::ToolCallUpdate(tool)) => Output::Tool(seq, Box::new(tool)),
+            (_, update) => Output::Update(Box::new(update)),
+        });
+        Ok(())
+    }
+
+    pub(super) fn live(
+        &mut self,
+        s: &mut Session,
+        method: &str,
+        params: &Value,
+    ) -> Result<bool, Error> {
+        if !matches!(method, "session.event" | "session.display") {
+            return Ok(false);
+        }
+        let notice = decode_event(method, params)?;
+        let seq = notice.event.sequence;
+        match &notice.event.content {
+            EventContent::BranchDefault(change) if notice.branch_id == ROOT_BRANCH_ID => {
+                if seq > s.v2.default_through {
+                    s.v2.default_through = seq;
+                    s.v2.destination = Some(Destination::new(change.branch.clone()));
+                }
+                return Ok(true);
+            }
+            EventContent::Configuration(_)
+            | EventContent::PermissionChanged(_)
+            | EventContent::ToolCall(_)
+            | EventContent::ToolResult(_) => return Ok(false),
+            _ => {}
+        }
+        if let Some(scope) = &mut s.usage_scope
+            && let Some(update) = scope.event(&notice)
+        {
+            self.held.bytes += size(&update)?;
+            self.held.output.push_back(Output::Usage(update));
+        }
+        if let Some(next) = &mut s.v2.destination {
+            next.observe(&notice);
+        }
+        s.v2.event(&notice)?;
+        if notice.branch_id != s.projection.branch || seq <= s.received_through() {
+            return Ok(true);
+        }
+        s.v2.delivery.through = Some(seq);
+        self.held.bytes += size(params)?;
+        for update in s.activity_v2(&notice.event) {
+            self.update(update, Some(seq))?;
+        }
+        if matches!(
+            notice.event.content,
+            EventContent::Input(_)
+                | EventContent::InputApplied(_)
+                | EventContent::InputConsumed(_)
+                | EventContent::InputDeleted(_)
+                | EventContent::Text(_)
+                | EventContent::Thinking(_)
+                | EventContent::ModelEnd(_)
+        ) {
+            self.held
+                .output
+                .push_back(Output::Content(Box::new(notice.event)));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.reply.cancellation().is_cancelled()
+    }
+}
+
+enum Output {
+    Notice(String, Value),
+    Image(CancellationToken, Encoded),
+    Content(Box<Event>),
+    Usage(Value),
+    Tool(u64, Box<v2::ToolCallUpdate>),
+    Update(Box<Update>),
+}
+
+#[derive(Default)]
+pub(super) struct Held {
+    output: VecDeque<Output>,
+    bytes: usize,
+}
+
+fn size(value: &impl Serialize) -> Result<usize, Error> {
+    serde_json::to_vec(value)
+        .map(|v| v.len())
+        .map_err(|_| Error::internal_error())
+}
+
+impl Held {
+    fn fits(&self, bytes: usize, count: usize) -> bool {
+        self.bytes + bytes <= HELD_BYTES && self.output.len() + count <= 4096
+    }
+
+    pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+        let bytes = size(params)?;
+        if method == "session.model.progress"
+            && let Some(Output::Notice(last, prev)) = self.output.back_mut()
+            && last == method
+            && ["branchId", "requestId", "textOffset"]
+                .iter()
+                .all(|k| prev[*k] == params[*k])
+        {
+            let total = self.bytes + bytes - size(prev)?;
+            if total > HELD_BYTES {
+                return Ok(false);
+            }
+            *prev = params.clone();
+            self.bytes = total;
+            return Ok(true);
+        }
+        if !self.fits(bytes, 1) {
+            return Ok(false);
+        }
+        self.bytes += bytes;
+        self.output
+            .push_back(Output::Notice(method.into(), params.clone()));
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Switch {
+    reconnect: Option<Reconnect>,
+    token: u64,
+    held: Held,
+    deferred: Option<Box<SyncResult>>,
+    stale: bool,
+    pub(super) refresh: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Reconnect {
+    Attach(bool),
+    History(Option<u64>),
+}
+
+pub(crate) enum SyncResult {
+    Attached(Box<Attached>, String, u64),
+    History(VecDeque<Event>, u64, Option<u64>),
+    Live,
+    Snapshot(Snapshot),
+}
+
+#[derive(Default)]
+pub(super) struct Delivery {
+    frames: VecDeque<(usize, Value)>,
+    through: Option<u64>,
+}
+
+impl Session {
+    pub(super) fn received_through(&self) -> u64 {
+        self.v2.delivery.through.unwrap_or(self.projection.through)
+    }
+
+    pub(super) fn send_update(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        update: Update,
+    ) -> Result<(), Error> {
+        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
+        if self.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
+            let size = serde_json::to_vec(&params)
+                .map_err(|_| Error::internal_error())?
+                .len()
+                + 128;
+            if !self.v2.delivery.frames.is_empty() || !outbox.replay_fits(size) {
+                self.v2.delivery.frames.push_back((size, params));
+                return Ok(());
+            }
+        }
+        outbox.notify(cx, "session/update", params)
+    }
+
+    fn flush_delivery(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+    ) -> Result<bool, Error> {
+        let delivery = &mut self.v2.delivery;
+        while let Some((size, _)) = delivery.frames.front() {
+            if !outbox.replay_fits(*size) {
+                return Ok(false);
+            }
+            let (_, params) = delivery.frames.pop_front().unwrap();
+            outbox.notify(cx, "session/update", params)?;
+        }
+        if let Some(through) = delivery.through.take() {
+            self.projection.through = through;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn delivered_through(&mut self, seq: u64) {
+        if self.v2.delivery.frames.is_empty() {
+            self.projection.through = seq;
+        } else {
+            self.v2.delivery.through = Some(seq);
+        }
+    }
+}
+
+impl Switch {
+    pub(super) fn closed(&self) -> bool {
+        matches!(self.held.output.back(), Some(Output::Notice(method, _)) if method == "session.closed")
+    }
+    pub(super) fn reconnecting(&self) -> bool {
+        self.reconnect.is_some()
+    }
+}
+
+impl prompts::State {
+    pub(super) fn hold_switch(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
+        let Some(switch) = &mut self.switching else {
+            return Ok(false);
+        };
+        if switch.closed() {
+            return Ok(true);
+        }
+        if method == "session.closed" && switch.deferred.is_some() {
+            switch
+                .held
+                .output
+                .push_back(Output::Notice(method.into(), params.clone()));
+            return Ok(true);
+        }
+        if !matches!(
+            method,
+            "session.event" | "session.display" | "session.model.progress"
+        ) {
+            return Ok(false);
+        }
+        let event = notice_event(method, params);
+        if default_changed(method, params) {
+            if !switch.reconnecting() {
+                return Ok(false);
+            }
+            let notice = decode_event(method, params)?;
+            if notice.event.sequence > self.default_through
+                && let EventContent::BranchDefault(change) = notice.event.content
+            {
+                self.destination = Some(Destination::new(change.branch));
+            }
+        } else if event["type"] == "turn"
+            && let Some(next) = &mut self.destination
+        {
+            next.observe(&decode_event(method, params)?);
+        }
+        if !switch.reconnecting() {
+            match (event["type"].as_str(), event["name"].as_str()) {
+                (Some("context"), Some("configured")) | (Some("permission"), Some("changed")) => {
+                    switch.stale = true;
+                    return Ok(true);
+                }
+                (Some("step"), Some("tool-call" | "tool-result")) => return Ok(false),
+                _ => {}
+            }
+        }
+        if !switch.held.push(method, params)? {
+            switch.held = Held::default();
+            switch.stale = true;
+            self.recheck();
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) struct Ready {
+    state: ResumeState,
+    attached: Attached,
+}
+
+enum ResumeState {
+    Live(Option<(Box<Config>, u64)>),
+    Snapshot(Snapshot),
+}
+
+pub(crate) struct Snapshot {
+    states: Vec<(u64, Update)>,
+    session: Box<Session>,
+    updates: Vec<Update>,
+    questions: Vec<PendingQuestionBatch>,
+    default: Option<String>,
+}
+
+fn notice_event<'a>(method: &str, params: &'a Value) -> &'a Value {
+    match method {
+        "session.event" => &params["event"],
+        "session.display" => &params["item"],
+        _ => &Value::Null,
+    }
+}
+
+pub(super) fn decode_event(method: &str, params: &Value) -> Result<EventNotice, Error> {
+    if method == "session.event" {
+        decode_native(params.clone())
+    } else {
+        Ok(decode_native::<DisplayNotice>(params.clone())?.into())
+    }
+}
+
+fn default_changed(method: &str, params: &Value) -> bool {
+    let event = notice_event(method, params);
+    params["branchId"] == ROOT_BRANCH_ID && event["type"] == "branch" && event["name"] == "default"
+}
+
+impl Session {
+    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestionBatch>) {
+        if self.projection.branch != session.projection.branch
+            || self.received_through() < session.projection.through
+        {
+            self.v2
+                .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
+        }
+        self.v2.activity = session.v2.activity;
+        self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
+        self.projection = session.projection;
+        self.images = session.images;
+        self.config = session.config;
+        self.model_through = session.model_through;
+        self.question_through.extend(session.question_through);
+        self.merge_questions(questions);
+    }
+
+    fn merge_questions(&mut self, batches: Vec<PendingQuestionBatch>) {
+        for batch in batches {
+            let calls: Vec<_> = batch.calls.iter().map(ToolCallView::from).collect();
+            self.questions.asked(
+                &self.projection.branch,
+                &batch.event_id,
+                &batch.request_id,
+                &calls,
+            );
+        }
+    }
+}
+
+async fn step<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .map_err(|_| Error::new(-32001, "Session resume timed out"))?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Read<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) through: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<Value>,
+}
+
+impl<'a> Read<'a> {
+    pub(super) fn new(session_id: &'a str, branch_id: &'a str) -> Self {
+        Self {
+            session_id,
+            branch_id,
+            through: None,
+            after: None,
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        branch: String,
+        through: u64,
+        next: Option<Value>,
+    ) -> Result<bool, Error> {
+        if branch != self.branch_id
+            || self.through.is_some_and(|cut| cut != through)
+            || next.is_some() && next == self.after
+        {
+            return Err(Error::internal_error());
+        }
+        self.through = Some(through);
+        self.after = next;
+        Ok(self.after.is_some())
+    }
+
+    pub(super) async fn tasks(
+        &mut self,
+        rpc: &Rpc,
+    ) -> Result<Vec<dim_agent_types::PendingExec>, Error> {
+        let mut tasks = Vec::new();
+        loop {
+            let page: PendingTasks =
+                step(rpc.typed("session.exec.pending", encode_native(&*self)?)).await?;
+            tasks.extend(page.tasks);
+            if !self.advance(page.branch_id, page.through, page.next)? {
+                return Ok(tasks);
+            }
+        }
+    }
+
+    async fn pending(
+        &mut self,
+        rpc: &Rpc,
+        s: &mut Session,
+    ) -> Result<(Vec<Update>, Vec<PendingQuestionBatch>), Error> {
+        let tasks = if s.config.methods.contains("session.exec.pending") {
+            Some(self.tasks(rpc).await?)
+        } else {
+            None
+        };
+        let mut inputs = Vec::new();
+        let mut questions = Vec::new();
+        for method in ["session.input.pending", "session.question.pending"] {
+            if !s.config.methods.contains(method) {
+                continue;
+            }
+            loop {
+                let value = step(rpc.call(method, encode_native(&*self)?)).await?;
+                let (branch, through, next) = match method {
+                    "session.input.pending" => {
+                        let page: PendingInputs = decode_native(value)?;
+                        inputs.extend(page.inputs);
+                        (page.branch_id, page.through, page.next)
+                    }
+                    _ => {
+                        let page: PendingQuestions = decode_native(value)?;
+                        s.question_through
+                            .insert(page.branch_id.clone(), page.through);
+                        questions.extend(page.batches);
+                        (page.branch_id, page.through, page.next)
+                    }
+                };
+                if !self.advance(branch, through, next)? {
+                    break;
+                }
+            }
+        }
+        let updates = if let Some(tasks) = tasks {
+            s.sync_v2(&tasks, s.projection.turn.clone())
+        } else {
+            Vec::new()
+        };
+        for input in inputs {
+            s.projection.pending_input(input);
+        }
+        Ok((
+            updates
+                .into_iter()
+                .filter(|u| !matches!(u, Update::StateUpdate(_)))
+                .collect(),
+            questions,
+        ))
+    }
+
+    async fn current(&mut self, rpc: &Rpc, s: &mut Session) -> Result<(), Error> {
+        let state: TurnRead = step(rpc.typed("session.turn.get", encode_native(&*self)?)).await?;
+        if state.branch_id != self.branch_id {
+            return Err(Error::internal_error());
+        }
+        self.through = Some(state.through);
+        s.projection.through = state.through;
+        let after = state.turn.as_ref().map_or(0, |turn| turn.sequence);
+        let (id, branch) = (self.session_id, self.branch_id);
+        let mut reading_previous = state.turn.as_ref().is_some_and(|turn| turn.ended);
+        s.projection.turn = state
+            .turn
+            .filter(|turn| !turn.ended)
+            .map(|turn| turn.turn_id);
+        loop {
+            let result = async {
+                let from = if reading_previous {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct LatestTurn {
+                        turn_start: u64,
+                    }
+                    let args = DisplayMode::Legacy.page_params(id, branch, None, self.through, 1);
+                    let latest: LatestTurn = step(rpc.typed("session.history", args)).await?;
+                    latest.turn_start
+                } else {
+                    after
+                };
+                scan(rpc, id, branch, from, state.through, |event| {
+                    reading_previous &= event.sequence < after;
+                    let current = event.sequence > after;
+                    if current {
+                        s.v2.observe_submission(&event);
+                    }
+                    let relevant = match &event.content {
+                        EventContent::Compact
+                        | EventContent::Compaction(_)
+                        | EventContent::CompactionSummary(_) => true,
+                        EventContent::CompactionStart(start) => {
+                            current || start.trigger == dim_agent_types::CompactionTrigger::Manual
+                        }
+                        EventContent::StopInterrupt
+                        | EventContent::ModelStart(_)
+                        | EventContent::ModelEnd(_) => current,
+                        _ => false,
+                    };
+                    if relevant {
+                        let _ = s.project_v2(&event);
+                    }
+                    false
+                })
+                .await
+            }
+            .await;
+            let Err(error) = result else { break };
+            let oversized = error
+                .data
+                .as_ref()
+                .is_some_and(|d| d["nativeAppError"] == "history_too_large");
+            if !reading_previous || !oversized {
+                return Err(error);
+            }
+            s.v2.activity = Default::default();
+            reading_previous = false;
+        }
+        if let Some(active) = state.output {
+            s.projection.active_output(&active);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Page<'a> {
+    #[serde(flatten)]
+    target: Target<'a>,
+    after: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u64>,
+}
+
+async fn forward(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    after: u64,
+    through: Option<u64>,
+) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+    Page {
+        target: Target {
+            session_id: id,
+            branch_id: branch,
+        },
+        after,
+        through,
+    }
+    .read(rpc)
+    .await
+}
+
+impl Page<'_> {
+    async fn read(&self, rpc: &Rpc) -> Result<(dim_client::wire::History, Option<u64>), Error> {
+        let args = encode_native(self)?;
+        let page: dim_client::wire::History =
+            if rpc.supports("session.history.display") && rpc.supports("session.history.detail") {
+                rpc.typed::<DisplayPage>("session.history.display", args)
+                    .await?
+                    .into()
+            } else {
+                rpc.typed("session.history", args).await?
+            };
+        let next = page.next(self.after, self.through).map_err(cursor_error)?;
+        Ok((page, next))
+    }
+}
+
+async fn catch_up(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    after: u64,
+    through: Option<u64>,
+) -> Result<(VecDeque<Event>, u64, Option<u64>), Error> {
+    let mut start = after;
+    let mut distance = 1u64;
+    let (mut page, mut next) = loop {
+        match forward(rpc, id, branch, start, through).await {
+            Err(e) if start > 0 && e.code == agent_client_protocol::ErrorCode::INVALID_PARAMS => {
+                start = start.saturating_sub(distance);
+                distance = distance.saturating_mul(2);
+            }
+            Ok((page, _)) if page.through < after => return Err(Error::internal_error()),
+            result => break result?,
+        }
+    };
+    while let Some(cursor) = next.filter(|&cursor| cursor <= after) {
+        (page, next) = forward(rpc, id, branch, cursor, Some(page.through)).await?;
+    }
+    let mut events = page
+        .events
+        .into_iter()
+        .map(decode_native)
+        .collect::<Result<VecDeque<Event>, _>>()?;
+    events.retain(|event| event.sequence > after);
+    Ok((events, page.through, next))
+}
+
+pub(super) async fn scan(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    mut after: u64,
+    through: u64,
+    mut visit: impl FnMut(Event) -> bool,
+) -> Result<(), Error> {
+    while after < through {
+        let (events, _, next) = step(catch_up(rpc, id, branch, after, Some(through))).await?;
+        for event in events {
+            if visit(event) {
+                return Ok(());
+            }
+        }
+        let Some(cursor) = next else { break };
+        after = cursor;
+    }
+    Ok(())
+}
+
+pub(super) async fn directory(rpc: &Rpc, id: &str) -> Result<BranchDirectory, Error> {
+    step(rpc.typed(
+        "session.branches",
+        encode_native(SessionId { session_id: id })?,
+    ))
+    .await
+}
+
+fn default_through(tree: &BranchDirectory) -> u64 {
+    tree.branches
+        .iter()
+        .find(|b| b.branch_id == ROOT_BRANCH_ID)
+        .map_or(0, |b| b.head)
+}
+
+pub(super) fn default_branch<'a>(
+    tree: Option<&'a BranchDirectory>,
+    attached: &'a Attached,
+) -> &'a str {
+    tree.and_then(|tree| tree.default_branch_id.as_deref())
+        .or_else(|| {
+            attached
+                .default_branch
+                .as_ref()
+                .map(|b| b.branch_id.as_str())
+        })
+        .unwrap_or(ROOT_BRANCH_ID)
+}
+
+async fn branch_config(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    attached: Option<&Attached>,
+) -> Result<Config, Error> {
+    let model = if let Some(attached) = attached.filter(|_| branch == ROOT_BRANCH_ID) {
+        attached.configuration()
+    } else if rpc.supports("session.model.get") {
+        step(crate::config::adopted(rpc, id, branch, None)).await?.1
+    } else {
+        None
+    };
+    step(Config::read(rpc, id, branch, model)).await
+}
+
+async fn refresh_config(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    config: &mut Config,
+    through: Option<u64>,
+) -> Result<u64, Error> {
+    let cut = if rpc.supports("session.model.get") {
+        let (cut, model) = step(crate::config::adopted(rpc, id, branch, through)).await?;
+        if through.is_some_and(|fixed| fixed != cut) {
+            return Err(Error::internal_error());
+        }
+        if model.is_some() {
+            config.model = model;
+        }
+        cut
+    } else if let Some(cut) = through {
+        cut
+    } else {
+        let tree = directory(rpc, id).await?;
+        if tree
+            .default_branch_id
+            .as_deref()
+            .is_some_and(|current| current != branch)
+        {
+            return Err(busy());
+        }
+        tree.branches
+            .into_iter()
+            .find(|b| b.branch_id == branch)
+            .ok_or_else(Error::internal_error)?
+            .head
+    };
+    if config.preset.is_some() {
+        config.preset = Some(
+            step(crate::config::permission(rpc, id, branch))
+                .await?
+                .policy
+                .preset,
+        );
+    }
+    Ok(cut)
+}
+
+async fn prepare(
+    rpc: &Rpc,
+    id: &str,
+    args: v2::ResumeSessionRequest,
+    replay: Option<Publisher>,
+    active: Option<(String, u64)>,
+    receipts: prompts::State,
+) -> Result<Box<Ready>, Error> {
+    let cwd = canonical(&args.cwd.into_inner()).await?;
+    let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
+    let tree = directory(rpc, id).await?;
+    let branch = default_branch(Some(&tree), &attached);
+    let delivered = active
+        .filter(|(name, _)| name == branch)
+        .map(|(_, seq)| seq);
+    let live = replay.is_none() && delivered.is_some();
+    let configuring = !args.config_options.is_empty();
+    if live && !configuring {
+        return Ok(Box::new(Ready {
+            state: ResumeState::Live(None),
+            attached,
+        }));
+    }
+    let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
+    for option in args.config_options {
+        if let Some(value) = option.value.as_id() {
+            match step(
+                config
+                    .clone()
+                    .set(rpc, id, branch, &option.config_id.0, &value.0, true),
+            )
+            .await
+            {
+                Ok(updated) => config = updated.config,
+                Err(error)
+                    if error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                        && error.data.is_none() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if live {
+        let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
+        return Ok(Box::new(Ready {
+            state: ResumeState::Live(Some((Box::new(config), cut))),
+            attached,
+        }));
+    }
+    let replay = if let Some(replay) = replay {
+        let updated;
+        let tree = if configuring {
+            updated = directory(rpc, id).await?;
+            if default_branch(Some(&updated), &attached) != branch {
+                return Err(busy());
+            }
+            &updated
+        } else {
+            &tree
+        };
+        let chain = Chain::new(Some(tree), branch);
+        if !chain.reaches_root {
+            return Err(Error::new(-32603, "Session ancestry is incomplete"));
+        }
+        let head = if branch != ROOT_BRANCH_ID {
+            let head = tree
+                .branches
+                .iter()
+                .find(|b| b.branch_id == branch)
+                .ok_or_else(Error::internal_error)?
+                .head;
+            let (page, _) = step(forward(rpc, id, branch, head, None)).await?;
+            receipts.replay_events(branch, page.events)?;
+            Some(head)
+        } else {
+            None
+        };
+        Some(Replay {
+            publisher: replay,
+            chain,
+            head,
+            delivered,
+        })
+    } else {
+        None
+    };
+    let mut snapshot = snapshot(rpc, id, branch, cwd, config, replay, receipts).await?;
+    if snapshot.default.as_deref().is_some_and(|b| b != branch) {
+        return Err(busy());
+    }
+    snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
+        && attached.parent_session_id.is_none();
+    snapshot.session.agent_id = attached.agent_id.clone();
+    Ok(Box::new(Ready {
+        state: ResumeState::Snapshot(snapshot),
+        attached,
+    }))
+}
+
+struct Replay {
+    publisher: Publisher,
+    chain: Chain,
+    head: Option<u64>,
+    delivered: Option<u64>,
+}
+
+async fn snapshot(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    cwd: String,
+    config: Config,
+    replay: Option<Replay>,
+    v2: prompts::State,
+) -> Result<Snapshot, Error> {
+    let mut session = Box::new(Session {
+        v2,
+        suggestion: suggestion::State::Idle,
+        goal: goal::State::default(),
+        grantable: false,
+        projection: Projection::new(branch, cwd.clone(), false),
+        cwd,
+        config,
+        agent_id: None,
+        prompt: None,
+        command: None,
+        configuring: false,
+        config_delivery: ConfigDelivery::Live,
+        images: Default::default(),
+        policy_revision: 0,
+        model_through: 0,
+        questions: Default::default(),
+        question_through: HashMap::new(),
+        usage_pending: false,
+        usage_scope: None,
+        title_revision: None,
+        subagents: Default::default(),
+        stopping: false,
+        removal: None,
+        approvals: TaskTracker::new(),
+        pending_remove: None,
+        recovery: None,
+        chain: None,
+        before: None,
+    });
+    let mut read = Read::new(id, branch);
+    let states = if let Some(replay) = replay {
+        let states = replay.history(rpc, id, &mut session).await?;
+        read.through = Some(session.projection.through);
+        states
+    } else {
+        read.current(rpc, &mut session).await?;
+        Vec::new()
+    };
+    let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
+    session.v2.activity.config_through = cut;
+    session.model_through = cut;
+    let (updates, questions) = read.pending(rpc, &mut session).await?;
+    let verified = directory(rpc, id).await?;
+    session.v2.default_through = default_through(&verified);
+    Ok(Snapshot {
+        states,
+        session,
+        updates,
+        questions,
+        default: verified.default_branch_id,
+    })
+}
+
+#[derive(Clone)]
+struct OutputPosition {
+    branch: String,
+    request: String,
+    thought: bool,
+    characters: u64,
+}
+
+#[derive(Clone)]
+enum Source {
+    Replay(u64),
+    Image(CancellationToken),
+}
+
+pub(crate) struct Frame {
+    source: Source,
+    position: Option<OutputPosition>,
+    data: Encoded,
+    ack: tokio::sync::oneshot::Sender<Result<Option<Encoded>, Error>>,
+}
+
+struct Encoded {
+    params: Value,
+    size: usize,
+    input: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Images {
+    reads: HashMap<String, (UserInput, tokio_util::sync::DropGuard)>,
+    serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn replacement(request: &str, thought: bool, content: Vec<v2::ContentBlock>) -> Update {
+    if thought {
+        Update::AgentThought(v2::AgentThought::new(format!("thought:{request}")).content(content))
+    } else {
+        Update::AgentMessage(v2::AgentMessage::new(request.to_owned()).content(content))
+    }
+}
+
+enum ReplayItem {
+    Text {
+        request: String,
+        thought: bool,
+        text: String,
+    },
+    Update(Box<Update>, usize),
+}
+
+#[derive(Default)]
+struct ReplayQueue {
+    items: std::collections::VecDeque<ReplayItem>,
+    bytes: usize,
+}
+
+impl ReplayQueue {
+    fn reserve(&mut self, size: usize) -> Result<(), Error> {
+        self.bytes += size;
+        if self.bytes > crate::FRAME_LIMIT {
+            return Err(Error::new(
+                -32001,
+                "Replayed messages exceed the output frame limit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, request: &str, thought: bool, part: String) -> Result<(), Error> {
+        if part.is_empty() {
+            return Ok(());
+        }
+        self.reserve(part.len())?;
+        for item in &mut self.items {
+            if let ReplayItem::Text {
+                request: id,
+                thought: kind,
+                text,
+            } = item
+                && id == request
+                && *kind == thought
+            {
+                text.push_str(&part);
+                return Ok(());
+            }
+        }
+        self.reserve(request.len())?;
+        self.items.push_back(ReplayItem::Text {
+            request: request.into(),
+            thought,
+            text: part,
+        });
+        Ok(())
+    }
+
+    fn defer(&mut self, update: Update) -> Result<(), Error> {
+        let size = size(&update)?;
+        self.reserve(size)?;
+        self.items
+            .push_back(ReplayItem::Update(Box::new(update), size));
+        Ok(())
+    }
+}
+
+struct Publisher {
+    outbox: Outbox,
+    incoming: mpsc::Sender<Incoming>,
+    generation: u64,
+    source: Source,
+}
+
+impl Publisher {
+    async fn emit(
+        &self,
+        id: &str,
+        update: Update,
+        position: Option<OutputPosition>,
+    ) -> Result<(), Error> {
+        let input = match &update {
+            Update::UserMessage(message) => Some(message.message_id.to_string()),
+            _ => None,
+        };
+        let params = encode_native(v2::UpdateSessionNotification::new(id, update))?;
+        let size = serde_json::to_vec(&params)
+            .map_err(|_| Error::internal_error())?
+            .len()
+            + 128;
+        if size > crate::FRAME_LIMIT {
+            return Err(Error::new(
+                -32001,
+                "Session update exceeds the output frame limit",
+            ));
+        }
+        self.send(
+            id,
+            Encoded {
+                params,
+                size,
+                input,
+            },
+            position,
+        )
+        .await
+    }
+
+    async fn send(
+        &self,
+        id: &str,
+        mut data: Encoded,
+        position: Option<OutputPosition>,
+    ) -> Result<(), Error> {
+        loop {
+            let (ack, received) = tokio::sync::oneshot::channel();
+            let frame = Work::Frame(
+                id.into(),
+                Frame {
+                    source: self.source.clone(),
+                    position: position.clone(),
+                    data,
+                    ack,
+                },
+            );
+            self.incoming
+                .send(Incoming::Work(self.generation, Box::new(frame)))
+                .await
+                .map_err(|_| rpc::unavailable())?;
+            let Some(retry) = received.await.map_err(|_| rpc::unavailable())?? else {
+                return Ok(());
+            };
+            data = retry;
+            match &self.source {
+                Source::Replay(_) => step(self.outbox.drained()).await?,
+                Source::Image(_) => self.outbox.drained().await?,
+            }
+        }
+    }
+
+    async fn flush(
+        &self,
+        id: &str,
+        projection: &Projection,
+        queue: &mut ReplayQueue,
+        at_cut: bool,
+    ) -> Result<(), Error> {
+        while let Some(item) = queue.items.front() {
+            if !at_cut
+                && let ReplayItem::Text { request, .. } = item
+                && !projection.output_closed(request)
+            {
+                break;
+            }
+            match queue.items.pop_front().unwrap() {
+                ReplayItem::Update(update, size) => {
+                    queue.bytes -= size;
+                    self.emit(id, *update, None).await?;
+                }
+                ReplayItem::Text {
+                    request,
+                    thought,
+                    text,
+                } => {
+                    queue.bytes -= request.len() + text.len();
+                    let position = OutputPosition {
+                        branch: projection.branch.clone(),
+                        request,
+                        thought,
+                        characters: text.chars().count() as u64,
+                    };
+                    let blocks = vec![v2::ContentBlock::Text(v2::TextContent::new(text))];
+                    let update = replacement(&position.request, thought, blocks);
+                    self.emit(id, update, Some(position)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Replay {
+    async fn history(
+        self,
+        rpc: &Rpc,
+        id: &str,
+        s: &mut Session,
+    ) -> Result<Vec<(u64, Update)>, Error> {
+        let Self {
+            publisher,
+            chain,
+            head,
+            delivered,
+        } = self;
+        let mut states = Vec::new();
+        let mut bytes = 0;
+        let mut queue = ReplayQueue::default();
+        for index in 0..=chain.current() {
+            let branch = chain.branch(index);
+            s.projection.enter_branch(branch);
+            let mut after = 0;
+            let mut through = chain.cut(index).or(head);
+            loop {
+                let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
+                through = Some(page.through);
+                for event in s.v2.replay_events(branch, page.events)? {
+                    s.v2.observe_submission(&event);
+                    if index != chain.current()
+                        && matches!(event.content, EventContent::InputApplied(_))
+                    {
+                        continue;
+                    }
+                    let fragment = match &event.content {
+                        EventContent::Text(d) => Some((&d.request_id, &d.delta, false)),
+                        EventContent::Thinking(d) => Some((&d.request_id, &d.delta, true)),
+                        _ => None,
+                    };
+                    if let Some((request, delta, thought)) = fragment {
+                        let part = s.projection.committed_text(request, delta, thought);
+                        queue.append(request, thought, part)?;
+                        continue;
+                    }
+                    step(s.hydrate_v2(rpc, id, &event)).await?;
+                    for update in s.project_v2(&event) {
+                        if matches!(update, Update::StateUpdate(_)) {
+                            if index == chain.current()
+                                && delivered.is_some_and(|seq| event.sequence > seq)
+                            {
+                                bytes += size(&update)?;
+                                if bytes > HELD_BYTES || states.len() >= 4096 {
+                                    return Err(busy());
+                                }
+                                states.push((event.sequence, update));
+                            }
+                            continue;
+                        }
+                        if queue.items.is_empty() {
+                            publisher.emit(id, update, None).await?;
+                        } else {
+                            queue.defer(update)?;
+                        }
+                    }
+                    if matches!(event.content, EventContent::ModelEnd(_)) {
+                        publisher
+                            .flush(id, &s.projection, &mut queue, false)
+                            .await?;
+                    }
+                }
+                let Some(cursor) = next else {
+                    s.projection.through = page.through;
+                    break;
+                };
+                after = cursor;
+            }
+            publisher.flush(id, &s.projection, &mut queue, true).await?;
+            if index != chain.current() {
+                for update in s.leave_ancestor() {
+                    publisher.emit(id, update, None).await?;
+                }
+            }
+        }
+        if !publisher.outbox.replay_fits(HELD_BYTES) {
+            step(publisher.outbox.drained()).await?;
+        }
+        Ok(states)
+    }
+}
+
+impl Gateway {
+    fn publisher(&self, source: Source) -> Publisher {
+        Publisher {
+            outbox: self.outbox.clone(),
+            incoming: self.incoming.clone(),
+            generation: self.rpc.generation(),
+            source,
+        }
+    }
+
+    pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
+        match &frame.source {
+            Source::Replay(token) => {
+                let Some(pending) = self.resumes.get(id).filter(|p| p.preparing(*token)) else {
+                    return Ok(());
+                };
+                if pending.cancelled() || self.closing.contains_key(id) {
+                    let _ = frame.ack.send(Err(Error::request_cancelled()));
+                    return Ok(());
+                }
+            }
+            Source::Image(stop) => {
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
+                if let Some(pending) = self.resumes.get_mut(id) {
+                    if pending.held.fits(frame.data.size, 1) {
+                        pending.held.bytes += frame.data.size;
+                        pending
+                            .held
+                            .output
+                            .push_back(Output::Image(stop.clone(), frame.data));
+                        let _ = frame.ack.send(Ok(None));
+                        return Ok(());
+                    }
+                    let token = pending.token;
+                    self.finish_resume(id.to_owned(), token, Err(busy()))
+                        .await?;
+                    self.resume_cleaned(id, token).await?;
+                    if stop.is_cancelled() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let retry = if self.outbox.replay_fits(frame.data.size) {
+            self.outbox
+                .notify(&self.cx, "session/update", frame.data.params)?;
+            if let Some(input) = frame.data.input
+                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            {
+                s.images.reads.remove(&input);
+            }
+            if let Some(position) = frame.position
+                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                && position.branch == s.projection.branch
+            {
+                s.projection.replayed_text(
+                    &position.request,
+                    position.thought,
+                    position.characters,
+                );
+            }
+            None
+        } else {
+            Some(frame.data)
+        };
+        let _ = frame.ack.send(Ok(retry));
+        Ok(())
+    }
+
+    fn release_image(&self, id: &str, stop: CancellationToken, data: Encoded) {
+        let id = id.to_owned();
+        let publisher = self.publisher(Source::Image(stop.clone()));
+        let shutdown = self.work_stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = shutdown.cancelled() => {},
+                () = stop.cancelled() => {},
+                _ = publisher.send(&id, data, None) => {},
+            }
+        });
+    }
+
+    pub(super) fn load_image(&mut self, id: String, input: String, user: UserInput) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if s.removal == Some(Removal::Closed) {
+            return;
+        }
+        let stop = CancellationToken::new();
+        s.images
+            .reads
+            .retain(|_, (_, read)| !read.token().is_cancelled());
+        s.images
+            .reads
+            .insert(input.clone(), (user.clone(), stop.clone().drop_guard()));
+        if s.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
+            return;
+        }
+        let serial = s.images.serial.clone();
+        let rpc = self.rpc.clone();
+        let publisher = self.publisher(Source::Image(stop.clone()));
+        let shutdown = self.work_stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                ()=shutdown.cancelled()=>{},
+                ()=stop.cancelled()=>{},
+                ()=async {
+                    let _permit=serial.lock().await;
+                    if publisher.generation != rpc.generation() {
+                        return;
+                    }
+                    let update=prompts::loaded_message(&rpc,&id,input,user).await;
+                    if publisher.emit(&id,update,None).await.is_err()
+                        && publisher.generation==rpc.generation()
+                    {
+                        stop.cancel();
+                    }
+                }=>{},
+            }
+        });
+    }
+
+    pub(super) fn reconnect(&mut self, id: String, same_instance: bool) {
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            if let Some(scope) = &mut s.usage_scope {
+                scope.resume(None, &s.projection.branch, s.projection.through);
+            }
+            s.v2.switching.get_or_insert_default().reconnect =
+                Some(Reconnect::Attach(same_instance));
+            self.sync(id, None, false);
+        }
+    }
+    pub(super) fn begin_switch(&mut self, id: String, branch: Option<String>) {
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+            && let Some(switch) = &mut s.v2.switching
+        {
+            switch.refresh |= switch.reconnect.take().is_some();
+        }
+        let retry = branch.is_none();
+        self.sync(id, branch, retry);
+    }
+
+    fn sync(&mut self, id: String, branch: Option<String>, retry: bool) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        let switch = s.v2.switching.get_or_insert_default();
+        switch.token = token;
+        if !switch.reconnecting() {
+            switch.refresh |= std::mem::take(&mut switch.stale);
+        }
+        let cwd = s.cwd.clone();
+        let rpc = self.rpc.clone();
+        let reconnect = switch.reconnect;
+        let receipts = s.v2.for_snapshot(None);
+        let current = s.projection.branch.clone();
+        let after = s.projection.through;
+        let mcp = self.mcp.clone();
+        self.spawn(async move {
+            let result = async {
+                if retry {
+                    tokio::time::sleep(RETRY).await;
+                }
+                match reconnect {
+                    Some(Reconnect::Attach(_)) => {
+                        let (attached, tree) =
+                            step(attach_history(&rpc, &id, Some(cwd), None, None)).await?;
+                        step(mcp.ensure(&id)).await?;
+                        let branch = default_branch(tree.as_ref(), &attached).to_owned();
+                        Ok(SyncResult::Attached(
+                            Box::new(attached),
+                            branch,
+                            tree.as_ref().map_or(0, default_through),
+                        ))
+                    }
+                    Some(Reconnect::History(through)) => {
+                        let (events, through, next) =
+                            step(catch_up(&rpc, &id, &current, after, through)).await?;
+                        Ok(SyncResult::History(events, through, next))
+                    }
+                    None => {
+                        let branch = match branch {
+                            Some(branch) => branch,
+                            None => directory(&rpc, &id)
+                                .await?
+                                .default_branch_id
+                                .ok_or_else(Error::internal_error)?,
+                        };
+                        let config = branch_config(&rpc, &id, &branch, None).await?;
+                        snapshot(&rpc, &id, &branch, cwd, config, None, receipts)
+                            .await
+                            .map(SyncResult::Snapshot)
+                    }
+                }
+            }
+            .await;
+            Work::Switched(id, token, result)
+        });
+    }
+
+    fn wait_for_delivery(&mut self, id: String, token: u64, result: SyncResult) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let size = s.v2.delivery.frames[0].0;
+        s.v2.switching.as_mut().unwrap().deferred = Some(Box::new(result));
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            let ready = outbox.wait_for_capacity(size).await;
+            Work::Switched(id, token, ready.map(|_| SyncResult::Live))
+        });
+    }
+
+    pub(super) async fn switched(
+        &mut self,
+        id: String,
+        token: u64,
+        result: Result<SyncResult, Error>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return Ok(());
+        };
+        let Some(switch) = s.v2.switching.as_mut().filter(|v| v.token == token) else {
+            return Ok(());
+        };
+        let result = result.map(|page| switch.deferred.take().map_or(page, |saved| *saved));
+        if !s.flush_delivery(&self.cx, &self.outbox)?
+            && let Ok(page) = result
+        {
+            self.wait_for_delivery(id, token, page);
+            return Ok(());
+        }
+        let switch = s.v2.switching.as_mut().unwrap();
+        if let Err(e) = &result
+            && (e.code == crate::protocol::session_not_found(&id).code
+                || e.data
+                    .as_ref()
+                    .is_some_and(|d| d["nativeAppError"] == "session_closed"))
+        {
+            return self
+                .notice(
+                    "session.closed".into(),
+                    encode_native(SessionId { session_id: &id })?,
+                )
+                .await;
+        }
+        if s.removal.is_some() && !switch.reconnecting() {
+            s.v2.destination.get_or_insert_default();
+        } else if switch.stale && !switch.reconnecting() {
+            let branch = match result {
+                Ok(SyncResult::Snapshot(snapshot)) => snapshot.default,
+                _ => None,
+            };
+            self.begin_switch(id, branch);
+            return Ok(());
+        } else {
+            match result {
+                Err(_) => {
+                    self.sync(id, None, true);
+                    return Ok(());
+                }
+                Ok(SyncResult::Attached(..)) if switch.closed() => {}
+                Ok(SyncResult::Attached(attached, branch, confirmed)) => {
+                    s.v2.default_through = s.v2.default_through.max(confirmed);
+                    let Some(Reconnect::Attach(same)) = switch.reconnect else {
+                        unreachable!()
+                    };
+                    s.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
+                        && attached.parent_session_id.is_none();
+                    s.agent_id = attached.agent_id;
+                    let moved = branch != s.projection.branch;
+                    if moved {
+                        s.questions = Default::default();
+                        s.question_through.clear();
+                    }
+                    switch.reconnect = Some(Reconnect::History(None));
+                    if !same && !moved {
+                        s.v2.activity.mark_compactions_for_retirement();
+                    }
+                    self.title(
+                        &id,
+                        attached.title,
+                        attached.title_revision,
+                        attached.title_source,
+                    )
+                    .await?;
+                    if moved {
+                        self.begin_switch(id, Some(branch));
+                    } else {
+                        self.sync(id, None, false);
+                    }
+                    return Ok(());
+                }
+                Ok(SyncResult::Live) => {
+                    if switch.stale && !switch.closed() {
+                        switch.stale = false;
+                        switch.reconnect = Some(Reconnect::History(None));
+                        self.sync(id, None, false);
+                        return Ok(());
+                    }
+                }
+                Ok(SyncResult::History(mut events, through, next)) => {
+                    let branch = s.projection.branch.clone();
+                    while let Some(event) = events.pop_front() {
+                        self.project_event(EventNotice {
+                            usage_source: None,
+                            session_id: id.clone(),
+                            branch_id: branch.clone(),
+                            event,
+                        })
+                        .await?;
+                        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+                            return Ok(());
+                        };
+                        if s.v2.switching.as_ref().is_none_or(|sw| sw.token != token) {
+                            return Ok(());
+                        }
+                        if !s.v2.delivery.frames.is_empty() {
+                            self.wait_for_delivery(
+                                id,
+                                token,
+                                SyncResult::History(events, through, next),
+                            );
+                            return Ok(());
+                        }
+                    }
+                    let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+                        return Ok(());
+                    };
+                    s.projection.through = next.unwrap_or(through);
+                    let switch = s.v2.switching.as_mut().unwrap();
+                    if !switch.closed() && (switch.stale || next.is_some()) {
+                        switch.reconnect = Some(Reconnect::History(
+                            (!std::mem::take(&mut switch.stale)).then_some(through),
+                        ));
+                        self.sync(id, None, false);
+                        return Ok(());
+                    }
+                    if let Some(idle) = s.retire_compactions() {
+                        self.update_v2(&id, idle)?;
+                    }
+                    self.update_configured(&id).await?;
+                }
+                Ok(SyncResult::Snapshot(mut snapshot)) => {
+                    s.v2.submitted.extend(snapshot.session.v2.submitted.drain());
+                    if let Some(branch) = &snapshot.default
+                        && branch != &snapshot.session.projection.branch
+                    {
+                        self.begin_switch(id, Some(branch.clone()));
+                        return Ok(());
+                    }
+                    let moved = s.projection.branch != snapshot.session.projection.branch;
+                    if moved || switch.refresh {
+                        let Snapshot {
+                            session,
+                            updates,
+                            questions,
+                            ..
+                        } = snapshot;
+                        let configured = s.config.v2_options() != session.config.v2_options();
+                        let reopening = s.v2.close_report.take().is_some();
+                        let before = s.snapshot(None);
+                        let old = if moved { s.switch_v2() } else { None };
+                        s.adopt(*session, questions);
+                        let current = s.snapshot(None);
+                        let current = if old.is_some() {
+                            (s.active_v2() || !updates.is_empty()).then_some(current)
+                        } else {
+                            (reopening || before != current).then_some(current)
+                        };
+                        for update in old.into_iter().chain(updates).chain(current.flatten()) {
+                            self.update_v2(&id, update)?;
+                        }
+                        if configured {
+                            self.update_configured(&id).await?;
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            let Some(switch) = s.v2.switching.as_mut().filter(|sw| sw.token == token) else {
+                return Ok(());
+            };
+            if !s.v2.delivery.frames.is_empty() {
+                self.wait_for_delivery(id, token, SyncResult::Live);
+                return Ok(());
+            }
+            let Some(Output::Notice(method, params)) = switch.held.output.pop_front() else {
+                break;
+            };
+            if method == "session.closed" {
+                return self.notice(method, params).await;
+            }
+            self.dispatch_notice(method, params).await?;
+        }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+            && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
+        {
+            if s.removal.is_none() {
+                s.v2.destination = None;
+            }
+            if finished.reconnecting() {
+                for (input, (user, _)) in std::mem::take(&mut s.images.reads) {
+                    self.load_image(id.clone(), input, user);
+                }
+            }
+        }
+        self.questions(&id);
+        self.drive_v2(id)
+    }
+
+    pub(super) fn resume_v2(
+        &mut self,
+        mut args: v2::ResumeSessionRequest,
+        reply: Responder,
+    ) -> Result<(), Error> {
+        let id = args.session_id.to_string();
+        let mut ids = HashSet::new();
+        if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
+            return reply.respond_with_error(error);
+        }
+        if !matches!(args.replay_from, None | Some(v2::ReplayFrom::Start(_)))
+            || args.system_prompt.is_some()
+            || !args.config_options.is_empty() && !self.options_supported()
+            || args.config_options.iter().any(|item| {
+                !ids.insert(&item.config_id)
+                    || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
+            })
+            || !args.mcp_servers.is_empty() && !self.mcp.supported()
+        {
+            return reply.respond_with_error(Error::invalid_params());
+        }
+        if let Some(close) = self.closing.get_mut(&id) {
+            if close.method == "session.delete" {
+                return reply.respond_with_error(self.missing(id));
+            }
+            if close.queued.is_some() {
+                return reply.respond_with_error(Error::invalid_request());
+            }
+            let deadline = self.close_deadline(&id);
+            self.closing.get_mut(&id).unwrap().queued = Some((args, reply, deadline));
+            return Ok(());
+        }
+        if let Some(pending) = self.resumes.get(&id) {
+            return reply.respond_with_error(match pending.phase {
+                Phase::Preparing(_) => Error::invalid_request(),
+                Phase::Cleaning(_) => busy(),
+            });
+        }
+        if matches!(self.sessions.get(&id), Some(Slot::Loading(_)))
+            || matches!(self.sessions.get(&id),Some(Slot::Ready(s)) if s.v2.switching.is_some())
+            || !self.sessions.contains_key(&id)
+                && self.sessions.len() + self.resumes.len() + self.creating >= 128
+        {
+            return reply.respond_with_error(busy());
+        }
+        let servers = match crate::mcp::v2_servers(
+            std::mem::take(&mut args.mcp_servers),
+            self.rpc.supports("mcp.temporary.stdio"),
+        ) {
+            Ok(servers) => servers,
+            Err(e) => return reply.respond_with_error(e),
+        };
+        let staged = match self.mcp.stage(&id, servers) {
+            Ok(mcp) => mcp,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        let cancel = reply.cancellation();
+        let stop = CancellationToken::new();
+        self.resumes.insert(
+            id.clone(),
+            Pending {
+                token,
+                reply,
+                phase: Phase::Preparing(staged.clone()),
+                stop: stop.clone(),
+                held: Held::default(),
+                replay: args.replay_from.is_some(),
+            },
+        );
+        let rpc = self.rpc.clone();
+        let (active, receipts) = match self.sessions.get_mut(&id) {
+            Some(Slot::Ready(s)) => {
+                s.config_delivery = ConfigDelivery::Held;
+                let branch = s.projection.branch.as_str();
+                (
+                    Some((branch.into(), s.projection.through)),
+                    s.v2.for_snapshot(args.replay_from.is_some().then_some(branch)),
+                )
+            }
+            _ => Default::default(),
+        };
+        let replay = args
+            .replay_from
+            .is_some()
+            .then(|| self.publisher(Source::Replay(token)));
+        self.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _=stop.cancelled()=>Err(rpc::unavailable()),
+                _=cancel.cancelled()=>Err(Error::request_cancelled()),
+                result=async {
+                    let ready=prepare(&rpc,&id,args,replay,active,receipts).await?;
+                    step(staged.ensure(&id)).await?;
+                    Ok(ready)
+                }=>result,
+            };
+            Work::Resumed(id, token, result)
+        });
+        Ok(())
+    }
+
+    pub(super) async fn disconnect_resume(&mut self, id: &str) -> Result<(), Error> {
+        if let Some(pending) = self.resumes.remove(id) {
+            pending.stop.cancel();
+            pending.reply.respond_with_error(rpc::unavailable())?;
+            if self.sessions.contains_key(id) {
+                self.release_held(id, pending.held).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn abort_resumes(&mut self) -> Result<(), Error> {
+        for (id, pending) in self.resumes.drain() {
+            if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+                s.config_delivery = ConfigDelivery::Live;
+            }
+            pending.stop.cancel();
+            pending.reply.respond_with_error(rpc::unavailable())?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_resume_buffer(&mut self, id: &str) -> Result<(), Error> {
+        if let Some(pending) = self.resumes.get(id)
+            && !pending.held.fits(0, 0)
+        {
+            let token = pending.token;
+            self.finish_resume(id.to_owned(), token, Err(busy()))
+                .await?;
+            self.resume_cleaned(id, token).await?;
+        }
+        Ok(())
+    }
+
+    async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
+        for output in held.output {
+            let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
+                return Ok(());
+            };
+            match output {
+                Output::Notice(method, params) => self.deliver_notice(method, params).await?,
+                Output::Image(stop, data) => {
+                    if !stop.is_cancelled() {
+                        if s.removal == Some(Removal::Closed) {
+                            self.outbox
+                                .notify(&self.cx, "session/update", data.params)?;
+                        } else {
+                            self.release_image(id, stop, data);
+                        }
+                    }
+                }
+                Output::Usage(update) => {
+                    self.outbox
+                        .notify(&self.cx, "_lody/session/usage_update", update)?
+                }
+                Output::Tool(sequence, tool) => {
+                    if sequence > s.projection.through {
+                        self.update_v2(id, Update::ToolCallUpdate(*tool))?;
+                    }
+                }
+                Output::Update(update) => {
+                    if matches!(&*update, Update::StateUpdate(_)) {
+                        s.v2.activity.reported = true;
+                    }
+                    self.update_v2(id, *update)?;
+                }
+                Output::Content(event) => {
+                    if event.sequence <= s.projection.through {
+                        continue;
+                    }
+                    let image = s.live_image(&event);
+                    for update in s.content_v2(&event) {
+                        self.update_v2(id, update)?;
+                    }
+                    if let Some((input, user)) = image {
+                        self.load_image(id.into(), input, user);
+                    }
+                }
+            }
+        }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            if let Some(through) = s.v2.delivery.through.take() {
+                s.projection.through = s.projection.through.max(through);
+            }
+            if std::mem::replace(&mut s.config_delivery, ConfigDelivery::Live)
+                == ConfigDelivery::Changed
+            {
+                self.update_configured(id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close_resume(&mut self, id: &str) -> Result<(), Error> {
+        let Some(pending) = self.resumes.remove(id) else {
+            return Ok(());
+        };
+        pending.stop.cancel();
+        pending.reply.respond_with_error(self.missing(id.into()))?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            s.removal = Some(Removal::Closed);
+            self.release_held(id, pending.held).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn resume_cleaned(&mut self, id: &str, token: u64) -> Result<(), Error> {
+        if self.resumes.get(id).is_none_or(|p| p.token != token) {
+            return Ok(());
+        }
+        let pending = self.resumes.remove(id).unwrap();
+        let Phase::Cleaning(error) = pending.phase else {
+            unreachable!("cleanup follows a failed resume")
+        };
+        pending.stop.cancel();
+        pending.reply.respond_with_error(error)?;
+        if !self.sessions.contains_key(id) {
+            if self
+                .closing
+                .get(id)
+                .is_some_and(|c| c.method == "session.delete")
+            {
+                let close = self.closing.get_mut(id).unwrap();
+                close.stage = CloseStage::Sent;
+                let stop = close.stop.token().clone();
+                let id = id.to_owned();
+                let rpc = self.rpc.clone();
+                self.spawn(async move {
+                    let result = Self::delete_inactive(&rpc, &id).await;
+                    Work::Closed { id, stop, result }
+                });
+                return Ok(());
+            }
+            return self.finish_close(id, Ok(()));
+        }
+        self.release_held(id, pending.held).await?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            && s.removal.is_none()
+            && let Some(next) = &s.v2.destination
+        {
+            let branch = next.branch.clone();
+            self.begin_switch(id.into(), branch);
+        }
+        self.drive_v2(id.into())
+    }
+
+    pub(super) async fn finish_resume(
+        &mut self,
+        id: String,
+        token: u64,
+        result: Result<Box<Ready>, Error>,
+    ) -> Result<(), Error> {
+        if self
+            .resumes
+            .get(&id)
+            .is_none_or(|pending| !pending.preparing(token))
+        {
+            return Ok(());
+        }
+        if let Err(error) = &result
+            && error
+                .data
+                .as_ref()
+                .is_some_and(|d| d["nativeAppError"] == "session_closed")
+        {
+            return self.session_closed(id, None).await;
+        }
+        let mut pending = self.resumes.remove(&id).unwrap();
+        pending.stop.cancel();
+        let result = if !self.rpc.ready() {
+            Err(rpc::unavailable())
+        } else if pending.cancelled() || self.closing.contains_key(&id) {
+            Err(Error::request_cancelled())
+        } else if matches!(
+            self.sessions.get(&id),
+            Some(Slot::Ready(s)) if s.v2.destination.is_some()
+        ) || pending.held.output.iter().any(|item| match item {
+            Output::Notice(method, params) => default_changed(method, params),
+            _ => false,
+        }) {
+            Err(busy())
+        } else {
+            result
+        };
+        let result = result.and_then(|mut ready| {
+            if let ResumeState::Snapshot(snapshot) = &mut ready.state
+                && let Some(Slot::Ready(s)) = self.sessions.get(&id)
+                && s.projection.branch == snapshot.session.projection.branch
+            {
+                let received = s.received_through();
+                snapshot.states.retain(|(seq, _)| *seq > received);
+                let mut bytes = 0;
+                for (_, update) in &snapshot.states {
+                    bytes += size(update)?;
+                }
+                if !pending.held.fits(bytes, snapshot.states.len()) {
+                    return Err(busy());
+                }
+                pending.held.output.extend(
+                    snapshot
+                        .states
+                        .drain(..)
+                        .map(|(_, update)| Output::Update(Box::new(update))),
+                );
+            }
+            Ok(ready)
+        });
+        let Phase::Preparing(staged) = pending.phase else {
+            unreachable!("only an open resume can finish preparation")
+        };
+        let ready = match result {
+            Err(error) => {
+                let rpc = self.rpc.clone();
+                let release = staged.release(&id);
+                let detach = (!self.sessions.contains_key(&id))
+                    .then(|| encode_native(SessionId { session_id: &id }))
+                    .transpose()?;
+                pending.phase = Phase::Cleaning(error);
+                pending.stop = CancellationToken::new();
+                let stop = pending.stop.clone();
+                self.resumes.insert(id.clone(), pending);
+                self.spawn(async move {
+                    let cleanup = async {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), release).await;
+                        if let Some(params) = detach
+                            && !stop.is_cancelled()
+                        {
+                            let _ = step(rpc.call("session.detach", params)).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cleanup => {},
+                        () = stop.cancelled() => {},
+                    }
+                    Work::ResumeCleaned(id, token)
+                });
+                return Ok(());
+            }
+            Ok(ready) => ready,
+        };
+        let retired = self.mcp.replace(&id, staged);
+        self.tasks.spawn(retired);
+        let Ready { state, attached } = *ready;
+        if pending.replay {
+            self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
+        }
+        if let ResumeState::Snapshot(snapshot) = &state
+            && let Some(Slot::Ready(previous)) = self.sessions.get(&id)
+            && previous.projection.branch != snapshot.session.projection.branch
+        {
+            self.release_held(&id, std::mem::take(&mut pending.held))
+                .await?;
+        }
+        let mut moved_idle = None;
+        let mut resets = Vec::new();
+        let updates = match state {
+            ResumeState::Live(config) => {
+                let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+                    return pending.reply.respond_with_error(self.missing(id));
+                };
+                if let Some((config, cut)) = config {
+                    s.config = *config;
+                    s.model_through = cut;
+                    s.v2.activity.config_through = cut;
+                }
+                s.v2.activity.reported = false;
+                s.title_revision = None;
+                s.current_background()
+            }
+            ResumeState::Snapshot(Snapshot {
+                mut session,
+                updates,
+                questions,
+                ..
+            }) => {
+                if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
+                    if previous.projection.branch != session.projection.branch {
+                        moved_idle = previous.switch_v2();
+                    } else if pending.replay {
+                        if previous.received_through() >= session.projection.through {
+                            let cut = session.v2.activity.config_through;
+                            session.v2.activity = std::mem::take(&mut previous.v2.activity);
+                            session.v2.activity.config_through = cut;
+                            session.v2.activity.reported = false;
+                            session.projection.turn = previous.projection.turn.take();
+                        }
+                        resets.extend(
+                            previous
+                                .projection
+                                .missing_progress(&session.projection)
+                                .map(|(request, thought)| {
+                                    replacement(request, thought, Vec::new())
+                                }),
+                        );
+                    }
+                    previous.v2.submitted.extend(session.v2.submitted.drain());
+                    previous.adopt(*session, questions);
+                    previous.title_revision = None;
+                } else {
+                    session.usage_scope =
+                        self.declarations.usage.then(crate::lody::UsageScope::new);
+                    session.merge_questions(questions);
+                    session.config_delivery = ConfigDelivery::Held;
+                    self.sessions.insert(id.clone(), Slot::Ready(session));
+                }
+                updates
+            }
+        };
+        for update in resets.into_iter().chain(moved_idle).chain(updates) {
+            self.update_v2(&id, update)?;
+        }
+        self.release_held(&id, pending.held).await?;
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
+            return pending.reply.respond_with_error(self.missing(id));
+        };
+        let state = if s.v2.activity.reported {
+            None
+        } else {
+            s.snapshot(None)
+        };
+        let response = v2::ResumeSessionResponse::new()
+            .config_options(s.config.v2_options())
+            .available_commands(crate::commands::v2_commands(&s.config));
+        if let Some(update) = state {
+            self.update_v2(&id, update)?;
+        }
+        if attached.title_revision > 0 {
+            self.title(
+                &id,
+                attached.title,
+                attached.title_revision,
+                attached.title_source,
+            )
+            .await?;
+        }
+        pending.reply.respond(response)?;
+        self.questions(&id);
+        self.drive_v2(id)
+    }
+}

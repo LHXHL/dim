@@ -310,7 +310,7 @@ async fn failed_close_or_cancel_on_another_branch_preserves_the_command_result()
         if close {
             f.h.request(20, "session/close", json!({"sessionId":"session"}))
                 .await;
-            let request = f.c.call("session.close").await;
+            let request = f.c.call("session.branches").await;
             f.c.reject(&request, "busy");
             assert_eq!(f.h.answer(20).await["error"]["code"], -32001);
         } else {
@@ -408,7 +408,7 @@ async fn an_interrupted_command_reports_error_without_an_active_cancellation() {
         if failed_close {
             h.request(4, "session/close", json!({"sessionId":"session"}))
                 .await;
-            let close = c.call("session.close").await;
+            let close = c.call("session.branches").await;
             c.reject(&close, "busy");
             assert_eq!(h.answer(4).await["error"]["data"]["nativeAppError"], "busy");
         }
@@ -427,14 +427,14 @@ async fn disconnect_during_close_preserves_the_compaction_cancellation() {
     h.state("running").await;
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
-    c.call("session.close").await;
+    c.call("session.branches").await;
     c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     assert_eq!(
         h.answer(4).await["error"]["data"]["code"],
         "daemon_unavailable"
     );
     c.call("session.attach").await;
-    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
 }
 

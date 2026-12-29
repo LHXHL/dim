@@ -11,12 +11,25 @@ struct Relay {
 
 impl Relay {
     async fn connect(f: &mut Fixture) -> Self {
+        Self::start(f, false).await
+    }
+
+    async fn start(f: &mut Fixture, pause_after_start: bool) -> Self {
+        let (mut peer, relay) = Self::open(&f.server, pause_after_start).await;
+        std::mem::swap(&mut f.peer, &mut peer);
+        peer.finish().await;
+        f.attach().await;
+        f.peer.updates.clear();
+        relay
+    }
+
+    async fn open(server: &RunningServer, pause_after_start: bool) -> (Peer, Self) {
         let dir = private_temp_dir("acp-stop-");
         let endpoint = dir.path().join("relay");
         let listener = Arc::new(UnixListener::bind(&endpoint).unwrap());
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
         let (send, calls) = mpsc::unbounded_channel();
-        let server = f.server().unix_path.clone().unwrap();
+        let server = server.unix_path.clone().unwrap();
         let accept = listener.clone();
         let forward = tokio::spawn(async move {
             let (mut client, _) = accept.accept().await.unwrap();
@@ -29,7 +42,7 @@ impl Relay {
                     let frame: Value = serde_json::from_str(&line).unwrap();
                     if matches!(
                         frame["method"].as_str(),
-                        Some("session.input.withdraw" | "session.stop")
+                        Some("session.input.withdraw" | "session.stop" | "session.context.compact")
                     ) {
                         let (resume, wait) = oneshot::channel();
                         send.send((frame, resume)).unwrap();
@@ -41,22 +54,38 @@ impl Relay {
                         .unwrap();
                 }
             };
+            let notifications = async {
+                if pause_after_start {
+                    let mut lines = BufReader::new(responses).lines();
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        let frame: Value = serde_json::from_str(&line).unwrap();
+                        replies
+                            .write_all(format!("{line}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let event = &frame["params"]["event"];
+                        if event["type"] == "turn" && event["name"] == "start" {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } else {
+                    let _ = tokio::io::copy(&mut responses, &mut replies).await;
+                }
+            };
             tokio::select! {
                 _ = requests => {},
-                _ = tokio::io::copy(&mut responses, &mut replies) => {},
+                _ = notifications => {},
             }
         });
         let mut peer = Peer::connect_to(endpoint, None).await;
         peer.initialize().await;
-        std::mem::swap(&mut f.peer, &mut peer);
-        peer.finish().await;
-        f.attach().await;
-        Self {
+        let relay = Self {
             _dir: dir,
             listener,
             forward,
             calls,
-        }
+        };
+        (peer, relay)
     }
 
     async fn next(&mut self, method: &str) -> (Value, oneshot::Sender<()>) {
@@ -76,7 +105,7 @@ async fn delayed_withdrawal_still_targets_the_original_turn() {
     let first = f.hold().await;
     f.peer.wait_update(|u| u["state"] == "running").await;
     let turn = f.session().state("main").unwrap().turn_id.unwrap();
-    let mut other = Client::new_version(f.server(), false, 3).await;
+    let mut other = Client::new_version(&f.server, false, 3).await;
     assert_ok(
         &other
             .rpc(
@@ -134,6 +163,73 @@ enum Failure {
     Uninterrupted,
 }
 
+async fn rejoin(f: &Fixture, listener: &UnixListener) -> tokio::task::JoinHandle<()> {
+    let (mut client, _) = settled("gateway reconnect", listener.accept())
+        .await
+        .unwrap();
+    let mut native = UnixStream::connect(f.server.unix_path.as_ref().unwrap())
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut native).await;
+    })
+}
+
+async fn hold_prepared(f: &mut Fixture) -> Reply {
+    let session = f.session();
+    let through = session.idle("main").await.unwrap();
+    assert!(crate::host_config::prepared(&session, "main", through).await);
+    f.call().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_a_running_turn_started_in_a_prepared_batch() {
+    let mut f = Fixture::start().await;
+    let call = hold_prepared(&mut f).await;
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    f.reconnect().await;
+    assert!(f.peer.updates.iter().any(|u| u["state"] == "running"));
+    assert!(
+        !f.peer
+            .updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "user_message")
+    );
+    call.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_after_only_the_start_of_a_prepared_batch() {
+    let mut f = Fixture::start().await;
+    let relay = Relay::start(&mut f, true).await;
+    let call = hold_prepared(&mut f).await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    relay.forward.abort();
+    assert!(relay.forward.await.unwrap_err().is_cancelled());
+    let forward = rejoin(&f, &relay.listener).await;
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    call.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    for (field, expected) in [("state", "running"), ("sessionUpdate", "user_message")] {
+        assert_eq!(
+            f.peer
+                .updates
+                .iter()
+                .filter(|u| u[field] == expected)
+                .count(),
+            1
+        );
+    }
+    f.finish().await;
+    forward.await.unwrap();
+}
+
 async fn disconnect_during_failure(failure: Failure) {
     let interrupted = !matches!(failure, Failure::Uninterrupted);
     let mut f = Fixture::start().await;
@@ -171,15 +267,7 @@ async fn disconnect_during_failure(failure: Failure) {
     } else {
         session.idle("main").await.unwrap();
     }
-    let (mut client, _) = settled("gateway reconnect", relay.listener.accept())
-        .await
-        .unwrap();
-    let mut native = UnixStream::connect(f.server().unix_path.as_ref().unwrap())
-        .await
-        .unwrap();
-    let forward = tokio::spawn(async move {
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut native).await;
-    });
+    let forward = rejoin(&f, &relay.listener).await;
     if let Some(end) = end {
         f.peer
             .wait_update(|u| u["sessionUpdate"] == "config_option_update")
@@ -272,8 +360,8 @@ async fn named_stop_respects_an_undispatched_native_branch_stop() {
     f.peer.wait_update(|u| u["state"] == "running").await;
     let session = f.session();
     let turn = session.state("main").unwrap().turn_id.unwrap();
-    let mut legacy = Client::new_version(f.server(), false, 3).await;
-    let mut targeted = Client::new_version(f.server(), false, 3).await;
+    let mut legacy = Client::new_version(&f.server, false, 3).await;
+    let mut targeted = Client::new_version(&f.server, false, 3).await;
     let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
         &f.id,
         "main",
@@ -332,4 +420,200 @@ async fn named_stop_respects_an_undispatched_native_branch_stop() {
     assert_eq!(reply["result"]["stopped"], true);
     f.peer.ended(2).await;
     f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_can_cancel_a_shared_compaction_during_model_resolution() {
+    use super::super::super::branch_context::{CompactionGate, launch_context};
+
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut owner = Peer::connect(&server).await;
+    owner.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = owner.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    owner.ok("session/prompt", prompt(id, "hello")).await;
+    owner.ended(1).await;
+    gate.hold_resolution.store(true, Ordering::SeqCst);
+    owner.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("resolving the compaction model", gate.ready.notified()).await;
+
+    resume_and_cancel_shared_compaction(&server, id, home.path(), false).await;
+    owner.ended(2).await;
+    assert_eq!(owner.updates.last().unwrap()["stopReason"], "cancelled");
+    owner.ended(3).await;
+    owner.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn resume_and_cancel_shared_compaction(
+    server: &RunningServer,
+    id: &str,
+    cwd: &std::path::Path,
+    started: bool,
+) {
+    let (mut peer, mut relay) = Relay::open(server, false).await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(|u| u["state"].as_str())
+        .collect();
+    assert_eq!(states, [if started { "running" } else { "idle" }]);
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    let (_, compact) = relay.next("session.context.compact").await;
+    compact.send(()).unwrap();
+    peer.notify("session/cancel", json!({"sessionId":id})).await;
+    let (_, stop) = relay.next("session.stop").await;
+    stop.send(()).unwrap();
+    peer.ended(1).await;
+    assert_eq!(peer.updates.last().unwrap()["stopReason"], "cancelled");
+    let next = peer.ok("session/prompt", prompt(id, "after cancel")).await;
+    assert!(next["messageId"].is_string());
+    peer.ended(2).await;
+    assert_eq!(peer.updates.last().unwrap()["stopReason"], "end_turn");
+    peer.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_finds_an_accepted_compaction_before_the_last_turn_ended() {
+    resume_after_targeted_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_finds_a_running_compaction_before_the_last_turn_ended() {
+    resume_after_targeted_stop(true).await;
+}
+
+async fn resume_after_targeted_stop(started: bool) {
+    use super::super::super::{
+        branch_context::{CompactionGate, launch_context},
+        collaboration::GateTools,
+    };
+    let tools = GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let gate = Arc::new(CompactionGate {
+        tools: Some(tools.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let home = temp_dir("acp-shared-");
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.path(),"tools":["hold"],"permissionPolicy":{"allowedTools":["hold"]},
+                "model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let branch = json!({"sessionId":id,"branchId":"main"});
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let input = |text: &str| json!({"sessionId":id,"branchId":"main","text":text,"mode":"queue"});
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc("session.submit", input(&"hello ".repeat(24)))
+                .await,
+        );
+        assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    }
+    assert_ok(&client.rpc("session.submit", input("tool:hold {}")).await);
+    settled("tool before compaction", tools.started()).await;
+    let turn = session.state("main").unwrap().turn_id.unwrap();
+    gate.hold_resolution.store(!started, Ordering::SeqCst);
+    let compact = client.send("session.context.compact", branch.clone()).await;
+    let command = loop {
+        let notice = client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "context" && event["name"] == "compact" {
+            break event["sequence"].as_u64().unwrap();
+        }
+    };
+    if started {
+        tools.add_permits(1);
+        settled("manual compaction", gate.ready.notified()).await;
+    }
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId":id,"branchId":"main","turnId":turn}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    if !started {
+        settled("manual compaction", gate.ready.notified()).await;
+    }
+    resume_and_cancel_shared_compaction(&server, id, home.path(), started).await;
+    assert!(client.response(compact).await["error"].is_object());
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ContextCompaction(d)
+        if d.command == Some(command) && d.start.is_some() == started
+        && matches!(d.outcome, dim_agent_types::ContextCompactionResult::Cancelled { .. })))
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_compaction_skips_an_oversized_previous_turn() {
+    use super::super::super::{
+        branch_context::{CompactionGate, launch_context},
+        history_window::{Plan, StreamingModel, turn},
+    };
+
+    let model = Arc::new(StreamingModel::default());
+    let gate = Arc::new(CompactionGate {
+        model: Some(model.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let home = private_temp_dir("acp-compact-");
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.path(),"tools":[],"model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let text = "hello ".repeat(24);
+    for _ in 0..3 {
+        turn(&mut client, &model, id, &text, Plan::Chunks(1)).await;
+    }
+    let oversized = Plan::Huge(17 * 1024 * 1024);
+    turn(&mut client, &model, id, "last", oversized).await;
+    gate.proceed.notify_one();
+    let branch = json!({"sessionId":id,"branchId":"main"});
+    let compact = client.rpc("session.context.compact", branch.clone()).await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    assert_ok(&client.rpc("session.idle", branch).await);
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":home.path()}))
+        .await;
+    let states: Vec<_> = peer
+        .updates
+        .iter()
+        .filter_map(|u| u["state"].as_str())
+        .collect();
+    assert_eq!(states, ["idle"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
 }
