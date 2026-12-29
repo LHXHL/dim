@@ -1694,72 +1694,78 @@ async fn managed_model_values_survive_a_later_catalog_entry() {
     server.join().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
-    tokio::time::timeout(FLOW_GUARD, async {
-        let home = temp_dir("dim-acp-subagent-");
-        let cwd = home.path().canonicalize().unwrap();
-        let runs = Arc::new(AtomicUsize::new(0));
-        let (server, _agent) = launch_with_model(
-            Arc::new(super::collaboration::MemberApprovalTools(runs.clone())),
-            Arc::new(super::collaboration::MemberApprovalModel),
-            ServerConfig {
-                product_home: Some(home.path().to_owned()),
-                target_home: Some(home.path().join("native")),
-                idle_unload_after: Duration::from_secs(3600),
-                session_defaults: dim_agent_runtime::SessionConfig {
-                    tools: Some(vec![
-                        "agent".into(),
-                        "branch".into(),
-                        "echo".into(),
-                        "wait".into(),
-                        "danger".into(),
-                        "member_approval_allow".into(),
-                        "member_approval_reject".into(),
-                    ]),
-                    ..Default::default()
-                },
-                ..ServerConfig::default()
+#[path = "acp_v2/admission.rs"]
+mod admission;
+
+async fn subagent_server(
+    home: &tempfile::TempDir,
+    runs: Arc<AtomicUsize>,
+    extra: impl FnOnce(&mut AgentBuilder),
+) -> (RunningServer, Client, String) {
+    let cwd = home.path().canonicalize().unwrap();
+    let server = launch_inner_with_model(
+        Arc::new(super::collaboration::MemberApprovalTools(runs)),
+        Some(Arc::new(super::collaboration::MemberApprovalModel)),
+        ServerConfig {
+            product_home: Some(home.path().to_owned()),
+            target_home: Some(home.path().join("native")),
+            idle_unload_after: Duration::from_secs(3600),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec![
+                    "agent".into(),
+                    "branch".into(),
+                    "echo".into(),
+                    "wait".into(),
+                    "danger".into(),
+                    "member_approval_allow".into(),
+                    "member_approval_reject".into(),
+                ]),
+                ..Default::default()
             },
-        )
-        .await;
-        let mut native = Client::new_version(&server, false, 3).await;
-        let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
-        assert_ok(
-            &native
-                .rpc(
-                    "provider.create",
-                    json!({
-                        "providerId": "018ec73f-0000-7000-8000-000000000004",
-                        "displayName": "Team fixture",
-                        "connection": {
-                            "driverKind": "openai-compatible",
-                            "baseUrl": "http://localhost/v1",
-                            "auth": {"type": "anonymous"}
-                        },
-                        "models": [{
-                            "modelId": "alpha",
-                            "displayName": "alpha",
-                            "status": "active",
-                            "capabilities": capabilities
-                        }],
-                        "enabled": true
-                    }),
-                )
-                .await,
-        );
-        assert_ok(
-            &native
-                .rpc(
-                    "provider.select",
-                    json!({
-                        "providerId": "018ec73f-0000-7000-8000-000000000004",
-                        "modelId": "alpha"
-                    }),
-                )
-                .await,
-        );
-        let created = native
+            ..ServerConfig::default()
+        },
+        dim_app_server::collaboration::install,
+        extra,
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
+    assert_ok(
+        &native
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000004",
+                    "displayName": "Team fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": "http://localhost/v1",
+                        "auth": {"type": "anonymous"}
+                    },
+                    "models": [{
+                        "modelId": "alpha",
+                        "displayName": "alpha",
+                        "status": "active",
+                        "capabilities": capabilities
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000004",
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    let created = native
             .rpc(
                 "session.create",
                 json!({
@@ -1769,8 +1775,18 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                 }),
             )
             .await;
-        assert_ok(&created);
-        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    (server, native, lead)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let home = temp_dir("dim-acp-subagent-");
+        let cwd = home.path().canonicalize().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (server, native, lead) = subagent_server(&home, runs.clone(), |_| {}).await;
         drop(native);
 
         let mut peer = Peer::connect(&server).await;
@@ -1982,7 +1998,11 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
         peer2.finish().await;
 
         let mut native = Client::new_version(&server, false, 3).await;
-        assert_ok(&native.rpc("session.attach", json!({"sessionId": lead})).await);
+        assert_ok(
+            &native
+                .rpc("session.attach", json!({"sessionId": lead}))
+                .await,
+        );
         let branches = native
             .rpc("session.branches", json!({"sessionId": lead}))
             .await;
