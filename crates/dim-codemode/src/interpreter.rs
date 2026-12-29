@@ -1332,6 +1332,24 @@ struct DirectToolsCallSpan {
     name: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenKind {
+    Expression,
+    ControlHeader,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceKind {
+    Block,
+    Object,
+    Template,
+}
+
+enum TemplateAdvance {
+    Closed(usize),
+    Interpolation(usize),
+}
+
 fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) -> Option<String> {
     let source_line = *lines.get(location.line.saturating_sub(1))?;
     let line_start = source_line.as_ptr() as usize - code.as_ptr() as usize;
@@ -1345,12 +1363,18 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
 
     let bytes = code.as_bytes();
     let mut index = 0;
-    let mut paren_depth = 0usize;
-    let mut template_braces: Vec<usize> = Vec::new();
+    if bytes.starts_with(b"#!") {
+        index = skip_js_line_comment(bytes, 2);
+    }
+    let mut paren_stack: Vec<ParenKind> = Vec::new();
+    let mut brace_stack: Vec<BraceKind> = Vec::new();
     let mut open_calls: Vec<(usize, usize)> = Vec::new();
     let mut spans: Vec<DirectToolsCallSpan> = Vec::new();
     let mut await_start: Option<usize> = None;
     let mut member_access = false;
+    let mut slash_is_regex = true;
+    let mut control_paren_pending = false;
+    let mut object_brace_allowed = false;
 
     while index < bytes.len() {
         if bytes[index].is_ascii_whitespace() {
@@ -1373,76 +1397,183 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
         }
         if !member_access && is_js_keyword_at(bytes, index, b"await") {
             await_start.get_or_insert(index);
+            slash_is_regex = true;
+            control_paren_pending = false;
+            object_brace_allowed = true;
             index += 5;
             continue;
         }
         let span_prefix_start = await_start.take();
         let is_member_access = member_access;
+        let is_control_paren = control_paren_pending;
+        let is_object_brace = object_brace_allowed;
         member_access = false;
+        control_paren_pending = false;
+        object_brace_allowed = false;
+
         if bytes[index..].starts_with(b"...") {
+            slash_is_regex = true;
+            object_brace_allowed = true;
             index += 3;
             continue;
         }
+        if bytes[index..].starts_with(b"++") || bytes[index..].starts_with(b"--") {
+            slash_is_regex = false;
+            index += 2;
+            continue;
+        }
+        if bytes[index..].starts_with(b"=>") {
+            slash_is_regex = true;
+            index += 2;
+            continue;
+        }
+
         match bytes[index] {
             b'.' => {
-                member_access = true;
-                index += 1;
+                if bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
+                    index = skip_js_number(bytes, index);
+                } else {
+                    member_access = true;
+                    index += 1;
+                }
+                slash_is_regex = false;
+            }
+            b'0'..=b'9' => {
+                index = skip_js_number(bytes, index);
+                slash_is_regex = false;
+            }
+            b'#' if bytes.get(index + 1).is_some_and(|b| is_js_ident_start(*b)) => {
+                index = skip_js_ident(bytes, index + 1);
+                slash_is_regex = false;
             }
             b'\'' | b'"' => {
                 index = skip_quoted_js_string(bytes, index);
+                slash_is_regex = false;
             }
-            b'`' => {
-                index = advance_template_static(bytes, index + 1, &mut template_braces);
-            }
-            b'{' => {
-                if let Some(depth) = template_braces.last_mut() {
-                    *depth += 1;
+            b'`' => match advance_template_static(bytes, index + 1) {
+                TemplateAdvance::Closed(next) => {
+                    index = next;
+                    slash_is_regex = false;
                 }
+                TemplateAdvance::Interpolation(next) => {
+                    brace_stack.push(BraceKind::Template);
+                    index = next;
+                    slash_is_regex = true;
+                    object_brace_allowed = true;
+                }
+            },
+            b'{' => {
+                let kind = if is_object_brace {
+                    BraceKind::Object
+                } else {
+                    BraceKind::Block
+                };
+                brace_stack.push(kind);
+                slash_is_regex = true;
                 index += 1;
             }
-            b'}' => {
-                if let Some(depth) = template_braces.last_mut() {
-                    if *depth == 0 {
-                        template_braces.pop();
-                        index = advance_template_static(bytes, index + 1, &mut template_braces);
-                    } else {
-                        *depth -= 1;
-                        index += 1;
+            b'}' => match brace_stack.pop() {
+                Some(BraceKind::Template) => match advance_template_static(bytes, index + 1) {
+                    TemplateAdvance::Closed(next) => {
+                        index = next;
+                        slash_is_regex = false;
                     }
-                } else {
+                    TemplateAdvance::Interpolation(next) => {
+                        brace_stack.push(BraceKind::Template);
+                        index = next;
+                        slash_is_regex = true;
+                        object_brace_allowed = true;
+                    }
+                },
+                Some(BraceKind::Object) => {
+                    slash_is_regex = false;
                     index += 1;
                 }
-            }
+                Some(BraceKind::Block) | None => {
+                    slash_is_regex = true;
+                    index += 1;
+                }
+            },
             b'(' => {
-                paren_depth += 1;
+                let kind = if is_control_paren {
+                    ParenKind::ControlHeader
+                } else {
+                    ParenKind::Expression
+                };
+                paren_stack.push(kind);
+                slash_is_regex = true;
+                object_brace_allowed = true;
                 index += 1;
             }
             b')' => {
                 if let Some(&(span_idx, open_depth)) = open_calls.last()
-                    && open_depth == paren_depth
+                    && open_depth == paren_stack.len()
                 {
                     spans[span_idx].end = index;
                     open_calls.pop();
                 }
-                paren_depth = paren_depth.saturating_sub(1);
+                let kind = paren_stack.pop().unwrap_or(ParenKind::Expression);
+                slash_is_regex = kind == ParenKind::ControlHeader;
                 index += 1;
             }
-            b't' if !is_member_access && bytes[index..].starts_with(b"tools") => {
-                if let Some((name, open_paren)) = parse_direct_tools_callee(bytes, index) {
-                    paren_depth += 1;
+            b'[' => {
+                slash_is_regex = true;
+                object_brace_allowed = true;
+                index += 1;
+            }
+            b']' => {
+                slash_is_regex = false;
+                index += 1;
+            }
+            b';' => {
+                slash_is_regex = true;
+                index += 1;
+            }
+            b'/' => {
+                if slash_is_regex && let Some(next) = try_skip_js_regex_literal(bytes, index) {
+                    index = next;
+                    slash_is_regex = false;
+                } else {
+                    index += 1;
+                    slash_is_regex = true;
+                    object_brace_allowed = true;
+                }
+            }
+            byte if is_js_ident_start(byte) => {
+                let end = skip_js_ident(bytes, index);
+                let ident = &bytes[index..end];
+                if !is_member_access
+                    && ident == b"tools"
+                    && let Some((name, open_paren)) = parse_direct_tools_callee(bytes, index)
+                {
+                    paren_stack.push(ParenKind::Expression);
                     let span_idx = spans.len();
                     spans.push(DirectToolsCallSpan {
                         start: span_prefix_start.unwrap_or(index),
                         end: bytes.len().saturating_sub(1),
                         name,
                     });
-                    open_calls.push((span_idx, paren_depth));
+                    open_calls.push((span_idx, paren_stack.len()));
+                    slash_is_regex = true;
+                    object_brace_allowed = true;
                     index = open_paren + 1;
+                } else if is_member_access {
+                    slash_is_regex = false;
+                    index = end;
                 } else {
-                    index += 1;
+                    control_paren_pending =
+                        matches!(ident, b"if" | b"while" | b"for" | b"with" | b"catch");
+                    let in_control_header = paren_stack.last() == Some(&ParenKind::ControlHeader);
+                    slash_is_regex =
+                        is_js_regex_prefix_keyword(ident) || (ident == b"of" && in_control_header);
+                    object_brace_allowed =
+                        is_js_object_prefix_keyword(ident) || (ident == b"of" && in_control_header);
+                    index = end;
                 }
             }
             _ => {
+                slash_is_regex = true;
+                object_brace_allowed = true;
                 index += 1;
             }
         }
@@ -1455,14 +1586,24 @@ fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) ->
         .map(|span| span.name)
 }
 
+fn is_js_line_terminator(bytes: &[u8], index: usize) -> bool {
+    matches!(bytes[index], b'\n' | b'\r')
+        || bytes[index..].starts_with("\u{2028}".as_bytes())
+        || bytes[index..].starts_with("\u{2029}".as_bytes())
+}
+
+fn utf8_char_width(first_byte: u8) -> usize {
+    match first_byte {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xFF => 4,
+        0x80..=0xBF => 1,
+    }
+}
+
 fn skip_js_line_comment(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() {
-        if matches!(bytes[index], b'\n' | b'\r')
-            || bytes[index..].starts_with("\u{2028}".as_bytes())
-            || bytes[index..].starts_with("\u{2029}".as_bytes())
-        {
-            break;
-        }
+    while index < bytes.len() && !is_js_line_terminator(bytes, index) {
         index += 1;
     }
     index
@@ -1493,6 +1634,60 @@ fn skip_js_trivia(bytes: &[u8], mut index: usize) -> usize {
     index
 }
 
+fn skip_js_ident(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    while index < bytes.len() && is_js_ident_continue(bytes[index]) {
+        index += 1;
+    }
+    index
+}
+
+fn skip_js_number(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+    }
+    index = skip_js_ident(bytes, index);
+    if bytes.get(index) == Some(&b'.') && bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
+        index = skip_js_ident(bytes, index + 1);
+    }
+    index
+}
+
+fn try_skip_js_regex_literal(bytes: &[u8], slash_index: usize) -> Option<usize> {
+    let mut index = slash_index + 1;
+    let mut in_class = false;
+    while index < bytes.len() {
+        if is_js_line_terminator(bytes, index) {
+            return None;
+        }
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index >= bytes.len() || is_js_line_terminator(bytes, index) {
+                    return None;
+                }
+                index += utf8_char_width(bytes[index]).min(bytes.len() - index);
+            }
+            b'[' => {
+                in_class = true;
+                index += 1;
+            }
+            b']' => {
+                in_class = false;
+                index += 1;
+            }
+            b'/' if !in_class => {
+                return Some(skip_js_ident(bytes, index + 1));
+            }
+            byte => {
+                index += utf8_char_width(byte).min(bytes.len() - index);
+            }
+        }
+    }
+    None
+}
+
 fn skip_quoted_js_string(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut index = start + 1;
@@ -1506,23 +1701,59 @@ fn skip_quoted_js_string(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-fn advance_template_static(
-    bytes: &[u8],
-    mut index: usize,
-    template_braces: &mut Vec<usize>,
-) -> usize {
+fn advance_template_static(bytes: &[u8], mut index: usize) -> TemplateAdvance {
     while index < bytes.len() {
         match bytes[index] {
             b'\\' => index = (index + 2).min(bytes.len()),
-            b'`' => return index + 1,
+            b'`' => return TemplateAdvance::Closed(index + 1),
             b'$' if bytes.get(index + 1) == Some(&b'{') => {
-                template_braces.push(0);
-                return index + 2;
+                return TemplateAdvance::Interpolation(index + 2);
             }
             _ => index += 1,
         }
     }
-    bytes.len()
+    TemplateAdvance::Closed(bytes.len())
+}
+
+fn is_js_regex_prefix_keyword(ident: &[u8]) -> bool {
+    matches!(
+        ident,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"delete"
+            | b"void"
+            | b"typeof"
+            | b"new"
+            | b"in"
+            | b"instanceof"
+            | b"do"
+            | b"else"
+            | b"yield"
+            | b"await"
+            | b"default"
+            | b"extends"
+            | b"break"
+            | b"continue"
+    )
+}
+
+fn is_js_object_prefix_keyword(ident: &[u8]) -> bool {
+    matches!(
+        ident,
+        b"return"
+            | b"throw"
+            | b"case"
+            | b"delete"
+            | b"void"
+            | b"typeof"
+            | b"new"
+            | b"in"
+            | b"instanceof"
+            | b"yield"
+            | b"await"
+            | b"default"
+    )
 }
 
 fn is_js_keyword_at(bytes: &[u8], index: usize, keyword: &[u8]) -> bool {
@@ -1727,5 +1958,56 @@ mod tests {
             ),
             Some("echo".into())
         );
+    }
+
+    #[test]
+    fn direct_tools_call_distinguishes_regex_literals_from_division() {
+        for (code, target_line, expected) in [
+            (
+                "const quote = /\"/g;\nawait tools.read({path: 'a.txt'});",
+                2,
+                Some("read"),
+            ),
+            (
+                "const s = raw.replace(/\"/g, '');\nawait tools.read({path: s});",
+                2,
+                Some("read"),
+            ),
+            (
+                "const eq = /= \"/g;\nconst cls = /[\"')/]/gi;\nawait tools.exec({command: 'ls'});",
+                3,
+                Some("exec"),
+            ),
+            (
+                "const tpl = `${raw.replace(/\"/g, '')}`;\nconst fn1 = () => { return 1; }\n/\"/g.test(tpl);\nawait tools.write({path: 'a', content: tpl});",
+                4,
+                Some("write"),
+            ),
+            (
+                "const ratio = (a + b) / \"x/y\".length;\nawait tools.read({path: 'a.txt'});",
+                2,
+                Some("read"),
+            ),
+            (
+                "const ratio = a / \"tools.write({})\".length;\nbad();",
+                1,
+                None,
+            ),
+        ] {
+            let lines = split_source_lines(code);
+            assert_eq!(
+                direct_tools_call_name(
+                    code,
+                    &lines,
+                    UserLocation {
+                        line: target_line,
+                        col: None,
+                    },
+                )
+                .as_deref(),
+                expected,
+                "failed on:\n{code}"
+            );
+        }
     }
 }

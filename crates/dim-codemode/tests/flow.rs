@@ -5629,6 +5629,37 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
         "{msg}"
     );
 
+    let after_regex_quote = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const quote = /\"/g;\nawait tools.read({path: 'a.txt'});",
+    )
+    .await;
+    let msg = text(&after_regex_quote);
+    assert_eq!(after_regex_quote.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("read", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:2:13)"), "{msg}");
+
+    let after_replace_and_division = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const n = (\"abcd\".length + 2) / \"x/y\".length;\nconst cleaned = \"a\\\"b\".replace(/\"/g, '');\nif (/[\"')/]/gi.test(cleaned)) /'/g.test(String(n));\nawait tools.write({path: 'a.txt', content: cleaned.replace(/'/g, '')});",
+    )
+    .await;
+    let msg = text(&after_replace_and_division);
+    assert_eq!(after_replace_and_division.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+
     let unrelated_call = run_one(
         &fixture,
         vec!["run_js"],
