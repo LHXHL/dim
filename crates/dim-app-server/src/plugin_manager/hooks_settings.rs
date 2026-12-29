@@ -303,6 +303,7 @@ impl SettingsHookSources {
             });
         }
         let id = self.next_callback_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let lifetime = CancellationToken::new();
         let registration = HookCallbackRegistration {
             id,
             plugin: declaration.plugin,
@@ -310,6 +311,7 @@ impl SettingsHookSources {
             matcher: declaration.matcher,
             timeout_ms: declaration.timeout_ms,
             on_failure: declaration.on_failure.unwrap_or_default(),
+            lifetime: lifetime.clone(),
             callback,
         };
         self.runtime_callbacks
@@ -317,8 +319,10 @@ impl SettingsHookSources {
             .unwrap()
             .push(RegisteredCallbackEntry { id, registration });
         let callbacks = Arc::downgrade(&self.runtime_callbacks);
+        let effect_lifetime = lifetime.clone();
         if caller
             .effect(move || async move {
+                effect_lifetime.cancel();
                 if let Some(callbacks) = callbacks.upgrade() {
                     callbacks.lock().unwrap().retain(|entry| entry.id != id);
                 }
@@ -326,6 +330,7 @@ impl SettingsHookSources {
             })
             .is_err()
         {
+            lifetime.cancel();
             self.runtime_callbacks
                 .lock()
                 .unwrap()
@@ -342,18 +347,20 @@ impl SettingsHookSources {
     }
 
     fn merge_runtime_sources(&self, sources: &mut Vec<HookSourceSnapshot>) {
-        let mut existing: BTreeSet<String> = sources
+        let persisted: BTreeSet<String> = sources
             .iter()
             .filter_map(|source| match &source.id {
                 HookSourceId::Plugin(plugin) => Some(plugin.clone()),
                 _ => None,
             })
             .collect();
+        let mut present = persisted.clone();
         let runtime = self.runtime_plugins.lock().unwrap();
         for ((plugin, _), registration) in runtime.iter() {
-            if !existing.insert(plugin.clone()) {
+            if persisted.contains(plugin) {
                 continue;
             }
+            present.insert(plugin.clone());
             sources.push(HookSourceSnapshot {
                 id: HookSourceId::Plugin(plugin.clone()),
                 path: Some(registration.dir.clone()),
@@ -369,7 +376,10 @@ impl SettingsHookSources {
         drop(runtime);
         let callbacks = self.runtime_callbacks.lock().unwrap();
         for entry in callbacks.iter() {
-            if !existing.insert(entry.registration.plugin.clone()) {
+            if entry.registration.lifetime.is_cancelled() {
+                continue;
+            }
+            if !present.insert(entry.registration.plugin.clone()) {
                 continue;
             }
             sources.push(HookSourceSnapshot {

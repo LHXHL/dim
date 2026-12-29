@@ -69,6 +69,7 @@ pub mod testing {
         if let Some((_, _, settle)) = watch {
             let status = match result {
                 HookResult::Success { .. } | HookResult::Callback(_) => "success".into(),
+                HookResult::Retired => "retired".into(),
                 HookResult::Blocked { reason } => format!("blocked: {reason}"),
                 HookResult::Failed { reason, .. } => reason.clone(),
             };

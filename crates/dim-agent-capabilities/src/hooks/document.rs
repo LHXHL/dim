@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HookEvent {
@@ -208,6 +209,7 @@ pub struct HookCallbackRegistration {
     pub matcher: Option<String>,
     pub timeout_ms: Option<u64>,
     pub on_failure: OnFailure,
+    pub lifetime: CancellationToken,
     pub callback: HookCallbackFn,
 }
 
@@ -320,6 +322,7 @@ pub enum HookExecution {
     },
     Callback {
         id: u64,
+        lifetime: CancellationToken,
         callback: HookCallbackFn,
     },
 }
@@ -394,6 +397,18 @@ impl HookHandler {
             HookExecution::Command { plugin_root, .. } => plugin_root.as_deref(),
             HookExecution::Callback { .. } => None,
         }
+    }
+
+    pub fn callback_lifetime(&self) -> Option<&CancellationToken> {
+        match &self.execution {
+            HookExecution::Callback { lifetime, .. } => Some(lifetime),
+            HookExecution::Command { .. } => None,
+        }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.callback_lifetime()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 }
 
@@ -506,6 +521,9 @@ pub(crate) fn callback_handlers(
     }
     let mut matched = Vec::new();
     for registration in callbacks {
+        if registration.lifetime.is_cancelled() {
+            continue;
+        }
         if registration.event.into_hook_event() != event {
             continue;
         }
@@ -544,6 +562,7 @@ pub(crate) fn callback_handlers(
             asynchronous: false,
             execution: HookExecution::Callback {
                 id: registration.id,
+                lifetime: registration.lifetime.clone(),
                 callback: registration.callback.clone(),
             },
         });

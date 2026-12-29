@@ -65,6 +65,7 @@ const MANAGED_ENV: [&str; 7] = [
 pub enum HookResult {
     Success { stdout: String },
     Callback(HookCallbackReply),
+    Retired,
     Blocked { reason: String },
     Failed { reason: String, stderr: String },
 }
@@ -73,6 +74,16 @@ pub struct HookRun {
     pub result: HookResult,
     pub on_failure: OnFailure,
     pub source: HookSourceId,
+    pub callback_lifetime: Option<CancellationToken>,
+}
+impl HookRun {
+    fn is_retired(&self) -> bool {
+        matches!(self.result, HookResult::Retired)
+            || self
+                .callback_lifetime
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -239,10 +250,12 @@ impl HooksRuntime {
             let handler = handler.clone();
             let fields = fields.clone();
             waiting.push(async move {
+                let callback_lifetime = handler.callback_lifetime().cloned();
                 HookRun {
                     result: self.run_one(&handler, stdin, &fields, cancel, None).await,
                     on_failure: handler.on_failure,
                     source: handler.source,
+                    callback_lifetime,
                 }
             });
         }
@@ -386,6 +399,7 @@ impl HooksRuntime {
                     result,
                     on_failure: running[position].on_failure,
                     source: running[position].source.clone(),
+                    callback_lifetime: running[position].callback_lifetime().cloned(),
                 });
             }
             let run = slots[next].take().expect("the slot was just filled");
@@ -441,7 +455,13 @@ impl HooksRuntime {
         if gate.is_some_and(|gate| gate.is_cancelled()) {
             return unloaded_run(handler).result;
         }
-        if let HookExecution::Callback { callback, .. } = &handler.execution {
+        if let HookExecution::Callback {
+            lifetime, callback, ..
+        } = &handler.execution
+        {
+            if lifetime.is_cancelled() {
+                return HookResult::Retired;
+            }
             let event = match handler.event {
                 HookEvent::PreToolUse => CallbackHookEvent::PreToolUse,
                 HookEvent::PostToolUse => CallbackHookEvent::PostToolUse,
@@ -465,6 +485,10 @@ impl HooksRuntime {
             tokio::pin!(timeout);
             let result = tokio::select! {
                 biased;
+                _ = lifetime.cancelled() => {
+                    call_cancel.cancel();
+                    return HookResult::Retired;
+                }
                 _ = async {
                     match gate {
                         Some(gate) => gate.cancelled().await,
@@ -480,17 +504,25 @@ impl HooksRuntime {
                 }
                 _ = &mut timeout => {
                     call_cancel.cancel();
+                    if lifetime.is_cancelled() {
+                        return HookResult::Retired;
+                    }
                     failed(timeout_reason(handler.timeout), &[])
                 }
-                reply = &mut future => match reply {
-                    Ok(reply) => HookResult::Callback(reply),
-                    Err(HostError::Cancelled(_))
-                        if gate.is_some_and(CancellationToken::is_cancelled) =>
-                    {
-                        return unloaded_run(handler).result;
+                reply = &mut future => {
+                    if lifetime.is_cancelled() {
+                        return HookResult::Retired;
                     }
-                    Err(HostError::Cancelled(_)) => failed("cancelled", &[]),
-                    Err(error) => failed(error.to_string(), &[]),
+                    match reply {
+                        Ok(reply) => HookResult::Callback(reply),
+                        Err(HostError::Cancelled(_))
+                            if gate.is_some_and(CancellationToken::is_cancelled) =>
+                        {
+                            return unloaded_run(handler).result;
+                        }
+                        Err(HostError::Cancelled(_)) => failed("cancelled", &[]),
+                        Err(error) => failed(error.to_string(), &[]),
+                    }
                 }
             };
             self.report(handler, &result, started.elapsed());
@@ -760,8 +792,11 @@ fn contribution_of(
     run: &HookRun,
     on_truncated: Option<&dyn Fn(HookTruncationEvent)>,
 ) -> Option<String> {
+    if run.is_retired() {
+        return None;
+    }
     match &run.result {
-        HookResult::Failed { .. } => None,
+        HookResult::Failed { .. } | HookResult::Retired => None,
         HookResult::Blocked { reason } => {
             truncate_hook_output(reason, event, &run.source, on_truncated)
         }
@@ -851,7 +886,17 @@ impl StopOutput {
 }
 
 fn stop_output(run: &HookRun) -> StopOutput {
+    if run.is_retired() {
+        return StopOutput::default();
+    }
     match &run.result {
+        HookResult::Retired => StopOutput::default(),
+        HookResult::Failed { .. } if run.on_failure == OnFailure::Block => StopOutput {
+            decision: StopDecision::Block {
+                reason: Some(format!("Hook {} did not finish", run.source)),
+            },
+            context: None,
+        },
         HookResult::Failed { .. } => StopOutput::default(),
         HookResult::Blocked { reason } => StopOutput {
             decision: StopDecision::Block {
@@ -931,6 +976,7 @@ fn unloaded_run(handler: &HookHandler) -> HookRun {
         },
         on_failure: handler.on_failure,
         source: handler.source.clone(),
+        callback_lifetime: handler.callback_lifetime().cloned(),
     }
 }
 
@@ -973,7 +1019,7 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     };
     match &run.result {
         HookResult::Blocked { reason } => blocked(reason),
-        HookResult::Callback(_) => PromptDecision::None,
+        HookResult::Callback(_) | HookResult::Retired => PromptDecision::None,
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => {
             PromptDecision::Blocked {
                 message: format!("Hook {} did not finish", handler.source),
@@ -1015,8 +1061,12 @@ fn hook_message(source: &HookSourceId, reason: &str) -> String {
 }
 
 fn advice_of(run: &HookRun) -> AdviceReply {
+    if run.is_retired() {
+        return AdviceReply::None;
+    }
     let named = |reason: &str| hook_message(&run.source, &capped(reason).unwrap_or_default());
     match &run.result {
+        HookResult::Retired => AdviceReply::None,
         HookResult::Blocked { reason } => AdviceReply::Deny {
             reason: named(reason),
         },
@@ -1113,7 +1163,7 @@ fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
 fn permission_decision(run: &HookRun) -> Option<ApprovalDecision> {
     let stdout = match &run.result {
         HookResult::Success { stdout } => stdout,
-        HookResult::Blocked { .. } | HookResult::Callback(_) => return None,
+        HookResult::Blocked { .. } | HookResult::Callback(_) | HookResult::Retired => return None,
         HookResult::Failed { .. } => {
             return (run.on_failure == OnFailure::Block).then_some(ApprovalDecision::Deny);
         }
@@ -2330,7 +2380,7 @@ impl Branch {
         let aliases = self
             .tool_aliases(Some(&data.request_id), trigger, bound)
             .await?;
-        let mut blocks = Vec::new();
+        let mut collected = Vec::new();
         for item in results {
             let Some((name, input)) = calls.remove(&item.call_id) else {
                 continue;
@@ -2367,6 +2417,10 @@ impl Branch {
                 .runtime
                 .run(&matching, &payload, &fields, &self.cancel)
                 .await;
+            collected.push((item.call_id, name, event, runs));
+        }
+        let mut blocks = Vec::new();
+        for (call_id, name, event, runs) in collected {
             let context: Vec<String> = runs
                 .iter()
                 .filter_map(|run| self.runtime.contribution_of(event, run))
@@ -2379,7 +2433,7 @@ impl Branch {
                     "dim-hooks",
                     &[
                         ("kind", "post-tool"),
-                        ("call_id", &item.call_id),
+                        ("call_id", &call_id),
                         ("tool", &name),
                     ],
                     &escaped(&context),
@@ -2653,6 +2707,9 @@ impl Branch {
         let mut ask = None;
         let mut allowed = Vec::new();
         for (reply, handler) in replies {
+            if handler.is_retired() {
+                continue;
+            }
             match reply {
                 AdviceReply::Deny { reason } => {
                     return Ok(AdvisorOutcome {
@@ -2992,6 +3049,7 @@ mod tests {
             },
             on_failure: OnFailure::Continue,
             source: handler.source.clone(),
+            callback_lifetime: None,
         };
         let PromptDecision::Context(context) = prompt_decision(&handler, &run) else {
             panic!("a JSON array on stdout is context");
@@ -3028,6 +3086,7 @@ mod tests {
                     .await,
                 on_failure: matching[0].on_failure,
                 source: matching[0].source.clone(),
+                callback_lifetime: None,
             };
             assert!(
                 matches!(&run.result, HookResult::Failed { stderr, .. } if stderr.as_str() == "bad config\n"),
@@ -3077,6 +3136,7 @@ mod tests {
                 .await,
             on_failure: handler.on_failure,
             source: handler.source.clone(),
+            callback_lifetime: None,
         };
         assert!(
             matches!(
@@ -3097,6 +3157,7 @@ mod tests {
             result,
             on_failure: OnFailure::Continue,
             source: HookSourceId::User,
+            callback_lifetime: None,
         };
         let blocks = [
             HookResult::Blocked {
@@ -3130,6 +3191,34 @@ mod tests {
             !failed.is_blocked() && failed.block_reason().is_none(),
             "a failure counted as a block"
         );
+        let blocking_failure = stop_output(&HookRun {
+            result: HookResult::Failed {
+                reason: "timed out after 50ms".into(),
+                stderr: String::new(),
+            },
+            on_failure: OnFailure::Block,
+            source: HookSourceId::Plugin("stop-guard".into()),
+            callback_lifetime: None,
+        });
+        assert!(blocking_failure.is_blocked());
+        assert_eq!(
+            blocking_failure.block_reason(),
+            Some("Hook plugin:stop-guard did not finish")
+        );
+        let retired_lifetime = CancellationToken::new();
+        retired_lifetime.cancel();
+        let retired_stop = stop_output(&HookRun {
+            result: HookResult::Callback(HookCallbackReply {
+                decision: Some(HookCallbackDecision::Block),
+                reason: Some("stale stop block".into()),
+                ..HookCallbackReply::default()
+            }),
+            on_failure: OnFailure::Block,
+            source: HookSourceId::Plugin("stop-guard".into()),
+            callback_lifetime: Some(retired_lifetime),
+        });
+        assert!(!retired_stop.is_blocked());
+        assert!(retired_stop.block_reason().is_none());
     }
 
     #[test]
@@ -3138,6 +3227,7 @@ mod tests {
             result,
             on_failure,
             source: HookSourceId::User,
+            callback_lifetime: None,
         };
         let stdout = |text: &str| HookResult::Success {
             stdout: text.into(),
@@ -3277,6 +3367,7 @@ mod tests {
             },
             on_failure: OnFailure::Continue,
             source: HookSourceId::User,
+            callback_lifetime: None,
         };
         assert_eq!(
             contribution_of(HookEvent::SessionStart, &run(object), None).as_deref(),
@@ -3358,6 +3449,7 @@ mod tests {
             }),
             on_failure: OnFailure::Continue,
             source: HookSourceId::Plugin("superpowers".into()),
+            callback_lifetime: None,
         };
         let truncated = tracing::subscriber::with_default(log.clone(), || {
             contribution_of(

@@ -609,6 +609,60 @@ async fn register_callback_binds_lifetime_to_caller_ctx_and_lists_kind_and_trunc
     );
 
     let first_ctx = Ctx::root_with(tokio::runtime::Handle::current());
+    let second_cmd_ctx = Ctx::root_with(tokio::runtime::Handle::current());
+    let dual_dir_a = fixture.home.join("plugins/shared-pack-a");
+    let dual_dir_b = fixture.home.join("plugins/shared-pack-b");
+    fs::create_dir_all(&dual_dir_a).unwrap();
+    fs::create_dir_all(&dual_dir_b).unwrap();
+    service
+        .register_runtime(
+            &first_ctx,
+            RegisterHooksPlugin {
+                plugin: "shared-pack".into(),
+                dir: dual_dir_a.to_string_lossy().into_owned(),
+                document: documents(json!({
+                    "PreToolUse": [{
+                        "matcher": "exec",
+                        "hooks": [{"type": "command", "command": "echo pre-caller-a"}],
+                    }],
+                })),
+            },
+        )
+        .unwrap();
+    service
+        .register_runtime(
+            &second_cmd_ctx,
+            RegisterHooksPlugin {
+                plugin: "shared-pack".into(),
+                dir: dual_dir_b.to_string_lossy().into_owned(),
+                document: documents(json!({
+                    "Stop": [{
+                        "hooks": [{"type": "command", "command": "echo stop-caller-b"}],
+                    }],
+                })),
+            },
+        )
+        .unwrap();
+    let dual_catalog = fixture.call("hooks.catalog", json!({})).await.unwrap();
+    let dual_hooks = dual_catalog["hooks"].as_array().unwrap();
+    assert!(
+        dual_hooks.iter().any(|entry| {
+            entry["source"] == "plugin:shared-pack"
+                && entry["event"] == "PreToolUse"
+                && entry["command"] == "echo pre-caller-a"
+        }),
+        "first caller command hook missing from catalog: {dual_hooks:?}"
+    );
+    assert!(
+        dual_hooks.iter().any(|entry| {
+            entry["source"] == "plugin:shared-pack"
+                && entry["event"] == "Stop"
+                && entry["command"] == "echo stop-caller-b"
+        }),
+        "second distinct caller command hook disappeared from catalog: {dual_hooks:?}"
+    );
+    second_cmd_ctx.shutdown().await.unwrap();
+
     let invalid_empty = service
         .register_callback(
             &first_ctx,
@@ -737,7 +791,15 @@ async fn register_callback_binds_lifetime_to_caller_ctx_and_lists_kind_and_trunc
         })
     );
 
+    let before_unload = service.callbacks();
+    assert_eq!(before_unload.len(), 1);
+    let first_lifetime = before_unload[0].lifetime.clone();
+    assert!(!first_lifetime.is_cancelled());
     first_ctx.shutdown().await.unwrap();
+    assert!(
+        first_lifetime.is_cancelled(),
+        "callback lifetime token must cancel on caller Ctx unload"
+    );
     assert!(
         service.callbacks().is_empty(),
         "callback must auto-unregister when caller Ctx unloads"

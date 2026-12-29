@@ -156,15 +156,19 @@ impl Sources {
                 matcher: matcher.map(str::to_owned),
                 timeout_ms,
                 on_failure,
+                lifetime: tokio_util::sync::CancellationToken::new(),
                 callback,
             });
         id
     }
     fn remove_callback(&self, id: u64) {
-        self.callbacks
-            .lock()
-            .unwrap()
-            .retain(|entry| entry.id != id);
+        let mut callbacks = self.callbacks.lock().unwrap();
+        for entry in callbacks.iter() {
+            if entry.id == id {
+                entry.lifetime.cancel();
+            }
+        }
+        callbacks.retain(|entry| entry.id != id);
     }
     fn truncations(&self) -> Vec<HookTruncationEvent> {
         self.truncations.lock().unwrap().clone()
@@ -7197,6 +7201,112 @@ async fn oversized_session_start_and_post_tool_use_outputs_truncate_at_utf8_boun
     assert_eq!(truncations[1].event, "PostToolUse");
     assert_eq!(truncations[1].bytes, post_bytes);
     assert_eq!(truncations[1].limit_bytes, 16_384);
+
+    env.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn callback_hooks_retire_stale_reply_when_plugin_reloads_during_slow_sibling_hook() {
+    let env = Env::with_tools(Extra::Marked, &["marker"]).await;
+    let started = env.dir.join("slow-command-started");
+    let release = env.dir.join("slow-command-release");
+    let script = format!(
+        "touch '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; printf '%s' '{{\"hookSpecificOutput\":{{\"additionalContext\":\"fresh-command-note\"}}}}'",
+        started.display(),
+        release.display(),
+    );
+    env.sources.set(document(serde_json::json!({
+        "PostToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": script,
+            "timeout": 10,
+        }))],
+    })));
+    let callback_returned = Arc::new(tokio::sync::Notify::new());
+    let returned_signal = callback_returned.clone();
+    let callback_id = env.sources.add_callback(
+        "reloading-lsp",
+        CallbackHookEvent::PostToolUse,
+        Some("marker"),
+        Some(5_000),
+        OnFailure::Continue,
+        Arc::new(move |_event, _cancelled| {
+            let returned_signal = returned_signal.clone();
+            Box::pin(async move {
+                returned_signal.notify_one();
+                Ok(HookCallbackReply {
+                    additional_context: Some("stale-v1-diagnostics".into()),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+
+    let session = env.session().await;
+    turn(&session, "tools:marker {}").await;
+
+    tokio::time::timeout(Duration::from_secs(5), callback_returned.notified())
+        .await
+        .expect("fast callback finished");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slow sibling command started");
+
+    env.sources.remove_callback(callback_id);
+    std::fs::write(&release, "go").unwrap();
+
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(
+        blocks[0].contains("fresh-command-note"),
+        "expected sibling command output: {}",
+        blocks[0]
+    );
+    assert!(
+        !blocks[0].contains("stale-v1-diagnostics"),
+        "retired callback output leaked into model context: {}",
+        blocks[0]
+    );
+
+    env.close().await;
+}
+
+#[tokio::test]
+async fn callback_hooks_stop_timeout_with_on_failure_block_queues_bounded_follow_up() {
+    let env = Env::with_tools(Extra::Marked, &["marker"]).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop_calls = calls.clone();
+    env.sources.add_callback(
+        "stop-quality-gate",
+        CallbackHookEvent::Stop,
+        None,
+        Some(50),
+        OnFailure::Block,
+        Arc::new(move |_event, cancelled| {
+            let stop_calls = stop_calls.clone();
+            Box::pin(async move {
+                let count = stop_calls.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    cancelled.cancelled().await;
+                }
+                Ok(HookCallbackReply::default())
+            })
+        }),
+    );
+
+    let session = env.session().await;
+    turn(&session, "final answer").await;
+    let follow_ups = wait_blocks(&session, "follow-up", 1).await;
+    assert!(
+        follow_ups[0].contains("Hook plugin:stop-quality-gate did not finish"),
+        "Stop timeout with onFailure=block must queue a bounded follow-up: {}",
+        follow_ups[0]
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 1);
 
     env.close().await;
 }
