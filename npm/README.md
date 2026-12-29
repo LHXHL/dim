@@ -15,17 +15,15 @@ The platform package contains the native CLI and App Server; installation does n
 
 Use `dim --help` for configuration and session commands. Platform packages are built for macOS arm64/x64, Linux arm64/x64 and Windows arm64/x64. Availability depends on verified release artifacts.
 
-TypeScript plugins can import named-service types with
-`import type { PluginFiles, Settings, Sessions, ProviderService, ToolRegistry, SessionMethods, GuideEntries } from 'dimcode/plugin'`.
-See the [plugin authoring skill](https://github.com/arcships/dim/blob/main/runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md).
-The type-only entry adds no runtime code or plugin registration.
+## Developer Contracts (`dimcode/*` Type Exports & Schemas)
+
+The `dimcode` package ships zero-runtime TypeScript declarations and local JSON Schemas for every extension and integration surface (see [Build on Dim (`DEVELOPERS.md`)](https://github.com/arcships/dim/blob/main/DEVELOPERS.md) and the [plugin authoring skill](https://github.com/arcships/dim/blob/main/runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md)):
+
+- `dimcode/plugin` — scope contexts (`ProcessContext`, `SessionContext`, `BranchContext`), `ProcessPluginSpec`/`SessionPluginSpec`/`BranchPluginSpec`, `BranchEvent`, `CustomBranchEvent`, `CancelSignal`, `RemoteTargetServices`
+- `dimcode/branch-services` — complete `ProcessServices`, `SessionServices`, and `BranchServices` interfaces and structured error unions
+- `dimcode/ui` — browser ShadowRoot `PanelModule`, `PanelContext`, `PanelCapability`, `PanelError` (UI panels bundle plain JS/HTML/CSS and export `mount(root, context)` with a cleanup function; see [HTML, CSS and JavaScript example](https://github.com/arcships/dim/blob/main/examples/ui-extensions/README.md))
+- `dimcode/client-protocol` — App Server JSON-RPC v4 (`WireNotification`, `WireApprovalRequest`, `CreateParams`, `SubmitParams`)
+- `dimcode/acp` — ACP `_meta` extensions and `AcpGatewayErrorData`
+- Local JSON Schemas — `./node_modules/dimcode/schemas/dim-plugin.schema.json` and `./node_modules/dimcode/schemas/hooks.schema.json`
 
 Dim's original source uses MIT. See `NOTICE` for distribution attribution. Native platform packages include `licenses/RUST-THIRD-PARTY-NOTICES.txt`, terminal library licenses under `licenses/grok-build/`, and Aimux's own MIT license under `licenses/aimux/`. The optional `dimcode-web` package includes `web/THIRD-PARTY-NOTICES.txt`, covering its JavaScript dependencies and Geist fonts under their own licenses. Bundled plugins retain the license files supplied by their npm packages.
-
-## Client UI extensions
-
-`dimcode/ui` exports browser types only. UI packages bundle their own runtime and
-export `mount(ShadowRoot, context)` with a cleanup function. The host supplies
-only declared capabilities and Session methods bound to the selected Session and
-branch. See [Clients and interaction](https://github.com/arcships/dim/blob/main/docs/requirements/clients-and-interaction.md#2-web-workspace-timeline-ui-and-client-ui-extensions) and
-[HTML, CSS and JavaScript example](https://github.com/arcships/dim/blob/main/examples/ui-extensions/README.md).
