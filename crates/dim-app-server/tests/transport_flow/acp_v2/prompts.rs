@@ -208,7 +208,6 @@ async fn v2_prompt_stores_the_image_and_embedded_text_in_one_input() {
         Arc::new(MockTools),
         ServerConfig {
             target_home: Some(home.path().join("state")),
-            database_path: Some(home.path().join("dimcode.sqlite")),
             ..Default::default()
         },
         dim_agent_attachments::install,
