@@ -22,6 +22,7 @@ pub(super) struct State {
     pub(super) destination: Option<resume::Destination>,
     pub(super) submitted: HashSet<String>,
     pub(super) turn_inputs: Vec<String>,
+    pub(super) turn_opening: bool,
     awaiting_receipt: HashMap<Uuid, Outstanding>,
     known_through: HashMap<String, Arc<AtomicU64>>,
     commands: std::collections::VecDeque<Local>,
@@ -405,9 +406,14 @@ impl State {
         !self.pending.is_empty()
     }
 
+    pub(super) fn reset_turn(&mut self) {
+        self.turn_inputs.clear();
+        self.turn_opening = false;
+    }
+
     fn lost(&mut self) {
         self.switching = None;
-        self.turn_inputs.clear();
+        self.reset_turn();
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
         for local in self.commands.drain(..) {

@@ -3860,9 +3860,9 @@ impl Gateway {
                     self.rate_limits.scheduled = false;
                     let settled = self.protocol != ProtocolVersion::V2
                         || (self.resumes.is_empty()
-                            && self.sessions.values().all(|slot| {
-                                !matches!(slot, Slot::Ready(s) if s.v2.switching.is_some())
-                            }));
+                            && self.sessions.values().all(
+                                |slot| !matches!(slot, Slot::Ready(s) if s.v2.switching.is_some()),
+                            ));
                     if settled {
                         if let Ok(snapshot) = &result
                             && !snapshot.rate_limits.is_empty()
@@ -4881,16 +4881,9 @@ impl Gateway {
                     }
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
-                    let prepared = read_history(
-                        &rpc,
-                        &id,
-                        attached,
-                        directory,
-                        Some(deadline),
-                        goals,
-                        false,
-                    )
-                    .await?;
+                    let prepared =
+                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, false)
+                            .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -5239,10 +5232,16 @@ impl Gateway {
             let suggested_turn = match &notice.event.content {
                 EventContent::TurnStart(_) => {
                     session.v2.turn_inputs.clear();
+                    session.v2.turn_opening = true;
+                    None
+                }
+                EventContent::ModelStart(_) => {
+                    session.v2.turn_opening = false;
                     None
                 }
                 EventContent::InputConsumed(data) => {
-                    if session.v2.switching.is_none()
+                    if session.v2.turn_opening
+                        && session.v2.switching.is_none()
                         && !self.resumes.contains_key(&notice.session_id)
                         && session.config_delivery == resume::ConfigDelivery::Live
                     {
@@ -5251,6 +5250,7 @@ impl Gateway {
                     None
                 }
                 EventContent::TurnEnd(data) => {
+                    session.v2.turn_opening = false;
                     let owned = std::mem::take(&mut session.v2.turn_inputs)
                         .iter()
                         .any(|input| session.v2.submitted.contains(input));

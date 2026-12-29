@@ -524,7 +524,7 @@ impl Session {
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
         self.v2.activity = session.v2.activity;
-        self.v2.turn_inputs.clear();
+        self.v2.reset_turn();
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.config = session.config;
@@ -2484,7 +2484,7 @@ impl Gateway {
                     s.v2.activity.config_through = cut;
                 }
                 s.v2.activity.reported = false;
-                s.v2.turn_inputs.clear();
+                s.v2.reset_turn();
                 s.title_revision = None;
                 s.v2.tools.calls(false)
             }
