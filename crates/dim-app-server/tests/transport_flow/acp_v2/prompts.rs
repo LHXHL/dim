@@ -195,6 +195,69 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_prompt_stores_the_image_and_embedded_text_in_one_input() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let png = STANDARD.encode([
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+        2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192,
+        0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+    let home = tempfile::tempdir().unwrap();
+    let (server, agent) = launch_with(
+        Arc::new(MockTools),
+        ServerConfig {
+            target_home: Some(home.path().join("state")),
+            database_path: Some(home.path().join("dimcode.sqlite")),
+            ..Default::default()
+        },
+        dim_agent_attachments::install,
+    )
+    .await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let reply = peer
+        .ok(
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[
+                {"type":"image","mimeType":"image/png","data":png},
+                {"type":"resource","resource":{"uri":"test://text","text":"inline"}}
+            ]}),
+        )
+        .await;
+    let message = reply["messageId"].as_str().unwrap();
+    peer.ended_after_message(message).await;
+    let session = agent.get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let event = events.iter().find(|e| e.id == message).unwrap();
+    let EventKind::InputMessage(input) = &event.kind else {
+        panic!("expected the submitted input");
+    };
+    let content = &input.user.as_ref().unwrap().content;
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1].text(), Some("test://text\ninline"));
+    let dim_agent_types::ContentBlock::Image { source } = &content[0] else {
+        panic!("expected an image");
+    };
+    assert_eq!(source.source_type, dim_agent_types::ImageSourceType::File);
+    assert_eq!(source.media_type, "image/png");
+    let mut client = Client::new_version(&server, false, 3).await;
+    let read = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":id,"fileId":source.file_id,"offset":0}),
+        )
+        .await;
+    assert_ok(&read);
+    assert_eq!(read["result"]["data"], png);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_prompts_acknowledge_each_release_in_order() {
     let mut f = Fixture::start().await;
     for key in ["".to_owned(), "x".repeat(256)] {
