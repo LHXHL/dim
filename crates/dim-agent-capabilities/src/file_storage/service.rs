@@ -854,7 +854,9 @@ impl FileStorage {
         source: F,
     ) -> Result<Written, FileError>
     where
-        C: FnOnce(bool, Option<super::StoredFormat>) -> Result<(), FileError> + Send + 'static,
+        C: FnOnce(bool, Option<super::StoredFormat>, Option<&[u8]>) -> Result<(), FileError>
+            + Send
+            + 'static,
         F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
         let cancel = storage.stopping.child_token();
@@ -863,26 +865,43 @@ impl FileStorage {
         let path = storage.locate_path(Path::new(&request.path))?;
         let (_operation, parent, name) = storage.open_parent(&path, &cancel).await?;
         let held = storage.hold(parent, name, &cancel).await?;
+        let check_owner = storage.owner()?;
         let check_parent = held.parent.try_clone()?;
         let check_name = held.name.clone();
-        let (exists, format) = tokio::task::spawn_blocking(move || {
-            let exists = !matches!(
-                super::native::file_stat(&check_parent, &check_name)?,
-                FileStat::Missing
-            );
+        let check_cancel = cancel.clone();
+        let (exists, format, legacy_bytes) = tokio::task::spawn_blocking(move || {
+            let stat = super::native::file_stat(&check_parent, &check_name)?;
+            let exists = !matches!(stat, FileStat::Missing);
             let format = if exists {
                 super::read_format_marker(&check_parent, &check_name)?
             } else {
                 None
             };
-            Ok::<_, FileStorageError>((exists, format))
+            let legacy_bytes = if matches!(stat, FileStat::File { size } if size <= WHOLE_LIMIT)
+                && format.is_none()
+            {
+                match super::read(
+                    &check_parent,
+                    &check_name,
+                    &check_owner,
+                    &check_cancel,
+                    WHOLE_LIMIT as usize,
+                ) {
+                    Ok(bytes) => Some(bytes),
+                    Err(FileStorageError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            Ok::<_, FileStorageError>((exists, format, legacy_bytes))
         })
         .await??;
-        check(exists, format)?;
-        let source = source;
-        let size = storage
-            .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
-            .await?;
+        check(exists, format, legacy_bytes.as_deref())?;
         let owner = storage.owner()?;
         let marker_parent = held.parent.try_clone()?;
         let marker_name = held.name.clone();
@@ -897,6 +916,19 @@ impl FileStorage {
             )
         })
         .await??;
+        let source = source;
+        let result = storage
+            .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
+            .await;
+        if result.is_err() && !exists {
+            let cleanup_parent = held.parent.try_clone()?;
+            let cleanup_name = held.name.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                super::remove_format_marker(&cleanup_parent, &cleanup_name)
+            })
+            .await;
+        }
+        let size = result?;
         Ok(Written { size })
     }
 
@@ -933,6 +965,7 @@ impl FileStorage {
             }
         })
         .await??;
+        let existed = current.is_some();
         let current = current.map(|(bytes, format)| (Bytes::new(bytes), format));
         let Some(next) = change(current).await? else {
             return Ok(Updated { applied: false });
@@ -960,7 +993,7 @@ impl FileStorage {
                 &owner,
                 &write_cancel,
             )?;
-            super::replace_file(
+            let result = super::replace_file(
                 &parent,
                 &name,
                 mode,
@@ -972,7 +1005,11 @@ impl FileStorage {
                     }
                     Ok(())
                 },
-            )
+            );
+            if result.is_err() && !existed {
+                let _ = super::remove_format_marker(&parent, &name);
+            }
+            result
         })
         .await??;
         Ok(Updated { applied: true })

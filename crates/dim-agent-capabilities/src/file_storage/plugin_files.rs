@@ -228,12 +228,28 @@ fn decode_versioned_text(
     }
 }
 
+fn is_versioned_text_envelope(bytes: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<StoredFile>(bytes),
+        Ok(StoredFile {
+            version: FORMAT_VERSION,
+            ..
+        })
+    )
+}
+
 fn ensure_raw_destination(
     name: &str,
     exists: bool,
     format: Option<StoredFormat>,
+    legacy_bytes: Option<&[u8]>,
 ) -> Result<(), FileError> {
-    if exists && format == Some(StoredFormat::VersionedText) {
+    if !exists {
+        return Ok(());
+    }
+    if format == Some(StoredFormat::VersionedText)
+        || (format.is_none() && legacy_bytes.is_some_and(is_versioned_text_envelope))
+    {
         return Err(FileError::rejected(
             "versioned_text_not_raw",
             versioned_text_not_raw_message(name),
@@ -410,7 +426,9 @@ impl PluginFiles {
                         path,
                         permissions: Permissions::Private,
                     },
-                    move |exists, format| ensure_raw_destination(&name, exists, format),
+                    move |exists, format, legacy_bytes| {
+                        ensure_raw_destination(&name, exists, format, legacy_bytes)
+                    },
                     move || {
                         let bytes = Arc::new(bytes.clone());
                         Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
@@ -445,7 +463,9 @@ impl PluginFiles {
                         path,
                         permissions: Permissions::Private,
                     },
-                    move |exists, format| ensure_raw_destination(&name, exists, format),
+                    move |exists, format, legacy_bytes| {
+                        ensure_raw_destination(&name, exists, format, legacy_bytes)
+                    },
                     move || {
                         let source = source();
                         Box::pin(async move { source.await.map_err(to_file_error) })

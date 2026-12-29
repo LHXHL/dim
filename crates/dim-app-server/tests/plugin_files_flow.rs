@@ -631,6 +631,28 @@ async fn raw_json_matching_envelope_round_trips_and_legacy_and_lock_guards_hold(
         .expect("unmarked legacy file remains readable as raw");
     assert_eq!(legacy_read.decode().unwrap(), legacy_raw);
 
+    let legacy_overwrite_err = files
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "fmt/legacy.json".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(b"clobber"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            legacy_overwrite_err,
+            PluginFileError::VersionedTextNotRaw(_)
+        ),
+        "ambiguous unmarked legacy record must be protected from raw overwrite: {legacy_overwrite_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(directory.0.join("fmt/legacy.json")).unwrap(),
+        legacy_raw
+    );
+
     let upgraded = files
         .with_lock(
             &Ctx::root().unwrap(),
@@ -657,6 +679,44 @@ async fn raw_json_matching_envelope_round_trips_and_legacy_and_lock_guards_hold(
         post_upgrade_err,
         PluginFileError::VersionedTextNotRaw(_)
     ));
+
+    files
+        .create_directory(NameRequest {
+            name: "fmt-ro".into(),
+        })
+        .await
+        .unwrap();
+    let ro_formats = directory.0.join("fmt-ro/.dim-file-storage-formats");
+    std::fs::write(&ro_formats, b"blocked").unwrap();
+    let failed_raw = files
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "fmt-ro/env.json".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(envelope_like),
+            },
+        )
+        .await;
+    assert!(
+        failed_raw.is_err(),
+        "raw write must fail when format metadata cannot be persisted"
+    );
+    assert!(
+        !directory.0.join("fmt-ro/env.json").exists(),
+        "failed format persistence must not publish raw bytes on disk"
+    );
+    std::fs::remove_file(&ro_formats).unwrap();
+    let seen_by_lock = files
+        .with_lock(
+            &Ctx::root().unwrap(),
+            WithLock {
+                name: "fmt-ro/env.json".into(),
+            },
+            |current| Box::pin(async move { Ok(Some(change(None, json!(current)))) }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seen_by_lock, Value::Null);
 
     let listing = files
         .list(ListRequest {
