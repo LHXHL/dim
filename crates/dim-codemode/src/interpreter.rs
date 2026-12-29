@@ -16,7 +16,7 @@ use rquickjs::{
     AsyncContext, AsyncRuntime, CaughtError, Coerced, Exception, Function, Object, Promise,
     Value as JsValue, context::EvalOptions, prelude::*,
 };
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -43,66 +43,54 @@ const MAX_EXCERPT_CHARS: usize = 160;
 
 const RUN_PROGRAM: &str = r#"
 (async function (__host, program) {
-  const results = new WeakMap();
+  const parse = JSON.parse;
   const stringify = JSON.stringify;
-  const resultText = (content) => {
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) {
-      return content
-        .map((block) => (block && (block.type === "text" || block.type === "attachment") ? block.text : ""))
-        .join("\n");
-    }
-    return "";
-  };
   const tools = {
-    list: (options) => JSON.parse(__host.list(stringify(options ?? {}))),
+    list: (options) => parse(__host.list(stringify(options ?? {}))),
     search: (query, options) =>
-      JSON.parse(__host.search(query === undefined || query === null ? "" : String(query), stringify(options ?? {}))),
+      parse(__host.search(query === undefined || query === null ? "" : String(query), stringify(options ?? {}))),
     schema: (names) => {
       const requested = Array.isArray(names)
         ? names.map((item) => String(item))
         : names === undefined || names === null
           ? []
           : [String(names)];
-      return JSON.parse(__host.schema(stringify(requested)));
+      return parse(__host.schema(stringify(requested)));
     },
     call: async (name, args) => {
       const callSite = new Error();
-      const json = await __host.call(String(name), JSON.stringify(args ?? {}));
-      const invalidate = (operation) => (...args) => {
-        const changed = operation(...args);
-        if (changed) handler.modified = true;
-        return changed;
-      };
-      const handler = {
-        __proto__: null,
-        modified: false,
-        defineProperty: invalidate(Reflect.defineProperty),
-        deleteProperty: invalidate(Reflect.deleteProperty),
-        setPrototypeOf: invalidate(Reflect.setPrototypeOf),
-        preventExtensions: invalidate(Reflect.preventExtensions),
-      };
-      const value = JSON.parse(json, (_, item) =>
-        item !== null && typeof item === "object" ? new Proxy(item, handler) : item
-      );
+      const json = await __host.call(String(name), stringify(args ?? {}));
+      const value = parse(json);
       if (value.isError) {
-        const error = new Error(value.message || resultText(value.content) || "tool failed");
+        const error = new Error(value.message || "tool failed");
         error.name = "ToolCallError";
         error.code = value.error || "tool_error";
-        if (value.structuredContent !== undefined) error.data = value.structuredContent;
+        if (value.data !== undefined) error.data = value.data;
         if (callSite.stack) error.stack = callSite.stack;
         throw error;
       }
-      results.set(value, handler);
       return value;
     },
   };
   const output = await program(tools);
-  return stringify(output === undefined ? null : output, (_, item) =>
-    results.get(item)?.modified === false ? {content: item.content} : item
-  );
+  return stringify(output === undefined ? null : output);
 })
 "#;
+
+#[derive(serde::Serialize)]
+struct ChildSuccess<'a> {
+    content: &'a ToolContent,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildError<'a> {
+    is_error: bool,
+    error: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a JsonObject>,
+}
 
 pub(crate) async fn run_program(
     executor: Arc<ToolExecutor>,
@@ -394,7 +382,26 @@ async fn call_nested_tool(
         limit: scope.single_limit,
         bytes: Vec::new(),
     };
-    if let Err(error) = serde_json::to_writer(&mut writer, &result) {
+    let serialized = if result.is_error == Some(true) {
+        let message = error_message(&result.content);
+        serde_json::to_writer(
+            &mut writer,
+            &ChildError {
+                is_error: true,
+                error: "tool_error",
+                message: &message,
+                data: result.structured_content.as_ref(),
+            },
+        )
+    } else {
+        serde_json::to_writer(
+            &mut writer,
+            &ChildSuccess {
+                content: &result.content,
+            },
+        )
+    };
+    if let Err(error) = serialized {
         return Ok(error_json(
             "result_too_large",
             &format!("the tool result exceeded the Code Mode per-call limit: {error}"),
@@ -1445,6 +1452,23 @@ fn append_schema_reminder(result: &mut ToolResult, tool_name: &str) {
     }
 }
 
+fn error_message(content: &ToolContent) -> String {
+    match content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| block.text().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
 fn error_json(code: &str, message: &str) -> String {
-    json!({"isError": true, "error": code, "message": message}).to_string()
+    serde_json::to_string(&ChildError {
+        is_error: true,
+        error: code,
+        message,
+        data: None,
+    })
+    .expect("child error serializes")
 }

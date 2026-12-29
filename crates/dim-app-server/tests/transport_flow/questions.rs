@@ -677,7 +677,7 @@ async fn child_questions_replay_and_settle_on_the_original_batch() {
     let mut mobile = Client::new_version(&server, false, 4).await;
     let attach = json!({"sessionId":sid});
     assert_ok(&mobile.rpc("session.attach", attach.clone()).await);
-    let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.structuredContent.answers[0].selected[0];"#;
+    let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.content;"#;
     submit(
         &mut desktop,
         sid,
