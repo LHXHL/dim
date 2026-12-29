@@ -1328,13 +1328,8 @@ struct Recording {
 
 impl Recording {
     fn start() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "dim-recording-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("dim-recording-{}", uuid::Uuid::new_v4()));
         let instance = dim_agent_aimux::ModelRequestRecording::default();
         instance.set_directory(Some(&directory)).unwrap();
         Self {
