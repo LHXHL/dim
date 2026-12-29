@@ -1040,7 +1040,7 @@ impl Gateway {
                             }
                             error
                         })?;
-                        let read = super::read_goal(&rpc, &id, &branch, at).await.ok();
+                        let read = super::read_goal_optional(&rpc, &id, &branch, at).await;
                         Ok(GoalOutcome { owner, at, read })
                     }
                     .await;

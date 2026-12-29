@@ -3164,3 +3164,60 @@ async fn v2_held_resume_content_preserves_turn_id_at_consumption_across_turns() 
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_stalled_goal_control_post_write_read_times_out_and_unblocks_queue() {
+    let (mut h, mut c, mut server) = open_declared_ext().await;
+    h.request(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "pause"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    c.answer("session.goal.pause", json!({"sequence": 1})).await;
+    let held_read = c.call("session.goal.get").await;
+
+    h.cancel().await;
+    h.request(
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "clear"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(4).await["result"]["messageId"].is_string());
+
+    server.goal = Some(Ok(json!({"branchId": "main", "through": 2, "goal": null})));
+    let clear_call = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let call = c.native.recv().await.unwrap();
+            if call["method"] == "session.goal.clear" {
+                break call;
+            }
+            assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+        }
+    })
+    .await
+    .expect("queued clear must dispatch after optional post-write goal read times out");
+    assert_eq!(clear_call["params"]["branchId"], "main");
+    c.ok(&clear_call, json!({"sequence": 2}));
+    let (idle, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "state_update"
+            && f["params"]["update"]["state"] == "idle"
+    })
+    .await;
+    assert_eq!(
+        idle["params"]["update"]["stopReason"], "cancelled",
+        "{idle}"
+    );
+    drop(held_read);
+    h.finish().await;
+}
