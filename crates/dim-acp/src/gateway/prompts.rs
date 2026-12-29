@@ -3,7 +3,7 @@ mod receipts;
 pub(super) mod tools;
 use super::*;
 pub(super) use activity::{ImageRead, InteractionChange};
-use receipts::{Disposition, Receipt, lookup, stop_submission, stop_timed_out, submit};
+use receipts::{Disposition, Receipt, lookup, stop_submission, submit};
 use sha2::{Digest, Sha256};
 use std::sync::{
     OnceLock,
@@ -756,19 +756,6 @@ impl State {
         for receipt in self.awaiting_receipt.values_mut() {
             receipt.timed_out = true;
         }
-        self.submissions.retain_mut(|r| {
-            if !matches!(r.stop, SubmissionStop::InFlight(_)) {
-                return true;
-            }
-            r.stop = SubmissionStop::Idle;
-            if let Some(p) = self.pending.iter_mut().find(|p| p.token == r.token) {
-                if matches!(p.stage, Stage::Held | Stage::Retry(_)) {
-                    p.withdraw_failed.get_or_insert_with(stop_timed_out);
-                }
-                return true;
-            }
-            r.released
-        });
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
             if p.operation().is_some() {
@@ -783,7 +770,7 @@ impl State {
                         },
                     );
                 }
-                self.finish(i, Err(submission_unknown(id, &p.sid(id))))?;
+                self.settle(i, Err(submission_unknown(id, &p.sid(id))), true)?;
             }
         }
         Ok(())
