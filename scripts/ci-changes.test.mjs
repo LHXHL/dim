@@ -72,6 +72,8 @@ test('source areas select their groups',()=>{
   assert.deepEqual(classify(['crates/dim-app-server/src/protocol.rs']),only('rust','node','web','scripts'));
   assert.deepEqual(classify(['crates/dim-app-server/src/storage/sqlite/schema.rs']),only('rust','node','scripts','macos_scripts','debug'));
   assert.deepEqual(classify(['crates/dim-app-server/resources/default-catalog.json']),only('rust','node','scripts'));
+  assert.deepEqual(classify(['crates/dim-agent-capabilities/resources/sandbox-policy.json']),only('rust','node','execution','windows_native'));
+  assert.deepEqual(classify(['crates/dim-agent-capabilities/build.rs']),only('rust','node','execution','windows_native'));
   assert.deepEqual(classify(['crates/dim-cli/src/main.rs']),only('rust','windows'));
   assert.deepEqual(classify(['crates/dim-client/src/lib.rs']),only('rust','windows','node'));
   assert.deepEqual(classify(['vendor/grok-build/xai-ratatui-textarea/src/lib.rs']),only('rust','windows','node'));
@@ -91,6 +93,9 @@ test('native sharing follows the shutdown fixture and CLI sharing sources',()=>{
 
 test('Windows-native flows follow their storage, host and named pipe paths',()=>{
   for (const file of [
+    'crates/dim-agent-capabilities/build.rs',
+    'crates/dim-agent-capabilities/build/sandbox_policy.rs',
+    'crates/dim-agent-capabilities/resources/sandbox-policy.json',
     'crates/dim-agent-capabilities/src/file_storage.rs',
     'crates/dim-agent-capabilities/src/file_storage/windows.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files.rs',

@@ -166,24 +166,7 @@ pub enum ShellStatus {
     Unavailable { code: &'static str, reason: String },
 }
 
-pub const PLATFORM_ROOTS: &[&str] = {
-    if cfg!(target_os = "macos") {
-        &[
-            "/System",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/Library/Apple",
-            "/private/etc",
-            "/etc",
-            "/var/select",
-        ]
-    } else if cfg!(unix) {
-        &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"]
-    } else {
-        &[]
-    }
-};
+pub const PLATFORM_ROOTS: &[&str] = sandbox_policy::PLATFORM_ROOTS;
 
 fn platform_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -201,110 +184,7 @@ fn platform_roots() -> Vec<PathBuf> {
     roots
 }
 
-const ENVIRONMENT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "LC_COLLATE",
-    "LC_MESSAGES",
-    "LC_MONETARY",
-    "LC_NUMERIC",
-    "LC_TIME",
-    "TERM",
-    "NO_COLOR",
-    "PAGER",
-    "GIT_PAGER",
-    "GH_PAGER",
-    "DIMCODE_HOME",
-    #[cfg(unix)]
-    "USER",
-    #[cfg(unix)]
-    "LOGNAME",
-    #[cfg(unix)]
-    "SHELL",
-    #[cfg(unix)]
-    "TMPDIR",
-    #[cfg(unix)]
-    "TZ",
-    #[cfg(unix)]
-    "XDG_CONFIG_HOME",
-    #[cfg(unix)]
-    "XDG_CACHE_HOME",
-    #[cfg(unix)]
-    "XDG_DATA_HOME",
-    #[cfg(unix)]
-    "XDG_STATE_HOME",
-    #[cfg(target_os = "macos")]
-    "DEVELOPER_DIR",
-    #[cfg(target_os = "macos")]
-    "SDKROOT",
-    #[cfg(windows)]
-    "SystemRoot",
-    #[cfg(windows)]
-    "WINDIR",
-    #[cfg(windows)]
-    "SystemDrive",
-    #[cfg(windows)]
-    "ComSpec",
-    #[cfg(windows)]
-    "PATHEXT",
-    #[cfg(windows)]
-    "TEMP",
-    #[cfg(windows)]
-    "TMP",
-    #[cfg(windows)]
-    "USERPROFILE",
-    #[cfg(windows)]
-    "HOMEDRIVE",
-    #[cfg(windows)]
-    "HOMEPATH",
-    #[cfg(windows)]
-    "APPDATA",
-    #[cfg(windows)]
-    "LOCALAPPDATA",
-    #[cfg(windows)]
-    "ProgramData",
-    #[cfg(windows)]
-    "ProgramFiles",
-    #[cfg(windows)]
-    "ProgramFiles(x86)",
-    #[cfg(windows)]
-    "CommonProgramFiles",
-    #[cfg(windows)]
-    "CommonProgramFiles(x86)",
-    #[cfg(windows)]
-    "OS",
-    #[cfg(windows)]
-    "NUMBER_OF_PROCESSORS",
-    #[cfg(windows)]
-    "PROCESSOR_ARCHITECTURE",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "GOPATH",
-    "GOROOT",
-    "GOMODCACHE",
-    "GOCACHE",
-    "VIRTUAL_ENV",
-    "CONDA_PREFIX",
-    "UV_CACHE_DIR",
-    "NVM_DIR",
-    "FNM_DIR",
-    "VOLTA_HOME",
-    "PNPM_HOME",
-    "BUN_INSTALL",
-    "JAVA_HOME",
-    "ANDROID_HOME",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
+const ENVIRONMENT: &[&str] = sandbox_policy::ENVIRONMENT;
 
 fn is_proxy_url_var(name: &OsStr) -> bool {
     ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]

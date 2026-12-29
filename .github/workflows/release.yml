@@ -364,6 +364,8 @@ jobs:
           DIM_OAUTH_CLIENT_ID_CN: ${{ needs.preflight.outputs.preview == 'true' && 'preview-cn' || secrets.DIM_OAUTH_CLIENT_ID_CN }}
           DIM_OAUTH_CLIENT_ID_GLOBAL: ${{ needs.preflight.outputs.preview == 'true' && 'preview-global' || secrets.DIM_OAUTH_CLIENT_ID_GLOBAL }}
           DIM_REMOTE_ACCESS_PROFILES: ${{ needs.preflight.outputs.preview != 'true' && secrets.DIM_REMOTE_ACCESS_PROFILES || '' }}
+          DIM_SANDBOX_POLICY_FILE: ${{ vars.DIM_SANDBOX_POLICY_FILE }}
+          DIM_SANDBOX_POLICY_OVERLAY: ${{ vars.DIM_SANDBOX_POLICY_OVERLAY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -420,7 +422,8 @@ jobs:
               ${docker_target_args[@]+"${docker_target_args[@]}"} \
               --env HOME=/tmp --env CARGO_HOME=/cargo --env CARGO_INCREMENTAL --env CARGO_BUILD_JOBS --env CARGO_PROFILE_RELEASE_LTO --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
               --env DIM_RELEASE_BUILD=1 --env DIM_BUILD_TARGET --env DIM_BUILD_ID --env BIN_DIR="$container_bin_dir" --env NATIVE_DIR="$container_native_dir" --env HAS_ENDPOINT="$has_endpoint" \
-              --env DIM_OAUTH_CLIENT_ID_CN --env DIM_OAUTH_CLIENT_ID_GLOBAL --env DIM_REMOTE_ACCESS_PROFILES "$LINUX_IMAGE" -ec '
+              --env DIM_OAUTH_CLIENT_ID_CN --env DIM_OAUTH_CLIENT_ID_GLOBAL --env DIM_REMOTE_ACCESS_PROFILES \
+              --env DIM_SANDBOX_POLICY_FILE --env DIM_SANDBOX_POLICY_OVERLAY "$LINUX_IMAGE" -ec '
                 export PATH="/opt/rust/bin:$PATH"
                 if [[ "$BIN_DIR" == target/release-layout ]]; then
                   /opt/python/cp311-cp311/bin/python scripts/code-layout/build.py --target "$DIM_BUILD_TARGET" --output "$BIN_DIR" --jobs "$CARGO_BUILD_JOBS"
