@@ -949,6 +949,7 @@ impl Gateway {
                     &self.declarations,
                     session_title,
                     self.rate_limits_supported(),
+                    self.goals(),
                 ))
                 .session(session)
                 .providers(crate::providers::supported(rpc).then(v2::ProvidersCapabilities::new)),
@@ -1556,6 +1557,7 @@ impl Gateway {
                 {
                     crate::lody::Controls::default()
                 }
+                "_lody/session/goal" if self.goals() => crate::lody::Controls::default(),
                 "session/fork"
                     if !rpc.supports("session.fork") || !rpc.supports("session.turn.get") =>
                 {
@@ -2526,10 +2528,16 @@ impl Gateway {
                     return reply.respond_with_error(Error::invalid_params());
                 }
                 let session = match self.sessions.get(&id) {
-                    Some(Slot::Ready(session)) if session.removal.is_none() => session,
+                    Some(Slot::Ready(session))
+                        if session.removal.is_none()
+                            && session.v2.switching.is_none()
+                            && !self.resumes.contains_key(&id) =>
+                    {
+                        session
+                    }
                     Some(_) => return reply.respond_with_error(busy()),
                     None => {
-                        return reply.respond_with_error(crate::protocol::session_not_found(id));
+                        return reply.respond_with_error(self.missing(id));
                     }
                 };
                 if !session.config.methods.contains(args.action.method())
@@ -6160,7 +6168,7 @@ async fn read_chain_page(
     }
 }
 
-async fn change_goal(
+pub(super) async fn change_goal(
     rpc: &Rpc,
     id: &str,
     branch: &str,

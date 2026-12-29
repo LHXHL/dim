@@ -14,6 +14,7 @@ pub(crate) const SESSION_TITLE: &str = "session_title";
 pub(crate) const TITLE_SOURCE: &str = "title_source";
 pub(crate) const USAGE_V2: &str = "usage";
 pub(crate) const ELICITATION_NAME: &str = "elicitation";
+pub(crate) const GOAL_CONTROL: &str = "goal_control";
 
 pub(crate) fn lody(value: Value) -> acp::Meta {
     acp::Meta::from_iter([(LODY.to_owned(), value)])

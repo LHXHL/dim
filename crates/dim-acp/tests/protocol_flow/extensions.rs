@@ -383,9 +383,24 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     let err = h.frame().await;
     assert_eq!(err["id"], 2);
     assert_eq!(err["error"]["code"], -32601, "{err}");
+    h.request(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "clear"}),
+    )
+    .await;
+    let err = h.frame().await;
+    assert_eq!(err["id"], 3);
+    assert_eq!(err["error"]["code"], -32601, "{err}");
     drop(c);
     h.finish().await;
 
+    let goal_cap = json!({
+        "version": 1,
+        "actions": ["set", "pause", "resume", "clear"],
+        "controlActions": ["pause", "clear"],
+        "promptActions": ["set", "pause", "resume", "clear"],
+    });
     let (h, c, init) = init_ext(
         Some(json!({
             "ai.lody/session_title": {"version": 1},
@@ -400,13 +415,13 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     assert_eq!(
         meta,
         &json!({
+            "ai.lody/goal": goal_cap,
             "ai.lody/session_title": {"version": 1},
             "ai.lody/usage": {"version": 1},
             "ai.lody/rate_limits": {"version": 1, "query": true},
             "ai.lody/prompt_suggestions": {"version": 1},
         })
     );
-    assert!(meta.get("ai.lody/goal").is_none());
     assert!(meta.get("lody").is_none());
     drop(c);
     h.finish().await;
@@ -421,13 +436,13 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     assert_eq!(
         meta,
         &json!({
+            "ai.lody/goal": goal_cap,
             "ai.lody/session_title": {"version": 1},
             "ai.lody/usage": {"version": 1},
             "ai.lody/rate_limits": {"version": 1, "query": true},
             "ai.lody/prompt_suggestions": {"version": 1},
         })
     );
-    assert!(meta.get("ai.lody/goal").is_none());
     assert!(meta.get("lody").is_none());
     drop(c);
     h.finish().await;
@@ -449,6 +464,7 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     assert_eq!(
         meta,
         &json!({
+            "ai.lody/goal": goal_cap,
             "ai.lody/session_title": {"version": 1},
             "ai.lody/rate_limits": {"version": 1, "query": true},
         })
@@ -1548,5 +1564,425 @@ async fn v2_prompt_suggestions_require_owned_turn_and_clear_on_transitions() {
     })
     .await;
     assert!(list["result"]["sessions"].is_array(), "{list}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_goal_controls_cover_set_pause_resume_clear_placeholders_and_legacy_fallback() {
+    let mut server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/goal": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    h.request(3, "session/list", json!({})).await;
+    let _ = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+
+    for (id, meta) in [
+        (
+            4,
+            json!({
+                "ai.lody/goal_control": null,
+                "lody": {"goalControl": {"version": 1, "action": "clear"}}
+            }),
+        ),
+        (
+            5,
+            json!({"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "   "}}),
+        ),
+        (
+            6,
+            json!({"ai.lody/goal_control": {"version": 1, "action": "clear", "objective": "no"}}),
+        ),
+    ] {
+        h.request(
+            id,
+            "session/prompt",
+            json!({"sessionId": "session", "prompt": [], "_meta": meta}),
+        )
+        .await;
+        assert_eq!(h.answer(id).await["error"]["code"], -32602, "id={id}");
+    }
+
+    for (id, params) in [
+        (7, json!({"sessionId": "session", "action": "set"})),
+        (8, json!({"sessionId": "session", "action": "resume"})),
+        (9, json!({"sessionId": "  ", "action": "clear"})),
+    ] {
+        h.request(id, "_lody/session/goal", params).await;
+        assert_eq!(h.answer(id).await["error"]["code"], -32602, "id={id}");
+    }
+    h.request(
+        10,
+        "_lody/session/goal",
+        json!({"sessionId": "missing", "action": "pause"}),
+    )
+    .await;
+    let missing = h.answer(10).await;
+    assert_eq!(missing["error"]["code"], -32002, "{missing}");
+    assert_eq!(missing["error"]["data"]["sessionId"], "missing");
+
+    h.request(
+        11,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [
+                {"type": "text", "text": "FALLBACK_ONLY"},
+                {"type": "image", "mimeType": "image/png", "data": "invalid"}
+            ],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "Ship controls"}}
+        }),
+    )
+    .await;
+    let set_reply = h.answer(11).await;
+    assert!(set_reply["result"]["messageId"].is_string(), "{set_reply}");
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 4,
+        "goal": {"objective": "Ship controls", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    let set_call = c.call("session.goal.set").await;
+    assert_eq!(
+        set_call["params"],
+        json!({"sessionId": "session", "branchId": "main", "objective": "Ship controls"})
+    );
+    c.ok(&set_call, json!({"sequence": 4}));
+    let read_call = c.call("session.goal.get").await;
+    assert!(server.answer_call(&c, &read_call));
+    let mut saw_goal = false;
+    let mut saw_idle = false;
+    while !saw_idle {
+        let frame = h.frame().await;
+        let update = &frame["params"]["update"];
+        assert_ne!(
+            update["sessionUpdate"], "user_message",
+            "placeholder must not become user_message: {frame}"
+        );
+        if update["sessionUpdate"] == "session_info_update"
+            && update["_meta"].get("ai.lody/goal").is_some()
+        {
+            assert_eq!(
+                update["_meta"]["ai.lody/goal"],
+                json!({"objective": "Ship controls", "status": "active"})
+            );
+            saw_goal = true;
+        }
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            assert_eq!(update["stopReason"], "end_turn");
+            saw_idle = true;
+        }
+    }
+    assert!(saw_goal);
+
+    h.request(
+        12,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "pause"}),
+    )
+    .await;
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 5,
+        "goal": {"objective": "Ship controls", "status": {"kind": "paused", "reason": "user"}, "evaluator": false}
+    })));
+    let pause_call = c.call("session.goal.pause").await;
+    c.ok(&pause_call, json!({"sequence": 5}));
+    let (pause_reply, pause_frames) =
+        drive_until_reply(&mut h, &mut c, 12, &server, |_, _| false).await;
+    assert_eq!(
+        pause_reply["result"]["goal"],
+        json!({"objective": "Ship controls", "status": "paused", "lastReason": "user"})
+    );
+    assert!(pause_frames.iter().any(|f| {
+        f["params"]["update"]["sessionUpdate"] == "session_info_update"
+            && f["params"]["update"]["_meta"]["ai.lody/goal"]["status"] == "paused"
+    }));
+
+    h.request(
+        13,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"lody": {"goalControl": {"version": 1, "action": "resume"}}}
+        }),
+    )
+    .await;
+    let resume_reply = h.answer(13).await;
+    assert!(
+        resume_reply["result"]["messageId"].is_string(),
+        "{resume_reply}"
+    );
+    let check_call = c.call("session.goal.get").await;
+    assert!(server.answer_call(&c, &check_call));
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 6,
+        "goal": {"objective": "Ship controls", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    let resume_call = c.call("session.goal.resume").await;
+    c.ok(&resume_call, json!({"sequence": 6}));
+    let read_call = c.call("session.goal.get").await;
+    assert!(server.answer_call(&c, &read_call));
+    let mut saw_active = false;
+    loop {
+        let frame = h.frame().await;
+        let update = &frame["params"]["update"];
+        assert_ne!(update["sessionUpdate"], "user_message", "{frame}");
+        if update["sessionUpdate"] == "session_info_update"
+            && update["_meta"]["ai.lody/goal"]["status"] == "active"
+        {
+            saw_active = true;
+        }
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            assert_eq!(update["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(saw_active);
+
+    h.request(
+        14,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [{"type": "text", "text": "FALLBACK_ONLY"}],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "clear"}}
+        }),
+    )
+    .await;
+    let clear_reply = h.answer(14).await;
+    assert!(
+        clear_reply["result"]["messageId"].is_string(),
+        "{clear_reply}"
+    );
+    server.goal = Some(Ok(json!({"branchId": "main", "through": 7, "goal": null})));
+    let clear_call = c.call("session.goal.clear").await;
+    c.ok(&clear_call, json!({"sequence": 7}));
+    let read_call = c.call("session.goal.get").await;
+    assert!(server.answer_call(&c, &read_call));
+    let mut saw_null = false;
+    loop {
+        let frame = h.frame().await;
+        let update = &frame["params"]["update"];
+        assert_ne!(update["sessionUpdate"], "user_message", "{frame}");
+        if update["sessionUpdate"] == "session_info_update"
+            && update["_meta"].get("ai.lody/goal") == Some(&Value::Null)
+        {
+            saw_null = true;
+        }
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            assert_eq!(update["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(saw_null);
+
+    h.request(
+        15,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "resume"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(15).await["result"]["messageId"].is_string());
+    let check_call = c.call("session.goal.get").await;
+    assert!(server.answer_call(&c, &check_call));
+    loop {
+        let frame = h.frame().await;
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            assert_eq!(update["stopReason"], "error", "{update}");
+            break;
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_goal_control_queues_cancels_before_dispatch_deduplicates_and_runs_while_busy() {
+    let mut server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/goal": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    h.request(3, "session/list", json!({})).await;
+    let _ = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId": "session", "prompt": [{"type": "text", "text": "first"}]}),
+    )
+    .await;
+    let first_submit = c.call("session.submit").await;
+    h.request(
+        5,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [{"type": "text", "text": "FALLBACK_ONLY"}],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "Never sent"}}
+        }),
+    )
+    .await;
+    send(
+        &mut h.writer,
+        json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 5}}),
+    )
+    .await;
+    let cancelled = h.answer(5).await;
+    assert_eq!(cancelled["error"]["code"], -32800, "{cancelled}");
+
+    let ev = input(&first_submit, "u1", 2);
+    c.ok(&first_submit, inserted(&first_submit, ev.clone()));
+    c.event("main", ev);
+    c.event("main", terminal("u1", 3, "applied"));
+    c.event("main", turn("t1", 4, None));
+    assert_eq!(h.answer(4).await["result"]["messageId"], "u1");
+
+    h.request(
+        6,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "idempotencyKey": "goal-k1",
+            "prompt": [{"type": "text", "text": "FALLBACK_ONLY"}],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "While busy"}}
+        }),
+    )
+    .await;
+    let lookup = c.call("session.input_lookup").await;
+    c.ok(&lookup, json!({"status": "unknown"}));
+    let first_goal = h.answer(6).await;
+    let mid = first_goal["result"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 5,
+        "goal": {"objective": "While busy", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    let set_call = c.call("session.goal.set").await;
+    assert_eq!(set_call["params"]["objective"], "While busy");
+    c.ok(&set_call, json!({"sequence": 5}));
+    let read_call = c.call("session.goal.get").await;
+    assert!(server.answer_call(&c, &read_call));
+
+    h.request(
+        7,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "idempotencyKey": "goal-k1",
+            "prompt": [{"type": "text", "text": "FALLBACK_ONLY"}],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "While busy"}}
+        }),
+    )
+    .await;
+    let dup = h.answer(7).await;
+    assert_eq!(dup["result"]["messageId"], mid, "{dup}");
+
+    h.request(
+        8,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "pause"}),
+    )
+    .await;
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 6,
+        "goal": {"objective": "While busy", "status": {"kind": "paused", "reason": "user"}, "evaluator": false}
+    })));
+    let pause_call = c.call("session.goal.pause").await;
+    c.ok(&pause_call, json!({"sequence": 6}));
+    let (pause_reply, frames) = drive_until_reply(&mut h, &mut c, 8, &server, |_, _| false).await;
+    assert_eq!(pause_reply["result"]["goal"]["status"], "paused");
+    assert!(
+        !frames.iter().any(|f| {
+            f["params"]["update"]["sessionUpdate"] == "state_update"
+                && f["params"]["update"]["state"] == "idle"
+        }),
+        "busy turn must stay running: {frames:?}"
+    );
+
+    c.event("main", turn("t1", 7, Some("done")));
+    loop {
+        let frame = h.frame().await;
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+            assert_eq!(update["stopReason"], "end_turn");
+            break;
+        }
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_undeclared_client_ignores_goal_control_meta_and_rejects_goal_method() {
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    h.request(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "clear"}),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["error"]["code"], -32601);
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [{"type": "text", "text": "plain text"}],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "Ignored"}}
+        }),
+    )
+    .await;
+    let submit = loop {
+        let call = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if call["method"] == "session.submit" {
+            break call;
+        }
+        assert!(server.answer_call(&c, &call), "unexpected call: {call}");
+    };
+    assert_eq!(
+        submit["params"]["user"]["content"][0]["text"],
+        "plain text"
+    );
+    let ev = input(&submit, "u1", 2);
+    c.ok(&submit, inserted(&submit, ev.clone()));
+    c.event("main", ev);
+    c.event("main", terminal("u1", 3, "applied"));
+    assert_eq!(h.answer(4).await["result"]["messageId"], "u1");
     h.finish().await;
 }

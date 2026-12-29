@@ -121,12 +121,61 @@ impl ActionName {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Action {
     version: u32,
     pub action: ActionName,
     pub objective: Option<String>,
+}
+
+fn parse_goal_control(value: &Value) -> Result<Action, Error> {
+    let control: Action =
+        serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+    if control.version != 1
+        || match control.action {
+            ActionName::Set => control
+                .objective
+                .as_ref()
+                .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
+            _ => value.get("objective").is_some(),
+        }
+    {
+        return Err(Error::invalid_params());
+    }
+    Ok(control)
+}
+
+pub(crate) fn goal_control_v2(
+    meta: Option<&v2::Meta>,
+    declared: bool,
+    supported: bool,
+) -> Result<Option<Action>, Error> {
+    if !declared {
+        return Ok(None);
+    }
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+    let top = format!(
+        "{}{}",
+        crate::protocol::LODY_PREFIX,
+        crate::protocol::GOAL_CONTROL
+    );
+    let value = match meta.get(&top) {
+        Some(value) => Some(value),
+        None => meta
+            .get(crate::protocol::LODY)
+            .and_then(Value::as_object)
+            .and_then(|lody| lody.get("goalControl")),
+    };
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !supported {
+        return Err(unsupported("goalControl"));
+    }
+    parse_goal_control(value).map(Some)
 }
 
 pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Controls, Error> {
@@ -144,20 +193,7 @@ pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Contr
         if !goals || method != "session/prompt" {
             return Err(unsupported("goalControl"));
         }
-        let control: Action =
-            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
-        if control.version != 1
-            || match control.action {
-                ActionName::Set => control
-                    .objective
-                    .as_ref()
-                    .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
-                _ => value.get("objective").is_some(),
-            }
-        {
-            return Err(Error::invalid_params());
-        }
-        controls.goal = Some(control);
+        controls.goal = Some(parse_goal_control(value)?);
     }
     if let Some(value) = meta.get("sessionConfig") {
         #[derive(Deserialize)]
@@ -374,12 +410,26 @@ pub(crate) fn model_capabilities_v2(
     })
 }
 
+fn goal_capability() -> Value {
+    let actions = ["set", "pause", "resume", "clear"];
+    json!({
+        "version": 1,
+        "actions": actions,
+        "controlActions": ["pause", "clear"],
+        "promptActions": actions
+    })
+}
+
 pub(crate) fn capabilities_v2(
     declarations: &Declarations,
     session_title: bool,
     rate_limits: bool,
+    goals: bool,
 ) -> Option<acp::Meta> {
     let mut entries = Vec::new();
+    if goals {
+        entries.push((crate::protocol::GOAL, goal_capability()));
+    }
     if declarations.lody && session_title {
         entries.push((crate::protocol::SESSION_TITLE, json!({"version":1})));
     }
@@ -410,10 +460,7 @@ pub(crate) fn capabilities(
         value["usage"] = json!({"version":1});
     }
     if goals {
-        let actions = ["set", "pause", "resume", "clear"];
-        value[crate::protocol::GOAL] = json!({
-            "version":1, "actions":actions, "controlActions":["pause","clear"], "promptActions":actions
-        });
+        value[crate::protocol::GOAL] = goal_capability();
     }
     if session_title {
         value["sessionTitle"] = json!({"version":1});
