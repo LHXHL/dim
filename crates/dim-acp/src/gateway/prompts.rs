@@ -874,11 +874,7 @@ impl Gateway {
         } else {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
-            let blocks = if goal.is_some() {
-                Vec::new()
-            } else {
-                r.prompt
-            };
+            let blocks = if goal.is_some() { Vec::new() } else { r.prompt };
             s.v2.pending.push(Pending {
                 token,
                 key,
@@ -1315,14 +1311,7 @@ impl Gateway {
                     if let Some(pending) = self.resumes.get_mut(&id) {
                         pending.update(update, None)?;
                     } else {
-                        self.outbox.notify(
-                            &self.cx,
-                            "session/update",
-                            encode_native(v2::UpdateSessionNotification::new(
-                                id.clone(),
-                                update,
-                            ))?,
-                        )?;
+                        self.update_v2(&id, update)?;
                     }
                 }
                 self.start_command(id.clone());

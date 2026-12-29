@@ -556,7 +556,10 @@ impl Tools {
         updates
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit per-event projection inputs")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit per-event projection inputs"
+    )]
     pub(in crate::gateway) fn event(
         &mut self,
         current: &str,

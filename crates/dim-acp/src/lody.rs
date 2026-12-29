@@ -146,6 +146,18 @@ fn parse_goal_control(value: &Value) -> Result<Action, Error> {
     Ok(control)
 }
 
+fn extension_field<'a>(meta: Option<&'a v2::Meta>, top: &str, legacy: &str) -> Option<&'a Value> {
+    let meta = meta?;
+    let key = format!("{}{top}", crate::protocol::LODY_PREFIX);
+    match meta.get(&key) {
+        Some(value) => Some(value),
+        None => meta
+            .get(crate::protocol::LODY)
+            .and_then(Value::as_object)
+            .and_then(|lody| lody.get(legacy)),
+    }
+}
+
 pub(crate) fn goal_control_v2(
     meta: Option<&v2::Meta>,
     declared: bool,
@@ -154,22 +166,7 @@ pub(crate) fn goal_control_v2(
     if !declared {
         return Ok(None);
     }
-    let Some(meta) = meta else {
-        return Ok(None);
-    };
-    let top = format!(
-        "{}{}",
-        crate::protocol::LODY_PREFIX,
-        crate::protocol::GOAL_CONTROL
-    );
-    let value = match meta.get(&top) {
-        Some(value) => Some(value),
-        None => meta
-            .get(crate::protocol::LODY)
-            .and_then(Value::as_object)
-            .and_then(|lody| lody.get("goalControl")),
-    };
-    let Some(value) = value else {
+    let Some(value) = extension_field(meta, crate::protocol::GOAL_CONTROL, "goalControl") else {
         return Ok(None);
     };
     if !supported {
@@ -200,22 +197,7 @@ pub(crate) fn fork_turn_v2(
     if !declared {
         return Ok(None);
     }
-    let Some(meta) = meta else {
-        return Ok(None);
-    };
-    let top = format!(
-        "{}{}",
-        crate::protocol::LODY_PREFIX,
-        crate::protocol::FORK_AT_TURN
-    );
-    let value = match meta.get(&top) {
-        Some(value) => Some(value),
-        None => meta
-            .get(crate::protocol::LODY)
-            .and_then(Value::as_object)
-            .and_then(|lody| lody.get("forkAtTurn")),
-    };
-    match value {
+    match extension_field(meta, crate::protocol::FORK_AT_TURN, "forkAtTurn") {
         Some(value) => parse_fork_turn(value),
         None => Ok(None),
     }

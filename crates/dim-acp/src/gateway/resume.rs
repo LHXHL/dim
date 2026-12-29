@@ -985,7 +985,10 @@ async fn refresh_config(
     Ok(cut)
 }
 
-#[expect(clippy::too_many_arguments, reason = "explicit resume preparation inputs")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit resume preparation inputs"
+)]
 async fn prepare(
     rpc: &Rpc,
     id: &str,
