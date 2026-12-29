@@ -1384,6 +1384,7 @@ struct InspectMcp {
 struct InspectMcpServer {
     name: String,
     transport: String,
+    enabled: bool,
     source: String,
     source_file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1521,9 +1522,9 @@ async fn inspect_installed(
     }
     if mode == Some("native") {
         let native = send_rpc(client, "plugin.list", json!({})).await?;
-        let item = find_native_plugin(&native, id)
+        let (item, matched_candidate) = find_native_plugin(&native, id)
             .ok_or_else(|| format!("native plugin {:?} not found", safe(id)))?;
-        return Ok(inspect_from_native_rpc(item));
+        return Ok(inspect_from_native_rpc(item, matched_candidate));
     }
     let native = send_rpc(client, "plugin.list", json!({})).await?;
     let native_match = find_native_plugin(&native, id);
@@ -1543,21 +1544,31 @@ async fn inspect_installed(
         let result = call_compat(client, "compat_plugin.inspect", json!({"name": id})).await?;
         return Ok(inspect_from_compat_rpc(&result));
     }
-    if let Some(item) = native_match {
-        return Ok(inspect_from_native_rpc(item));
+    if let Some((item, matched_candidate)) = native_match {
+        return Ok(inspect_from_native_rpc(item, matched_candidate));
     }
     Err(format!("plugin {:?} not found", safe(id)).into())
 }
 
-fn find_native_plugin<'a>(plugins: &'a Value, target: &str) -> Option<&'a Value> {
-    plugins.as_array().into_iter().flatten().find(|item| {
-        item["name"].as_str() == Some(target)
-            || item["candidates"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|candidate| candidate["id"].as_str() == Some(target))
-    })
+fn find_native_plugin<'a>(
+    plugins: &'a Value,
+    target: &str,
+) -> Option<(&'a Value, Option<&'a Value>)> {
+    let items = plugins.as_array()?;
+    for item in items {
+        if let Some(candidate) = item["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|candidate| candidate["id"].as_str() == Some(target))
+        {
+            return Some((item, Some(candidate)));
+        }
+    }
+    items
+        .iter()
+        .find(|item| item["name"].as_str() == Some(target))
+        .map(|item| (item, None))
 }
 
 fn inspect_from_compat_rpc(value: &Value) -> InspectReport {
@@ -1571,7 +1582,8 @@ fn inspect_from_compat_rpc(value: &Value) -> InspectReport {
     };
     let mut report = if let Some(root) = value["root"].as_str()
         && let Ok(real_root) = std::fs::canonicalize(root)
-        && let Ok(disk_report) = inspect_compat_dir(&real_root, None, true, enabled, origin.clone())
+        && let Ok(disk_report) =
+            inspect_compat_dir(&real_root, None, true, enabled, origin.clone(), None)
     {
         disk_report
     } else {
@@ -1647,26 +1659,41 @@ fn inspect_from_compat_rpc(value: &Value) -> InspectReport {
     report
 }
 
-fn inspect_from_native_rpc(item: &Value) -> InspectReport {
+fn inspect_from_native_rpc(item: &Value, matched_candidate: Option<&Value>) -> InspectReport {
     let name = item["name"].as_str().unwrap_or("-").to_owned();
-    let enabled = Some(item["off"] != true);
-    let state = if item["off"] == true {
-        "disabled".to_owned()
-    } else {
-        "enabled".to_owned()
-    };
     let active_use = item["use"].as_str();
-    let candidate = item["candidates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|candidate| active_use.is_some() && candidate["id"].as_str() == active_use)
+    let candidate = matched_candidate
+        .or_else(|| {
+            item["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|candidate| active_use.is_some() && candidate["id"].as_str() == active_use)
+        })
         .or_else(|| item["candidates"].as_array().and_then(|arr| arr.first()));
+    let candidate_id = candidate.and_then(|c| c["id"].as_str());
+    let is_active_candidate = match (candidate_id, active_use) {
+        (Some(id), Some(active)) => id == active,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    let enabled = Some(item["off"] != true && is_active_candidate);
+    let state = if enabled == Some(true) {
+        "enabled".to_owned()
+    } else {
+        "disabled".to_owned()
+    };
+    let origin = candidate_id.or(active_use).map(str::to_owned);
     if let Some(path) = candidate.and_then(|c| c["source"]["path"].as_str())
         && let Ok(real_root) = std::fs::canonicalize(path)
-        && let Ok(mut disk_report) = inspect_native_dir(&real_root, None, true, enabled)
+        && let Ok(mut disk_report) = inspect_native_dir(&real_root, None, true, enabled, None)
     {
-        if let Some(error) = item["error"].as_str() {
+        disk_report.origin = origin;
+        if let Some(error) = candidate.and_then(|c| c["error"].as_str()).or_else(|| {
+            is_active_candidate
+                .then(|| item["error"].as_str())
+                .flatten()
+        }) {
             disk_report.errors.push(error.to_owned());
         }
         return disk_report;
@@ -1681,7 +1708,7 @@ fn inspect_from_native_rpc(item: &Value) -> InspectReport {
     if kinds.contains(&"code") {
         components.code = Some(InspectCode {
             state: state.clone(),
-            entry: active_use.unwrap_or("builtin").to_owned(),
+            entry: candidate_id.or(active_use).unwrap_or("builtin").to_owned(),
             isolated: false,
         });
     }
@@ -1715,7 +1742,11 @@ fn inspect_from_native_rpc(item: &Value) -> InspectReport {
         });
     }
     let mut errors = Vec::new();
-    if let Some(error) = item["error"].as_str() {
+    if let Some(error) = candidate.and_then(|c| c["error"].as_str()).or_else(|| {
+        is_active_candidate
+            .then(|| item["error"].as_str())
+            .flatten()
+    }) {
         errors.push(error.to_owned());
     }
     InspectReport {
@@ -1725,7 +1756,7 @@ fn inspect_from_native_rpc(item: &Value) -> InspectReport {
         root: None,
         installed: true,
         enabled,
-        origin: active_use.map(str::to_owned),
+        origin,
         description: None,
         components,
         warnings: Vec::new(),
@@ -1764,15 +1795,25 @@ fn inspect_local_dir(
                 .into(),
         );
     }
+    let explicit_format = (has_native && has_compat).then_some(mode).flatten();
     match mode {
         Some("native") if !has_native => Err("no dim-plugin.json found in directory".into()),
         Some("compat") if !has_compat => Err(
             "no .codex-plugin/plugin.json or .claude-plugin/plugin.json found in directory".into(),
         ),
-        Some("native") => inspect_native_dir(&real_root, display_target, false, None),
-        Some("compat") => inspect_compat_dir(&real_root, display_target, false, None, None),
-        _ if has_compat => inspect_compat_dir(&real_root, display_target, false, None, None),
-        _ => inspect_native_dir(&real_root, display_target, false, None),
+        Some("native") => {
+            inspect_native_dir(&real_root, display_target, false, None, explicit_format)
+        }
+        Some("compat") => inspect_compat_dir(
+            &real_root,
+            display_target,
+            false,
+            None,
+            None,
+            explicit_format,
+        ),
+        _ if has_compat => inspect_compat_dir(&real_root, display_target, false, None, None, None),
+        _ => inspect_native_dir(&real_root, display_target, false, None, None),
     }
 }
 
@@ -1852,13 +1893,12 @@ fn inspect_mcp_file_component(
     state: &str,
     warnings: &mut Vec<InspectWarning>,
 ) -> Option<InspectMcp> {
-    let real_root_str = real_root.to_string_lossy();
     match resolve_inside_root(real_root, rel) {
         Ok(file) if file.is_file() => {
-            let (servers, mcp_warnings) = inspect_mcp_file(&file, rel, field, &real_root_str);
+            let (servers, mcp_warnings) = inspect_mcp_file(&file, rel, field, real_root);
             warnings.extend(mcp_warnings);
             (!servers.is_empty()).then(|| InspectMcp {
-                state: state.to_owned(),
+                state: effective_mcp_state(state, &servers),
                 inline: false,
                 source_file: rel.to_owned(),
                 servers,
@@ -1878,18 +1918,45 @@ fn inspect_mcp_file_component(
     }
 }
 
+fn effective_mcp_state(bundle_state: &str, servers: &[InspectMcpServer]) -> String {
+    if bundle_state == "disabled" || servers.iter().all(|server| !server.enabled) {
+        "disabled".to_owned()
+    } else {
+        bundle_state.to_owned()
+    }
+}
+
+fn format_cli_target(target: &str) -> String {
+    if target.chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"' | '\\' | '$' | '`' | '&' | '|' | ';' | '(' | ')' | '<' | '>'
+            )
+    }) {
+        format!("'{}'", target.replace('\'', "'\\''"))
+    } else {
+        target.to_owned()
+    }
+}
+
 fn default_install_options(
     real_root: &Path,
     display_target: Option<&str>,
     installed: bool,
+    explicit_format: Option<&str>,
 ) -> Option<InspectInstallOptions> {
     (!installed).then(|| {
-        let target = display_target
+        let raw_target = display_target
             .map(str::to_owned)
             .unwrap_or_else(|| real_root.display().to_string());
+        let target = format_cli_target(&raw_target);
+        let format_flag = explicit_format
+            .map(|fmt| format!(" --format {fmt}"))
+            .unwrap_or_default();
         InspectInstallOptions {
-            no_enable: format!("dimcode plugin install {target} --no-enable"),
-            default: format!("dimcode plugin install {target}"),
+            no_enable: format!("dimcode plugin install {target}{format_flag} --no-enable"),
+            default: format!("dimcode plugin install {target}{format_flag}"),
         }
     })
 }
@@ -1900,6 +1967,7 @@ fn inspect_compat_dir(
     installed: bool,
     enabled: Option<bool>,
     origin: Option<String>,
+    explicit_format: Option<&str>,
 ) -> Result<InspectReport> {
     let (format, manifest_rel) = if real_root
         .join(".codex-plugin")
@@ -1959,15 +2027,14 @@ fn inspect_compat_dir(
         components.hooks = inspect_hooks_component(real_root, &rel, explicit, state, &mut warnings);
     }
 
-    let real_root_str = real_root.to_string_lossy();
     match manifest.get("mcpServers") {
         Some(Value::Object(inline_map)) => {
             let (servers, mcp_warnings) =
-                inspect_mcp_server_map(inline_map, "inline", manifest_rel, &real_root_str);
+                inspect_mcp_server_map(inline_map, "inline", manifest_rel, real_root);
             warnings.extend(mcp_warnings);
             if !servers.is_empty() {
                 components.mcp = Some(InspectMcp {
-                    state: state.to_owned(),
+                    state: effective_mcp_state(state, &servers),
                     inline: true,
                     source_file: manifest_rel.to_owned(),
                     servers,
@@ -2049,7 +2116,12 @@ fn inspect_compat_dir(
         components,
         warnings,
         errors: Vec::new(),
-        install_options: default_install_options(real_root, display_target, installed),
+        install_options: default_install_options(
+            real_root,
+            display_target,
+            installed,
+            explicit_format,
+        ),
     })
 }
 
@@ -2058,6 +2130,7 @@ fn inspect_native_dir(
     display_target: Option<&str>,
     installed: bool,
     enabled: Option<bool>,
+    explicit_format: Option<&str>,
 ) -> Result<InspectReport> {
     let manifest_path = resolve_inside_root(real_root, "dim-plugin.json")
         .map_err(|message| format!("invalid manifest path: {message}"))?;
@@ -2136,7 +2209,12 @@ fn inspect_native_dir(
         components,
         warnings,
         errors: Vec::new(),
-        install_options: default_install_options(real_root, display_target, installed),
+        install_options: default_install_options(
+            real_root,
+            display_target,
+            installed,
+            explicit_format,
+        ),
     })
 }
 
@@ -2280,7 +2358,7 @@ fn inspect_mcp_file(
     file: &Path,
     source_file: &str,
     field: &str,
-    bundle_root: &str,
+    real_root: &Path,
 ) -> (Vec<InspectMcpServer>, Vec<InspectWarning>) {
     let raw_text = match std::fs::read_to_string(file) {
         Ok(text) => text,
@@ -2331,85 +2409,271 @@ fn inspect_mcp_file(
             )],
         );
     };
-    inspect_mcp_server_map(servers_map, "file", source_file, bundle_root)
+    inspect_mcp_server_map(servers_map, "file", source_file, real_root)
+}
+
+fn validate_string_map(value: Option<&Value>, label: &str) -> std::result::Result<(), String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let Some(map) = value.as_object() else {
+        return Err(format!("{label} must be an object of strings"));
+    };
+    for (key, entry) in map {
+        if !entry.is_string() {
+            return Err(format!("{label}.{key} must be a string"));
+        }
+    }
+    Ok(())
+}
+
+fn is_absolute_http_url(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.chars().any(char::is_whitespace)
+}
+
+fn validate_mcp_timeout(obj: &Map<String, Value>) -> std::result::Result<(), String> {
+    let raw = obj
+        .get("timeout")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("timeoutMs").filter(|v| !v.is_null()));
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let Some(number) = raw.as_f64().filter(|n| n.is_finite()) else {
+        return Err("timeout must be a finite number".into());
+    };
+    let ms = number.round();
+    if !(1_000.0..=86_400_000.0).contains(&ms) {
+        return Err("timeout must be between 1000 and 86400000 ms".into());
+    }
+    Ok(())
 }
 
 fn inspect_mcp_server_map(
     servers_map: &Map<String, Value>,
     source: &str,
     source_file: &str,
-    bundle_root: &str,
+    real_root: &Path,
 ) -> (Vec<InspectMcpServer>, Vec<InspectWarning>) {
+    let bundle_root = real_root.to_string_lossy();
     let mut servers = Vec::new();
     let mut warnings = Vec::new();
     for (id, entry) in servers_map {
         if id.trim().is_empty() {
-            warnings.push(InspectWarning {
-                code: "invalid_component".into(),
-                field: Some("mcpServers".into()),
-                message: "skipped MCP server with empty id".into(),
-            });
+            warnings.push(warn_component(
+                "mcpServers",
+                "skipped MCP server with empty id",
+            ));
             continue;
         }
         let Some(obj) = entry.as_object() else {
-            warnings.push(InspectWarning {
-                code: "invalid_component".into(),
-                field: Some("mcpServers".into()),
-                message: format!("MCP server {id}: expected JSON object"),
-            });
+            warnings.push(warn_component(
+                "mcpServers",
+                format!("MCP server {id}: expected JSON object"),
+            ));
             continue;
         };
+        if obj.contains_key("$generation") {
+            warnings.push(warn_component(
+                "mcpServers",
+                format!("MCP server {id}: reserved field $generation is not allowed"),
+            ));
+            continue;
+        }
+        if let Some(oauth_resource) = obj.get("oauth_resource").filter(|v| !v.is_null())
+            && !oauth_resource.as_str().is_some_and(is_absolute_http_url)
+        {
+            warnings.push(warn_component(
+                "mcpServers",
+                format!("MCP server {id}: oauth_resource must be an absolute http(s) URL"),
+            ));
+            continue;
+        }
+        let has_headers = obj.get("headers").is_some_and(|v| !v.is_null());
+        let has_http_headers = obj.get("http_headers").is_some_and(|v| !v.is_null());
+        if has_headers && has_http_headers {
+            warnings.push(warn_component(
+                "mcpServers",
+                format!("MCP server {id}: cannot specify both headers and http_headers"),
+            ));
+            continue;
+        }
         let command = obj
             .get("command")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|cmd| substitute_plugin_root_vars(cmd, bundle_root));
+            .map(|cmd| substitute_plugin_root_vars(cmd, &bundle_root));
         let url = obj
             .get("url")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let transport = match obj.get("type").and_then(Value::as_str) {
-            Some("stdio") => "stdio",
-            Some("http" | "streamable-http") => "http",
-            Some("sse") => "sse",
-            Some(other) => {
-                warnings.push(InspectWarning {
-                    code: "invalid_component".into(),
-                    field: Some("mcpServers".into()),
-                    message: format!("MCP server {id}: unsupported transport type {other:?}"),
-                });
+        let transport = match obj.get("type") {
+            Some(Value::String(raw_type)) => match raw_type.as_str() {
+                "stdio" => "stdio",
+                "http" | "streamable-http" => "http",
+                "sse" => "sse",
+                other => {
+                    warnings.push(warn_component(
+                        "mcpServers",
+                        format!("MCP server {id}: unsupported transport type {other:?}"),
+                    ));
+                    continue;
+                }
+            },
+            None | Some(Value::Null) if command.is_some() => "stdio",
+            None | Some(Value::Null) if url.is_some() => "http",
+            None | Some(Value::Null) => {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: missing type, command, or url"),
+                ));
                 continue;
             }
-            None if command.is_some() => "stdio",
-            None if url.is_some() => "http",
-            None => {
-                warnings.push(InspectWarning {
-                    code: "invalid_component".into(),
-                    field: Some("mcpServers".into()),
-                    message: format!("MCP server {id}: missing type, command, or url"),
-                });
+            Some(_) => {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: type must be a string"),
+                ));
                 continue;
             }
         };
-        let args = obj
-            .get("args")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|arg| substitute_plugin_root_vars(arg, bundle_root))
-            .collect();
+        let enabled = match obj.get("enabled") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: enabled must be a boolean"),
+                ));
+                continue;
+            }
+        };
+        if let Err(error) = validate_mcp_timeout(obj) {
+            warnings.push(warn_component(
+                "mcpServers",
+                format!("MCP server {id}: {error}"),
+            ));
+            continue;
+        }
+        let mut args = Vec::new();
+        if transport == "stdio" {
+            if command.is_none() {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: stdio server requires a non-empty command"),
+                ));
+                continue;
+            }
+            if let Some(raw_args) = obj.get("args").filter(|v| !v.is_null()) {
+                let Some(items) = raw_args.as_array() else {
+                    warnings.push(warn_component(
+                        "mcpServers",
+                        format!("MCP server {id}: args must be an array of strings"),
+                    ));
+                    continue;
+                };
+                if !items.iter().all(Value::is_string) {
+                    warnings.push(warn_component(
+                        "mcpServers",
+                        format!("MCP server {id}: args must be an array of strings"),
+                    ));
+                    continue;
+                }
+                args = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|arg| substitute_plugin_root_vars(arg, &bundle_root))
+                    .collect();
+            }
+            if let Err(error) = validate_string_map(obj.get("env"), "env") {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: {error}"),
+                ));
+                continue;
+            }
+            if let Some(raw_cwd) = obj.get("cwd").filter(|v| !v.is_null()) {
+                let Some(cwd_text) = raw_cwd.as_str().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    warnings.push(warn_component(
+                        "mcpServers",
+                        format!("MCP server {id}: cwd must be a non-empty string"),
+                    ));
+                    continue;
+                };
+                let substituted = substitute_plugin_root_vars(cwd_text, &bundle_root);
+                let candidate = if Path::new(&substituted).is_absolute() {
+                    PathBuf::from(&substituted)
+                } else {
+                    real_root.join(&substituted)
+                };
+                if !candidate.is_dir() {
+                    warnings.push(warn_component(
+                        "mcpServers",
+                        format!("MCP server {id}: cwd directory does not exist: {cwd_text}"),
+                    ));
+                    continue;
+                }
+                match std::fs::canonicalize(&candidate) {
+                    Ok(real_cwd) if real_cwd.starts_with(real_root) => {}
+                    _ => {
+                        warnings.push(warn_component(
+                            "mcpServers",
+                            format!("MCP server {id}: cwd escapes plugin directory: {cwd_text}"),
+                        ));
+                        continue;
+                    }
+                }
+            }
+        } else {
+            if url.is_none() {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: remote server requires a non-empty url"),
+                ));
+                continue;
+            }
+            let headers_val = if has_http_headers {
+                obj.get("http_headers")
+            } else {
+                obj.get("headers")
+            };
+            if let Err(error) = validate_string_map(headers_val, "headers") {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: {error}"),
+                ));
+                continue;
+            }
+            if let Some(oauth) = obj.get("oauth").filter(|v| !v.is_null())
+                && !oauth.is_object()
+            {
+                warnings.push(warn_component(
+                    "mcpServers",
+                    format!("MCP server {id}: oauth must be an object"),
+                ));
+                continue;
+            }
+        }
         servers.push(InspectMcpServer {
             name: id.clone(),
             transport: transport.to_owned(),
+            enabled,
             source: source.to_owned(),
             source_file: source_file.to_owned(),
-            command,
+            command: if transport == "stdio" { command } else { None },
             args,
-            url,
+            url: if transport == "stdio" { None } else { url },
         });
     }
     (servers, warnings)
@@ -2492,35 +2756,15 @@ fn format_inspect_report(report: &InspectReport) -> String {
         ));
     }
     if let Some(mcp) = &report.components.mcp {
-        let count = mcp.servers.len();
-        let kind_label = if mcp.inline {
-            if count == 1 {
-                "inline server"
-            } else {
-                "inline servers"
-            }
-        } else if count == 1 {
-            "server"
-        } else {
-            "servers"
-        };
-        let names = mcp
+        let active_servers: Vec<&InspectMcpServer> =
+            mcp.servers.iter().filter(|server| server.enabled).collect();
+        let disabled_servers: Vec<&InspectMcpServer> = mcp
             .servers
             .iter()
-            .map(|server| format!("{:?}", safe(&server.name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let detail = if names.is_empty() {
-            format!("from {}", safe(&mcp.source_file))
-        } else {
-            format!("{names} from {}", safe(&mcp.source_file))
-        };
-        component_lines.push(format!(
-            "  mcp      {:<8}  {count} {kind_label} ({detail})",
-            safe(&mcp.state),
-        ));
-        for server in &mcp.servers {
-            let target = if let Some(command) = &server.command {
+            .filter(|server| !server.enabled)
+            .collect();
+        let format_server_target = |server: &InspectMcpServer| -> String {
+            if let Some(command) = &server.command {
                 if server.args.is_empty() {
                     safe(command)
                 } else {
@@ -2536,12 +2780,74 @@ fn format_inspect_report(report: &InspectReport) -> String {
                 safe(url)
             } else {
                 "-".to_owned()
+            }
+        };
+        if !active_servers.is_empty() || disabled_servers.is_empty() {
+            let count = active_servers.len();
+            let kind_label = if mcp.inline {
+                if count == 1 {
+                    "inline server"
+                } else {
+                    "inline servers"
+                }
+            } else if count == 1 {
+                "server"
+            } else {
+                "servers"
+            };
+            let names = active_servers
+                .iter()
+                .map(|server| format!("{:?}", safe(&server.name)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let detail = if names.is_empty() {
+                format!("from {}", safe(&mcp.source_file))
+            } else {
+                format!("{names} from {}", safe(&mcp.source_file))
             };
             component_lines.push(format!(
-                "                     - {} [{}]: {target}",
-                safe(&server.name),
-                safe(&server.transport),
+                "  mcp      {:<8}  {count} {kind_label} ({detail})",
+                safe(&mcp.state),
             ));
+            for server in &active_servers {
+                component_lines.push(format!(
+                    "                     - {} [{}]: {}",
+                    safe(&server.name),
+                    safe(&server.transport),
+                    format_server_target(server),
+                ));
+            }
+        }
+        if !disabled_servers.is_empty() {
+            let count = disabled_servers.len();
+            let kind_label = if mcp.inline {
+                if count == 1 {
+                    "inline server"
+                } else {
+                    "inline servers"
+                }
+            } else if count == 1 {
+                "server"
+            } else {
+                "servers"
+            };
+            let names = disabled_servers
+                .iter()
+                .map(|server| format!("{:?}", safe(&server.name)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            component_lines.push(format!(
+                "  mcp      disabled  {count} {kind_label} ({names} from {})",
+                safe(&mcp.source_file),
+            ));
+            for server in &disabled_servers {
+                component_lines.push(format!(
+                    "                     - {} [{}, disabled]: {}",
+                    safe(&server.name),
+                    safe(&server.transport),
+                    format_server_target(server),
+                ));
+            }
         }
     }
     if let Some(ui) = &report.components.ui {
@@ -3329,5 +3635,159 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&native_dir);
         let _ = std::fs::remove_dir_all(&codex_dir);
+    }
+
+    #[test]
+    fn inspect_native_rpc_preserves_inactive_candidate_selected_by_install_id() {
+        let dir_a = std::env::temp_dir().join(format!("dim-cli-cand-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("dim-cli-cand-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir_a.join("skills/a")).unwrap();
+        std::fs::write(dir_a.join("skills/a/SKILL.md"), "# Skill A\n").unwrap();
+        std::fs::write(
+            dir_a.join("dim-plugin.json"),
+            json!({
+                "name": "shared-slot",
+                "version": "1.0.0",
+                "skills": "skills"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(
+            dir_b.join("dim-plugin.json"),
+            json!({
+                "name": "shared-slot",
+                "version": "2.0.0",
+                "code": {"entry": "index.js"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let list = json!([{
+            "name": "shared-slot",
+            "use": "cand-a",
+            "off": false,
+            "candidates": [
+                {"id": "cand-a", "source": {"path": dir_a.display().to_string()}, "kinds": ["skills"]},
+                {"id": "cand-b", "source": {"path": dir_b.display().to_string()}, "kinds": ["code"]}
+            ]
+        }]);
+
+        let (item_b, cand_b) =
+            super::find_native_plugin(&list, "cand-b").expect("candidate b match");
+        let report_b = super::inspect_from_native_rpc(item_b, cand_b);
+        assert_eq!(report_b.version.as_deref(), Some("2.0.0"));
+        assert_eq!(report_b.enabled, Some(false));
+        assert_eq!(report_b.origin.as_deref(), Some("cand-b"));
+        assert!(report_b.components.code.is_some());
+        assert!(report_b.components.skills.is_none());
+
+        let (item_slot, cand_slot) =
+            super::find_native_plugin(&list, "shared-slot").expect("slot match");
+        assert!(cand_slot.is_none());
+        let report_slot = super::inspect_from_native_rpc(item_slot, cand_slot);
+        assert_eq!(report_slot.version.as_deref(), Some("1.0.0"));
+        assert_eq!(report_slot.enabled, Some(true));
+        assert!(report_slot.components.skills.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn inspect_compat_mcp_separates_disabled_warns_bad_cwd_and_quotes_hints() {
+        let dir =
+            std::env::temp_dir().join(format!("dim-cli-mcp preview-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(dir.join("workdir")).unwrap();
+        std::fs::write(
+            dir.join("dim-plugin.json"),
+            json!({"name": "dual-pack", "version": "0.1.0"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            json!({
+                "name": "dual-pack",
+                "version": "1.0.0",
+                "mcpServers": {
+                    "active-srv": {
+                        "command": "node",
+                        "args": ["server.js"],
+                        "cwd": "workdir"
+                    },
+                    "disabled-srv": {
+                        "command": "node",
+                        "args": ["off.js"],
+                        "enabled": false
+                    },
+                    "missing-cwd-srv": {
+                        "command": "node",
+                        "args": ["bad.js"],
+                        "cwd": "does-not-exist"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = inspect_local_dir(&dir, Some("./my dual pack"), Some("compat")).unwrap();
+        let mcp = report.components.mcp.as_ref().expect("mcp component");
+        assert_eq!(mcp.state, "enabled");
+        assert_eq!(mcp.servers.len(), 2, "{:?}", mcp.servers);
+        assert!(
+            mcp.servers
+                .iter()
+                .any(|s| s.name == "active-srv" && s.enabled)
+        );
+        assert!(
+            mcp.servers
+                .iter()
+                .any(|s| s.name == "disabled-srv" && !s.enabled)
+        );
+        assert!(!mcp.servers.iter().any(|s| s.name == "missing-cwd-srv"));
+        assert!(
+            report.warnings.iter().any(|w| {
+                w.code == "invalid_component"
+                    && w.message.contains("missing-cwd-srv")
+                    && w.message.contains("cwd directory does not exist")
+            }),
+            "{:?}",
+            report.warnings
+        );
+
+        let rendered = format_inspect_report(&report);
+        assert!(
+            rendered.contains(
+                r#"mcp      enabled   1 inline server ("active-srv" from .claude-plugin/plugin.json)"#
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"mcp      disabled  1 inline server ("disabled-srv" from .claude-plugin/plugin.json)"#
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- disabled-srv [stdio, disabled]: node off.js"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("missing-cwd-srv [stdio]"), "{rendered}");
+
+        let options = report.install_options.as_ref().expect("install options");
+        assert_eq!(
+            options.no_enable,
+            "dimcode plugin install './my dual pack' --format compat --no-enable"
+        );
+        assert_eq!(
+            options.default,
+            "dimcode plugin install './my dual pack' --format compat"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
