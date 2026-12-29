@@ -834,6 +834,22 @@ impl ModelDriver for AimuxDriver {
                     official_deepseek: official_deepseek.is_some(),
                 },
             )?;
+            if protocol == ModelProtocol::Gemini
+                && options
+                    .provider_options
+                    .as_ref()
+                    .and_then(|providers| providers.get("google"))
+                    .and_then(|google| google.get("thinkingConfig"))
+                    .and_then(|thinking| thinking.get("thinkingLevel"))
+                    .is_some_and(|level| level == "xhigh")
+            {
+                return Err(stream::error(
+                    AiMuxError::invalid_argument(
+                        "Invalid argument for parameter providerOptions: invalid google provider options",
+                    ),
+                    &cancel,
+                ));
+            }
             let mut pending = self.recording.as_ref().and_then(|instance| {
                 instance.capture(|| {
                     request
