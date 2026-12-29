@@ -55,36 +55,65 @@ fn outcome_state(outcome: &dim_agent_types::CollaborationOutcome) -> StateUpdate
     }
 }
 
-struct Position {
-    branch: String,
-    sequence: u64,
-    started_at: u64,
-}
-
 #[derive(Default)]
-struct Request {
-    position: Option<Position>,
+struct Op {
+    branch: String,
     title: Option<String>,
+    member: Option<String>,
+    request: Option<(u64, u64)>,
+    delivery: Option<(u64, u64)>,
+    result: Option<(u64, u64)>,
+    outcome: Option<StateUpdate>,
+    pending: bool,
+    live: bool,
+    ended: bool,
+    stale: bool,
 }
 
-impl Request {
-    fn new(branch: &str, sequence: u64, started_at: u64, title: Option<String>) -> Self {
-        Self {
-            position: Some(Position {
-                branch: branch.to_owned(),
-                sequence,
-                started_at,
-            }),
-            title,
-        }
+impl Op {
+    fn merge(&mut self, other: Self) {
+        self.branch = other.branch;
+        self.title = other.title.or(self.title.take());
+        self.member = other.member.or(self.member.take());
+        self.request = self.request.or(other.request);
+        self.delivery = self.delivery.or(other.delivery);
+        self.result = self.result.or(other.result);
+        self.outcome = self.outcome.take().or(other.outcome);
+        self.ended |= other.ended;
+        self.live = !self.ended && (self.live || other.live);
+        self.pending = other.pending;
+        self.stale &= !other.pending;
     }
 
-    fn older_than(&self, other: &Self) -> bool {
-        match (&self.position, &other.position) {
-            (Some(a), Some(b)) if a.branch == b.branch => a.sequence < b.sequence,
-            (Some(a), Some(b)) => a.started_at < b.started_at,
-            (Some(_), None) => true,
-            _ => false,
+    fn interval(&self) -> Option<(u64, u64)> {
+        Some((
+            self.delivery.or(self.result)?.1,
+            self.result.or(self.delivery)?.1,
+        ))
+    }
+
+    fn strictly_older(&self, other: &Self) -> bool {
+        let settled = self.ended && !other.ended;
+        if self.branch == other.branch {
+            return match (
+                self.result.or(self.delivery),
+                other.result.or(other.delivery),
+            ) {
+                (Some(a), Some(b)) => a.0 < b.0,
+                _ => self
+                    .request
+                    .zip(other.request)
+                    .map_or(settled, |(a, b)| a.0 < b.0),
+            };
+        }
+        match (self.interval(), other.interval()) {
+            (Some(a), Some(b)) => a < b,
+            (Some((start, _)), None) => other.request.is_some_and(|(_, at)| start < at),
+            (None, Some((start, _))) => {
+                self.request.is_none_or(|(_, at)| at <= start)
+                    && (settled || self.stale && !other.ended)
+            }
+            (None, None) => settled || self.stale && !other.stale && !other.ended,
         }
     }
 }
@@ -95,33 +124,65 @@ struct Member {
     title: Option<String>,
     announced: bool,
     state: Option<StateUpdate>,
-    latest: Option<String>,
+    candidates: Vec<String>,
 }
 
 impl Member {
-    fn advance(
+    fn reconcile(
         &mut self,
-        ops: &HashMap<String, Request>,
-        op: &str,
-        state: Option<StateUpdate>,
-        title: Option<String>,
+        ops: &HashMap<String, Op>,
+        incoming: &[String],
+        snapshot: bool,
         sink: &mut Sink<'_>,
     ) {
-        if let Some(latest) = &self.latest {
-            if latest == op {
-                match (&self.state, &state) {
-                    (None, _) => {}
-                    (Some(StateUpdate::Idle(old)), Some(StateUpdate::Idle(new)))
-                        if old.stop_reason.is_none() && new.stop_reason.is_some() => {}
-                    (Some(StateUpdate::Idle(_)), _) => return,
-                    (_, Some(StateUpdate::Idle(_))) => {}
-                    _ => return,
-                }
-            } else if ops[op].older_than(&ops[latest]) {
-                return;
+        let previous = std::mem::take(&mut self.candidates);
+        let active = snapshot && incoming.iter().any(|id| ops[id].pending && !ops[id].ended);
+        for id in previous.iter().filter(|_| !active).chain(incoming) {
+            let op = &ops[id];
+            if self
+                .candidates
+                .iter()
+                .any(|other| other == id || op.strictly_older(&ops[other]))
+            {
+                continue;
             }
+            self.candidates
+                .retain(|other| !ops[other].strictly_older(op));
+            self.candidates.push(id.clone());
         }
-        self.latest = Some(op.to_owned());
+        let single = match self.candidates.as_slice() {
+            [] => return,
+            [id] => Some(&ops[id]),
+            ids => ids
+                .iter()
+                .find(|id| {
+                    let op = &ops[*id];
+                    !op.ended
+                        && op.interval().is_some()
+                        && ids.iter().all(|other| {
+                            other == *id
+                                || ops[other].ended && ops[other].interval() == op.interval()
+                        })
+                })
+                .map(|id| &ops[id]),
+        };
+        let state = if self.candidates.iter().all(|id| ops[id].ended) {
+            Some(
+                single
+                    .and_then(|op| op.outcome.clone())
+                    .unwrap_or_else(|| StateUpdate::Idle(v2::IdleStateUpdate::new())),
+            )
+        } else if single.is_some_and(|op| op.live) {
+            Some(StateUpdate::Running(v2::RunningStateUpdate::new()))
+        } else if self.state.is_none()
+            && single.is_some_and(|op| op.delivery.is_none() && !op.pending)
+        {
+            None
+        } else {
+            Some(unknown_state())
+        };
+        let title = single.and_then(|op| op.title.clone());
+        let state_changed = self.state != state;
         self.state = state;
         let changed = title.is_some() && title != self.title;
         if changed {
@@ -132,6 +193,7 @@ impl Member {
             self.announce(sink);
         }
         if let Sink::Live(sent) = sink
+            && (state_changed || changed)
             && let Some(state) = &self.state
         {
             self.report(state.clone(), was_announced && changed, sent);
@@ -168,9 +230,7 @@ impl Member {
 
 #[derive(Default)]
 pub(in crate::gateway) struct Subagents {
-    pending: HashMap<String, Request>,
-    ops: HashMap<String, Request>,
-    ended: HashSet<String>,
+    ops: HashMap<String, Op>,
     members: BTreeMap<String, Member>,
 }
 
@@ -204,12 +264,15 @@ impl Subagents {
         root: &str,
         session_id: &str,
         delegation_id: &str,
+        branch: &str,
         sent: &mut Vec<Sent>,
     ) -> String {
-        if !self.ops.contains_key(delegation_id) {
-            self.pending.entry(delegation_id.to_owned()).or_default();
+        let op = self.op(branch, delegation_id);
+        if !op.ended {
+            op.member = Some(session_id.to_owned());
+            op.stale = false;
+            self.register(root, delegation_id, &mut Sink::Live(sent));
         }
-        self.register(root, session_id, delegation_id, None, &mut Sink::Live(sent));
         let member = self.members.get_mut(session_id).unwrap();
         if !member.announced {
             member.announce(&mut Sink::Live(sent));
@@ -235,11 +298,12 @@ impl Subagents {
         sent: &mut Vec<Sent>,
     ) {
         let op = match &event.content {
+            EventContent::CollaborationRequest(_) => &event.id,
             EventContent::CollaborationDelivered(data) => &data.op_event_id,
             EventContent::CollaborationResult(data) => &data.request_event_id,
             _ => return,
         };
-        if self.ops.contains_key(op) || self.pending.contains_key(op) {
+        if self.ops.contains_key(op) {
             self.event(root, branch, event, sent);
         }
     }
@@ -254,36 +318,16 @@ impl Subagents {
         self.apply_event(root, branch, event, &mut Sink::Replay(updates));
     }
 
-    fn remember(&mut self, op: &str, request: Request) {
-        if let Some(known) = self.ops.get_mut(op) {
-            if known.position.is_none() {
-                *known = request;
-            }
-        } else if !self.ended.contains(op) {
-            self.pending.insert(op.to_owned(), request);
-        }
+    fn op(&mut self, branch: &str, id: &str) -> &mut Op {
+        self.ops.entry(id.to_owned()).or_insert_with(|| Op {
+            branch: branch.to_owned(),
+            ..Op::default()
+        })
     }
 
-    fn register(
-        &mut self,
-        root: &str,
-        session_id: &str,
-        op: &str,
-        state: Option<StateUpdate>,
-        sink: &mut Sink<'_>,
-    ) {
-        if let Some(request) = self.pending.remove(op) {
-            self.ops.insert(op.to_owned(), request);
-        }
-        let Some(request) = self.ops.get(op) else {
-            return;
-        };
-        if self.ended.contains(op)
-            && state.is_some()
-            && !matches!(state, Some(StateUpdate::Idle(_)))
-        {
-            return;
-        }
+    fn register(&mut self, root: &str, id: &str, sink: &mut Sink<'_>) {
+        let (key, op) = self.ops.get_key_value(id).unwrap();
+        let Some(session_id) = &op.member else { return };
         let member = self
             .members
             .entry(session_id.to_owned())
@@ -291,49 +335,65 @@ impl Subagents {
                 session: child_id(root, session_id),
                 ..Member::default()
             });
-        member.advance(&self.ops, op, state, request.title.clone(), sink);
+        member.reconcile(
+            &self.ops,
+            std::slice::from_ref(key),
+            matches!(sink, Sink::Snapshot),
+            sink,
+        );
+    }
+
+    pub(in crate::gateway) fn remember_request(&mut self, branch: &str, event: &Event) {
+        if let EventContent::CollaborationRequest(data) = &event.content {
+            let op = self.op(branch, &event.id);
+            op.request = Some((event.sequence, event.create_at));
+            op.title = data.title.clone();
+        }
     }
 
     fn apply_event(&mut self, root: &str, branch: &str, event: &Event, sink: &mut Sink<'_>) {
-        match &event.content {
-            EventContent::CollaborationRequest(data) => self.remember(
-                &event.id,
-                Request::new(branch, event.sequence, event.create_at, data.title.clone()),
-            ),
-            EventContent::CollaborationDelivered(data) => match &data.delivery {
-                dim_agent_types::CollaborationDelivery::Ok { session_id, .. } => {
-                    let state = match sink {
-                        Sink::Live(_) => StateUpdate::Running(v2::RunningStateUpdate::new()),
-                        _ => unknown_state(),
-                    };
-                    self.register(root, session_id, &data.op_event_id, Some(state), sink);
-                }
-                dim_agent_types::CollaborationDelivery::Error { .. } => {
-                    self.pending.remove(&data.op_event_id);
-                }
-            },
-            EventContent::CollaborationResult(data) => {
-                self.ended.insert(data.request_event_id.clone());
-                self.register(
-                    root,
-                    &data.session_id,
-                    &data.request_event_id,
-                    Some(outcome_state(&data.outcome)),
-                    sink,
-                );
+        let position = Some((event.sequence, event.create_at));
+        let id = match &event.content {
+            EventContent::CollaborationRequest(_) => {
+                self.remember_request(branch, event);
+                &event.id
             }
-            _ => {}
-        }
+            EventContent::CollaborationDelivered(data) => {
+                let dim_agent_types::CollaborationDelivery::Ok { session_id, .. } = &data.delivery
+                else {
+                    self.ops.remove(&data.op_event_id);
+                    return;
+                };
+                let Some(op) = self.ops.get_mut(&data.op_event_id) else {
+                    return;
+                };
+                op.delivery = op.delivery.or(position);
+                op.member = Some(session_id.clone());
+                op.live |= !op.ended && matches!(sink, Sink::Live(_));
+                &data.op_event_id
+            }
+            EventContent::CollaborationResult(data) => {
+                let op = self.op(branch, &data.request_event_id);
+                op.result = op.result.or(position);
+                op.member = Some(data.session_id.clone());
+                op.ended = true;
+                op.live = false;
+                op.outcome
+                    .get_or_insert_with(|| outcome_state(&data.outcome));
+                &data.request_event_id
+            }
+            _ => return,
+        };
+        self.register(root, id, sink);
     }
 
     pub(in crate::gateway) fn leave_ancestor(&mut self) {
+        self.ops.retain(|_, op| op.ended);
         for member in self.members.values_mut() {
-            if !matches!(member.state, Some(StateUpdate::Idle(_))) {
-                member.latest = None;
-                member.state = None;
-            }
+            member.candidates.retain(|id| self.ops.contains_key(id));
+            member.state = None;
+            member.reconcile(&self.ops, &[], false, &mut Sink::Snapshot);
         }
-        self.pending.clear();
     }
 
     pub(in crate::gateway) fn sync_pending(
@@ -349,26 +409,16 @@ impl Subagents {
             ) {
                 continue;
             }
-            self.remember(
-                &delegation.event_id,
-                Request::new(
-                    branch,
-                    delegation.sequence,
-                    delegation.started_at,
-                    delegation.request.title.clone(),
-                ),
-            );
+            let op = self.op(branch, &delegation.event_id);
+            op.request = Some((delegation.sequence, delegation.started_at));
+            op.title = delegation.request.title.clone();
             if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
                 &delegation.delivery
             {
-                self.register(
-                    root,
-                    session_id,
-                    &delegation.event_id,
-                    Some(unknown_state()),
-                    &mut Sink::Snapshot,
-                );
+                op.member = Some(session_id.clone());
+                op.pending = true;
             }
+            self.register(root, &delegation.event_id, &mut Sink::Snapshot);
         }
     }
 
@@ -397,59 +447,39 @@ impl Subagents {
         checked_branches: &HashMap<String, u64>,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
-        for (op, request) in snapshot.ops {
-            self.pending.remove(&op);
-            self.ops.insert(op, request);
+        for op in self.ops.values_mut() {
+            op.pending = false;
         }
-        for op in snapshot.ended {
-            self.pending.remove(&op);
-            self.ended.insert(op);
+        for (id, op) in snapshot.ops {
+            self.ops.entry(id).or_default().merge(op);
+        }
+        for op in self.ops.values_mut() {
+            if !op.ended
+                && op.member.is_some()
+                && !op.pending
+                && checked_branches.get(&op.branch).is_some_and(|through| {
+                    op.result
+                        .or(op.delivery)
+                        .or(op.request)
+                        .is_none_or(|(seq, _)| seq <= *through)
+                })
+            {
+                op.ended = true;
+                op.live = false;
+            }
         }
         for (id, next) in &snapshot.members {
-            let member = self.members.entry(id.clone()).or_insert_with(|| Member {
+            self.members.entry(id.clone()).or_insert_with(|| Member {
                 session: next.session.clone(),
                 ..Member::default()
             });
-            if let Some(op) = &next.latest {
-                if !self.ended.contains(op) || matches!(next.state, Some(StateUpdate::Idle(_))) {
-                    member.advance(
-                        &self.ops,
-                        op,
-                        next.state.clone(),
-                        next.title.clone(),
-                        &mut Sink::Live(&mut sent),
-                    );
-                }
-            } else if !member.announced {
-                member.title = next.title.clone();
-                member.announce(&mut Sink::Live(&mut sent));
-            }
         }
         for (id, member) in &mut self.members {
-            let Some(op) = &member.latest else { continue };
-            if !matches!(member.state, Some(StateUpdate::Idle(_)))
-                && let Some(position) = &self.ops[op].position
-                && checked_branches
-                    .get(&position.branch)
-                    .is_some_and(|through| position.sequence <= *through)
-                && !snapshot.pending.contains_key(op)
-                && snapshot
-                    .members
-                    .get(id)
-                    .and_then(|next| next.latest.as_ref())
-                    != Some(op)
-            {
-                self.ended.insert(op.clone());
-                let state = StateUpdate::Idle(v2::IdleStateUpdate::new());
-                member.state = Some(state.clone());
-                if !member.announced {
-                    member.announce(&mut Sink::Live(&mut sent));
-                }
-                member.report(state, false, &mut sent);
-            }
-        }
-        for (op, request) in snapshot.pending {
-            self.remember(&op, request);
+            let incoming = snapshot
+                .members
+                .get(id)
+                .map_or(&[][..], |next| next.candidates.as_slice());
+            member.reconcile(&self.ops, incoming, true, &mut Sink::Live(&mut sent));
         }
         sent
     }
@@ -503,17 +533,12 @@ impl Subagents {
 
     pub(in crate::gateway) fn disconnected(&mut self) -> Vec<Sent> {
         let mut sent = Vec::new();
+        for op in self.ops.values_mut() {
+            op.live = false;
+            op.stale = !op.ended && op.interval().is_none();
+        }
         for member in self.members.values_mut() {
-            if member.announced
-                && matches!(
-                    member.state,
-                    Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
-                )
-            {
-                let state = unknown_state();
-                member.state = Some(state.clone());
-                member.report(state, false, &mut sent);
-            }
+            member.reconcile(&self.ops, &[], false, &mut Sink::Live(&mut sent));
         }
         sent
     }

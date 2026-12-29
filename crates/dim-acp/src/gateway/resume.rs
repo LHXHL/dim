@@ -1311,11 +1311,11 @@ async fn open_delegations(
     checked: &mut HashMap<String, u64>,
 ) -> Result<(), Error> {
     let Some(tree) = tree else { return Ok(()) };
-    for branch in tree
-        .branches
-        .iter()
-        .filter(|b| b.branch_id != skip && b.state != "ended")
-    {
+    for branch in tree.branches.iter().filter(|b| b.branch_id != skip) {
+        if branch.state == "ended" {
+            checked.insert(branch.branch_id.clone(), branch.head);
+            continue;
+        }
         let mut read = Read::new(session_id, &branch.branch_id);
         let delegations = read.delegations(rpc).await?;
         subagents.sync_pending(session_id, &branch.branch_id, &delegations);
