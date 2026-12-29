@@ -119,6 +119,41 @@ fn sample_decision_request(
 }
 
 #[tokio::test]
+async fn moonshotai_rejects_decisions_without_sending_state() {
+    check_unsupported_preset("moonshotai", "kimi-k2").await;
+}
+
+#[tokio::test]
+async fn alibaba_rejects_decisions_without_sending_state() {
+    check_unsupported_preset("alibaba", "qwen-plus").await;
+}
+
+async fn check_unsupported_preset(preset: &str, model: &str) {
+    let server = wiremock::MockServer::start().await;
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let host = root.get::<ModelHost>().unwrap();
+    let connection = ModelConnection::Http(HttpModelConnection {
+        protocol: ModelProtocol::OpenaiCompatible,
+        base_url: format!("{}/v1", server.uri()),
+        network: Default::default(),
+        headers: Default::default(),
+        bearer: None,
+        api_key: None,
+        preset: Some(preset.into()),
+    });
+    let request = sample_decision_request(preset, model, false);
+    let reply = host
+        .0
+        .decide(Arc::new(request), connection, CancellationToken::new())
+        .await;
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(matches!(reply, Err(HostError::Failed {
+        kind: HostErrorKind::Unsupported, model: Some(facts), ..
+    }) if facts.kind == ModelFailureKind::InvalidRequest));
+}
+
+#[tokio::test]
 async fn anthropic_keeps_approval_state_separate_from_questions() {
     check_approval_state(
         ModelProtocol::Anthropic,
