@@ -248,6 +248,9 @@ async fn respond(
         return Response::builder()
             .status(401)
             .header("content-type", "application/json")
+            .header("x-request-id", "fixture-request-id")
+            .header("x-unregistered", "private-response-value")
+            .header("set-cookie", "private-cookie-value")
             .body(Body::from(
                 r#"{"error":{"message":"Expired credential","code":"token_expired"}}"#,
             ))
@@ -1693,6 +1696,17 @@ async fn recorded_failures_and_cancellations_close_their_record() {
         assert_eq!(lines[0]["outcome"]["status"], "error");
         assert_eq!(lines[0]["outcome"]["errorDetail"]["type"], "forbidden");
         assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 401);
+        let headers = lines[0]["exchanges"][0]["response"]["headers"]
+            .as_array()
+            .unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|h| h["name"] == "x-request-id" && h["value"] == "fixture-request-id")
+        );
+        let line = lines[0].to_string();
+        assert!(!line.contains("private-response-value"));
+        assert!(!line.contains("private-cookie-value"));
         assert!(lines[0]["complete"].as_bool().unwrap());
 
         let mut broken = host

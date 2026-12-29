@@ -1,14 +1,14 @@
 use aimux_devtools::recording::{
-    Captured, Exchange, ForbiddenReason, JsonlRecorder, OutcomeRecord, OutcomeStatus,
-    RecordedOutcomeError, Recorder, RecorderFetchObserver, RecordingError,
+    CapturePolicy, Captured, Exchange, ForbiddenReason, JsonlRecorder, OutcomeRecord,
+    OutcomeStatus, RecordedOutcomeError, Recorder, RecorderFetchObserver, RecordingError,
 };
 use aimux_provider::{
     options::CallOptions,
     types::{FinishReasonUnified, Usage},
 };
 use aimux_provider_utils::{
-    DiagnosticScope, Fetch, FetchError, FetchFunction, FetchObserver, FetchRequest, FetchResponse,
-    observe_leaf,
+    DiagnosticScope, ExchangePolicy, ExchangePolicyLookup, Fetch, FetchError, FetchFunction,
+    FetchObserver, FetchRequest, FetchResponse, baseline_exchange_policy, observe_leaf,
 };
 use std::{
     path::Path,
@@ -49,6 +49,10 @@ fn redact_option_headers(value: &mut serde_json::Value) {
 }
 
 impl Recorder for Writer {
+    fn exchange_policy_lookup(&self) -> ExchangePolicyLookup {
+        self.sink().exchange_policy_lookup()
+    }
+
     fn record_input(&self, call_id: &str, options: &CallOptions, provider: &str, model_id: &str) {
         let mut options = options.clone();
         if let Some(headers) = &mut options.headers {
@@ -81,11 +85,6 @@ impl Recorder for Writer {
             aimux_provider_utils::redaction::sanitize_url_str(&exchange.request.url);
         for header in &mut exchange.request.headers {
             header.value = None;
-        }
-        if let Some(response) = &mut exchange.response {
-            for header in &mut response.headers {
-                header.value = None;
-            }
         }
         self.sink().record_exchange(call_id, &exchange);
     }
@@ -183,7 +182,14 @@ impl ModelRequestRecording {
         let next = match directory {
             Some(directory) => {
                 secure(directory)?;
-                let writer = JsonlRecorder::try_new(directory)?;
+                let writer = JsonlRecorder::try_new_with_options(
+                    directory,
+                    CapturePolicy::Payload,
+                    |provider| ExchangePolicy {
+                        nonsemantic_headers: &["x-request-id", "request-id", "x-amzn-requestid"],
+                        ..baseline_exchange_policy(provider)
+                    },
+                )?;
                 Some(Arc::new(Writer(Some(writer))) as Arc<dyn Recorder>)
             }
             None => None,
