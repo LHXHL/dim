@@ -1,4 +1,5 @@
 mod copy;
+pub(crate) mod message;
 pub mod terminal;
 pub use copy::{copy_local, native_writer, osc52, write_native};
 
@@ -206,6 +207,110 @@ mod native_flow {
             assert!(
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
+            let id = "ea2630c7-a0b7-4ad7-8cea-d0b930f8236e";
+            let comparison = "[Attached file: /x/notes.txt] compare a/b with [/other/notes.txt]";
+            let web = format!(
+                "[Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
+                 [Attached file: /tmp/projects]archive/db.session-files/{id}/a.txt]\n\
+                 [Attached file: /tmp/projects [old/db.session-files/{id}/b.txt]\n\
+                 [Attached file: /tmp/work [team]/archive [/backup]/db.session-files/{id}/c.txt]\n\
+                 [Attached file: /tmp/work] [/backup/db.session-files/{id}/d.txt]\n\
+                 [Attached file: /x/notes.txt] with [/x/db.session-files/{id}/notes.txt]\n\
+                 [Attached file: /x/notes.txt] compare a/b with [/x/db.session-files/{id}/e.txt]"
+            );
+            let labels = "[Attached file: notes.txt]\n[Attached file: a.txt]\n\
+                          [Attached file: b.txt]\n[Attached file: c.txt]\n\
+                          [Attached file: d.txt]\n[Attached file: notes.txt]\n\
+                          [Attached file: e.txt]";
+            let typed = format!(
+                "[setup](docs/setup.md) then read .session-files/{id}/notes.txt\n\
+                [typed](./.session-files/{id}/setup.md)\n{comparison}"
+            );
+            let mut plain = message::Message::new(
+                format!(
+                    "[Image #1] [note](<blob:session-files/{id}/a b>)\n\
+                    [Pasted text: /tmp/db.session-files/{id}/paste.txt (4 lines)]\n\
+                    {web}\n\
+                    file:///original\n@blob:session-files/{id}/paste.txt\n\
+                    [setup](./.session-files/setup.md)\n{typed}"
+                ),
+                false,
+            );
+            plain.files.push(crate::media::attachments::SentFile {
+                block: 0,
+                byte_offset: 0,
+                link: "note".into(),
+                path: paths[1].clone(),
+            });
+            assert!(plain.prepare_text());
+            assert!(plain.write(&board));
+            let items = board.pasteboardItems().unwrap();
+            assert_eq!(items.len(), 1);
+            let item = items.objectAtIndex(0);
+            assert_eq!(item.types().len(), 1);
+            assert_eq!(
+                item.stringForType(&NSString::from_str("public.utf8-plain-text"))
+                    .unwrap()
+                    .to_string(),
+                format!(
+                    "[Image #1] [note](<a b>)\n[Pasted text: paste.txt (4 lines)]\n\
+                 {labels}\nfile:///original\n@paste.txt\n\
+                 [setup](./.session-files/setup.md)\n{typed}"
+                )
+            );
+            let legacy = format!(
+                "{comparison}\n[typed](/tmp/db.session-files/{id}/notes.txt)\n\
+                 [Pasted text: /tmp/work [team]/db.session-files/{id}/paste.txt (4 lines)]\n\
+                 {web}\n\
+                 file:///original\n@blob:session-files/{id}/paste.txt"
+            );
+            plain.input = Some(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text { text: legacy }],
+            });
+            assert!(plain.prepare_text());
+            assert_eq!(
+                plain.text,
+                format!(
+                    "{comparison}\n[typed](/tmp/db.session-files/{id}/notes.txt)\n\
+                     [Pasted text: paste.txt (4 lines)]\n{labels}\n\
+                     file:///original\n@paste.txt"
+                )
+            );
+            plain.input = Some(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: format!("[missing.txt](/tmp/db.session-files/{id}/missing.txt)"),
+                }],
+            });
+            assert!(plain.prepare_text());
+            assert_eq!(plain.text, "[missing.txt]");
+            let mut message =
+                message::Message::new("Compare [Image #1] with the note".into(), true);
+            message.files = plain.files;
+            message.images.push(("public.png", png.into_inner()));
+            assert!(message.write(&board));
+            let items = board.pasteboardItems().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(
+                items
+                    .objectAtIndex(0)
+                    .stringForType(&NSString::from_str("public.utf8-plain-text"))
+                    .unwrap()
+                    .to_string(),
+                message.text
+            );
+            assert_eq!(
+                items
+                    .objectAtIndex(0)
+                    .dataForType(&NSString::from_str("public.png"))
+                    .unwrap()
+                    .to_vec(),
+                std::fs::read(&paths[0]).unwrap()
+            );
+            let file = items
+                .objectAtIndex(1)
+                .stringForType(&NSString::from_str("public.file-url"))
+                .unwrap();
+            assert_eq!(file_url(&file.to_string()).unwrap(), paths[1]);
             board.clearContents();
         });
     }

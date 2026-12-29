@@ -1543,6 +1543,138 @@ pub(super) fn fullscreen_tops_earlier_history_with_a_load_more_row() {
 }
 
 #[test]
+fn fullscreen_copies_the_clicked_message_with_its_attachment_markers() {
+    use crate::ui::render::fullscreen::MouseOutcome;
+    use crate::ui::terminal::{MouseEvent, MouseKind};
+
+    let mut projection = crate::projection::Projection::default();
+    let image = serde_json::json!({"type": "image", "source": {"type": "url", "mediaType": "image/png", "url": "https://invalid.example/private.png"}});
+    let file = serde_json::json!({"type": "attachment", "text": "[notes.txt](/files/notes.txt)", "fileId": "private-id", "name": "notes.txt", "bytes": 12});
+    let text = "  Inspect this long line without copying the terminal wrap.\n\
+        [typed](/tmp/db.session-files/ea2630c7-a0b7-4ad7-8cea-d0b930f8236e/notes.txt)  ";
+    let messages = [
+        vec![
+            image.clone(),
+            serde_json::json!({"type":"text", "text":text}),
+            file.clone(),
+        ],
+        vec![image],
+        vec![file],
+    ];
+    for (index, content) in messages.iter().enumerate() {
+        for (offset, name) in ["message", "applied", "consumed"].into_iter().enumerate() {
+            let data = if name == "message" {
+                serde_json::json!({"user": {"content": content}, "mode": "queue"})
+            } else {
+                serde_json::json!({"input_id": format!("message-{index}")})
+            };
+            let event = serde_json::from_value(serde_json::json!({
+                "id": format!("{name}-{index}"), "sequence": 3 * index + offset + 1, "create_at": 1,
+                "type": "input", "name": name, "data": data,
+            }))
+            .unwrap();
+            projection.apply("main", &event);
+        }
+    }
+    let mut drawn = attached();
+    drawn.app.set_fullscreen(true);
+    show(&mut drawn, projection.snapshot().rows);
+    let size = (44, 40);
+    let mut full = FullScreen::new(size, false);
+    let mut emu = crate::ui::render::testterm::Emu::new(44, 40);
+    let frame = drawn.app.frame(size);
+    emu.feed(&full.render(&frame, size, &drawn.app.palette, &drawn.app));
+    let mut copied = Vec::new();
+    for (row, line) in emu.rows_text().iter().enumerate() {
+        if let Some(column) = line.find("[Copy]") {
+            let mouse = |kind| MouseEvent {
+                kind,
+                column: column as u16,
+                row: row as u16,
+            };
+            full.mouse(mouse(MouseKind::Press), &drawn.app);
+            let MouseOutcome::CopyMessage {
+                block,
+                text,
+                media: false,
+            } = full.mouse(mouse(MouseKind::Release), &drawn.app)
+            else {
+                panic!("expected the clicked message");
+            };
+            let index = copied.len();
+            assert_eq!(drawn.app.cut(block), Some((index * 3) as u64));
+            if cfg!(target_os = "macos") && !crate::media::clipboard::terminal::native_unreachable()
+            {
+                let column = line.find("[Copy with attachments]").unwrap() as u16;
+                full.mouse(
+                    MouseEvent {
+                        column,
+                        ..mouse(MouseKind::Press)
+                    },
+                    &drawn.app,
+                );
+                assert_eq!(
+                    full.mouse(
+                        MouseEvent {
+                            column,
+                            ..mouse(MouseKind::Release)
+                        },
+                        &drawn.app
+                    ),
+                    MouseOutcome::CopyMessage {
+                        block,
+                        text: text.clone(),
+                        media: true
+                    }
+                );
+            }
+            let mut message = CopiedMessage::new(text.clone(), false);
+            let original: Vec<dim_agent_types::ContentBlock> =
+                serde_json::from_value(serde_json::json!(messages[index])).unwrap();
+            message.input = Some(dim_agent_types::UserInput {
+                content: original.clone(),
+            });
+            assert!(!message.prepare_text());
+            let paste = message.text.replace('\n', "\r");
+            assert_eq!(
+                message.text,
+                text.replace("[notes.txt](/files/notes.txt)", "[notes.txt]")
+            );
+            drawn.app.copied = Some(message);
+            drawn.app.handle(InputEvent::Paste(paste));
+            let ComposerOutcome::SubmitDraft { parts, .. } = drawn.app.composer.submit() else {
+                panic!("paste must restore real attachment blocks");
+            };
+            let expected: Vec<_> = original
+                .into_iter()
+                .map(|block| match block {
+                    dim_agent_types::ContentBlock::Text { text } => DraftPart::Text(text),
+                    block => DraftPart::Block(block),
+                })
+                .collect();
+            assert_eq!(parts, expected);
+            copied.push(text);
+        }
+    }
+    assert_eq!(
+        copied,
+        [
+            format!("[Image #1]\n{text}\n[notes.txt](/files/notes.txt)"),
+            "[Image #1]".into(),
+            "[notes.txt](/files/notes.txt)".into(),
+        ]
+    );
+    drawn
+        .app
+        .handle(InputEvent::Paste("from another app".into()));
+    drawn.app.handle(InputEvent::Paste(copied[2].clone()));
+    assert!(matches!(
+        drawn.app.composer.submit(),
+        ComposerOutcome::Submit(_)
+    ));
+}
+
+#[test]
 pub(super) fn image_markers_stay_out_of_reused_message_drafts() {
     let mut projection = crate::projection::Projection::default();
     let input: crate::wire::Event = serde_json::from_value(serde_json::json!({
