@@ -130,6 +130,7 @@ const PNG: &[u8] = &[
 #[derive(Default)]
 struct FixtureAdapter {
     jobs: Mutex<Vec<Job>>,
+    submitted: tokio::sync::Notify,
     remote_unsupported: Mutex<bool>,
     text: Mutex<Option<String>>,
     hold: Mutex<Option<CancellationToken>>,
@@ -153,6 +154,19 @@ impl FixtureAdapter {
             .iter()
             .find(|job| job.task_id == task_id)
             .cloned()
+    }
+    async fn wait_for_job(&self, task_id: &str) -> Job {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let submitted = self.submitted.notified();
+                if let Some(job) = self.job(task_id) {
+                    return job;
+                }
+                submitted.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the adapter did not receive task {task_id}"))
     }
 }
 impl ModalityAdapter for FixtureAdapter {
@@ -187,6 +201,7 @@ impl ModalityAdapter for FixtureAdapter {
     ) -> AdapterFuture<'_, Submitted> {
         let handle = format!("handle-{}", job.task_id);
         self.jobs.lock().unwrap().push(job);
+        self.submitted.notify_waiters();
         Box::pin(async move {
             Ok(Submitted {
                 remote_handle: Some(handle),
@@ -882,10 +897,7 @@ async fn submit_status_wait_and_cancel_read_the_task_and_its_result_paths() {
         text.contains("state: queued") || text.contains("state: running"),
         "{text}"
     );
-    let job = session
-        .adapter
-        .job(&task_id)
-        .expect("the owner submitted it");
+    let job = session.adapter.wait_for_job(&task_id).await;
     assert_eq!(job.params["prompt"], "a boat");
     session
         .turn(vec![call("c2", json!({"action":"wait","taskId":task_id}))])
@@ -1431,17 +1443,10 @@ async fn client_task_ids_deduplicate_within_one_session_only() {
         .await;
     let second = tool_task(&session);
     assert_ne!(second, first, "another Session makes its own task");
-    let jobs = session.adapter.jobs();
-    assert!(
-        jobs.iter()
-            .any(|job| job.task_id == first && job.params["prompt"] == "one"),
-        "the first task keeps its parameters: {jobs:?}"
-    );
-    assert!(
-        jobs.iter()
-            .any(|job| job.task_id == second && job.params["prompt"] == "two"),
-        "the second task has its own parameters: {jobs:?}"
-    );
+    let first_job = session.adapter.wait_for_job(&first).await;
+    let second_job = session.adapter.wait_for_job(&second).await;
+    assert_eq!(first_job.params["prompt"], "one");
+    assert_eq!(second_job.params["prompt"], "two");
     session.cleanup().await;
 }
 

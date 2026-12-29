@@ -930,6 +930,16 @@ async fn the_fifth_answer_settles_lost_and_an_exhausted_budget_needs_no_lookup()
         )
         .await
         .unwrap();
+    let activity = server
+        .service::<dim_app_server::ProcessActivity>()
+        .expect("App Server provides processActivity");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while activity.holds() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recovery and session requests release their process holds");
     client
         .rpc("daemon.shutdown", json!({"ifIdle": true}))
         .await
