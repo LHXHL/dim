@@ -1289,6 +1289,8 @@ impl Gateway {
                                 || matches!(r.stop, SubmissionStop::Idle)
                                     && r.released
                                     && s.projection.turn.is_none()
+                                    && v.activity.manual().is_some()
+                                    && r.branch.as_ref() == Some(&s.projection.branch)
                                     && r.input
                                         .as_ref()
                                         .is_some_and(|mid| v.submitted.contains(mid)))
