@@ -401,6 +401,22 @@ async fn unconfirmed_stop_allows_another_prompt_and_shared_close_retries_once() 
     relay.forward.await.unwrap();
 }
 
+fn compaction_completed(update: &Value) -> bool {
+    update["sessionUpdate"] == "compaction_update" && update["status"] == "completed"
+}
+
+fn compaction_idle_count(updates: &[Value]) -> usize {
+    let reasons: Vec<_> = updates
+        .iter()
+        .filter_map(|u| u["stopReason"].as_str())
+        .collect();
+    assert!(
+        matches!(reasons.as_slice(), [] | ["end_turn"]),
+        "{reasons:?}"
+    );
+    reasons.len()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delayed_submission_stop_cancels_the_opener_after_natural_compaction() {
     let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
@@ -422,8 +438,11 @@ async fn a_delayed_submission_stop_cancels_the_opener_after_natural_compaction()
     );
     answer_stop(&mut relay, stop, &sid, "turnStopped").await;
     settled("opener stopped", call.closed()).await;
-    f.peer.ended(2).await;
-    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    f.peer.wait_update(compaction_completed).await;
+    f.peer.wait_update(|u| u["stopReason"] == "cancelled").await;
+    let (last, previous) = f.peer.updates.split_last().unwrap();
+    assert_eq!(last["stopReason"], "cancelled");
+    compaction_idle_count(previous);
     f.peer.ok("session/list", json!({})).await;
     assert!(relay.calls.try_recv().is_err());
     drop(other);
@@ -557,10 +576,17 @@ async fn another_clients_opener_runs_or_its_deletion_unblocks_the_retry() {
         }
         f.model.1.store(true, Ordering::SeqCst);
         gate.proceed.notify_one();
-        if !delete {
+        f.peer.wait_update(compaction_completed).await;
+        let previous = if delete {
+            0
+        } else {
             f.call().await.send(Ok(())).expect("other opener runs");
-        }
-        f.peer.ended(if delete { 1 } else { 2 }).await;
+            f.peer
+                .wait_update(|u| u["sessionUpdate"] == "agent_message_chunk")
+                .await;
+            compaction_idle_count(&f.peer.updates)
+        };
+        f.peer.ended(previous + 1).await;
         assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
         settled("natural completion", session.idle("main"))
             .await
