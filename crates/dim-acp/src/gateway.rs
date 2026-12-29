@@ -10,8 +10,8 @@ use crate::{
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
-    Client, ConnectionTo, Error, UntypedMessage, schema::ProtocolVersion, v1::schema as acp,
-    v2::schema as v2,
+    Client, ConnectionTo, Error, UntypedMessage, schema::MaybeUndefined, schema::ProtocolVersion,
+    v1::schema as acp, v2::schema as v2,
 };
 use dim_agent_types::{
     GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PreferenceUpdate,
@@ -159,6 +159,7 @@ pub(crate) enum Work {
     },
     Usage {
         id: String,
+        branch: String,
         result: Result<Value, Error>,
     },
     Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
@@ -655,6 +656,8 @@ struct Session {
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
     usage_pending: bool,
+    usage_again: bool,
+    usage_sent: bool,
     usage_scope: Option<crate::lody::UsageScope>,
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
@@ -816,6 +819,33 @@ fn stored_file_unreadable(error: &Error) -> bool {
     error.data.as_ref().is_some_and(|data| {
         data["code"] == "native_error" && data["nativeAppError"] == "storage_failed"
     })
+}
+
+fn context_not_configured(error: &Error) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["nativeAppError"] == "context_not_configured")
+}
+
+fn usage_totals(value: Value) -> Result<Option<(u64, u64)>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Usage {
+        estimated_input_tokens: f64,
+        context_window: f64,
+    }
+    let usage: Usage = decode_native(value)?;
+    Ok((usage.estimated_input_tokens.is_finite()
+        && usage.estimated_input_tokens >= 0.0
+        && usage.context_window.is_finite()
+        && usage.context_window > 0.0)
+        .then(|| {
+            (
+                usage.estimated_input_tokens.ceil() as u64,
+                usage.context_window.floor() as u64,
+            )
+        }))
 }
 
 async fn canonical(path: &Path) -> Result<String, Error> {
@@ -3098,12 +3128,18 @@ impl Gateway {
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
                             usage_pending: false,
+                            usage_again: false,
+                            usage_sent: false,
                             usage_scope: self.declarations.usage.then(|| {
                                 loading
                                     .previous
                                     .as_mut()
                                     .and_then(|s| s.usage_scope.take())
-                                    .unwrap_or_else(crate::lody::UsageScope::new)
+                                    .unwrap_or_else(|| {
+                                        crate::lody::UsageScope::new(
+                                            self.protocol == ProtocolVersion::V2,
+                                        )
+                                    })
                             }),
                             title_revision: None,
                             stopping: false,
@@ -3755,34 +3791,22 @@ impl Gateway {
                         acp::StopReason::EndTurn
                     }))?;
             }
-            Work::Usage { id, result } => {
+            Work::Usage { id, branch, result } => {
+                if self.protocol == ProtocolVersion::V2 {
+                    return self.usage_v2(&id, &branch, result).await;
+                }
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                     session.usage_pending = false;
                 }
                 if let Ok(value) = result
                     && self.sessions.contains_key(&id)
+                    && let Some((used, size)) = usage_totals(value)?
                 {
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct Usage {
-                        estimated_input_tokens: f64,
-                        context_window: f64,
-                    }
-                    let usage: Usage = decode_native(value)?;
-                    if usage.estimated_input_tokens.is_finite()
-                        && usage.estimated_input_tokens >= 0.0
-                        && usage.context_window.is_finite()
-                        && usage.context_window > 0.0
-                    {
-                        self.update(
-                            &id,
-                            acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
-                                usage.estimated_input_tokens.ceil() as u64,
-                                usage.context_window.floor() as u64,
-                            )),
-                        )
-                        .await?;
-                    }
+                    self.update(
+                        &id,
+                        acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(used, size)),
+                    )
+                    .await?;
                 }
             }
             Work::RateLimits { reply, result } => match reply {
@@ -5429,18 +5453,27 @@ impl Gateway {
     }
 
     fn usage(&mut self, id: &str) {
-        if self.protocol == ProtocolVersion::V2 {
-            return;
-        }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return;
         };
-        if session.usage_pending || !session.config.methods.contains("session.context.usage") {
+        if !session.config.methods.contains("session.context.usage") {
+            return;
+        }
+        if session.usage_pending {
+            if self.protocol == ProtocolVersion::V2 {
+                session.usage_again = true;
+            }
+            return;
+        }
+        if self.protocol == ProtocolVersion::V2
+            && (session.v2.switching.is_some() || self.resumes.contains_key(id))
+        {
             return;
         }
         session.usage_pending = true;
         let conversation = session.projection.branch.clone();
         let id = id.to_owned();
+        let branch = conversation.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
             Work::Usage {
@@ -5451,8 +5484,63 @@ impl Gateway {
                     )
                     .await,
                 id,
+                branch,
             }
         });
+    }
+
+    async fn usage_v2(
+        &mut self,
+        id: &str,
+        branch: &str,
+        result: Result<Value, Error>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        session.usage_pending = false;
+        let again = std::mem::take(&mut session.usage_again);
+        let current = session.projection.branch == branch;
+        let sent = session.usage_sent;
+        if current {
+            match result {
+                Ok(value) => {
+                    if let Some((used, size)) = usage_totals(value)? {
+                        self.update_v2(
+                            id,
+                            v2::SessionUpdate::UsageUpdate(
+                                v2::UsageUpdate::new()
+                                    .used(MaybeUndefined::Value(used))
+                                    .size(MaybeUndefined::Value(size)),
+                            ),
+                        )?;
+                        if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
+                            session.usage_sent = true;
+                        }
+                    }
+                }
+                Err(error) if context_not_configured(&error) => {
+                    if sent {
+                        self.update_v2(
+                            id,
+                            v2::SessionUpdate::UsageUpdate(
+                                v2::UsageUpdate::new()
+                                    .used(MaybeUndefined::Null)
+                                    .size(MaybeUndefined::Null),
+                            ),
+                        )?;
+                        if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
+                            session.usage_sent = false;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if again {
+            self.usage(id);
+        }
+        Ok(())
     }
 
     pub(crate) async fn run(

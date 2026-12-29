@@ -1040,6 +1040,8 @@ async fn snapshot(
         questions: Default::default(),
         question_through: HashMap::new(),
         usage_pending: false,
+        usage_again: false,
+        usage_sent: false,
         usage_scope: None,
         title_revision: None,
         subagents: Default::default(),
@@ -2384,8 +2386,13 @@ impl Gateway {
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
-                    session.usage_scope =
-                        self.declarations.usage.then(crate::lody::UsageScope::new);
+                    session.usage_scope = self
+                        .declarations
+                        .usage
+                        .then(|| crate::lody::UsageScope::new(true));
+                    if let Some(scope) = &mut session.usage_scope {
+                        scope.resume(None, &session.projection.branch, session.projection.through);
+                    }
                     session.merge_questions(questions);
                     session.config_delivery = ConfigDelivery::Held;
                     self.sessions.insert(id.clone(), Slot::Ready(session));

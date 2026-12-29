@@ -802,8 +802,15 @@ struct UsageUpdate<'a> {
 }
 
 #[derive(Serialize)]
-struct UsageMeta<'a> {
-    lody: UsageScopeMeta<'a>,
+#[serde(untagged)]
+enum UsageMeta<'a> {
+    V1 {
+        lody: UsageScopeMeta<'a>,
+    },
+    V2 {
+        #[serde(rename = "ai.lody/usage_scope_id")]
+        usage_scope_id: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -826,14 +833,16 @@ struct BranchUsage {
 }
 
 pub(crate) struct UsageScope {
+    v2: bool,
     id: String,
     branches: HashMap<String, BranchUsage>,
     totals: BTreeMap<String, ModelUsage>,
 }
 
 impl UsageScope {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(v2: bool) -> Self {
         Self {
+            v2,
             id: uuid::Uuid::new_v4().to_string(),
             branches: HashMap::new(),
             totals: BTreeMap::new(),
@@ -914,10 +923,16 @@ impl UsageScope {
                     usage,
                     model_usage: &BTreeMap::from([(key, usage)]),
                 },
-                meta: UsageMeta {
-                    lody: UsageScopeMeta {
+                meta: if self.v2 {
+                    UsageMeta::V2 {
                         usage_scope_id: &self.id,
-                    },
+                    }
+                } else {
+                    UsageMeta::V1 {
+                        lody: UsageScopeMeta {
+                            usage_scope_id: &self.id,
+                        },
+                    }
                 },
             })
             .expect("usage contains only finite numbers and string keys"),

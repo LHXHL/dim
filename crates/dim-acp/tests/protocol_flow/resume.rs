@@ -4297,7 +4297,7 @@ async fn usage_scope(h: &mut Harness, count: u64) -> String {
         json!({"inputTokens":6*count,
         "outputTokens":2*count,"cacheReadInputTokens":count})
     );
-    params["_meta"]["lody"]["usageScopeId"]
+    params["_meta"]["ai.lody/usage_scope_id"]
         .as_str()
         .unwrap()
         .to_owned()
