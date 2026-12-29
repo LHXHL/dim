@@ -678,10 +678,8 @@ pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdat
 pub(crate) fn goal_update_v2(read: Option<&dim_agent_types::GoalRead>) -> v2::SessionUpdate {
     let snapshot = read.map_or(Value::Null, goal_snapshot);
     v2::SessionUpdate::SessionInfoUpdate(
-        v2::SessionInfoUpdate::new().meta(crate::protocol::named([(
-            crate::protocol::GOAL,
-            snapshot,
-        )])),
+        v2::SessionInfoUpdate::new()
+            .meta(crate::protocol::named([(crate::protocol::GOAL, snapshot)])),
     )
 }
 

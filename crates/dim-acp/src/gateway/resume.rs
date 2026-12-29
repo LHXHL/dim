@@ -263,9 +263,10 @@ impl Held {
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
         let bytes = size(params)?;
         if is_title_notice(method, params)
-            && let Some(pos) = self.output.iter().position(|item| {
-                matches!(item, Output::Notice(m, p) if is_title_notice(m, p))
-            })
+            && let Some(pos) = self
+                .output
+                .iter()
+                .position(|item| matches!(item, Output::Notice(m, p) if is_title_notice(m, p)))
         {
             let next_rev = params["data"]["titleRevision"].as_u64().unwrap_or(0);
             if let Output::Notice(_, prev) = &mut self.output[pos] {

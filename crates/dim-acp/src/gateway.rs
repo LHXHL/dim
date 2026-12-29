@@ -5457,12 +5457,7 @@ impl Gateway {
         self.declarations.lody && self.rpc.supports("session.goal")
     }
 
-    fn goal_settle(
-        &mut self,
-        id: &str,
-        read: Option<GoalRead>,
-        fetch: bool,
-    ) -> Result<(), Error> {
+    fn goal_settle(&mut self, id: &str, read: Option<GoalRead>, fetch: bool) -> Result<(), Error> {
         let goals = self.goals();
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
@@ -5490,7 +5485,12 @@ impl Gateway {
         self.goal_read_at(id, read, false)
     }
 
-    fn goal_read_at(&mut self, id: &str, read: Option<GoalRead>, settle: bool) -> Result<(), Error> {
+    fn goal_read_at(
+        &mut self,
+        id: &str,
+        read: Option<GoalRead>,
+        settle: bool,
+    ) -> Result<(), Error> {
         let goals = self.goals();
         let settled = settle && self.protocol == ProtocolVersion::V2;
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
@@ -6147,7 +6147,12 @@ async fn input_turn(
     }
 }
 
-pub(super) async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
+pub(super) async fn read_goal(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+) -> Result<GoalRead, Error> {
     let query = GoalQuery {
         session_id: id,
         branch_id: branch,

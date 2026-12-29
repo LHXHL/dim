@@ -1639,9 +1639,12 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
                     "finish_reason": "stop"
                 }]
             });
-            Sse::new(futures_util::stream::iter(vec![
-                Ok::<Event, std::convert::Infallible>(Event::default().data(chunk.to_string())),
-            ]))
+            Sse::new(futures_util::stream::iter(vec![Ok::<
+                Event,
+                std::convert::Infallible,
+            >(
+                Event::default().data(chunk.to_string()),
+            )]))
         }),
     );
     let mock_server = tokio::spawn(async move {
@@ -1854,8 +1857,7 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
     let goal_updates: Vec<_> = after
         .iter()
         .filter(|u| {
-            u["sessionUpdate"] == "session_info_update"
-                && u["_meta"].get("ai.lody/goal").is_some()
+            u["sessionUpdate"] == "session_info_update" && u["_meta"].get("ai.lody/goal").is_some()
         })
         .collect();
     assert_eq!(goal_updates.len(), 1, "{after:?}");
