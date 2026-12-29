@@ -802,7 +802,9 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   server.stderr.resume();
   await once(server.stdout, 'data');
   const {name, types} = await share(b, 'enable');
-  assert.equal(types.find(row => row.id === 'lan').state, 'unavailable');
+  const lanUnavailable = types.find(row => row.id === 'lan');
+  assert.equal(lanUnavailable.state, 'unavailable');
+  assert.match(lanUnavailable.error ?? '', /EADDRINUSE/);
   const status = types.find(row => row.id === 'tailscale');
   const {code} = await share(b, 'pair-code');
   assert.equal(status.state, 'ready', status.error);

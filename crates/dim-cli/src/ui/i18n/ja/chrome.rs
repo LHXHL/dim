@@ -22,6 +22,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Revoke access" => "許可を取り消す",
         "Device authorization" => "デバイスの許可",
         "Revoke access?" => "許可を取り消しますか？",
+        "Paired computers" => "ペアリング済みのコンピューター",
+        "Paired computer" => "ペアリング済みコンピューター",
+        "Pre-upgrade pairings (shared credential)" => {
+            "アップグレード前のペアリング（共有認証情報）"
+        }
+        "Online" => "オンライン",
+        "Offline" => "オフライン",
+        "Removing" => "削除中",
+        "Never" => "なし",
+        "LAN / Tailscale" => "LAN / Tailscale",
+        "Lists computers paired via LAN or Tailscale." => {
+            "LAN または Tailscale でペアリングされたコンピューターを表示します。"
+        }
+        "No paired computers" => "ペアリング済みのコンピューターはありません",
+        "Method: {method}" => "接続方式：{method}",
+        "Status: {status}" => "状態：{status}",
+        "Paired: {time}" => "ペアリング日時：{time}",
+        "Last connected: {time}" => "最終接続：{time}",
+        "Remove computer" => "コンピューターを削除",
+        "Remove computer?" => "コンピューターを削除しますか？",
+        "Disconnects this computer and requires pairing again. Other paired computers stay connected." => {
+            "このコンピューターを切断し再ペアリングを求めます。他のペアリング済みコンピューターは維持されます。"
+        }
         "Show QR code" => "QR コードを表示",
         "Account invitation" => "アカウントの招待",
         "Generate a new code" => "コードを再生成",

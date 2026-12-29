@@ -271,6 +271,8 @@ Commands:
   migration retry TASK [--source OLD_HOME]
                                   Resume a task, reconciling imported objects
   share status|enable|disable|rename NAME|pair-code|reset|discover
+  share peers [--json]            List computers paired via LAN or Tailscale
+  share revoke ID [--json]        Revoke a single paired computer by ID
   share account claim              Claim a Dim account invitation
   share account computers          List computers authorized for this device
   share account connect SELECTOR   Connect to an authorized computer
