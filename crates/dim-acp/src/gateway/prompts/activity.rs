@@ -1,9 +1,17 @@
 use super::*;
+use crate::{interaction::Approval, projection::tool_id};
 use dim_agent_types::{
-    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
+    ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, markup,
 };
 use std::collections::BTreeMap;
 use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status};
+
+pub(in crate::gateway) enum InteractionChange<'a> {
+    Refresh,
+    Snapshot,
+    Event(&'a EventContent),
+    Resumed,
+}
 
 #[derive(Default)]
 pub(in crate::gateway) struct Activity {
@@ -15,6 +23,8 @@ pub(in crate::gateway) struct Activity {
     pub(super) compacting: HashMap<u64, Option<u64>>,
     retire_through: Option<u64>,
     background: BTreeMap<String, String>,
+    tools: HashSet<String>,
+    requires_action: bool,
     model: LastModel,
     deferred: Option<Reason>,
     ended_through: u64,
@@ -98,6 +108,138 @@ fn started(id: String, title: String) -> Update {
             .kind(v2::ToolKind::Execute)
             .status(Status::InProgress),
     )
+}
+
+impl Gateway {
+    pub(in crate::gateway) fn interaction_state(&mut self, id: &str) -> Result<(), Error> {
+        if self.protocol == ProtocolVersion::V2
+            && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            && let Some(update) =
+                s.interaction_update(id, &self.interactions, InteractionChange::Refresh)
+        {
+            s.send_update(&self.cx, &self.outbox, id, update)?;
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    pub(in crate::gateway) fn track_tools(
+        &mut self,
+        branch: &str,
+        turn: Option<&str>,
+        event: &EventContent,
+    ) {
+        let Some(turn) = turn else { return };
+        let tools = &mut self.activity.tools;
+        match event {
+            EventContent::ToolCall(batch) if batch.turn_id == turn => {
+                for call in &batch.calls {
+                    if call.name != dim_client::question::TOOL {
+                        tools.insert(tool_id(branch, &batch.request_id, &call.id));
+                    }
+                }
+            }
+            EventContent::ToolCompleted(d) if d.turn_id == turn => {
+                tools.remove(&tool_id(branch, &d.request_id, &d.call_id));
+            }
+            EventContent::ToolResult(d) if d.turn_id == turn => {
+                for result in &d.results {
+                    tools.remove(&tool_id(branch, &d.request_id, &result.call_id));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Session {
+    pub(in crate::gateway) fn interaction_update(
+        &mut self,
+        id: &str,
+        interactions: &HashMap<String, Interaction>,
+        change: InteractionChange<'_>,
+    ) -> Option<Update> {
+        let turn = self.projection.turn.as_ref()?;
+        let branch = &self.projection.branch;
+        if self.removal.is_some() || self.cancelling_turn().is_some() {
+            return None;
+        }
+        let resumed = match change {
+            InteractionChange::Refresh | InteractionChange::Snapshot => false,
+            InteractionChange::Resumed => true,
+            InteractionChange::Event(event) => match event {
+                EventContent::ToolResult(data) => &data.turn_id == turn,
+                EventContent::ModelStart(data) => &data.turn_id == turn,
+                EventContent::Text(data) | EventContent::Thinking(data) => &data.turn_id == turn,
+                _ => false,
+            },
+        };
+        if !matches!(change, InteractionChange::Snapshot)
+            && (self.v2.switching.is_some() || self.config_delivery != resume::ConfigDelivery::Live)
+        {
+            return if resumed {
+                self.waiting_v2(false)
+            } else {
+                None
+            };
+        }
+        let permissions: HashSet<_> = interactions
+            .values()
+            .filter(|request| request.session == id)
+            .filter_map(|request| self.permission_call(request.approval.as_ref()?))
+            .collect();
+        if !self.v2.commands.is_empty()
+            || !self.v2.activity.compacting.is_empty()
+            || !self.v2.activity.tools.is_subset(&permissions)
+        {
+            return self.waiting_v2(false);
+        }
+        let question = self.config.methods.contains("session.question.respond")
+            && self.questions.calls().any(|call| call.branch_id == *branch);
+        let waiting = question || !permissions.is_empty();
+        if waiting || resumed {
+            self.waiting_v2(waiting)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn waiting_v2(&mut self, waiting: bool) -> Option<Update> {
+        if self.v2.activity.requires_action == waiting {
+            return None;
+        }
+        self.v2.activity.requires_action = waiting;
+        self.snapshot(None)
+    }
+
+    fn permission_call(&self, approval: &Approval) -> Option<String> {
+        let (turn, id) = approval.source_tool()?;
+        (self.projection.turn.as_deref() == Some(turn)
+            && self.projection.branch == approval.branch_id)
+            .then_some(id)
+    }
+
+    pub(in crate::gateway) fn permission_ended(
+        &mut self,
+        approval: &Approval,
+        decision: Option<ApprovalDecision>,
+        interactions: &HashMap<String, Interaction>,
+    ) -> Option<Update> {
+        let id = self.permission_call(approval)?;
+        if matches!(decision, Some(ApprovalDecision::Deny)) {
+            self.v2.activity.tools.remove(&id);
+            return self.interaction_update(
+                &approval.session_id,
+                interactions,
+                InteractionChange::Refresh,
+            );
+        }
+        if self.removal.is_some() || self.cancelling_turn().is_some() {
+            return None;
+        }
+        self.waiting_v2(false)
+    }
 }
 
 fn image_input(event: &Event) -> Option<&str> {
@@ -206,6 +348,8 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
+        self.v2.activity.tools.clear();
+        self.v2.activity.requires_action = false;
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
             && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
@@ -249,6 +393,8 @@ impl Session {
     ) -> Vec<Update> {
         let active = self.active_v2();
         if self.projection.turn != turn {
+            self.v2.activity.tools.clear();
+            self.v2.activity.requires_action = false;
             self.v2.activity.interrupted = false;
             self.projection.turn = turn;
         }
@@ -325,15 +471,21 @@ impl Session {
             .keys()
             .map(|id| v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(id.clone())))
             .collect();
-        Some(Update::StateUpdate(if running {
-            v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
-        } else {
-            v2::StateUpdate::Idle(
-                v2::IdleStateUpdate::new()
-                    .stop_reason(reason)
-                    .background(background),
-            )
-        }))
+        Some(Update::StateUpdate(
+            if running && self.v2.activity.requires_action {
+                v2::StateUpdate::RequiresAction(
+                    v2::RequiresActionStateUpdate::new().background(background),
+                )
+            } else if running {
+                v2::StateUpdate::Running(v2::RunningStateUpdate::new().background(background))
+            } else {
+                v2::StateUpdate::Idle(
+                    v2::IdleStateUpdate::new()
+                        .stop_reason(reason)
+                        .background(background),
+                )
+            },
+        ))
     }
     pub(in crate::gateway) fn leave_ancestor(&mut self) -> Vec<Update> {
         std::mem::take(&mut self.v2.activity)
@@ -416,11 +568,20 @@ impl Session {
         let active = self.active_v2();
         let mut updates = Vec::new();
         let mut settled = None;
+        self.v2.track_tools(
+            &self.projection.branch,
+            self.projection.turn.as_deref(),
+            &event.content,
+        );
         let activity = &mut self.v2.activity;
         let projection = &mut self.projection;
         activity.model.event(&event.content, None);
         match &event.content {
             EventContent::TurnStart(d) => {
+                if projection.turn.as_ref() != Some(&d.turn_id) {
+                    activity.tools.clear();
+                    activity.requires_action = false;
+                }
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
                 self.v2

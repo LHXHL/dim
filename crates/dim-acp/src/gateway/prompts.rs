@@ -1,7 +1,7 @@
 mod activity;
 mod receipts;
 use super::*;
-pub(super) use activity::loaded_message;
+pub(super) use activity::{InteractionChange, loaded_message};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -55,6 +55,15 @@ struct Stop {
     branch: String,
     target: StopTarget,
     stage: StopStage,
+}
+
+impl Stop {
+    fn turn(&self) -> Option<(&str, &str)> {
+        match &self.target {
+            StopTarget::Turn(turn) => Some((&self.branch, turn)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -204,7 +213,7 @@ impl Pending {
 pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>, Option<u64>),
-    Stopped(Uuid),
+    Stopped(Uuid, Result<(), Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -638,6 +647,22 @@ impl State {
 }
 
 impl Session {
+    pub(super) fn stopping_turns(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.v2.stops.iter().filter_map(Stop::turn)
+    }
+
+    fn active_turn(&self) -> Option<(&str, &str)> {
+        if let Some(next) = &self.v2.destination {
+            return Some((next.branch.as_deref()?, next.turn.as_deref()?));
+        }
+        Some((&self.projection.branch, self.projection.turn.as_deref()?))
+    }
+
+    pub(super) fn cancelling_turn(&self) -> Option<(&str, &str)> {
+        let active = self.active_turn()?;
+        self.stopping_turns().find(|target| *target == active)
+    }
+
     pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
         let branch = &self.projection.branch;
@@ -883,6 +908,11 @@ impl Gateway {
     }
 
     pub(super) fn drive_v2(&mut self, id: String) -> Result<(), Error> {
+        self.interaction_state(&id)?;
+        self.drive_prompts_v2(id)
+    }
+
+    pub(super) fn drive_prompts_v2(&mut self, id: String) -> Result<(), Error> {
         'drive: loop {
             let rpc = self.rpc.clone();
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
@@ -961,8 +991,8 @@ impl Gateway {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
-                    let _ = rpc.call("session.stop", args).await;
-                    Work::PromptV2(session, Action::Stopped(token))
+                    let result = rpc.call("session.stop", args).await.map(drop);
+                    Work::PromptV2(session, Action::Stopped(token, result))
                 });
                 continue;
             }
@@ -1146,9 +1176,26 @@ impl Gateway {
                     p.cancel()
                 }
             }
-            Action::Stopped(token) => {
-                v.stops
-                    .retain(|stop| !matches!(stop.stage, StopStage::Sent(id) if id == token));
+            Action::Stopped(token, result) => {
+                if let Some(i) = v
+                    .stops
+                    .iter()
+                    .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
+                {
+                    let stop = v.stops.remove(i);
+                    if self.rpc.ready()
+                        && s.removal.is_none()
+                        && let Some((branch, turn)) = stop.turn()
+                    {
+                        if result.is_err() {
+                            self.reopen_interactions(&id, |request| {
+                                request.foreground(&id, branch, turn)
+                            });
+                        } else if s.active_turn() != Some((branch, turn)) {
+                            self.questions(&id);
+                        }
+                    }
+                }
             }
             Action::Retry(op) => {
                 if let Some(p) = v
@@ -1219,11 +1266,14 @@ impl Gateway {
                             v2::UserMessage::new(mid.clone())
                                 .content(std::mem::take(&mut v.pending[i].blocks)),
                         );
-                        notify(update)?;
-                        v.finish(i, Ok(mid))?;
                         let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
+                        if let Some(running) = s.waiting_v2(false) {
+                            notify(running)?;
+                        }
+                        notify(update)?;
+                        s.v2.finish(i, Ok(mid))?;
                         if !active && let Some(update) = s.snapshot(None) {
                             notify(update)?;
                         }

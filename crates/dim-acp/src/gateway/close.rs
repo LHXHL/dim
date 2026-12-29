@@ -327,15 +327,12 @@ impl Gateway {
         let method = self.closing[&id].method;
         let deadline = self.closing[&id].deadline;
         let cancel = self.closing[&id].stop.token().clone();
-        let approvals = s.approvals.clone();
         let mcp = self.mcp.clone();
         let methods = s.config.methods.clone();
         let submitted = s.v2.submitted.clone();
         let args = encode_native(SessionId { session_id: &id })?;
         self.spawn(async move {
             let shutdown = async {
-                approvals.close();
-                approvals.wait().await;
                 if method == "session.close" {
                     stop(&rpc, &id, &methods, &submitted).await?;
                 }

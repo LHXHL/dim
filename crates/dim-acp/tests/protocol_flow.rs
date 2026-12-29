@@ -155,9 +155,6 @@ async fn greeted(
                     "session.model.update",
                 ]);
             }
-            if daemon == Daemon::Questions {
-                features.push("_test.questionForms");
-            }
             if daemon == Daemon::CloseCommands {
                 features.extend([
                     "session.exec.stop",
@@ -251,7 +248,7 @@ async fn start_with(
                                 .map(|name|json!({"name":name,"mutating":name.ends_with("respond")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" {
-                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true}]}})).await;
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true},{"name":"session.question.respond","mutating":true}]}})).await;
                         } else if frame["method"]=="session.detach" && !std::mem::take(&mut hold_detach) {
                             let _=method_sink.send("session.detach".into());
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
@@ -370,6 +367,7 @@ async fn start_with(
                             send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":"main","event":{"id":"start","sequence":9,"create_at":1,"type":"turn","name":"start","data":{"turn_id":"turn"}}}})).await;
                             send(&mut write, json!({"jsonrpc":"2.0","method":"approval.request","params":{
                                 "sessionId":"session","branchId":"main","requestId":"approval",
+                                "source":{"kind":"tool","turn_id":"turn","request_id":"model","call_id":"command"},
                                 "call":{"name":"exec","input":{"command":"echo test"}},"reason":"Run command?"}})).await;
                         } else if closing {
                             closing = false;
@@ -1598,18 +1596,14 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
         }
         harness.request(4, "session/list", json!({})).await;
         let mut permission = None;
-        let mut running = false;
+        let mut states = Vec::new();
         let mut listed = false;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let frame = harness.frame().await;
             match frame["method"].as_str() {
                 Some("session/request_permission") => permission = Some(frame),
                 Some("session/update") => {
-                    assert_eq!(
-                        frame["params"]["update"],
-                        json!({"sessionUpdate":"state_update","state":"running","background":[]})
-                    );
-                    running = true;
+                    states.push(frame["params"]["update"].clone());
                 }
                 _ => {
                     assert_eq!(frame["id"], 4);
@@ -1617,7 +1611,13 @@ async fn v2_close_cancels_permission_and_detaches_mcp_before_the_last_update_and
                 }
             }
         }
-        assert!(running && listed);
+        assert!(listed);
+        assert_eq!(
+            states,
+            ["running", "requires_action"].map(|state| json!({
+                "sessionUpdate":"state_update","state":state,"background":[]
+            }))
+        );
         let permission = permission.unwrap();
         harness.request(5, method, session.clone()).await;
         let cancelled = harness.frame().await;

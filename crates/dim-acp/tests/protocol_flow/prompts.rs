@@ -4056,3 +4056,5 @@ async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, 
     assert!(h.answer(4).await["error"].is_object());
     h.finish().await;
 }
+
+mod interactions;

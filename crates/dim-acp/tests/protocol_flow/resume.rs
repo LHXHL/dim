@@ -24,18 +24,17 @@ async fn initialized() -> (Harness, Controls) {
 }
 
 async fn initialized_with(daemon: Daemon) -> (Harness, Controls) {
+    let mut params = json!({"protocolVersion":2,"info":{"name":"client","version":"1"}});
+    if matches!(daemon, Daemon::Questions) {
+        params["capabilities"] = json!({"elicitation":{"form":{}}});
+    }
     let (mut h, c) = start_with(daemon, true, 64 * 1024, String::new()).await;
-    let init = h
-        .initialize(
-            1,
-            json!({"protocolVersion":2,"info":{"name":"client","version":"1"}}),
-        )
-        .await;
+    let init = h.initialize(1, params).await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
     (h, c)
 }
 
-async fn begin(h: &mut Harness, c: &mut Controls, id: u64) -> Value {
+pub(super) async fn begin(h: &mut Harness, c: &mut Controls, id: u64) -> Value {
     h.request(id, "session/resume", replay()).await;
     c.answer("session.attach", json!({"sequence":1})).await;
     c.directory("main").await;
@@ -1067,7 +1066,7 @@ async fn shared_close_does_not_claim_an_existing_input() {
     }
 }
 
-fn changed(branch: &str, seq: u64) -> Value {
+pub(super) fn changed(branch: &str, seq: u64) -> Value {
     json!({"id":format!("change-{seq}"),"sequence":seq,"create_at":1,"type":"branch","name":"default",
         "data":{"branch":branch,"source":{"kind":"user","operation_id":"op"}}})
 }
@@ -2895,6 +2894,8 @@ async fn overflow_during_reconnect_continues_from_the_delivered_page() {
             ]),
         ),
     );
+    c.answer("session.attach", json!({"sequence":140})).await;
+    c.directory("main").await;
     let follow = c.call("session.history").await;
     assert_eq!(follow["params"]["after"], 11);
     assert!(follow["params"]["through"].is_null());
@@ -4129,7 +4130,7 @@ async fn refresh_after_switching_back_never_stops_a_later_compaction() {
         c.event(
             "main",
             json!({"sequence":18,"create_at":1,"id":"config",
-            "type":"context","name":"configured","data":{}}),
+            "type":"context","name":"configured","data":{"provider_id":"test","model_id":"model"}}),
         );
         if turn_after {
             c.event("main", turn("intervening", 19, None));
