@@ -1661,6 +1661,12 @@ async fn background_completion_is_recorded_once_and_wakes_with_a_bounded_notice(
     assert!(running.starts_with("Command started in background.\nTask ID: "));
     assert!(running.contains(&format!("Task ID: {}", data.task_id)));
     assert!(running.contains(&format!("Output: {}", data.output_path)));
+    assert!(
+        running.contains(
+            "Await completion with wait({\"taskId\":\"<Task ID>\"}) or stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId."
+        ),
+        "{running}"
+    );
 
     let ends = ended(&events);
     assert_eq!(ends.len(), 1);
@@ -2655,6 +2661,12 @@ async fn a_long_foreground_command_moves_to_the_background_after_30_seconds() {
     let running = text(&results(&events)[0]).to_owned();
     assert!(
         running.starts_with("Command still running after 30000ms.\nTask ID: exec-"),
+        "{running}"
+    );
+    assert!(
+        running.contains(
+            "Await completion with wait({\"taskId\":\"<Task ID>\"}) or stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId."
+        ),
         "{running}"
     );
     assert!(running.ends_with("Preview:\nearly\n"), "{running}");
