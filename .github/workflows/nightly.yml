@@ -155,13 +155,16 @@ jobs:
           DIM_OAUTH_CLIENT_ID_CN: ${{ secrets.DIM_OAUTH_CLIENT_ID_CN }}
           DIM_OAUTH_CLIENT_ID_GLOBAL: ${{ secrets.DIM_OAUTH_CLIENT_ID_GLOBAL }}
           DIM_REMOTE_ACCESS_PROFILES: ${{ secrets.DIM_REMOTE_ACCESS_PROFILES }}
+          DIM_SANDBOX_POLICY_FILE: ${{ vars.DIM_SANDBOX_POLICY_FILE }}
+          DIM_SANDBOX_POLICY_OVERLAY: ${{ vars.DIM_SANDBOX_POLICY_OVERLAY }}
         run: |
           : "${DIM_OAUTH_CLIENT_ID_CN:?}" "${DIM_OAUTH_CLIENT_ID_GLOBAL:?}"
           if [[ -n "$IMAGE" ]]; then
             docker run --rm --user "$(id -u):$(id -g)" --workdir /src --entrypoint /bin/bash \
               -v "$PWD:/src" -v "$(rustc --print sysroot):/opt/rust:ro" -e HOME=/tmp \
               -e DIM_RELEASE_BUILD -e DIM_BUILD_ID -e CARGO_PROFILE_RELEASE_LTO -e CARGO_BUILD_JOBS \
-              -e DIM_OAUTH_CLIENT_ID_CN -e DIM_OAUTH_CLIENT_ID_GLOBAL -e DIM_REMOTE_ACCESS_PROFILES "$IMAGE" -ec \
+              -e DIM_OAUTH_CLIENT_ID_CN -e DIM_OAUTH_CLIENT_ID_GLOBAL -e DIM_REMOTE_ACCESS_PROFILES \
+              -e DIM_SANDBOX_POLICY_FILE -e DIM_SANDBOX_POLICY_OVERLAY "$IMAGE" -ec \
               'export PATH="/opt/rust/bin:$PATH"; cargo build --locked --release -p dimcode; target/release/dimcode --version'
             echo 'DIM_BIN_DIR=target/release' >> "$GITHUB_ENV"
           else

@@ -1,7 +1,7 @@
 use crate::run_archive::{
-    ActivityRecord, ActivityState, ArchiveError, CallerRef, Failure, MAX_ACTIVE_RUNS, ReportState,
-    ReportTarget, RunArchive, RunIndexEntry, RunRecord, RunSource, RunState, ScriptSnapshot,
-    StartedBy, now, valid_run_id,
+    ActivityRecord, ActivityState, ArchiveError, CallerRef, Failure, MAX_ACTIVE_RUNS, MAX_ATTEMPT,
+    MAX_CALL_INDEX, MAX_STAGE_OUTPUT_BYTES, ReportState, ReportTarget, RunArchive, RunIndexEntry,
+    RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now, valid_run_id,
 };
 use crate::script_definition::{self, ScriptDefinition, ScriptEntry};
 use crate::script_engine::{EngineError, RunControl, RunOutcome};
@@ -10,7 +10,7 @@ use crate::script_owner::{Caller, RunControls, Shared, WorkflowError};
 use crate::script_report::truncate;
 use crate::script_stage::delete_stage_sessions;
 use dim_agent_types::{ModelId, PermissionPolicy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -47,12 +47,55 @@ pub(crate) struct SubmitRun {
     pub cancel: Option<CancellationToken>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadRun {
+    pub run_id: String,
+    #[serde(default)]
+    pub call_index: Option<u32>,
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ReadOutput {
+    #[serde(skip)]
+    pub name: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub content: String,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub next_offset: Option<u64>,
+}
+
 pub(crate) fn visible(run: &RunRecord, session_id: &str) -> bool {
     (matches!(run.started_by, StartedBy::Tool) && run.caller.session_id == session_id)
         || run
             .report_to
             .as_ref()
             .is_some_and(|to| to.session_id == session_id)
+}
+
+fn read_for_viewer(
+    archive: &RunArchive,
+    run_id: &str,
+    viewer: Option<&Caller>,
+    map_error: impl FnOnce(ArchiveError) -> WorkflowError,
+) -> Result<RunRecord, WorkflowError> {
+    let Some(viewer) = viewer else {
+        return archive.read_run(run_id).map_err(map_error);
+    };
+    match archive.read_run(run_id) {
+        Ok(run) if visible(&run, &viewer.session_id) => Ok(run),
+        Err(error @ ArchiveError::InvalidRunId(_)) => Err(map_error(error)),
+        _ => Err(WorkflowError::run_not_found()),
+    }
 }
 
 pub(crate) async fn start(
@@ -251,12 +294,7 @@ pub(crate) async fn control(
     viewer: Option<&Caller>,
 ) -> Result<RunRecord, WorkflowError> {
     shared.available()?;
-    let seen = shared.archive.read_run(run_id)?;
-    if let Some(viewer) = viewer
-        && !visible(&seen, &viewer.session_id)
-    {
-        return Err(WorkflowError::run_not_found());
-    }
+    let seen = read_for_viewer(&shared.archive, run_id, viewer, WorkflowError::from)?;
     let _admission = match action {
         Control::Resume => Some(shared.admission.lock().await),
         _ => None,
@@ -533,7 +571,7 @@ struct ListingResponse {
     ignored: Vec<script_definition::LegacyReport>,
 }
 
-fn to_value(response: impl Serialize) -> Value {
+pub(crate) fn to_value(response: impl Serialize) -> Value {
     serde_json::to_value(response).expect("workflow response serializes")
 }
 
@@ -546,12 +584,7 @@ pub(crate) fn status(
     viewer: Option<&Caller>,
 ) -> Result<Value, WorkflowError> {
     let sequence = events.sequence(run_id);
-    let run = archive.read_run(run_id)?;
-    if let Some(viewer) = viewer
-        && !visible(&run, &viewer.session_id)
-    {
-        return Err(WorkflowError::run_not_found());
-    }
+    let run = read_for_viewer(archive, run_id, viewer, WorkflowError::from)?;
     let activities = archive.list_activities(run_id)?;
     let declared_phases = declared_phase_order(archive, run_id);
     let latest = latest_attempts(&activities);
@@ -563,6 +596,119 @@ pub(crate) fn status(
         phases,
         metrics,
     }))
+}
+
+pub(crate) fn read(
+    archive: &RunArchive,
+    request: ReadRun,
+    viewer: Option<&Caller>,
+) -> Result<ReadOutput, WorkflowError> {
+    if request.call_index.is_none() && request.attempt.is_some() {
+        return Err(WorkflowError::invalid_params("attempt needs a call index"));
+    }
+    if request
+        .call_index
+        .is_some_and(|index| index > MAX_CALL_INDEX)
+        || request.attempt.is_some_and(|attempt| attempt > MAX_ATTEMPT)
+    {
+        return Err(WorkflowError::invalid_params(format!(
+            "a call index is at most {MAX_CALL_INDEX} and an attempt at most {MAX_ATTEMPT}"
+        )));
+    }
+    let run = read_for_viewer(archive, &request.run_id, viewer, read_error)?;
+    let (text, call_index, attempt) = match request.call_index {
+        Some(call_index) => {
+            let activity = match request.attempt {
+                Some(attempt) => archive
+                    .read_activity(&run.run_id, call_index, attempt)
+                    .map_err(read_error)?,
+                None => archive
+                    .latest_activity(&run.run_id, call_index)
+                    .map_err(read_error)?
+                    .ok_or_else(|| {
+                        WorkflowError::new(
+                            "activity_not_found",
+                            format!("activity {call_index} was not found"),
+                        )
+                    })?,
+            };
+            let output = activity.output.clone().ok_or_else(|| {
+                WorkflowError::new(
+                    "output_unavailable",
+                    format!(
+                        "activity {}:{} is {} and has no output",
+                        activity.call_index,
+                        activity.attempt,
+                        activity.state.name()
+                    ),
+                )
+            })?;
+            (output, Some(activity.call_index), Some(activity.attempt))
+        }
+        None => (final_result(archive, &run)?, None, None),
+    };
+    let offset = request.offset.unwrap_or_default();
+    let (start, end) = offset_window(&text, offset)?;
+    Ok(ReadOutput {
+        name: run.name,
+        run_id: run.run_id,
+        call_index,
+        attempt,
+        content: text[start..end].to_string(),
+        offset: start as u64,
+        total_bytes: text.len() as u64,
+        next_offset: (end < text.len()).then_some(end as u64),
+    })
+}
+
+fn final_result(archive: &RunArchive, run: &RunRecord) -> Result<String, WorkflowError> {
+    if run.state != RunState::Completed {
+        return Err(WorkflowError::new(
+            "output_unavailable",
+            format!("the run is {} and has no final result", run.state.name()),
+        ));
+    }
+    let result = match archive.read_result(&run.run_id) {
+        Ok(result) => result,
+        Err(ArchiveError::RunNotFound(_)) => {
+            return Err(WorkflowError::new(
+                "invalid_data",
+                "the archived run result is missing",
+            ));
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    Ok(serde_json::to_string(&result.value).unwrap_or_default())
+}
+
+fn offset_window(text: &str, offset: u64) -> Result<(usize, usize), WorkflowError> {
+    let total = text.len();
+    let offset = usize::try_from(offset)
+        .ok()
+        .filter(|&offset| offset <= total)
+        .ok_or_else(|| {
+            WorkflowError::invalid_params(format!(
+                "offset {offset} is out of range for {total} bytes"
+            ))
+        })?;
+    if !text.is_char_boundary(offset) {
+        return Err(WorkflowError::invalid_params(format!(
+            "offset {offset} is not a UTF-8 character boundary"
+        )));
+    }
+    let mut end = (offset + MAX_STAGE_OUTPUT_BYTES).min(total);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok((offset, end))
+}
+
+fn read_error(error: ArchiveError) -> WorkflowError {
+    match error {
+        ArchiveError::InvalidData { message, .. } => WorkflowError::new("invalid_data", message),
+        ArchiveError::Io { source, .. } => WorkflowError::new("storage_error", source.to_string()),
+        error => error.into(),
+    }
 }
 
 pub(crate) fn recent(
@@ -991,7 +1137,10 @@ pub(crate) fn management_caller() -> CallerRef {
 
 impl From<ArchiveError> for WorkflowError {
     fn from(error: ArchiveError) -> Self {
-        Self::new(error.code(), error.to_string())
+        match error {
+            ArchiveError::RunNotFound(_) => Self::run_not_found(),
+            error => Self::new(error.code(), error.to_string()),
+        }
     }
 }
 
@@ -1003,7 +1152,10 @@ impl From<script_definition::ScriptDefinitionError> for WorkflowError {
 
 impl From<EngineError> for WorkflowError {
     fn from(error: EngineError) -> Self {
-        Self::new(error.code(), error.to_string())
+        match error {
+            EngineError::RunNotFound(_) => Self::run_not_found(),
+            error => Self::new(error.code(), error.to_string()),
+        }
     }
 }
 
@@ -1442,6 +1594,118 @@ return 1;"#;
         assert_eq!(completed_status["metrics"]["duration_ms"], json!(12_500));
     }
 
+    fn caller(session_id: &str) -> Caller {
+        Caller {
+            session_id: session_id.into(),
+            branch_id: "branch-1".into(),
+            call_id: "call-1".into(),
+            cwd: "/workspace".into(),
+        }
+    }
+
+    fn read_at(
+        archive: &RunArchive,
+        run_id: &str,
+        call_index: Option<u32>,
+        attempt: Option<u32>,
+        offset: Option<u64>,
+        viewer: &Caller,
+    ) -> Result<ReadOutput, WorkflowError> {
+        read(
+            archive,
+            ReadRun {
+                run_id: run_id.into(),
+                call_index,
+                attempt,
+                offset,
+            },
+            Some(viewer),
+        )
+    }
+
+    #[test]
+    fn a_read_slices_multi_byte_text_on_character_boundaries_and_joins_back() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let mut run = running_run(&archive, product.path());
+        let mut stage = queued_activity(&run.run_id, 0);
+        stage.state = ActivityState::Completed;
+        stage.output = Some("é".repeat(3));
+        archive.write_activity(&stage).unwrap();
+        let mut retry = queued_activity(&run.run_id, 0);
+        retry.attempt = 1;
+        retry.submission_id = format!("{}:0:1", run.run_id);
+        retry.state = ActivityState::Completed;
+        retry.output = Some("最新".into());
+        archive.write_activity(&retry).unwrap();
+        let mut empty = queued_activity(&run.run_id, 1);
+        empty.state = ActivityState::Completed;
+        empty.output = Some(String::new());
+        archive.write_activity(&empty).unwrap();
+        let mut full = queued_activity(&run.run_id, 2);
+        full.state = ActivityState::Completed;
+        full.output = Some("a".repeat(MAX_STAGE_OUTPUT_BYTES));
+        archive.write_activity(&full).unwrap();
+
+        let viewer = caller("session-1");
+        let latest = read_at(&archive, &run.run_id, Some(0), None, None, &viewer).unwrap();
+        assert_eq!(latest.attempt, Some(1));
+        assert_eq!(latest.content, "最新");
+        assert_eq!(latest.offset, 0);
+        assert_eq!(latest.total_bytes, "最新".len() as u64);
+        assert_eq!(latest.next_offset, None);
+
+        let first = read_at(&archive, &run.run_id, Some(0), Some(0), None, &viewer).unwrap();
+        assert_eq!(first.content, "ééé");
+
+        let empty_read = read_at(&archive, &run.run_id, Some(1), None, None, &viewer).unwrap();
+        assert_eq!(empty_read.content, "");
+        assert_eq!(empty_read.total_bytes, 0);
+        assert_eq!(empty_read.next_offset, None);
+
+        let full_read = read_at(&archive, &run.run_id, Some(2), None, None, &viewer).unwrap();
+        assert_eq!(full_read.content.len(), MAX_STAGE_OUTPUT_BYTES);
+        assert_eq!(full_read.next_offset, None);
+
+        run.state = RunState::Completed;
+        run.result_file = Some(RESULT_FILE.to_string());
+        run.ended_at = Some(now());
+        run.updated_at = now();
+        let text = "中".repeat(12_000);
+        archive
+            .write_result(&ResultRecord::new(&run.run_id, json!(&text)).unwrap())
+            .unwrap();
+        archive.write_run(&run).unwrap();
+        let joined = collect_reads(&archive, &run.run_id, &viewer);
+        assert_eq!(joined, serde_json::to_string(&text).unwrap());
+        assert!(joined.len() > MAX_STAGE_OUTPUT_BYTES);
+        let tail = read_at(
+            &archive,
+            &run.run_id,
+            None,
+            None,
+            Some(joined.len() as u64),
+            &viewer,
+        )
+        .unwrap();
+        assert_eq!(tail.content, "");
+        assert_eq!(tail.offset, joined.len() as u64);
+        assert_eq!(tail.next_offset, None);
+    }
+
+    fn collect_reads(archive: &RunArchive, run_id: &str, viewer: &Caller) -> String {
+        let mut joined = String::new();
+        let mut offset = 0;
+        loop {
+            let output = read_at(archive, run_id, None, None, Some(offset), viewer).unwrap();
+            joined.push_str(&output.content);
+            match output.next_offset {
+                Some(next) => offset = next,
+                None => return joined,
+            }
+        }
+    }
+
     #[test]
     fn phase_states_distinguish_queued_failed_and_cancelled() {
         let product = tempfile::tempdir().unwrap();
@@ -1472,6 +1736,164 @@ return 1;"#;
         assert!(phases[1]["ended_at"].is_string());
         assert_eq!(phases[2]["state"], json!("cancelled"));
         assert!(phases[2]["ended_at"].is_string());
+    }
+
+    #[test]
+    fn a_read_names_unknown_and_invisible_runs_alike_and_explains_missing_output() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let mut run = running_run(&archive, product.path());
+        let viewer = caller("session-1");
+        let other = caller("session-2");
+        let unknown = read_at(&archive, "run-missing", None, None, None, &viewer).unwrap_err();
+        let invisible = read_at(&archive, &run.run_id, None, None, None, &other).unwrap_err();
+        assert_eq!(unknown, WorkflowError::run_not_found());
+        assert_eq!(invisible, unknown);
+
+        let no_result = read_at(&archive, &run.run_id, None, None, None, &viewer).unwrap_err();
+        assert_eq!(no_result.code, "output_unavailable");
+        assert!(
+            no_result.message.contains("running"),
+            "{}",
+            no_result.message
+        );
+
+        let mut stage = queued_activity(&run.run_id, 0);
+        stage.state = ActivityState::Completed;
+        stage.output = Some("finished".into());
+        archive.write_activity(&stage).unwrap();
+        let mut pending = queued_activity(&run.run_id, 1);
+        pending.state = ActivityState::Running;
+        pending.session_id = Some("stage-session".into());
+        archive.write_activity(&pending).unwrap();
+        let stage_read = read_at(&archive, &run.run_id, Some(0), None, None, &viewer).unwrap();
+        assert_eq!(stage_read.content, "finished");
+        let running = read_at(&archive, &run.run_id, Some(1), None, None, &viewer).unwrap_err();
+        assert_eq!(running.code, "output_unavailable");
+        let missing = read_at(&archive, &run.run_id, Some(9), None, None, &viewer).unwrap_err();
+        assert_eq!(missing.code, "activity_not_found");
+
+        run.state = RunState::Completed;
+        run.result_file = Some(RESULT_FILE.to_string());
+        run.ended_at = Some(now());
+        run.updated_at = now();
+        archive.write_run(&run).unwrap();
+        let missing_result = read_at(&archive, &run.run_id, None, None, None, &viewer).unwrap_err();
+        assert_eq!(missing_result.code, "invalid_data");
+        let degraded = queued_activity(&run.run_id, 2);
+        archive.write_activity(&degraded).unwrap();
+        std::fs::write(
+            archive.activity_file(&run.run_id, 2, 0).unwrap(),
+            b"not json",
+        )
+        .unwrap();
+        let broken = read_at(&archive, &run.run_id, Some(2), None, None, &viewer).unwrap_err();
+        assert_eq!(broken.code, "invalid_data");
+        let readable = read_at(&archive, &run.run_id, Some(0), None, None, &viewer).unwrap();
+        assert_eq!(readable.content, "finished");
+        for message in [&missing_result.message, &broken.message, &running.message] {
+            assert!(!message.contains('/'), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_run_record_reads_as_a_missing_run_for_a_session() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let events = events();
+        let run = running_run(&archive, product.path());
+        let starter = caller("session-1");
+        let other = caller("session-2");
+        let path = archive.run_file(&run.run_id).unwrap();
+        let mut rejected = run.clone();
+        rejected.state = RunState::Completed;
+        rejected.ended_at = Some(now());
+        rejected.updated_at = now();
+        for (bytes, reason) in [
+            (b"{".to_vec(), "run record must be JSON"),
+            (
+                serde_json::to_vec(&rejected).unwrap(),
+                "a completed run must have a result file",
+            ),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let missing = read_at(&archive, "run-missing", None, None, None, &starter).unwrap_err();
+            assert_eq!(missing, WorkflowError::run_not_found());
+            for viewer in [&starter, &other] {
+                let status_error =
+                    status(&archive, &events, &run.run_id, None, None, Some(viewer)).unwrap_err();
+                assert_eq!(status_error, missing, "{reason}");
+                let read_error =
+                    read_at(&archive, &run.run_id, None, None, None, viewer).unwrap_err();
+                assert_eq!(read_error, missing, "{reason}");
+            }
+            let status_error =
+                status(&archive, &events, &run.run_id, None, None, None).unwrap_err();
+            assert_eq!(status_error.code, "invalid_data", "{reason}");
+            assert!(
+                status_error.message.contains(reason),
+                "{}",
+                status_error.message
+            );
+            let read_error = read(
+                &archive,
+                ReadRun {
+                    run_id: run.run_id.clone(),
+                    call_index: None,
+                    attempt: None,
+                    offset: None,
+                },
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(read_error.code, "invalid_data", "{reason}");
+            assert!(
+                read_error.message.contains(reason),
+                "{}",
+                read_error.message
+            );
+            assert!(!read_error.message.contains('/'), "{}", read_error.message);
+        }
+
+        let malformed = read_at(&archive, "run/1", None, None, None, &starter).unwrap_err();
+        assert_eq!(malformed.code, "invalid_data");
+        assert!(
+            malformed.message.contains("invalid run id"),
+            "{}",
+            malformed.message
+        );
+    }
+
+    #[test]
+    fn a_read_rejects_malformed_offsets_and_attempts_without_a_stage() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let mut run = running_run(&archive, product.path());
+        run.state = RunState::Completed;
+        run.result_file = Some(RESULT_FILE.to_string());
+        run.ended_at = Some(now());
+        run.updated_at = now();
+        archive
+            .write_result(&ResultRecord::new(&run.run_id, json!("é".repeat(10))).unwrap())
+            .unwrap();
+        archive.write_run(&run).unwrap();
+        let viewer = caller("session-1");
+        for (call_index, attempt, offset) in [
+            (None, Some(0), None),
+            (Some(MAX_CALL_INDEX + 1), None, None),
+            (Some(0), Some(MAX_ATTEMPT + 1), None),
+            (None, None, Some(2)),
+            (None, None, Some(4)),
+            (None, None, Some(23)),
+            (None, None, Some(u64::MAX)),
+        ] {
+            let error =
+                read_at(&archive, &run.run_id, call_index, attempt, offset, &viewer).unwrap_err();
+            assert_eq!(
+                error.code, "invalid_params",
+                "{call_index:?} {attempt:?} {offset:?}"
+            );
+        }
     }
 
     #[test]

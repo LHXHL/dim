@@ -31,6 +31,7 @@ Stable rules for building, isolating local state, protecting secrets, stratifyin
 - **Dim account builds:** controlled by `DIM_OAUTH_CLIENT_ID_CN` and `DIM_OAUTH_CLIENT_ID_GLOBAL`. Both set produces an account-enabled build; neither set produces an API-key-only build; setting only one fails the build.
 - **Google AI Ultra boundary:** public release and nightly builds set `DIM_RELEASE_BUILD` and omit Google client inputs. Source builds opt in only when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SEC` are set (setting only one fails the build).
 - **Remote access profiles:** optional build-time `DIM_REMOTE_ACCESS_PROFILES` stays out of Git; LAN and Tailscale sharing work without it.
+- **Sandbox policy defaults:** default sensitive-read denylist, environment allowlist, and platform read-only roots live in the committed declarative manifest and compile into the binary. Optional build-time `DIM_SANDBOX_POLICY_FILE` replaces the base manifest and `DIM_SANDBOX_POLICY_OVERLAY` appends deduplicated entries on top of the active base (relative paths resolve against the workspace root; empty values are treated as unset; invalid or non-UTF-8 inputs fail the build closed; hard product-home protections remain enforced in code).
 - **Build identity:** release builds (`DIM_RELEASE_BUILD=1`) report exact version `X.Y.Z-alpha.N` and embed a fresh `DIM_BUILD_ID` for artifact identity checks; source builds append a display-only `-source+<sha>` suffix and omit `DIM_BUILD_ID`.
 
 ## 4. Verification Tiers (L0–L4) and CI Governance

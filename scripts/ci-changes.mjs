@@ -22,6 +22,7 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // daily sweep or through another matching file; without a `flows` entry, the test
 // never runs, the daily sweep included.
 const windowsNative=[
+  /^crates\/dim-agent-capabilities\/(?:build\.rs|build\/sandbox_policy\.rs|resources\/sandbox-policy\.json)$/,
   /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/|bin\/dim_windows_sandbox_helper\.rs)/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|read|search|write)\.rs)$/,
   /^crates\/dim-agent-capabilities\/src\/permission(?:\.rs|\/session_grants\.rs)$/,
@@ -78,6 +79,7 @@ const rules=[
   [/^crates\/dim-app-server\/src\/storage\/sqlite\//,['rust','node','scripts','macos_scripts','debug']],
   [/^crates\/dim-app-server\/src\/cli\/mod\.rs$/,['rust','node','debug']],
   [/^crates\/dim-app-server\/resources\//,['rust','node','scripts']],
+  [/^crates\/dim-agent-capabilities\/(?:build\.rs|build\/sandbox_policy\.rs|resources\/sandbox-policy\.json)$/,['rust','node','execution']],
   [/^crates\/dim-agent-capabilities\/src\/(workspace_tools\/(background|exec)|host_platform)/,['rust','node','execution']],
   [/^tests\/integration\/tests\/(local_execution|local_support|minimal_execution)/,['rust','node','execution']],
   [/^vendor\/grok-build\//,['rust','windows','node']],

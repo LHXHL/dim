@@ -1,5 +1,11 @@
 #![cfg(unix)]
 
+#[path = "../../../xtask/src/allocation.rs"]
+mod allocation;
+
+#[global_allocator]
+static ALLOCATOR: allocation::MeasuredAllocator = allocation::MeasuredAllocator;
+
 use dim_acp::{AcpGateway, Io, auth::Login};
 use dim_client::{Client, ConnectionConfig, DaemonProfile, Server};
 use rutis::host::{CtxHost, FiberView};

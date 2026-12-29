@@ -11,7 +11,7 @@ pub(super) enum Disposition {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Receipt {
     pub(super) branch_id: String,
-    event: Box<Event>,
+    pub(super) event: Box<Event>,
     pub(super) inserted: bool,
     #[serde(default)]
     pub(super) warnings: Vec<dim_agent_types::SubmitWarning>,
