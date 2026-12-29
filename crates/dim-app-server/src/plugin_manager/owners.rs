@@ -565,59 +565,63 @@ impl Owners {
         {
             found.push(refused(Kind::Ui, error));
         }
-        let own_skills = self
-            .refusals
-            .lock()
-            .unwrap()
-            .get(&(plugin.to_owned(), Kind::Skills))
-            .cloned();
-        if let Some((detail, reason)) = own_skills {
-            found.push((Kind::Skills, detail, Some(reason)));
-        } else if manifest.skills.is_some()
-            && let Some(catalog) = self.ctx.get_at(&self.skills)
-        {
-            match catalog
-                .issues(PluginRoot {
-                    plugin: plugin.into(),
-                })
-                .await
-            {
-                Ok(issues) => found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e))),
-                Err(error) => found.push(refused(Kind::Skills, error)),
+        if let Some(catalog) = self.ctx.get_at(&self.skills) {
+            let own_skills = self
+                .refusals
+                .lock()
+                .unwrap()
+                .get(&(plugin.to_owned(), Kind::Skills))
+                .cloned();
+            if let Some((detail, reason)) = own_skills {
+                found.push((Kind::Skills, detail, Some(reason)));
+            } else if manifest.skills.is_some() {
+                match catalog
+                    .issues(PluginRoot {
+                        plugin: plugin.into(),
+                    })
+                    .await
+                {
+                    Ok(issues) => {
+                        found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e)));
+                    }
+                    Err(error) => found.push(refused(Kind::Skills, error)),
+                }
             }
         }
-        let own_mcp = self
-            .refusals
-            .lock()
-            .unwrap()
-            .get(&(plugin.to_owned(), Kind::Mcp))
-            .cloned();
-        if let Some((detail, reason)) = own_mcp {
-            found.push((Kind::Mcp, detail, Some(reason)));
-        } else if manifest.mcp.is_some()
-            && let Some(mcp) = self.ctx.get_at(&self.mcp)
-            && let Some((error, reason)) = mcp.refusal(crate::mcp::McpPluginRequest {
-                plugin: plugin.into(),
-            })
-        {
-            found.push((Kind::Mcp, error, reason));
-        }
-        let own_hooks = self
-            .refusals
-            .lock()
-            .unwrap()
-            .get(&(plugin.to_owned(), Kind::Hooks))
-            .cloned();
-        if let Some((detail, reason)) = own_hooks {
-            found.push((Kind::Hooks, detail, Some(reason)));
-        } else if manifest.hooks.is_some()
-            && let Some(hooks) = self.ctx.get_at(&self.hooks)
-            && let Some(refusal) =
-                hooks.refusal(crate::plugin_manager::hooks_settings::HooksPluginRequest {
+        if let Some(mcp) = self.ctx.get_at(&self.mcp) {
+            let own_mcp = self
+                .refusals
+                .lock()
+                .unwrap()
+                .get(&(plugin.to_owned(), Kind::Mcp))
+                .cloned();
+            if let Some((detail, reason)) = own_mcp {
+                found.push((Kind::Mcp, detail, Some(reason)));
+            } else if manifest.mcp.is_some()
+                && let Some((error, reason)) = mcp.refusal(crate::mcp::McpPluginRequest {
                     plugin: plugin.into(),
                 })
-        {
-            found.push((Kind::Hooks, refusal.detail, refusal.reason));
+            {
+                found.push((Kind::Mcp, error, reason));
+            }
+        }
+        if let Some(hooks) = self.ctx.get_at(&self.hooks) {
+            let own_hooks = self
+                .refusals
+                .lock()
+                .unwrap()
+                .get(&(plugin.to_owned(), Kind::Hooks))
+                .cloned();
+            if let Some((detail, reason)) = own_hooks {
+                found.push((Kind::Hooks, detail, Some(reason)));
+            } else if manifest.hooks.is_some()
+                && let Some(refusal) =
+                    hooks.refusal(crate::plugin_manager::hooks_settings::HooksPluginRequest {
+                        plugin: plugin.into(),
+                    })
+            {
+                found.push((Kind::Hooks, refusal.detail, refusal.reason));
+            }
         }
         found
     }
