@@ -1592,7 +1592,7 @@ fn xai_responses_can_report_more_reasoning_than_text_tokens() {
             .unwrap(),
         ),
     };
-    let recorded = usage_chunk(ModelProtocol::XaiResponses, usage).unwrap();
+    let recorded = usage_chunk(ModelProtocol::XaiResponses, StreamRoute::Standard, usage).unwrap();
     assert_eq!(recorded.prompt_tokens, 32.0);
     assert_eq!(recorded.completion_tokens, 119.0);
     assert_eq!(recorded.reasoning_tokens, Some(110.0));

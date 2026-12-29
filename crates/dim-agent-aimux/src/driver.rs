@@ -1060,7 +1060,13 @@ impl ModelDriver for AimuxDriver {
                 },
                 self.generation.clone(),
                 lease,
-                official_deepseek.is_some(),
+                if official_deepseek.is_some() {
+                    stream::StreamRoute::DeepseekWebSearch
+                } else if preset == Some("alibaba") {
+                    stream::StreamRoute::Alibaba
+                } else {
+                    stream::StreamRoute::Standard
+                },
             );
             let mut streams = self.streams.lock().unwrap();
             if self.generation.is_cancelled() {

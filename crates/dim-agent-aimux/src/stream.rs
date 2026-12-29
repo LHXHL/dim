@@ -61,8 +61,15 @@ pub(crate) fn convert(
         },
         generation,
         lease,
-        false,
+        StreamRoute::Standard,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamRoute {
+    Standard,
+    DeepseekWebSearch,
+    Alibaba,
 }
 
 pub(crate) fn convert_on_route(
@@ -72,8 +79,9 @@ pub(crate) fn convert_on_route(
     stops: StreamStops,
     generation: CancellationToken,
     lease: tokio_util::task::task_tracker::TaskTrackerToken,
-    deepseek_web_search: bool,
+    route: StreamRoute,
 ) -> ModelStream {
+    let deepseek_web_search = route == StreamRoute::DeepseekWebSearch;
     let StreamStops {
         cancel,
         abort,
@@ -139,7 +147,7 @@ pub(crate) fn convert_on_route(
                 Ok(StreamPart::Finish { finish_reason, usage, .. })
                     if finish_reason.raw.as_deref() == Some("model_context_window_exceeded") =>
                 {
-                    if let Some(usage) = usage_chunk(protocol, usage) {
+                    if let Some(usage) = usage_chunk(protocol, route, usage) {
                         yield Ok(ModelChunk::Usage(usage));
                     }
                     break Some(Err(HostError::Failed {
@@ -530,7 +538,7 @@ pub(crate) fn convert_on_route(
                     if let Some(capture) = &mut recording {
                         capture.success(finish_reason.unified, &usage);
                     }
-                    break Some(Ok((usage_chunk(protocol, usage), reason)));
+                    break Some(Ok((usage_chunk(protocol, route, usage), reason)));
                 }
                 StreamPart::Error { error: failure } => break Some(Err(error(failure, &cancel))),
                 StreamPart::ToolResult(result) => {
@@ -684,7 +692,11 @@ fn reasoning_metadata(
     Ok(metadata)
 }
 
-fn usage_chunk(protocol: ModelProtocol, mut usage: NativeUsage) -> Option<Usage> {
+fn usage_chunk(
+    protocol: ModelProtocol,
+    route: StreamRoute,
+    mut usage: NativeUsage,
+) -> Option<Usage> {
     let prompt = usage.input_tokens.total?;
     let mut completion = usage.output_tokens.total?;
     let raw = usage.raw.as_ref();
@@ -707,6 +719,9 @@ fn usage_chunk(protocol: ModelProtocol, mut usage: NativeUsage) -> Option<Usage>
                 usage.output_tokens.reasoning,
                 field("output_tokens_details").and_then(|v| v.get("reasoning_tokens")),
             );
+        }
+        ModelProtocol::OpenaiCompatible if route != StreamRoute::Alibaba => {
+            usage.input_tokens.cache_write = None;
         }
         ModelProtocol::OpenaiCompatible if usage.input_tokens.cache_write == Some(0) => {
             let details = field("prompt_tokens_details");
