@@ -5,7 +5,7 @@ use dim_agent_capabilities::host::{
 };
 use dim_agent_types::{
     ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE, ToolLivePhase,
-    ToolLiveSnapshot, USAGE_SOURCE_FEATURE,
+    ToolLiveSnapshot,
 };
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -1017,10 +1017,10 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
 }
 
 async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
-    let features: &[&str] = if dual {
-        &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE]
+    let protocols = if dual {
+        dim_acp::Protocols::Auto
     } else {
-        &[USAGE_SOURCE_FEATURE]
+        dim_acp::Protocols::default()
     };
     let native = dim_client::Client::connect_with_features(
         &dim_client::ConnectionConfig {
@@ -1034,7 +1034,7 @@ async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        features,
+        protocols.native_features(),
     )
     .await
     .unwrap();
@@ -1050,7 +1050,7 @@ async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
         None,
         env!("CARGO_PKG_VERSION").into(),
     );
-    let gateway = if dual { gateway.protocol_v2() } else { gateway };
+    let gateway = gateway.protocols(protocols);
     let root = rutis::Ctx::root().unwrap();
     let mounted = root.plugin(gateway);
     (&mounted).await.unwrap();

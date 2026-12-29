@@ -44,10 +44,7 @@ impl Peer {
                 client_name: "AcpGateway",
                 protocol_version: 3,
             },
-            &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
+            dim_acp::Protocols::Auto.native_features(),
         )
         .await
         .unwrap();
@@ -75,7 +72,7 @@ impl Peer {
                     open_browser: Some(|_| panic!("no browser login expected")),
                     terminal_args: None,
                 })
-                .protocol_v2(),
+                .protocols(dim_acp::Protocols::Auto),
         );
         (&mounted).await.unwrap();
         Self {

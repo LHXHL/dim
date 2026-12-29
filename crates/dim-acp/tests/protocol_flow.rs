@@ -570,19 +570,14 @@ async fn start_with(
         client_name: "AcpGateway",
         protocol_version: 3,
     };
-    let client = if v2 {
-        Client::connect_with_features(
-            &connection,
-            &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
-        )
-        .await
-        .unwrap()
+    let protocols = if v2 {
+        dim_acp::Protocols::Auto
     } else {
-        Client::connect(&connection).await.unwrap()
+        dim_acp::Protocols::default()
     };
+    let client = Client::connect_with_features(&connection, protocols.native_features())
+        .await
+        .unwrap();
     let (peer, transport) = tokio::io::duplex(buffer_size);
     let (reader, writer) = tokio::io::split(transport);
     let (gateway, finished) = AcpGateway::new(
@@ -604,7 +599,7 @@ async fn start_with(
         },
         terminal_args: Some(vec!["dimcode".into()]),
     });
-    let gateway = if v2 { gateway.protocol_v2() } else { gateway };
+    let gateway = gateway.protocols(protocols);
     let root = rutis::Ctx::root().unwrap();
     let mounted = root.plugin(gateway);
     (&mounted).await.unwrap();
