@@ -5701,62 +5701,60 @@ impl Gateway {
         });
     }
 
-    fn apply_live_set(&mut self, id: &str, live: prompts::Live) -> bool {
+    fn apply_live_set(&mut self, id: &str, live: prompts::Live) {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
-            return false;
+            return;
         };
-        let mut changed = Vec::new();
+        let mut changed = false;
         for snapshot in live.into_snapshots() {
-            let branch = snapshot.branch_id.clone();
-            if session.adopt_tool_live(snapshot) {
-                changed.push(branch);
+            changed |= session.adopt_tool_live(snapshot);
+        }
+        if changed {
+            self.revoke_withdrawn(id);
+        }
+    }
+
+    fn revoke_withdrawn(&mut self, id: &str) {
+        let (session, held) = match self.sessions.get_mut(id) {
+            Some(Slot::Ready(s)) => (&mut **s, self.resumes.get(id).map(|p| &p.held.live)),
+            Some(Slot::Loading(loading)) => {
+                let Some(previous) = loading.previous.as_deref_mut() else {
+                    return;
+                };
+                (previous, Some(&loading.live))
             }
-        }
-        if changed.is_empty() {
-            return false;
-        }
-        if self.protocol == ProtocolVersion::V2
-            && session
+            None => return,
+        };
+        if self.protocol != ProtocolVersion::V2
+            || !session
                 .config
                 .methods
                 .contains(dim_agent_types::TOOL_LIVE_FEATURE)
         {
-            let mut withdrawn = Vec::new();
-            self.interactions.retain(|_, interaction| {
-                if interaction.session == id
-                    && changed.iter().any(|branch| branch == &interaction.branch)
-                    && let Some((request_id, call_id)) = &interaction.question
-                    && !session
-                        .v2
-                        .live
-                        .waiting_contains(&interaction.branch, request_id, call_id)
-                {
-                    interaction.token.cancel();
-                    withdrawn.push((
-                        interaction.branch.clone(),
-                        request_id.clone(),
-                        call_id.clone(),
-                    ));
-                    return false;
-                }
-                true
-            });
-            for (branch, request_id, call_id) in withdrawn {
-                let call = session
-                    .questions
-                    .calls()
-                    .find(|call| {
-                        call.branch_id == branch
-                            && call.request_id == request_id
-                            && call.call_id == call_id
-                    })
-                    .cloned();
-                if let Some(call) = call {
-                    session.questions.remove(&call);
-                }
-            }
+            return;
         }
-        true
+        let held = held.or_else(|| session.v2.switching.as_ref().map(|sw| &sw.held.live));
+        self.interactions.retain(|_, interaction| {
+            let Some((request, call)) = &interaction.question else {
+                return true;
+            };
+            let branch = &interaction.branch;
+            if interaction.session != id
+                || session.v2.live.waiting_status(held, branch, request, call) != Some(false)
+            {
+                return true;
+            }
+            interaction.token.cancel();
+            let pending = session
+                .questions
+                .calls()
+                .find(|q| &q.branch_id == branch && &q.request_id == request && &q.call_id == call)
+                .cloned();
+            if let Some(pending) = pending {
+                session.questions.remove(&pending);
+            }
+            false
+        });
     }
 
     fn apply_tool_live(
@@ -5764,32 +5762,26 @@ impl Gateway {
         id: &str,
         snapshot: dim_agent_types::ToolLiveSnapshot,
     ) -> Result<(), Error> {
-        if let Some(pending) = self.resumes.get_mut(id) {
-            pending.held.live.accept(snapshot);
-            return Ok(());
-        }
-        match self.sessions.get_mut(id) {
-            Some(Slot::Loading(loading)) => {
-                loading.live.accept(snapshot);
-                return Ok(());
-            }
-            Some(Slot::Ready(session)) => {
-                if let Some(switch) = &mut session.v2.switching {
-                    if !switch.closed() {
-                        switch.held.live.accept(snapshot);
+        let held = match (self.resumes.get_mut(id), self.sessions.get_mut(id)) {
+            (Some(pending), _) => &mut pending.held.live,
+            (_, Some(Slot::Loading(loading))) => &mut loading.live,
+            (_, Some(Slot::Ready(session))) => match &mut session.v2.switching {
+                Some(switch) if switch.closed() => return Ok(()),
+                Some(switch) => &mut switch.held.live,
+                None => {
+                    if session.adopt_tool_live(snapshot) {
+                        self.revoke_withdrawn(id);
+                        self.interaction_state(id)?;
+                        self.questions(id);
                     }
                     return Ok(());
                 }
-            }
-            None => return Ok(()),
+            },
+            (_, None) => return Ok(()),
+        };
+        if held.accept(snapshot).is_some() {
+            self.revoke_withdrawn(id);
         }
-        let mut live = prompts::Live::default();
-        live.accept(snapshot);
-        if !self.apply_live_set(id, live) {
-            return Ok(());
-        }
-        self.interaction_state(id)?;
-        self.questions(id);
         Ok(())
     }
 
@@ -5815,18 +5807,11 @@ impl Gateway {
                 .config
                 .methods
                 .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        let held = session.v2.switching.as_ref().map(|sw| &sw.held.live);
         let calls: Vec<_> = session
             .questions
             .calls()
-            .filter(|call| {
-                !live_questions
-                    || session.v2.live.is_waiting(call)
-                        && !session
-                            .v2
-                            .switching
-                            .as_ref()
-                            .is_some_and(|sw| sw.held.live.withdraws(&session.v2.live, call))
-            })
+            .filter(|call| !live_questions || session.v2.live.is_waiting(call, held))
             .cloned()
             .collect();
         for call in calls {

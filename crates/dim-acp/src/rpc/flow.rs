@@ -1,5 +1,7 @@
 use super::*;
-use dim_agent_types::{TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE};
+use dim_agent_types::{
+    ROOT_BRANCH_ID, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE,
+};
 use dim_client::{ConnectionConfig, Server};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
@@ -109,14 +111,14 @@ async fn live_burst_preserves_terminal_events_and_replies_with_consumer_paused()
         let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
         peer.attach(&rpc, "one").await;
         peer.attach(&rpc, "two").await;
-        let keys = [("one", "main"), ("one", "child"), ("two", "main")];
+        let keys = [("one", ROOT_BRANCH_ID), ("one", "child"), ("two", ROOT_BRANCH_ID)];
         for revision in 1..=300 {
             for (session, branch) in keys {
                 peer.snapshot(session, branch, revision).await;
             }
             if revision == 150 || revision == 299 {
                 peer.send(json!({"jsonrpc":"2.0","method":"session.event","params":{
-                    "sessionId":"one","branchId":"main","event":{"type":"turn","name":"end",
+                    "sessionId":"one","branchId":ROOT_BRANCH_ID,"event":{"type":"turn","name":"end",
                     "sequence":revision,"id":format!("end-{revision}"),"create_at":1,
                     "data":{"turn_id":format!("turn-{revision}"),"status":"completed","reason":"end_turn"}}
                 }}))
@@ -124,7 +126,7 @@ async fn live_burst_preserves_terminal_events_and_replies_with_consumer_paused()
                 peer.barrier(&rpc).await;
             }
         }
-        peer.snapshot("one", "main", 298).await;
+        peer.snapshot("one", ROOT_BRANCH_ID, 298).await;
         peer.barrier(&rpc).await;
         let mut terminals = Vec::new();
         let mut remaining = HashSet::from(keys.map(|(s, b)| (s.to_owned(), b.to_owned())));
@@ -147,11 +149,11 @@ async fn live_burst_preserves_terminal_events_and_replies_with_consumer_paused()
         assert!(remaining.is_empty());
         assert!(events.pending().next().is_none());
         assert!(rpc.ready());
-        peer.snapshot("one", "main", 301).await;
+        peer.snapshot("one", ROOT_BRANCH_ID, 301).await;
         peer.barrier(&rpc).await;
         peer.call(&rpc, "session.detach", json!({"sessionId":"one"}), json!({})).await;
-        peer.snapshot("one", "main", 302).await;
-        peer.snapshot("two", "main", 301).await;
+        peer.snapshot("one", ROOT_BRANCH_ID, 302).await;
+        peer.snapshot("two", ROOT_BRANCH_ID, 301).await;
         peer.barrier(&rpc).await;
         let mut pending = events.pending();
         assert!(matches!(pending.next(), Some(Native::ToolLive { session, .. }) if session == "two"));
@@ -167,7 +169,7 @@ async fn live_reconnect_discards_unread_snapshots_and_fences_new_revisions() {
         let (_home, listener, mut peer, rpc) = connect().await;
         let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
         peer.attach(&rpc, "one").await;
-        peer.snapshot("one", "main", 99).await;
+        peer.snapshot("one", ROOT_BRANCH_ID, 99).await;
         peer.snapshot("one", "child", 50).await;
         peer.barrier(&rpc).await;
         drop(peer);
@@ -176,7 +178,7 @@ async fn live_reconnect_discards_unread_snapshots_and_fences_new_revisions() {
             tokio::task::yield_now().await;
         }
         peer.attach(&rpc, "one").await;
-        peer.snapshot("one", "main", 1).await;
+        peer.snapshot("one", ROOT_BRANCH_ID, 1).await;
         peer.barrier(&rpc).await;
         assert!(matches!(events.recv().await, Some(Native::Lost)));
         assert!(matches!(
@@ -191,7 +193,7 @@ async fn live_reconnect_discards_unread_snapshots_and_fences_new_revisions() {
             panic!()
         };
         assert_eq!(session, "one");
-        assert_eq!(snapshot.branch_id, "main");
+        assert_eq!(snapshot.branch_id, ROOT_BRANCH_ID);
         assert_eq!(snapshot.revision, 1);
         assert!(events.pending().next().is_none());
     })

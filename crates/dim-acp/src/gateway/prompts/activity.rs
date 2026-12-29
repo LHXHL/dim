@@ -15,15 +15,17 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    fn would_accept(&self, snapshot: &ToolLiveSnapshot) -> bool {
+        self.snapshots
+            .get(&snapshot.branch_id)
+            .is_none_or(|current| snapshot.revision > current.revision)
+    }
+
     pub(in crate::gateway) fn accept(
         &mut self,
         snapshot: ToolLiveSnapshot,
     ) -> Option<Option<ToolLiveBatch>> {
-        if self
-            .snapshots
-            .get(&snapshot.branch_id)
-            .is_some_and(|current| snapshot.revision <= current.revision)
-        {
+        if !self.would_accept(&snapshot) {
             return None;
         }
         let next = snapshot
@@ -59,36 +61,42 @@ impl Live {
             .and_then(|snapshot| snapshot.batch.as_ref())
     }
 
-    pub(in crate::gateway) fn waiting_contains(
+    pub(in crate::gateway) fn newer_than(mut self, held: &Self) -> Self {
+        self.snapshots
+            .retain(|_, snapshot| held.would_accept(snapshot));
+        self
+    }
+
+    pub(in crate::gateway) fn waiting_status(
         &self,
+        held: Option<&Self>,
         branch: &str,
         request_id: &str,
         call_id: &str,
-    ) -> bool {
-        self.snapshots.get(branch).is_some_and(|snapshot| {
-            snapshot
-                .waiting
-                .iter()
-                .any(|item| item.request_id == request_id && item.call_id == call_id)
-        })
+    ) -> Option<bool> {
+        let newer = held
+            .and_then(|live| live.snapshots.get(branch))
+            .filter(|snapshot| self.would_accept(snapshot));
+        newer
+            .or_else(|| self.snapshots.get(branch))
+            .map(|snapshot| {
+                snapshot
+                    .waiting
+                    .iter()
+                    .any(|item| item.request_id == request_id && item.call_id == call_id)
+            })
     }
 
-    pub(in crate::gateway) fn withdraws(
+    pub(in crate::gateway) fn is_waiting(
         &self,
-        current: &Self,
         call: &dim_client::question::Call,
+        held: Option<&Self>,
     ) -> bool {
-        self.snapshots.get(&call.branch_id).is_some_and(|held| {
-            current
-                .snapshots
-                .get(&call.branch_id)
-                .is_some_and(|applied| held.revision > applied.revision)
-                && !self.is_waiting(call)
-        })
-    }
-
-    pub(in crate::gateway) fn is_waiting(&self, call: &dim_client::question::Call) -> bool {
-        self.waiting_contains(&call.branch_id, &call.request_id, &call.call_id)
+        let waiting = |held| {
+            self.waiting_status(held, &call.branch_id, &call.request_id, &call.call_id)
+                == Some(true)
+        };
+        waiting(None) && (held.is_none() || waiting(held))
     }
 }
 
@@ -356,7 +364,8 @@ impl Session {
         let live_questions = self.config.methods.contains(TOOL_LIVE_FEATURE);
         let question = self.config.methods.contains("session.question.respond")
             && self.questions.calls().any(|call| {
-                call.branch_id == *branch && (!live_questions || self.v2.live.is_waiting(call))
+                call.branch_id == *branch
+                    && (!live_questions || self.v2.live.is_waiting(call, None))
             });
         let waiting = question || !permissions.is_empty();
         if waiting || resumed {

@@ -776,6 +776,90 @@ async fn open_waiting_question(h: &mut Harness, c: &mut Controls) -> Value {
     form
 }
 
+async fn open_pair(h: &mut Harness, c: &mut Controls) -> [Value; 2] {
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.event(
+        "main",
+        batch_event(
+            10,
+            "b1",
+            "r1",
+            json!([ask("q1", "First?"), ask("q2", "Second?")]),
+        ),
+    );
+    for _ in 0..2 {
+        assert_eq!(h.frame().await["params"]["update"]["status"], "pending");
+    }
+    send_live(
+        c,
+        live_snapshot("main", 2, &[("r1", "q1"), ("r1", "q2")], None),
+    );
+    h.state("requires_action").await;
+    let mut forms = [h.frame().await, h.frame().await];
+    forms.sort_by_key(|f| f["params"]["toolCallId"].as_str().unwrap().to_owned());
+    for (form, call) in forms.iter().zip(["q1", "q2"]) {
+        assert_eq!(form["method"], FORM);
+        assert_eq!(
+            form["params"]["toolCallId"],
+            json!(["main", "r1", call]).to_string()
+        );
+    }
+    forms
+}
+
+async fn withdraw_first(h: &mut Harness, c: &mut Controls, forms: [Value; 2]) {
+    send_live(c, live_snapshot("main", 1, &[], None));
+    expect_no_frames(h, c, 11).await;
+    send_live(c, live_snapshot("main", 4, &[("r1", "q2")], None));
+    h.request(12, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let cancelled = h.frame().await;
+    assert_eq!(cancelled["method"], "$/cancel_request", "{cancelled}");
+    assert_eq!(cancelled["params"]["requestId"], forms[0]["id"]);
+    assert_eq!(h.frame().await["id"], 12);
+    send_live(c, live_snapshot("main", 3, &[], None));
+    let accept = |form: &Value| {
+        json!({
+            "jsonrpc":"2.0", "id":form["id"], "result":{"action":"accept","content":{"q0":"Yes"}}
+        })
+    };
+    send(&mut h.writer, accept(&forms[0])).await;
+    expect_no_frames(h, c, 13).await;
+    send(&mut h.writer, accept(&forms[1])).await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "q2");
+    c.ok(&answer, json!({}));
+    expect_no_frames(h, c, 14).await;
+}
+
+#[tokio::test]
+async fn held_withdrawal_cancels_only_the_missing_form_during_switch() {
+    let (mut h, mut c) = open_live().await;
+    let forms = open_pair(&mut h, &mut c).await;
+    c.event("main", resume::changed("child", 11));
+    let read = c.call("session.turn.get").await;
+    withdraw_first(&mut h, &mut c, forms).await;
+    finish_child_switch(h, c, read).await;
+}
+
+#[tokio::test]
+async fn held_withdrawal_cancels_only_the_missing_form_during_resume() {
+    let (mut h, mut c) = open_live().await;
+    let forms = open_pair(&mut h, &mut c).await;
+    let read = resume::begin(&mut h, &mut c, 3).await;
+    withdraw_first(&mut h, &mut c, forms).await;
+    send_live(&c, live_snapshot("main", 5, &[], None));
+    expect_no_frames(&mut h, &mut c, 15).await;
+    c.reject(&read, "failed");
+    let error = h.frame().await;
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["error"]["code"], -32001);
+    h.state("running").await;
+    expect_no_frames(&mut h, &mut c, 16).await;
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn held_withdrawal_prevents_reopening_a_rejected_answer_during_switch() {
     let (mut h, mut c) = open_live().await;
@@ -792,6 +876,10 @@ async fn held_withdrawal_prevents_reopening_a_rejected_answer_during_switch() {
     expect_no_frames(&mut h, &mut c, 11).await;
     c.reject(&answer, "question_not_pending");
     expect_no_frames(&mut h, &mut c, 12).await;
+    finish_child_switch(h, c, read).await;
+}
+
+async fn finish_child_switch(mut h: Harness, mut c: Controls, read: Value) {
     c.ok(&read, json!({"branchId":"child","through":2,"turn":null}));
     c.answer("session.history", page(2, json!([]))).await;
     c.answer(
@@ -809,7 +897,7 @@ async fn held_withdrawal_prevents_reopening_a_rejected_answer_during_switch() {
             break;
         }
     }
-    expect_no_frames(&mut h, &mut c, 13).await;
+    expect_no_frames(&mut h, &mut c, 17).await;
     h.finish().await;
 }
 

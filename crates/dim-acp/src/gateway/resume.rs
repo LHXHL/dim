@@ -2290,6 +2290,7 @@ impl Gateway {
                     if !same && !moved {
                         s.v2.activity.mark_compactions_for_retirement();
                     }
+                    self.revoke_withdrawn(&id);
                     self.title(
                         &id,
                         attached.title,
@@ -2442,7 +2443,7 @@ impl Gateway {
                             &checked_subagent_branches,
                         );
                         s.adopt(*session, questions);
-                        self.apply_live_set(&id, incoming_live);
+                        self.apply_live_set(&id, incoming_live.newer_than(&held_live));
                         self.apply_live_set(&id, held_live);
                         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                             return Ok(());
@@ -2925,8 +2926,13 @@ impl Gateway {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             s.usage_pending = None;
             s.usage_again = false;
+            if s.v2.switching.is_none()
+                && let Some(update) =
+                    s.interaction_update(id, &self.interactions, InteractionChange::Resumed)
+            {
+                s.send_update(&self.cx, &self.outbox, id, update)?;
+            }
         }
-        self.interaction_state(id)?;
         self.goal_settle(id, None)?;
         self.usage(id);
         self.rate_limits_refresh(id);
@@ -3109,7 +3115,7 @@ impl Gateway {
                 s.title_revision = None;
                 let mut updates = s.v2.tools.calls(false);
                 updates.extend(s.active_compactions(Some(s.projection.through), None));
-                self.apply_live_set(&id, live);
+                self.apply_live_set(&id, live.newer_than(&pending.held.live));
                 updates
             }
             ResumeState::Snapshot(Snapshot {
@@ -3160,7 +3166,7 @@ impl Gateway {
                     let incoming_live = std::mem::take(&mut session.v2.live);
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
-                    self.apply_live_set(&id, incoming_live);
+                    self.apply_live_set(&id, incoming_live.newer_than(&pending.held.live));
                 } else {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();
