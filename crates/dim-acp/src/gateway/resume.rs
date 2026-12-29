@@ -514,6 +514,9 @@ fn default_changed(method: &str, params: &Value) -> bool {
 
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
+        if self.projection.branch != session.projection.branch {
+            self.goal.dirty = 0;
+        }
         if self.projection.branch != session.projection.branch
             || self.received_through() < session.projection.through
         {

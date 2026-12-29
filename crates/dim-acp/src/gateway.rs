@@ -5477,7 +5477,7 @@ impl Gateway {
         if read.is_some() {
             session.goal.retry = false;
         } else if fetch {
-            session.goal.dirty = session.goal.dirty.max(session.projection.through);
+            session.goal.dirty = session.projection.through;
             session.goal.retry = true;
         } else {
             session.goal.read = None;
