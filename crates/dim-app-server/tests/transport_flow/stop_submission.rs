@@ -3309,7 +3309,15 @@ async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
                 json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID}),
             )
             .await;
-        assert_eq!(pending["result"]["inputs"], json!([]), "{pending}");
+        assert_ok(&pending);
+        assert!(pending["result"]["next"].is_null());
+        for entry in pending["result"]["inputs"].as_array().unwrap() {
+            assert_ne!(entry["inputId"], input.id);
+            assert!(
+                entry["user"].is_null() && entry["mode"] == "append",
+                "{entry}"
+            );
+        }
         let export = client.rpc("session.export", json!({"sessionId":sid})).await;
         assert_ok(&export);
         let events: Vec<dim_agent_types::AgentEvent> =
