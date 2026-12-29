@@ -1514,6 +1514,31 @@ async fn recorded_body(request: ModelRequest, connection: ModelConnection) -> Va
 }
 
 #[tokio::test]
+async fn chat_done_without_finish_reason_keeps_the_malformed_response_failure() {
+    for protocol in [ModelProtocol::OpenaiChat, ModelProtocol::OpenaiCompatible] {
+        let body = sse(&[
+            json!({"id":"c","object":"chat.completion.chunk","created":1,"model":"test-model","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}),
+        ]) + "data: [DONE]\n\n";
+        let (fetch, requests) = recorded_fetch([body]);
+        let driver = driver_with(fetch);
+        let stream = driver
+            .invoke(
+                Arc::new(request()),
+                connection(protocol),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let output = chunks(stream).await;
+        assert!(
+            matches!(output.last(), Some(Err(HostError::Failed {kind: HostErrorKind::Other, model: Some(model), ..})) if model.kind == ModelFailureKind::MalformedResponse),
+            "{output:?}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn chat_tools_preserve_the_requested_effort_and_sampling() {
     for model in [
         "gpt-5.4",
