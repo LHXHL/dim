@@ -336,6 +336,7 @@ impl Fixture {
                     output_root: work.join("command-output"),
                 },
             );
+            dim_agent_capabilities::agent_loop::wait::install(&mut builder);
         } else {
             defaults::tool_host(&mut builder, Arc::new(TestTools { inner: MockTools }));
         }
@@ -4188,6 +4189,8 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
         "- write({path: string, content: string, env?: string})\n",
         "- grep({pattern: string, \"-A\"?: number, \"-B\"?: number, \"-C\"?: number, \"-n\"?: boolean, afterContext?: number, beforeContext?: number, context?: number, env?: string, glob?: string, include?: string, limit?: integer, lineNumbers?: boolean, literal?: boolean, matchesPerFile?: integer, multiline?: boolean, outputMode?: \"content\" | \"files\", output_mode?: \"content\" | \"files\", path?: string, timeoutMs?: number})\n",
         "- glob({pattern: string, env?: string, limit?: integer, path?: string})\n",
+        "- wait({taskId?: string, timeoutMs?: integer})\n",
+        "- exec_stop({taskId: string})\n",
         "</dim-state>",
     );
 
@@ -4196,7 +4199,6 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
     assert_eq!(initial_blocks.len(), 1);
     assert_eq!(initial_blocks[0].0, expected_all);
     assert!(!initial_blocks[0].1);
-    assert!(!initial_blocks[0].0.contains("exec_stop"));
     assert!(!initial_blocks[0].0.contains("request_resource_access"));
     assert!(!initial_blocks[0].0.contains("ask_user"));
     assert!(!initial_blocks[0].0.contains("branch("));
@@ -4224,7 +4226,9 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
                     "run_js".into(),
                     "read".into(),
                     "edit".into(),
+                    "wait".into(),
                     "exec_stop".into(),
+                    "ask_user".into(),
                 ]),
                 interactive: false,
                 permission_policy: PermissionPolicy::default(),
@@ -4240,6 +4244,8 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
         "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):\n",
         "- read({path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
         "- edit({path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
+        "- wait({taskId?: string, timeoutMs?: integer})\n",
+        "- exec_stop({taskId: string})\n",
         "</dim-state>",
     );
     let filtered_blocks =
@@ -4251,7 +4257,11 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
         .create_session(
             SessionConfig {
                 cwd: work.to_string_lossy().into_owned(),
-                tools: Some(vec!["run_js".into(), "exec_stop".into()]),
+                tools: Some(vec![
+                    "run_js".into(),
+                    "ask_user".into(),
+                    "request_resource_access".into(),
+                ]),
                 interactive: false,
                 permission_policy: PermissionPolicy::default(),
                 tool_mode: ToolMode::Codemode,
@@ -4296,7 +4306,12 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
         .agent
         .create_session(
             SessionConfig {
-                tools: None,
+                tools: Some(vec![
+                    "run_js".into(),
+                    "echo".into(),
+                    "read".into(),
+                    "exec".into(),
+                ]),
                 interactive: false,
                 permission_policy: PermissionPolicy::default(),
                 tool_mode: ToolMode::Codemode,
@@ -4386,6 +4401,7 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
                 output_root: work.join("command-output"),
             },
         );
+        dim_agent_capabilities::agent_loop::wait::install(&mut builder);
         dim_codemode::install_required_with_config(&mut builder, CodeModeConfig::default());
         let host = MinimalHost::start_with(&builder, |root, _| {
             root.provide_as::<HostPlatform>(Arc::new(testing::platform(&work)))?;
@@ -5696,4 +5712,155 @@ async fn code_mode_config_validation_rejects_zero_and_inconsistent_limits() {
             "assembly error must surface CodeModeConfigError: {error}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_exec_and_wait_complete_in_codemode_without_manual_polling() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let env: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| name != "HOME")
+        .chain(std::iter::once(("HOME".into(), work.as_os_str().into())))
+        .collect();
+    let shell = dim_agent_capabilities::host_platform::resolve_shell(Ok(None), &env).await;
+    let mut facts = dim_agent_capabilities::host_platform::HostFacts::from_process(shell)
+        .unwrap()
+        .with_home(&work);
+    facts.env = env;
+    facts.execution = Some(Arc::new(
+        dim_agent_capabilities::host_platform::execution_settings::ExecutionSettings::fixed(
+            dim_agent_capabilities::host_platform::execution_settings::Switches::default(),
+        ),
+    ));
+
+    let model = Arc::new(Script::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(model.clone())))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: work.join("command-output"),
+        },
+    );
+    dim_agent_capabilities::agent_loop::wait::install(&mut builder);
+    dim_codemode::install_required_with_config(&mut builder, CodeModeConfig::default());
+    let host = MinimalHost::start_with(&builder, |root, _| {
+        root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(facts)))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let session = host
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: None,
+                interactive: false,
+                tool_mode: ToolMode::Codemode,
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let initial_blocks =
+        core_tools_state_blocks(&branch_events(&session, "main", ..).await.unwrap());
+    assert_eq!(initial_blocks.len(), 1);
+    assert!(
+        initial_blocks[0]
+            .0
+            .contains("wait({taskId?: string, timeoutMs?: integer})")
+    );
+    assert!(initial_blocks[0].0.contains("exec_stop({taskId: string})"));
+
+    let code = r#"
+        const builtins = tools.list({ type: "builtin" }).tools.map(t => t.name);
+        const started = await tools.call("exec", {
+            command: "sleep 0.15 && printf '0.42\\n' > beta_est.csv",
+            title: "Run background sampling",
+            runInBackground: true
+        });
+        const taskId = started.structuredContent.taskId;
+        const waited = await tools.call("wait", { taskId, timeoutMs: 10000 });
+        const csv = (await tools.call("read", { path: "beta_est.csv" })).content;
+        return {
+            builtins,
+            startedContent: started.content,
+            taskId,
+            waitedReason: waited.structuredContent.reason,
+            waitedTaskIds: waited.structuredContent.taskIds,
+            csv,
+        };
+    "#;
+    model.push(&[(
+        "run_js",
+        "bg-flow",
+        json!({
+            "title": "Run and await job",
+            "code": code,
+        }),
+    )]);
+    model.push(&[]);
+    session
+        .submit("run sampling".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let outer = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => data
+                .results
+                .iter()
+                .find(|entry| entry.call_id == "bg-flow")
+                .map(|entry| &entry.result),
+            _ => None,
+        })
+        .expect("outer run_js result must be recorded");
+    assert_eq!(outer.is_error, None, "{}", text(outer));
+    let payload: serde_json::Value = serde_json::from_str(text(outer)).unwrap();
+    let builtins = payload["builtins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.as_str())
+        .collect::<Vec<_>>();
+    assert!(builtins.contains(&"wait"), "{builtins:?}");
+    assert!(builtins.contains(&"exec_stop"), "{builtins:?}");
+    let started_content = payload["startedContent"].as_str().unwrap();
+    assert!(
+        started_content.contains(
+            "Await completion with wait({\"taskId\":\"<Task ID>\"}) or stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId."
+        ),
+        "{started_content}"
+    );
+    assert_eq!(payload["waitedReason"], "notification");
+    assert_eq!(payload["waitedTaskIds"], json!([payload["taskId"]]));
+    assert_eq!(payload["csv"], "1\t0.42");
+
+    session.close().await.unwrap();
+    host.close().await.unwrap();
 }

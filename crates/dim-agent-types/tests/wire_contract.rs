@@ -957,3 +957,91 @@ fn the_startup_window_serializes_unchanged_for_token_and_percentage_adoptions() 
     let legacy: ModelStartup = serde_json::from_str(r#"{"autoCompactWindow":128000}"#).unwrap();
     assert!(!legacy.auto_compact_window_explicit);
 }
+
+#[test]
+fn tool_live_snapshot_matches_wire_contract_and_rejects_unknown_fields() {
+    let active = ToolLiveSnapshot {
+        branch_id: "main".into(),
+        revision: 41,
+        waiting: vec![ToolLiveWaiting {
+            request_id: "r1".into(),
+            call_id: "question".into(),
+        }],
+        batch: Some(ToolLiveBatch {
+            request_id: "r1".into(),
+            call_event_id: "b1".into(),
+            calls: vec![
+                ToolLiveCall {
+                    call_id: "read".into(),
+                    phase: ToolLivePhase::Active,
+                },
+                ToolLiveCall {
+                    call_id: "question".into(),
+                    phase: ToolLivePhase::Pending,
+                },
+            ],
+        }),
+    };
+    let wire = serde_json::to_value(&active).unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "branchId": "main",
+            "revision": 41,
+            "waiting": [{"requestId": "r1", "callId": "question"}],
+            "batch": {
+                "requestId": "r1",
+                "callEventId": "b1",
+                "calls": [
+                    {"callId": "read", "phase": "active"},
+                    {"callId": "question", "phase": "pending"}
+                ]
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolLiveSnapshot>(wire).unwrap(),
+        active
+    );
+
+    let empty = ToolLiveSnapshot {
+        branch_id: "main".into(),
+        revision: 43,
+        waiting: Vec::new(),
+        batch: None,
+    };
+    let empty_wire = serde_json::to_value(&empty).unwrap();
+    assert_eq!(
+        empty_wire,
+        json!({
+            "branchId": "main",
+            "revision": 43,
+            "waiting": [],
+            "batch": null
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolLiveSnapshot>(empty_wire).unwrap(),
+        empty
+    );
+
+    assert!(
+        serde_json::from_value::<ToolLiveSnapshot>(json!({
+            "branchId": "main",
+            "revision": 1,
+            "waiting": [],
+            "batch": null,
+            "extra": true
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ToolLiveSnapshot>(json!({
+            "branchId": "main",
+            "revision": JS_MAX_SAFE_INTEGER + 1,
+            "waiting": [],
+            "batch": null
+        }))
+        .is_err()
+    );
+}

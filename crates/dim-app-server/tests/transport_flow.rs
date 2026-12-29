@@ -336,6 +336,8 @@ mod prompt_suggestion;
 mod protocol_version;
 #[path = "transport_flow/questions.rs"]
 mod questions;
+#[path = "transport_flow/tool_live.rs"]
+mod tool_live;
 
 #[path = "transport_flow/codemode.rs"]
 mod codemode;

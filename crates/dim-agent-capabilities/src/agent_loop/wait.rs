@@ -324,7 +324,6 @@ fn wait_definition() -> ToolDefinition {
             }
         }),
     );
-    definition.source = ToolSource::Extension;
     definition.risk = Some("session".into());
     definition
 }

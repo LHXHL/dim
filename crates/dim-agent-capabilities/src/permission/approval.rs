@@ -7,8 +7,7 @@ use crate::{
         AdmitDecisionRequest, AdmittedTarget, Decision, DecisionError, GrantEligibility,
         Permission, PermissionState, target_changed_reason,
     },
-    tool_registry::McpBindingOwner,
-    tool_registry::mcp_names::LegacyAlias,
+    tool_registry::{McpBindingOwner, live::ToolLive, mcp_names::LegacyAlias},
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
@@ -258,7 +257,22 @@ pub struct Approval {
     metas: Arc<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
+    live: Option<Key<ToolLive>>,
     inner: Mutex<Inner>,
+}
+
+impl Approval {
+    fn set_tool_live_approval(&self, source: &BranchSource, waiting: bool) {
+        if let BranchSource::Tool {
+            request_id,
+            call_id,
+            ..
+        } = source
+            && let Some(live) = self.live.as_ref().and_then(|key| self.ctx.get_at(key))
+        {
+            live.batch_approval(&self.branch_id, request_id, call_id, waiting);
+        }
+    }
 }
 pub async fn prompt_with_recheck<F>(
     approval: &Approval,
@@ -505,6 +519,7 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("an approval request keeps its kind");
         };
+        self.set_tool_live_approval(&data.source, true);
         let response = async {
             tokio::select! {
                 answer = &mut received => return answer,
@@ -572,6 +587,7 @@ impl Approval {
                     self.cancelled(approval_id, &reason);
                     Err(AdmitError::Denied { reason })
                 } else {
+                    self.set_tool_live_approval(&data.source, false);
                     Ok(())
                 }
             }
@@ -742,6 +758,7 @@ impl Approval {
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("an approval request keeps its kind");
         };
+        self.set_tool_live_approval(&data.source, true);
         let response = async {
             tokio::select! {
                 answer = &mut received => return answer,
@@ -900,6 +917,9 @@ impl Approval {
                     if cancel.is_cancelled() {
                         return Err(AdmitError::Cancelled { reason: CANCELLED.into() });
                     }
+                    if result.is_ok() {
+                        self.set_tool_live_approval(&data.source, false);
+                    }
                     return result.map(|()| admitted_target);
                 }
             }
@@ -988,6 +1008,7 @@ impl Approval {
                                 reason: CANCELLED.into(),
                             });
                         }
+                        self.set_tool_live_approval(&data.source, false);
                         Ok(admitted_target)
                     }
                     Err(DecisionError::Closed) => {
@@ -1592,6 +1613,7 @@ pub struct ApprovalPlugin {
     metas: Key<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
+    live: Option<Key<ToolLive>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -1610,6 +1632,10 @@ impl ApprovalPlugin {
             platform: names
                 .registered::<HostPlatform>()
                 .then(|| names.key::<HostPlatform>())
+                .transpose()?,
+            live: names
+                .registered::<ToolLive>()
+                .then(|| names.key::<ToolLive>())
                 .transpose()?,
         })
     }
@@ -1647,6 +1673,7 @@ impl DynPlugin for ApprovalPlugin {
                 metas,
                 grants: self.grants.clone(),
                 platform: self.platform.clone(),
+                live: self.live.clone(),
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();
