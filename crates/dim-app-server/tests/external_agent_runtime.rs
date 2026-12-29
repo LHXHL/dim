@@ -2716,7 +2716,186 @@ async fn external_steer_during_running_turn_is_disarmed_without_stopping_running
     let turns = state.recorded_turns.lock().unwrap().clone();
     assert_eq!(turns.len(), 2);
     assert!(turn_input_text(&turns[1]).contains("followup C"));
-    assert!(turn_input_text(&turns[1]).contains("cancelled B"));
+    assert!(
+        !turn_input_text(&turns[1]).contains("cancelled B"),
+        "deleted steer B must not be delivered in a later turn"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_stopped_unstarted_steer_does_not_run_after_reload_or_reopen() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: Arc::new(Notify::new()),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "queue",
+                    "text": "request A",
+                }),
+            )
+            .await,
+    );
+    wait_for_recorded_turns(&state, 1).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "steer",
+                    "submissionId": sub_b,
+                    "text": "EXTERNAL_STOPPED_B",
+                }),
+            )
+            .await,
+    );
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+    release_turn.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+
+    let runner_id = server
+        .root()
+        .diagnostics()
+        .plugins
+        .iter()
+        .find(|part| part.name == "ExternalProxyBranchRunner")
+        .unwrap()
+        .id;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        server.root().view(runner_id).unwrap().restart(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    assert_eq!(
+        state.recorded_turns.lock().unwrap().len(),
+        1,
+        "stopped external steer B must not start after branch reload"
+    );
+
+    server.unload_idle_sessions().await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "append",
+                    "text": "append note after reopen",
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    assert_eq!(
+        state.recorded_turns.lock().unwrap().len(),
+        1,
+        "stopped external steer B must not start after unload and reopen"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "queue",
+                    "text": "EXTERNAL_FOLLOWUP_C",
+                }),
+            )
+            .await,
+    );
+    wait_for_recorded_turns(&state, 2).await;
+    release_turn.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    assert!(turn_input_text(&turns[1]).contains("EXTERNAL_FOLLOWUP_C"));
+    assert!(
+        !turn_input_text(&turns[1]).contains("EXTERNAL_STOPPED_B"),
+        "deleted external steer B must not be delivered in a later turn"
+    );
+
+    let exported = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&exported);
+    let imported = client
+        .rpc(
+            "session.import",
+            json!({
+                "archive": exported["result"]["archive"],
+                "cwd": dir.path(),
+            }),
+        )
+        .await;
+    assert_ok(&imported);
+
     server.shutdown();
     server.join().await.unwrap();
 }

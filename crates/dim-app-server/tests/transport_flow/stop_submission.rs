@@ -1128,13 +1128,20 @@ async fn stop_released_submission_waiting_on_manual_compaction() {
     )));
     assert!(events.iter().any(|event| matches!(
         &event.kind,
-        EventKind::InputConsumed(data) if data.input_id == released_input_id
+        EventKind::InputDeleted(data) if data.input_id == released_input_id
     )));
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == released_input_id
+        )),
+        "deleted unstarted submission must not be consumed by a later turn"
+    );
     assert!(
         !events
             .iter()
             .any(|event| matches!(event.kind, EventKind::StopInterrupt(_))),
-        "disarming an unstarted submission must not write stop/interrupt"
+        "deleting an unstarted submission must not write stop/interrupt"
     );
 
     server.shutdown();
@@ -1987,21 +1994,22 @@ async fn compaction_finishing_before_pending_stop_still_releases_queued_followup
     let mut hold = hold_publication(id, "main", "context/compaction");
     gate.proceed.notify_one();
     settled("compaction publication held", hold.arrived()).await;
-    let stopped = settled(
-        "stop B returns while compaction completion is unpublished",
-        stopper.rpc(
+    let through = line.timeline().committed();
+    let stop = stopper
+        .send(
             "session.stop",
             json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
-        ),
-    )
-    .await;
+        )
+        .await;
+    wait_committed_kind(&line, through + 1, "input/deleted").await;
+    hold.release();
+    let stopped = settled("stop B completes after release", stopper.response(stop)).await;
     assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
     assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
     assert!(
         stopped["result"]["sequence"].as_u64().is_some(),
         "{stopped}"
     );
-    hold.release();
     let completed = client.response(compact).await;
     assert_eq!(completed["result"]["status"], "completed", "{completed}");
     session.idle("main").await.unwrap();
@@ -2021,13 +2029,20 @@ async fn compaction_finishing_before_pending_stop_still_releases_queued_followup
     assert_eq!(starts, turns_before + 1, "only C should open a turn");
     assert!(events.iter().any(|event| matches!(
         &event.kind,
-        EventKind::InputConsumed(data) if data.input_id == b_id
+        EventKind::InputDeleted(data) if data.input_id == b_id
     )));
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == b_id
+        )),
+        "deleted B must not be consumed by C"
+    );
     assert!(
         !events
             .iter()
             .any(|event| matches!(event.kind, EventKind::StopInterrupt(_))),
-        "disarming B before compaction publishes must not write stop/interrupt"
+        "deleting B before compaction publishes must not write stop/interrupt"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -2614,6 +2629,16 @@ async fn input_queue_reload_preserves_disarmed_steer_and_releases_queue() {
     server.join().await.unwrap();
 }
 
+async fn unload_session(server: &RunningServer, id: &str) {
+    settled("idle session unloads", async {
+        while server.agent().unwrap().get_session(id).is_some() {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
 async fn wait_committed_kind(line: &dim_agent_runtime::Line, from: u64, kind: &str) {
     settled(kind, async {
         loop {
@@ -2779,8 +2804,9 @@ async fn stop_queued_during_unpublished_turn_end_withdraws_and_runs_followup() {
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -2927,8 +2953,9 @@ async fn stop_queued_behind_pending_steer_during_unpublished_turn_end_withdraws(
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -3069,8 +3096,9 @@ async fn stop_queued_during_unpublished_compaction_withdraws_and_runs_followup()
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(server.agent().unwrap().get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -3197,8 +3225,9 @@ async fn new_queued_message_while_only_queued_entry_is_withdrawing_opens_turn() 
 
     let export = client.rpc("session.export", json!({"sessionId": id})).await;
     assert_ok(&export);
-    server.unload_idle_sessions().await;
-    assert!(agent.get_session(id).is_none());
+    drop(line);
+    drop(session);
+    unload_session(&server, id).await;
     let attached = settled(
         "reattach after unload",
         client.rpc("session.attach", json!({"sessionId": id})),
@@ -3207,4 +3236,273 @@ async fn new_queued_message_while_only_queued_entry_is_withdrawing_opens_turn() 
     assert_ok(&attached);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+enum DurabilityBoundary {
+    UnloadReopen,
+    BranchLoopReload,
+    ServerRestartAfterCompaction,
+    ServerRestartDuringCompaction,
+}
+
+async fn verify_stopped_unstarted_steer_survives(boundary: DurabilityBoundary) {
+    use super::branch_context::{CompactionGate, launch_context_with_store};
+    let store = super::deletion::Store::new();
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context_with_store(Some(gate.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let models_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .count();
+
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let submitted_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "STOPPED_STEER_B_MUST_NOT_RUN",
+                "submissionId": sub_b,
+            }),
+        )
+        .await;
+    assert_ok(&submitted_b);
+    let b_id = submitted_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let stopped = settled(
+        "stop steer B during compaction",
+        client.rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        ),
+    )
+    .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+    let repeat = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(
+        repeat["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat}"
+    );
+
+    if !matches!(boundary, DurabilityBoundary::ServerRestartDuringCompaction) {
+        gate.proceed.notify_one();
+        let completed = settled("compaction completed", client.response(compact)).await;
+        assert_eq!(completed["result"]["status"], "completed", "{completed}");
+        settled("session idle before boundary", session.idle("main"))
+            .await
+            .unwrap();
+    }
+
+    let (server, mut client) = match boundary {
+        DurabilityBoundary::UnloadReopen => {
+            drop(line);
+            drop(session);
+            unload_session(&server, &id).await;
+            assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+            (server, client)
+        }
+        DurabilityBoundary::BranchLoopReload => {
+            let loop_id = session
+                .branch_diagnostics("main")
+                .unwrap()
+                .plugins
+                .iter()
+                .find(|part| part.name == "Loop")
+                .unwrap()
+                .id;
+            drop(line);
+            drop(session);
+            settled(
+                "Loop capability reloads",
+                server.root().view(loop_id).unwrap().restart(),
+            )
+            .await
+            .unwrap();
+            (server, client)
+        }
+        DurabilityBoundary::ServerRestartAfterCompaction
+        | DurabilityBoundary::ServerRestartDuringCompaction => {
+            drop(line);
+            drop(session);
+            drop(client);
+            server.shutdown();
+            server.join().await.unwrap();
+            let restarted = launch_context_with_store(None, store.config()).await;
+            let mut reconnected = Client::new_version(&restarted, false, 3).await;
+            assert_ok(
+                &reconnected
+                    .rpc("session.attach", json!({"sessionId": id}))
+                    .await,
+            );
+            (restarted, reconnected)
+        }
+    };
+
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    settled("idle after durability boundary", session.idle("main"))
+        .await
+        .unwrap();
+    let events_after_reopen = branch_events(&session, "main", ..).await.unwrap();
+    let turns_after_reopen = events_after_reopen
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let models_after_reopen = events_after_reopen
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .count();
+    assert_eq!(
+        turns_after_reopen, turns_before,
+        "stopped steer B must not open a turn after reopen/reload/restart"
+    );
+    assert_eq!(
+        models_after_reopen, models_before,
+        "stopped steer B must not trigger a model request after reopen/reload/restart"
+    );
+    assert!(
+        events_after_reopen.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputDeleted(data) if data.input_id == b_id
+        )),
+        "stopped steer B must record input/deleted"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "NORMAL_FOLLOWUP_AFTER_REOPEN",
+                }),
+            )
+            .await,
+    );
+    settled("followup finishes", session.idle("main"))
+        .await
+        .unwrap();
+    let events_final = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events_final.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == b_id
+        )),
+        "deleted steer B must not be consumed by a later turn"
+    );
+    let last_prepare = events_final
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextPrepare(data) => Some(data),
+            _ => None,
+        })
+        .expect("followup prepared a model request");
+    let prepared_json = serde_json::to_string(&last_prepare.request).unwrap();
+    assert!(prepared_json.contains("NORMAL_FOLLOWUP_AFTER_REOPEN"));
+    assert!(
+        !prepared_json.contains("STOPPED_STEER_B_MUST_NOT_RUN"),
+        "later model request must not contain stopped steer B"
+    );
+
+    let exported = client.rpc("session.export", json!({"sessionId": id})).await;
+    assert_ok(&exported);
+    let imported = client
+        .rpc(
+            "session.import",
+            json!({
+                "archive": exported["result"]["archive"],
+                "cwd": std::env::temp_dir(),
+            }),
+        )
+        .await;
+    assert_ok(&imported);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_unload_and_reopen() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::UnloadReopen).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_branch_reload() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::BranchLoopReload).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_server_restart() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::ServerRestartAfterCompaction).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_unstarted_steer_does_not_run_after_restart_during_compaction() {
+    verify_stopped_unstarted_steer_survives(DurabilityBoundary::ServerRestartDuringCompaction)
+        .await;
 }
