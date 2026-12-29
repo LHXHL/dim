@@ -1247,6 +1247,23 @@ impl ModelDriver for AimuxDriver {
                     probabilities,
                 } = answer
                 {
+                    if let Some(probs) = &probabilities {
+                        let selected = probs[&choice];
+                        if probs.values().any(|p| *p > selected + 1e-6) {
+                            let error = AiMuxError::invalid_response_data(format!(
+                                "Question \"{id}\" did not select a highest-probability option."
+                            ));
+                            let failure = aimux_provider_utils::invalid_response_api_call(
+                                &error,
+                                200,
+                                &base_url,
+                                serde_json::Value::Null,
+                                serde_json::Value::Null,
+                                result.response.headers.unwrap_or_default(),
+                            );
+                            return Err(stream::error(failure, &cancel));
+                        }
+                    }
                     answers.insert(
                         id,
                         DecisionChoiceAnswer {
