@@ -291,6 +291,9 @@ pub fn transcription_options(
                 .insert(key.into(), Value::String(value.into()));
         }
     }
+    if let Some(elevenlabs) = provider.get_mut("elevenlabs") {
+        elevenlabs.entry("diarize").or_insert(Value::Bool(false));
+    }
     if !provider.is_empty() {
         options.provider_options = Some(provider);
     }
