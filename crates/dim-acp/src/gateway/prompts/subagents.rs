@@ -7,6 +7,14 @@ pub(in crate::gateway) enum Sent {
     Child(String, Update),
 }
 
+enum Sink<'a> {
+    Live(&'a mut Vec<Sent>),
+    Replay {
+        updates: &'a mut Vec<Update>,
+        announced: &'a mut Vec<String>,
+    },
+}
+
 pub(in crate::gateway) fn child_id(root: &str, member: &str) -> String {
     json!(["subagent", root, member]).to_string()
 }
@@ -103,63 +111,7 @@ impl Subagents {
     }
 
     pub(in crate::gateway) fn event(&mut self, root: &str, event: &Event, sent: &mut Vec<Sent>) {
-        match &event.content {
-            EventContent::CollaborationRequest(data) => {
-                self.pending.insert(event.id.clone(), data.title.clone());
-            }
-            EventContent::CollaborationDelivered(data) => match &data.delivery {
-                dim_agent_types::CollaborationDelivery::Ok { session_id, .. } => {
-                    let title = if let Some(title) = self.pending.remove(&data.op_event_id) {
-                        title
-                    } else if self
-                        .ops
-                        .get(&data.op_event_id)
-                        .is_some_and(|member| member == session_id)
-                        && self.members.get(session_id).is_some_and(|member| {
-                            member.current.as_deref() == Some(data.op_event_id.as_str())
-                                && member.state.is_none()
-                        })
-                    {
-                        None
-                    } else {
-                        return;
-                    };
-                    let title_update = self.register(root, session_id, &data.op_event_id, title);
-                    self.announce_if_needed(session_id, sent);
-                    let running = StateUpdate::Running(v2::RunningStateUpdate::new());
-                    self.report(session_id, running, title_update, sent);
-                }
-                dim_agent_types::CollaborationDelivery::Error { .. } => {
-                    self.pending.remove(&data.op_event_id);
-                }
-            },
-            EventContent::CollaborationResult(data) => {
-                let (session_id, title_update) =
-                    if let Some(member_id) = self.ops.get(&data.request_event_id) {
-                        (member_id.clone(), None)
-                    } else if let Some(title) = self.pending.remove(&data.request_event_id) {
-                        let title_update =
-                            self.register(root, &data.session_id, &data.request_event_id, title);
-                        self.announce_if_needed(&data.session_id, sent);
-                        (data.session_id.clone(), title_update)
-                    } else {
-                        return;
-                    };
-                if self
-                    .members
-                    .get(&session_id)
-                    .is_none_or(|member| member.current.as_deref() != Some(&data.request_event_id))
-                {
-                    return;
-                }
-                let state = outcome_state(&data.outcome);
-                if let Some(member) = self.members.get_mut(&session_id) {
-                    member.current = None;
-                }
-                self.report(&session_id, state, title_update, sent);
-            }
-            _ => {}
-        }
+        self.apply_event(root, event, &mut Sink::Live(sent));
     }
 
     pub(in crate::gateway) fn tracked_event(
@@ -182,19 +134,43 @@ impl Subagents {
         updates: &mut Vec<Update>,
         announced: &mut Vec<String>,
     ) {
+        self.apply_event(root, event, &mut Sink::Replay { updates, announced });
+    }
+
+    fn apply_event(&mut self, root: &str, event: &Event, sink: &mut Sink<'_>) {
         match &event.content {
             EventContent::CollaborationRequest(data) => {
                 self.pending.insert(event.id.clone(), data.title.clone());
             }
             EventContent::CollaborationDelivered(data) => match &data.delivery {
                 dim_agent_types::CollaborationDelivery::Ok { session_id, .. } => {
-                    let Some(title) = self.pending.remove(&data.op_event_id) else {
+                    let title = if let Some(title) = self.pending.remove(&data.op_event_id) {
+                        title
+                    } else if self
+                        .ops
+                        .get(&data.op_event_id)
+                        .is_some_and(|member| member == session_id)
+                        && self.members.get(session_id).is_some_and(|member| {
+                            member.current.as_deref() == Some(data.op_event_id.as_str())
+                                && member.state.is_none()
+                        })
+                    {
+                        None
+                    } else {
                         return;
                     };
                     let title_update = self.register(root, session_id, &data.op_event_id, title);
-                    self.replay_announce(session_id, title_update, updates, announced);
-                    if let Some(member) = self.members.get_mut(session_id) {
-                        member.state = Some(unknown_state());
+                    self.emit_announce(session_id, title_update.as_deref(), sink);
+                    match sink {
+                        Sink::Live(sent) => {
+                            let running = StateUpdate::Running(v2::RunningStateUpdate::new());
+                            self.report(session_id, running, title_update, sent);
+                        }
+                        Sink::Replay { .. } => {
+                            if let Some(member) = self.members.get_mut(session_id) {
+                                member.state = Some(unknown_state());
+                            }
+                        }
                     }
                 }
                 dim_agent_types::CollaborationDelivery::Error { .. } => {
@@ -202,21 +178,35 @@ impl Subagents {
                 }
             },
             EventContent::CollaborationResult(data) => {
-                let session_id = if let Some(member_id) = self.ops.get(&data.request_event_id) {
-                    member_id.clone()
-                } else if let Some(title) = self.pending.remove(&data.request_event_id) {
-                    let title_update =
-                        self.register(root, &data.session_id, &data.request_event_id, title);
-                    self.replay_announce(&data.session_id, title_update, updates, announced);
-                    data.session_id.clone()
-                } else {
-                    return;
-                };
-                if let Some(member) = self.members.get_mut(&session_id)
-                    && member.current.as_deref() == Some(&data.request_event_id)
+                let (session_id, title_update) =
+                    if let Some(member_id) = self.ops.get(&data.request_event_id) {
+                        (member_id.clone(), None)
+                    } else if let Some(title) = self.pending.remove(&data.request_event_id) {
+                        let title_update =
+                            self.register(root, &data.session_id, &data.request_event_id, title);
+                        self.emit_announce(&data.session_id, title_update.as_deref(), sink);
+                        (data.session_id.clone(), title_update)
+                    } else {
+                        return;
+                    };
+                if self
+                    .members
+                    .get(&session_id)
+                    .is_none_or(|member| member.current.as_deref() != Some(&data.request_event_id))
                 {
+                    return;
+                }
+                let state = outcome_state(&data.outcome);
+                if let Some(member) = self.members.get_mut(&session_id) {
                     member.current = None;
-                    member.state = Some(outcome_state(&data.outcome));
+                }
+                match sink {
+                    Sink::Live(sent) => self.report(&session_id, state, title_update, sent),
+                    Sink::Replay { .. } => {
+                        if let Some(member) = self.members.get_mut(&session_id) {
+                            member.state = Some(state);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -427,27 +417,10 @@ impl Subagents {
     }
 
     fn announce_if_needed(&mut self, session_id: &str, sent: &mut Vec<Sent>) {
-        let Some(member) = self.members.get_mut(session_id) else {
-            return;
-        };
-        if member.announced {
-            return;
-        }
-        let mut announce = v2::SubagentUpdate::new(member.session.clone());
-        if let Some(title) = &member.title {
-            announce = announce.title(title.clone());
-        }
-        member.announced = true;
-        sent.push(Sent::Parent(Update::SubagentUpdate(announce)));
+        self.emit_announce(session_id, None, &mut Sink::Live(sent));
     }
 
-    fn replay_announce(
-        &mut self,
-        session_id: &str,
-        title_update: Option<String>,
-        updates: &mut Vec<Update>,
-        announced: &mut Vec<String>,
-    ) {
+    fn emit_announce(&mut self, session_id: &str, title_update: Option<&str>, sink: &mut Sink<'_>) {
         let Some(member) = self.members.get_mut(session_id) else {
             return;
         };
@@ -457,11 +430,18 @@ impl Subagents {
                 announce = announce.title(title.clone());
             }
             member.announced = true;
-            announced.push(member.session.clone());
-            updates.push(Update::SubagentUpdate(announce));
-        } else if let Some(title) = title_update {
+            match sink {
+                Sink::Live(sent) => sent.push(Sent::Parent(Update::SubagentUpdate(announce))),
+                Sink::Replay { updates, announced } => {
+                    announced.push(member.session.clone());
+                    updates.push(Update::SubagentUpdate(announce));
+                }
+            }
+        } else if let Sink::Replay { updates, .. } = sink
+            && let Some(title) = title_update
+        {
             updates.push(Update::SubagentUpdate(
-                v2::SubagentUpdate::new(member.session.clone()).title(title),
+                v2::SubagentUpdate::new(member.session.clone()).title(title.to_owned()),
             ));
         }
     }
