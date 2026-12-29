@@ -1213,8 +1213,9 @@ async fn ended_destination_rules_out_a_late_write_on_the_same_instance() {
     let first = c.call("session.submit").await;
     c.frames.send(json!("fixture")).unwrap();
     c.attach("other").await;
-    c.answer("session.input_lookup", json!({"status":"unknown"}))
-        .await;
+    let lookup = c.call("session.input_lookup").await;
+    assert!(lookup["params"].get("branchId").is_none());
+    c.ok(&lookup, json!({"status":"unknown"}));
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
     assert_eq!(
@@ -1354,8 +1355,9 @@ async fn close_drains_older_inputs_despite_a_late_lookup_or_submit_error() {
         assert_eq!(h.answer(3).await["error"]["code"], -32800);
         c.reject(&blocked, "operation_interrupted");
         if submitting {
-            c.answer("session.input_lookup", json!({"status":"unknown"}))
-                .await;
+            let read = c.call("session.input_lookup").await;
+            assert!(read["params"].get("branchId").is_none());
+            c.ok(&read, json!({"status":"unknown"}));
         }
         assert!(h.answer(4).await["error"].is_object());
         assert_eq!(h.answer(5).await["error"]["code"], -32001);
@@ -4514,38 +4516,144 @@ async fn lost_stop_reply_unblocks_next_prompt_after_timeout() {
     h.finish().await;
 }
 
+async fn advance_close_clock(h: &mut Harness, c: &mut Controls, seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+    h.deadline = Instant::now() + Duration::from_secs(5);
+    c.deadline = h.deadline;
+}
+
 #[tokio::test]
-async fn close_timeout_unblocks_held_prompt_with_hung_stop_reply() {
+async fn close_deadline_does_not_erase_an_unanswered_stop_waiting_for_reconnect_lookup() {
     let (mut h, mut c) = open(false).await;
-    h.unkeyed(3, "pending").await;
+    h.unkeyed(3, "delayed").await;
     let submit = c.call("session.submit").await;
-    let event = input(&submit, "held", 9);
-    c.event("main", event.clone());
-    c.ok(&submit, inserted(&submit, event));
-    h.barrier(&mut c, 5).await;
+    h.cancel_request(3).await;
+    let first = c.stop_submission().await;
+    assert_eq!(
+        first["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.frames.send(json!("fixture")).unwrap();
+    c.attach("main").await;
+    let read = c.call("session.input_lookup").await;
+    assert_eq!(
+        read["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
+    h.barrier(&mut c, 5).await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    assert_eq!(
+        h.answer(3).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    assert_eq!(h.answer(4).await["error"]["code"], -32001);
+    let item = input(&submit, "mine", 9);
+    c.ok(&read, accepted("main", item.clone(), "queued"));
+    c.event("main", item);
+    c.event("main", terminal("mine", 10, "applied"));
+    c.event("main", turn("mine-turn", 11, None));
+    c.event("main", terminal("mine", 12, "consumed"));
+    h.state("running").await;
+    h.unkeyed(6, "after").await;
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], first["params"]);
+    c.ok(&retry, turn_stopped(13));
+    c.event("main", turn("mine-turn", 13, Some("cancelled")));
+    let next = c.call("session.submit").await;
+    c.ok(
+        &next,
+        receipt("main", input(&next, "after", 14), "released"),
+    );
+    assert_eq!(h.answer(6).await["result"]["messageId"], "after");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn close_deadline_preserves_cancel_of_held_input_while_rechecking() {
+    let (mut h, mut c) = open(false).await;
+    let (held, read) = reconnect_queued(&mut h, &mut c).await;
+    h.cancel_request(3).await;
+    h.barrier(&mut c, 5).await;
+    h.request(6, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 7).await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    assert_eq!(
+        h.answer(3).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    assert_eq!(h.answer(6).await["error"]["code"], -32001);
+    c.ok(&read, accepted("main", held.clone(), "queued"));
+    h.unkeyed(8, "after").await;
     let stop = c.stop_submission().await;
     assert_eq!(
         stop["params"]["submissionId"],
-        submit["params"]["submissionId"]
+        held["data"]["submission_id"]
     );
-    h.barrier(&mut c, 6).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(31)).await;
-    tokio::time::resume();
-    h.deadline = Instant::now() + Duration::from_secs(3);
-    c.deadline = h.deadline;
+    c.ok(&stop, withdrawn(11));
+    let next = c.call("session.submit").await;
+    c.ok(&next, inserted(&next, input(&next, "after", 12)));
+    c.event("main", turn("active", 13, Some("done")));
+    c.event("main", terminal("after", 14, "applied"));
+    assert_eq!(h.answer(8).await["result"]["messageId"], "after");
+    h.finish().await;
+}
+
+async fn close_after_slow_receipt(h: &mut Harness, c: &mut Controls) -> Value {
+    h.prompt(3, "key").await;
+    c.unseen().await;
+    let first = c.call("session.submit").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(c, 5).await;
+    advance_close_clock(h, c, 20).await;
+    let held = input(&first, "held", 9);
+    c.event("main", held.clone());
+    c.ok(&first, inserted(&first, held));
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        first["params"]["submissionId"]
+    );
+    h.barrier(c, 6).await;
+    advance_close_clock(h, c, 11).await;
     assert_eq!(h.answer(4).await["error"]["code"], -32001);
+    stop
+}
+
+#[tokio::test]
+async fn retrying_close_cannot_duplicate_a_stop_started_after_a_slow_receipt() {
+    let (mut h, mut c) = open(false).await;
+    let stop = close_after_slow_receipt(&mut h, &mut c).await;
+    h.request(7, "session/close", json!({"sessionId":"session"}))
+        .await;
+    assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
+    c.ok(&stop, withdrawn(10));
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+    c.close_alone().await;
+    assert_eq!(h.answer(7).await["result"], json!({}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn close_timeout_waits_for_hung_stop_deadline_before_sending_next_prompt() {
+    let (mut h, mut c) = open(false).await;
+    close_after_slow_receipt(&mut h, &mut c).await;
     c.event("main", terminal("held", 10, "deleted"));
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
-    h.unkeyed(6, "alive").await;
+    h.unkeyed(7, "alive").await;
+    h.barrier(&mut c, 8).await;
+    advance_close_clock(&mut h, &mut c, 20).await;
     let next = c.call("session.submit").await;
     c.ok(
         &next,
         receipt("main", input(&next, "alive", 11), "released"),
     );
-    assert_eq!(h.answer(6).await["result"]["messageId"], "alive");
+    assert_eq!(h.answer(7).await["result"]["messageId"], "alive");
     h.finish().await;
 }
 
