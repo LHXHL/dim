@@ -828,3 +828,68 @@ async fn reconnect_to_server_missing_tool_live_fails_connection() {
     h.root.shutdown().await.unwrap();
     timeout_at(h.deadline, h.server).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn switch_snapshot_ignores_unrelated_other_branch_event() {
+    let (mut h, mut c) = open_live().await;
+    c.event("main", resume::changed("child", 9));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":2,"turn":{"sequence":1,"turnId":"turn","ended":false}}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(
+            2,
+            json!([batch_event(
+                2,
+                "cb",
+                "cr",
+                json!([{"id":"read","name":"read","input":{}}, ask("cq", "Question?")])
+            )]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.question.pending",
+        json!({"branchId":"child","through":2,"batches":[
+            {"eventId":"cb","sequence":2,"requestId":"cr","calls":[ask("cq", "Question?")]}
+        ]}),
+    )
+    .await;
+    let read = c.call(TOOL_LIVE_FEATURE).await;
+    c.event("main", turn("unrelated", 10, None));
+    send_live(
+        &c,
+        live_snapshot(
+            "child",
+            7,
+            &[("cr", "cq")],
+            Some(("cr", "cb", &[("read", "ended"), ("cq", "pending")])),
+        ),
+    );
+    c.ok(
+        &read,
+        live_snapshot(
+            "child",
+            6,
+            &[("cr", "cq")],
+            Some(("cr", "cb", &[("read", "active"), ("cq", "pending")])),
+        ),
+    );
+    c.directory("child").await;
+
+    let mut states = Vec::new();
+    loop {
+        let frame = h.frame().await;
+        if frame["method"] == FORM {
+            break;
+        }
+        if let Some(state) = frame["params"]["update"]["state"].as_str() {
+            states.push(state.to_owned());
+        }
+    }
+    assert_eq!(states, ["requires_action"]);
+    h.finish().await;
+}

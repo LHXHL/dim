@@ -2170,9 +2170,17 @@ impl Gateway {
                     } = snapshot;
                     let snapshot_is_current = switch.held.output.iter().all(|item| {
                         matches!(item, Output::Notice(method, params)
-                                if params["branchId"] == session.projection.branch
-                                    && notice_event(method, params)["sequence"].as_u64()
-                                        .is_some_and(|seq| seq <= session.projection.through))
+                            if (matches!(
+                                method.as_str(),
+                                "session.event" | "session.display" | "session.model.progress"
+                            ) && params["branchId"]
+                                .as_str()
+                                .is_some_and(|branch| branch != session.projection.branch)
+                                && !default_changed(method, params))
+                                || (params["branchId"] == session.projection.branch
+                                    && notice_event(method, params)["sequence"]
+                                        .as_u64()
+                                        .is_some_and(|seq| seq <= session.projection.through)))
                     });
                     let before = s.snapshot(None);
                     for update in s.v2.tools.release() {
