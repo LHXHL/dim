@@ -176,6 +176,19 @@ struct Submission {
     consumed: bool,
     stop: SubmissionStop,
 }
+impl Submission {
+    fn new(token: Uuid, sid: String) -> Self {
+        Self {
+            token,
+            sid,
+            branch: None,
+            input: None,
+            released: false,
+            consumed: false,
+            stop: SubmissionStop::Idle,
+        }
+    }
+}
 enum SubmissionStop {
     Idle,
     Wanted,
@@ -243,9 +256,9 @@ pub(crate) enum Delivery {
     Found(Receipt),
     Submitted(Receipt),
     Rejected(Error),
+    Refused(Error),
     Redirect(String),
     Command(String, String),
-    DeletedSlot,
     Aborted,
     Missing,
     Removed,
@@ -770,7 +783,11 @@ impl State {
                         },
                     );
                 }
-                self.settle(i, Err(submission_unknown(id, &p.sid(id))), true)?;
+                let error = submission_unknown(id, &p.sid(id));
+                if p.key.is_some() {
+                    self.want_pending(i);
+                }
+                self.settle(i, Err(error), true)?;
             }
         }
         Ok(())
@@ -1103,7 +1120,6 @@ impl Gateway {
                 return Ok(());
             }
             let received = s.received_through();
-            let closing = s.removal.is_some();
             let v = &mut s.v2;
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
@@ -1129,12 +1145,7 @@ impl Gateway {
                             && p.withdraw_failed.is_none()
                             && v.submissions.iter().any(|r| r.token == p.token) =>
                     {
-                        if !(closing
-                            && p.key.is_some()
-                            && v.awaiting_receipt.contains_key(&p.token))
-                        {
-                            v.want_pending(i);
-                        }
+                        v.want_pending(i);
                         continue;
                     }
                     Stage::Held if p.input.as_ref().unwrap().unchecked => {
@@ -1169,9 +1180,14 @@ impl Gateway {
                     continue;
                 }
                 let token = v.submissions[i].token;
-                if v.pending
-                    .iter()
-                    .any(|p| p.token == token && matches!(p.stage, Stage::Reading(_)))
+                if v.awaiting_receipt
+                    .get(&token)
+                    .is_some_and(|r| r.keyed && !r.timed_out)
+                    || v.pending.iter().any(|p| {
+                        p.token == token
+                            && (matches!(p.stage, Stage::Reading(_))
+                                || p.key.is_some() && matches!(p.stage, Stage::Sending(..)))
+                    })
                     || v.submissions[i].released
                         && v.submissions[i].branch.as_deref().is_some_and(|branch| {
                             v.pending.iter().any(|p| {
@@ -1269,11 +1285,6 @@ impl Gateway {
             }
             let token = p.token;
             let sid = p.sid(&id);
-            let next = p
-                .key
-                .as_ref()
-                .filter(|_| !p.sent)
-                .map(|key| submission(&id, key, p.attempt + 1));
             let check = p.key.is_some() || p.sent;
             let redirected = p.redirected;
             let blocks = p.blocks.clone();
@@ -1283,31 +1294,13 @@ impl Gateway {
             let sent = Arc::new(OnceLock::new());
             p.stage = Stage::Sending(sent.clone(), abort.clone());
             v.submissions.retain(|r| r.token != token);
-            v.submissions.push(Submission {
-                token,
-                sid: sid.clone(),
-                branch: None,
-                input: None,
-                released: false,
-                consumed: false,
-                stop: SubmissionStop::Idle,
-            });
+            v.submissions.push(Submission::new(token, sid.clone()));
             let managed = self.managed();
             let mcp = self.mcp.clone();
             self.spawn(async move {
                 let result = async {
                     if check {
-                        let mut found = receipts::lookup_after_reload(&rpc, &id, &sid).await?;
-                        if matches!(found, Delivery::Missing)
-                            && !abort.is_cancelled()
-                            && let Some(next) = next
-                            && !matches!(
-                                receipts::lookup_after_reload(&rpc, &id, &next).await?,
-                                Delivery::Missing
-                            )
-                        {
-                            found = Delivery::DeletedSlot;
-                        }
+                        let found = receipts::lookup_after_reload(&rpc, &id, &sid).await?;
                         if !matches!(found, Delivery::Missing) || abort.is_cancelled() {
                             return Ok(found);
                         }
@@ -1530,6 +1523,14 @@ impl Gateway {
                                 .unwrap_or_else(|| r.input().to_owned());
                             v.submitted.insert(input);
                         }
+                        Ok(
+                            Delivery::Submitted(_)
+                            | Delivery::Refused(_)
+                            | Delivery::Rejected(_)
+                            | Delivery::Redirect(_),
+                        ) if early.is_some() && !v.stopping(Some(op)) => {
+                            v.submissions.retain(|r| r.token != op || !r.released);
+                        }
                         Ok(Delivery::Found(_) | Delivery::Missing) | Err(_)
                             if s.removal.is_some() && keyed =>
                         {
@@ -1548,7 +1549,13 @@ impl Gateway {
                 let submitted = matches!(result, Ok(Delivery::Submitted(_)));
                 match result {
                     Err(e) | Ok(Delivery::Rejected(e)) if !degradable(&e) => return Ok(()),
-                    Ok(Delivery::Rejected(e)) => v.finish(i, Err(e))?,
+                    Ok(Delivery::Rejected(e)) if !cancelled || p.key.is_none() => {
+                        v.finish(i, Err(e))?
+                    }
+                    Ok(Delivery::Refused(e)) if !cancelled => v.finish(i, Err(e))?,
+                    Ok(Delivery::Rejected(_) | Delivery::Refused(_)) => {
+                        v.finish(i, Err(Error::request_cancelled()))?
+                    }
                     Ok(Delivery::Aborted) => p.stage = Stage::Queued,
                     Ok(Delivery::Redirect(_)) if cancelled => {
                         v.finish(i, Err(Error::request_cancelled()))?
@@ -1609,19 +1616,15 @@ impl Gateway {
                         }
                     }
                     Ok(Delivery::Removed) => v.finish(i, Err(Error::request_cancelled()))?,
-                    Ok(Delivery::DeletedSlot) if !cancelled && p.key.is_some() => {
-                        p.sent = false;
-                        p.attempt += 1;
-                        p.stage = Stage::Queued;
-                        v.submissions.retain(|r| r.token != token);
-                    }
-                    Ok(Delivery::DeletedSlot) => v.finish(i, Err(Error::request_cancelled()))?,
                     Ok(Delivery::Found(r) | Delivery::Submitted(r)) => {
                         let mid = r.input().to_owned();
                         match r.state {
                             Some(Disposition::Deleted)
-                                if !p.sent && p.input.is_none() && p.key.is_some() =>
+                                if p.key.is_some()
+                                    && p.input.is_none()
+                                    && (!p.sent || submitted && !cancelled) =>
                             {
+                                p.sent = false;
                                 p.attempt += 1;
                                 p.stage = Stage::Queued;
                                 v.submissions.retain(|r| r.token != token);
@@ -1671,15 +1674,7 @@ impl Gateway {
                                     Origin::Existing
                                 };
                                 if !v.submissions.iter().any(|row| row.token == token) {
-                                    v.submissions.push(Submission {
-                                        token,
-                                        sid: p.sid(&id),
-                                        branch: None,
-                                        input: None,
-                                        released: false,
-                                        consumed: false,
-                                        stop: SubmissionStop::Idle,
-                                    });
+                                    v.submissions.push(Submission::new(token, p.sid(&id)));
                                 }
                                 v.bind(i, r.branch_id, mid, origin)?
                             }

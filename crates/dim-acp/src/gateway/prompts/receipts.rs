@@ -178,14 +178,13 @@ pub(super) async fn submit(
         return Ok(Delivery::Aborted);
     }
     match rpc.typed::<Receipt>("session.submit", args).await {
-        Ok(r) if r.state == Some(Disposition::Deleted) => Ok(Delivery::DeletedSlot),
         Ok(r) => Ok(Delivery::Submitted(r)),
         Err(e)
             if e.data
                 .as_ref()
                 .is_some_and(|d| d["nativeAppError"] == "submission_cancelled") =>
         {
-            Ok(Delivery::DeletedSlot)
+            Ok(Delivery::Refused(e))
         }
         Err(e) if submission_rejected(&e) => Ok(Delivery::Rejected(e)),
         Err(e) if !degradable(&e) => Err(e),
