@@ -28,7 +28,7 @@ pub(in crate::gateway) struct Activity {
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
-    pub(super) user_turns: HashMap<String, Option<String>>,
+    pub(super) user_messages: HashSet<String>,
     pub(super) compacting: HashMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
@@ -641,12 +641,17 @@ impl Session {
         event: &Event,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
-        let mut updates = self.content_v2(event);
+        let turn = self.projection.turn.clone();
+        let mut updates = self.content_v2(event, turn.as_deref());
         updates.extend(self.activity_v2(event, images));
         updates
     }
 
-    pub(in crate::gateway) fn content_v2(&mut self, event: &Event) -> Vec<Update> {
+    pub(in crate::gateway) fn content_v2(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Vec<Update> {
         let mut updates = Vec::new();
         let turn_ids = self.turn_ids;
         let activity = &mut self.v2.activity;
@@ -658,32 +663,30 @@ impl Session {
                 }
             }
             EventContent::InputConsumed(d) => {
-                let previous = activity.user_turns.remove(&d.input_id);
-                if let Some(content) = projection
+                let emitted = activity.user_messages.remove(&d.input_id);
+                let content = projection
                     .inputs
                     .remove(&d.input_id)
                     .map(external)
-                    .filter(|b| !b.is_empty())
-                {
+                    .filter(|b| !b.is_empty());
+                if emitted {
+                    if turn_ids && let Some(turn) = turn {
+                        updates.push(Update::UserMessage(
+                            v2::UserMessage::new(d.input_id.clone())
+                                .meta(crate::lody::turn_meta_v2(turn)),
+                        ));
+                    }
+                } else if let Some(content) = content {
                     let mut message = v2::UserMessage::new(d.input_id.clone()).content(content);
-                    if turn_ids && let Some(turn) = projection.turn.as_deref() {
+                    if turn_ids && let Some(turn) = turn {
                         message = message.meta(crate::lody::turn_meta_v2(turn));
                     }
                     updates.push(Update::UserMessage(message));
-                } else if turn_ids
-                    && let Some(previous) = previous
-                    && let Some(turn) = projection.turn.as_deref()
-                    && previous.as_deref() != Some(turn)
-                {
-                    updates.push(Update::UserMessage(
-                        v2::UserMessage::new(d.input_id.clone())
-                            .meta(crate::lody::turn_meta_v2(turn)),
-                    ));
                 }
             }
             EventContent::InputDeleted(d) => {
                 projection.inputs.remove(&d.input_id);
-                activity.user_turns.remove(&d.input_id);
+                activity.user_messages.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
                 let user = projection.inputs.remove(&d.input_id);
@@ -702,16 +705,12 @@ impl Session {
                     .map(|p| p.blocks.clone())
                     .or_else(|| user.map(external));
                 if let Some(content) = blocks.filter(|b| !b.is_empty()) {
-                    let mut message = v2::UserMessage::new(d.input_id.clone()).content(content);
                     if turn_ids {
-                        if let Some(turn) = projection.turn.as_deref() {
-                            message = message.meta(crate::lody::turn_meta_v2(turn));
-                        }
-                        activity
-                            .user_turns
-                            .insert(d.input_id.clone(), projection.turn.clone());
+                        activity.user_messages.insert(d.input_id.clone());
                     }
-                    updates.push(Update::UserMessage(message));
+                    updates.push(Update::UserMessage(
+                        v2::UserMessage::new(d.input_id.clone()).content(content),
+                    ));
                 }
             }
             EventContent::Text(d) => updates.extend(chunk(

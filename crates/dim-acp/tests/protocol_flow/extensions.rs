@@ -3063,3 +3063,104 @@ async fn v2_queued_goal_control_cancels_when_branch_changes_before_dispatch() {
     }
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_held_resume_content_preserves_turn_id_at_consumption_across_turns() {
+    let (mut h, mut c, mut server) = open_declared_ext().await;
+    let held = start_live_resume_to_goal(&mut h, &mut c, 0).await;
+    c.event(
+        "main",
+        json!({
+            "id": "u",
+            "sequence": 1,
+            "create_at": 1,
+            "type": "input",
+            "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": "first"}]}}
+        }),
+    );
+    c.event("main", terminal("u", 2, "applied"));
+    c.event("main", turn("A", 3, None));
+    c.event("main", consumed_event(4, "u"));
+    c.event("main", model_start_event("A", 5));
+    c.event(
+        "main",
+        json!({
+            "id": "out",
+            "sequence": 6,
+            "create_at": 1,
+            "type": "step",
+            "name": "text",
+            "data": {"turn_id": "A", "request_id": "r5", "delta": "answer"}
+        }),
+    );
+    c.event(
+        "main",
+        json!({
+            "id": "end",
+            "sequence": 7,
+            "create_at": 1,
+            "type": "step",
+            "name": "model-output-end",
+            "data": {"turn_id": "A", "request_id": "r5", "status": "completed", "finish_reason": "end_turn"}
+        }),
+    );
+    c.event("main", turn("A", 8, Some("done")));
+    c.event(
+        "main",
+        json!({
+            "id": "v",
+            "sequence": 9,
+            "create_at": 1,
+            "type": "input",
+            "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": "second"}]}}
+        }),
+    );
+    c.event("main", terminal("v", 10, "applied"));
+    c.event("main", turn("B", 11, None));
+    c.event("main", consumed_event(12, "v"));
+
+    server.goal = Some(Ok(json!({"branchId": "main", "through": 12, "goal": null})));
+    assert!(server.answer_call(&c, &held));
+    let (reply, frames) = drive_until_reply(&mut h, &mut c, 3, &server, |_, _| false).await;
+    assert!(reply["result"].is_object(), "{reply}");
+
+    let u_frames: Vec<_> = frames
+        .iter()
+        .map(|f| &f["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == "u")
+        .collect();
+    assert_eq!(u_frames.len(), 2, "{u_frames:?}");
+    assert!(u_frames[0].get("_meta").is_none(), "{u_frames:?}");
+    assert_eq!(u_frames[0]["content"][0]["text"], "first");
+    assert!(u_frames[1].get("content").is_none(), "{u_frames:?}");
+    assert_eq!(
+        u_frames[1]["_meta"],
+        json!({"ai.lody/turn_id": "A", "lody": {"turnId": "A"}})
+    );
+
+    let answer = frames
+        .iter()
+        .map(|f| &f["params"]["update"])
+        .find(|u| u["sessionUpdate"] == "agent_message_chunk" && u["messageId"] == "r5")
+        .expect("answer chunk emitted");
+    assert_eq!(
+        answer["_meta"],
+        json!({"ai.lody/turn_id": "A", "lody": {"turnId": "A"}})
+    );
+
+    let v_frames: Vec<_> = frames
+        .iter()
+        .map(|f| &f["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == "v")
+        .collect();
+    assert_eq!(v_frames.len(), 2, "{v_frames:?}");
+    assert!(v_frames[0].get("_meta").is_none(), "{v_frames:?}");
+    assert!(v_frames[1].get("content").is_none(), "{v_frames:?}");
+    assert_eq!(
+        v_frames[1]["_meta"],
+        json!({"ai.lody/turn_id": "B", "lody": {"turnId": "B"}})
+    );
+    h.finish().await;
+}

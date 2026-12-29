@@ -164,9 +164,10 @@ impl Pending {
                 | EventContent::Thinking(_)
                 | EventContent::ModelEnd(_)
         ) {
-            self.held
-                .output
-                .push_back(Output::Content(Box::new(notice.event)));
+            self.held.output.push_back(Output::Content(
+                Box::new(notice.event),
+                s.projection.turn.clone(),
+            ));
         }
         Ok(true)
     }
@@ -179,7 +180,7 @@ impl Pending {
 enum Output {
     Notice(String, Value),
     Image(CancellationToken, Encoded),
-    Content(Box<Event>),
+    Content(Box<Event>, Option<String>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Compaction(u64, Box<v2::CompactionUpdate>),
@@ -2365,12 +2366,12 @@ impl Gateway {
                     }
                     s.send_update(&self.cx, &self.outbox, id, *update)?;
                 }
-                Output::Content(event) => {
+                Output::Content(event, turn) => {
                     if event.sequence <= s.projection.through {
                         continue;
                     }
                     let image = s.live_image(&event);
-                    for update in s.content_v2(&event) {
+                    for update in s.content_v2(&event, turn.as_deref()) {
                         self.update_v2(id, update)?;
                     }
                     if let Some((input, user)) = image {

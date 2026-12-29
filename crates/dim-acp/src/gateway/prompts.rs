@@ -1513,16 +1513,10 @@ impl Gateway {
                                         && r.replaced_by.is_none()
                                         && v.activity.echoed.insert(mid.clone())
                                     {
-                                        let mut message = v2::UserMessage::new(mid.clone())
+                                        let message = v2::UserMessage::new(mid.clone())
                                             .content(std::mem::take(&mut p.blocks));
                                         if self.declarations.lody {
-                                            if let Some(turn) = s.projection.turn.as_deref() {
-                                                message =
-                                                    message.meta(crate::lody::turn_meta_v2(turn));
-                                            }
-                                            v.activity
-                                                .user_turns
-                                                .insert(mid.clone(), s.projection.turn.clone());
+                                            v.activity.user_messages.insert(mid.clone());
                                         }
                                         notify(v2::SessionUpdate::UserMessage(message))?;
                                     }
