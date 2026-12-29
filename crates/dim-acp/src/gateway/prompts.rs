@@ -133,7 +133,7 @@ impl Local {
 
 enum Notice {
     Released(u64),
-    Deleted(Option<String>),
+    Deleted(Option<(String, u64)>),
 }
 
 #[derive(Clone)]
@@ -186,24 +186,26 @@ struct Input {
     unchecked: bool,
 }
 
+#[derive(Clone)]
 enum Phase {
     Unbound,
-    Queued(String),
+    Queued(String, u64),
     Released(String, u64),
     Consumed(u64),
+    TurnEnded,
     Finished,
 }
 
 impl Phase {
     fn input(&self) -> Option<&str> {
         match self {
-            Self::Queued(id) | Self::Released(id, _) => Some(id),
+            Self::Queued(id, _) | Self::Released(id, _) => Some(id),
             _ => None,
         }
     }
 
     fn release(&mut self, id: &str, through: u64) {
-        if matches!(self, Self::Unbound | Self::Queued(_)) {
+        if matches!(self, Self::Unbound | Self::Queued(..)) {
             *self = Self::Released(id.to_owned(), through);
         }
     }
@@ -229,9 +231,35 @@ impl Submission {
         }
     }
 
+    fn progress(&mut self, sequence: u64) {
+        if sequence <= self.progress_through
+            || matches!(
+                self.phase,
+                Phase::Consumed(_) | Phase::TurnEnded | Phase::Finished
+            )
+        {
+            return;
+        }
+        self.progress_through = sequence;
+        match &mut self.stop {
+            SubmissionStop::Unconfirmed { .. } => self.stop = SubmissionStop::Wanted,
+            SubmissionStop::InFlight { progress, .. } => *progress = true,
+            _ => {}
+        }
+    }
+
+    fn live(&self) -> bool {
+        match self.phase {
+            Phase::TurnEnded => false,
+            Phase::Consumed(_) => !matches!(self.stop, SubmissionStop::Idle),
+            Phase::Finished => matches!(self.stop, SubmissionStop::InFlight { .. }),
+            _ => true,
+        }
+    }
+
     fn finish(&mut self) -> bool {
         self.phase = Phase::Finished;
-        matches!(self.stop, SubmissionStop::InFlight { .. })
+        self.live()
     }
 }
 enum SubmissionStop {
@@ -605,11 +633,11 @@ impl State {
                     }
                     return self.finish(i, Ok(id));
                 }
-                Notice::Deleted(Some(next)) => {
+                Notice::Deleted(Some((next, at))) => {
                     if let Some(r) = self.submissions.iter_mut().find(|r| r.token == token)
-                        && let Phase::Queued(id) = &mut r.phase
+                        && matches!(r.phase, Phase::Queued(_, last) if last < at)
                     {
-                        id.clone_from(&next);
+                        r.phase = Phase::Queued(next.clone(), at);
                     }
                     input.id = next;
                     input.origin = Origin::Replacement;
@@ -640,6 +668,16 @@ impl State {
             let known = self.known_through.entry(branch.into()).or_default();
             state.known_through.insert(branch.into(), known.clone());
         }
+        state
+            .submissions
+            .extend(self.submissions.iter().map(|r| Submission {
+                token: r.token,
+                sid: r.sid.clone(),
+                branch: r.branch.clone(),
+                phase: r.phase.clone(),
+                progress_through: r.progress_through,
+                stop: SubmissionStop::Idle,
+            }));
         state.awaiting_receipt.extend(
             self.awaiting_receipt
                 .iter()
@@ -658,24 +696,80 @@ impl State {
 
     fn stop_progress(&mut self, branch: &str, sequence: u64, deleted: Option<&str>) {
         for r in &mut self.submissions {
-            if r.branch != branch
-                || matches!(r.phase, Phase::Consumed(_) | Phase::Finished)
-                || deleted.is_some() && r.phase.input() == deleted
-                || sequence <= r.progress_through
-            {
-                continue;
-            }
-            r.progress_through = sequence;
-            match &mut r.stop {
-                SubmissionStop::Unconfirmed { .. } => r.stop = SubmissionStop::Wanted,
-                SubmissionStop::InFlight { progress, .. } => *progress = true,
-                _ => {}
+            if r.branch == branch && (deleted.is_none() || r.phase.input() != deleted) {
+                r.progress(sequence);
             }
         }
     }
 
-    pub(super) fn observe_submission(&mut self, event: &Event) {
+    pub(super) fn retire_consumed(&mut self, branch: &str, through: u64) {
+        for r in &mut self.submissions {
+            if r.branch == branch && matches!(r.phase, Phase::Consumed(at) if at <= through) {
+                r.phase = Phase::TurnEnded;
+            }
+        }
+    }
+
+    pub(super) fn snapshot_pending(&mut self, branch: &str, through: u64, ids: &HashSet<&str>) {
+        for r in &mut self.submissions {
+            if r.branch == branch
+                && let Phase::Released(id, at) = &r.phase
+                && *at <= through
+                && !ids.contains(id.as_str())
+            {
+                r.finish();
+            }
+        }
+    }
+
+    pub(super) fn end_branch(&mut self, branch: &str) {
+        for r in &mut self.submissions {
+            if r.branch == branch && !matches!(r.phase, Phase::TurnEnded) {
+                r.finish();
+            }
+        }
+    }
+
+    pub(super) fn reconcile(&mut self, snapshot: &Self) {
+        let rows: HashMap<_, _> = snapshot
+            .submissions
+            .iter()
+            .map(|s| ((s.token, &s.sid), s))
+            .collect();
+        self.submissions.retain_mut(|r| {
+            let Some(seen) = rows.get(&(r.token, &r.sid)) else {
+                return true;
+            };
+            if matches!(r.phase, Phase::Unbound) && !matches!(seen.phase, Phase::Unbound) {
+                r.branch.clone_from(&seen.branch);
+            }
+            if r.branch != seen.branch {
+                return true;
+            }
+            match (&r.phase, &seen.phase) {
+                (_, Phase::TurnEnded) => return false,
+                (Phase::Finished, _) | (_, Phase::Unbound) => {}
+                (Phase::Queued(_, last), Phase::Queued(_, at)) if last < at => {
+                    r.phase.clone_from(&seen.phase);
+                }
+                (_, Phase::Finished | Phase::Consumed(_))
+                | (Phase::Unbound, _)
+                | (Phase::Queued(..), Phase::Released(..)) => {
+                    r.phase.clone_from(&seen.phase);
+                }
+                _ => {}
+            }
+            r.progress(seen.progress_through);
+            r.live()
+        });
+    }
+
+    pub(super) fn observe_submission(&mut self, branch: &str, event: &Event) {
+        if matches!(event.content, EventContent::TurnEnd(_)) {
+            self.retire_consumed(branch, event.sequence);
+        }
         if let EventContent::InputDeleted(d) = &event.content {
+            self.stop_progress(branch, event.sequence, Some(&d.input_id));
             let submitted = self.submitted.remove(&d.input_id);
             if let Some(next) = &d.replaced_by {
                 if submitted {
@@ -687,36 +781,44 @@ impl State {
                     }
                 }
                 for r in &mut self.submissions {
-                    if let Phase::Queued(id) = &mut r.phase
+                    if r.branch == branch
+                        && let Phase::Queued(id, _) = &r.phase
                         && *id == d.input_id
                     {
-                        id.clone_from(next);
+                        r.phase = Phase::Queued(next.clone(), event.sequence);
                     }
                 }
             } else {
-                self.submissions
-                    .retain_mut(|r| r.phase.input() != Some(&d.input_id) || r.finish());
+                for r in &mut self.submissions {
+                    if r.branch == branch && r.phase.input() == Some(&d.input_id) {
+                        r.finish();
+                    }
+                }
             }
         }
         if let EventContent::InputApplied(d) = &event.content {
             for r in &mut self.submissions {
-                if r.phase.input() == Some(&d.input_id) {
+                if r.branch == branch && r.phase.input() == Some(&d.input_id) {
                     r.phase.release(&d.input_id, event.sequence);
                 }
             }
         }
         if let EventContent::InputConsumed(d) = &event.content {
-            self.submissions.retain_mut(|r| {
-                if r.phase.input() != Some(&d.input_id) {
-                    return true;
+            for r in &mut self.submissions {
+                if r.branch == branch && r.phase.input() == Some(&d.input_id) {
+                    r.phase = Phase::Consumed(event.sequence);
                 }
-                r.phase = Phase::Consumed(event.sequence);
-                !matches!(r.stop, SubmissionStop::Idle)
-            });
+            }
         }
         if let EventContent::Input(d) = &event.content
             && let Some(sid) = &d.submission_id
         {
+            for r in &mut self.submissions {
+                if r.sid == *sid && matches!(r.phase, Phase::Unbound) {
+                    r.branch = branch.to_owned();
+                    r.phase = Phase::Queued(event.id.clone(), event.sequence);
+                }
+            }
             for receipt in self
                 .awaiting_receipt
                 .values_mut()
@@ -731,16 +833,6 @@ impl State {
     }
 
     pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
-        if let EventContent::Input(d) = &notice.event.content
-            && let Some(sid) = &d.submission_id
-        {
-            for r in &mut self.submissions {
-                if r.sid == *sid && matches!(r.phase, Phase::Unbound) {
-                    r.branch.clone_from(&notice.branch_id);
-                    r.phase = Phase::Queued(notice.event.id.clone());
-                }
-            }
-        }
         if let EventContent::Input(d) = &notice.event.content
             && let Some(sid) = &d.submission_id
             && let Some(i) = self.pending.iter().position(|p| {
@@ -765,22 +857,28 @@ impl State {
                 Origin::Inserted,
             )?;
         }
-        if let EventContent::InputDeleted(d) = &notice.event.content {
-            self.stop_progress(&notice.branch_id, notice.event.sequence, Some(&d.input_id));
-        }
-        self.observe_submission(&notice.event);
-        if matches!(notice.event.content, EventContent::TurnEnd(_)) {
-            self.submissions.retain(|r| {
-                !(matches!(r.phase, Phase::Consumed(at) if at <= notice.event.sequence)
-                    && r.branch == notice.branch_id)
-            });
+        self.observe_submission(&notice.branch_id, &notice.event);
+        if matches!(
+            notice.event.content,
+            EventContent::InputDeleted(_)
+                | EventContent::InputConsumed(_)
+                | EventContent::TurnEnd(_)
+        ) {
+            self.submissions.retain(Submission::live);
         }
         if self.pending.is_empty() {
             return Ok(());
         }
         let (id, notice) = match &notice.event.content {
             EventContent::InputApplied(d) => (&d.input_id, Notice::Released(notice.event.sequence)),
-            EventContent::InputDeleted(d) => (&d.input_id, Notice::Deleted(d.replaced_by.clone())),
+            EventContent::InputDeleted(d) => (
+                &d.input_id,
+                Notice::Deleted(
+                    d.replaced_by
+                        .clone()
+                        .map(|next| (next, notice.event.sequence)),
+                ),
+            ),
             _ => return Ok(()),
         };
         if let Some(i) = self.pending.iter().position(|p| p.holds(id)) {
@@ -793,10 +891,12 @@ impl State {
     fn bind(&mut self, i: usize, branch: String, id: String, origin: Origin) -> Result<(), Error> {
         let token = self.pending[i].token;
         if let Some(r) = self.submissions.iter_mut().find(|r| r.token == token)
-            && matches!(r.phase, Phase::Unbound | Phase::Queued(_))
+            && matches!(r.phase, Phase::Unbound | Phase::Queued(..))
         {
             r.branch.clone_from(&branch);
-            r.phase = Phase::Queued(id.clone());
+            if r.phase.input() != Some(&id) {
+                r.phase = Phase::Queued(id.clone(), 0);
+            }
             if matches!(r.stop, SubmissionStop::Unconfirmed { .. }) {
                 r.stop = SubmissionStop::Idle;
             }
@@ -1427,11 +1527,12 @@ impl Gateway {
                     || matches!(
                         v.submissions[i].phase,
                         Phase::Released(..) | Phase::Consumed(_)
-                    ) && v.pending.iter().any(|p| {
-                        p.token != token
-                            && p.cancelled
-                            && p.withdraw_failed.is_none()
-                            && p.queued_on(&v.submissions[i].branch)
+                    ) && v.submissions.iter().any(|other| {
+                        matches!(other.phase, Phase::Queued(..))
+                            && other.branch == v.submissions[i].branch
+                            && v.pending.iter().any(|p| {
+                                p.token == other.token && p.cancelled && p.withdraw_failed.is_none()
+                            })
                     })
                 {
                     continue;

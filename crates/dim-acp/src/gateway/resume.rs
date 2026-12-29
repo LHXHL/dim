@@ -655,6 +655,7 @@ impl Session {
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
+        self.v2.reconcile(&session.v2);
         self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
         self.v2.reset_turn();
@@ -792,6 +793,10 @@ impl<'a> Read<'a> {
                     break;
                 }
             }
+            if let Some(through) = self.through {
+                let ids = inputs.iter().map(|input| input.input_id.as_str()).collect();
+                s.v2.snapshot_pending(self.branch_id, through, &ids);
+            }
         }
         if s.config.methods.contains("session.question.pending") {
             self.questions(rpc, &mut questions).await?;
@@ -882,9 +887,7 @@ impl<'a> Read<'a> {
                 scan(rpc, id, branch, from, state.through, |event| {
                     reading_previous &= event.sequence < after;
                     let current = event.sequence > after;
-                    if current {
-                        s.v2.observe_submission(&event);
-                    }
+                    s.v2.observe_submission(branch, &event);
                     let relevant = match &event.content {
                         EventContent::Compact
                         | EventContent::Compaction(_)
@@ -929,6 +932,7 @@ impl<'a> Read<'a> {
             s.v2.activity = Default::default();
             reading_previous = false;
         }
+        s.v2.retire_consumed(branch, after);
         if let Some(active) = state.output {
             s.projection.active_output(&active);
         }
@@ -1417,6 +1421,11 @@ async fn snapshot(
         .await?;
     }
     let verified = directory(rpc, id).await?;
+    for branch in &verified.branches {
+        if branch.state == "ended" {
+            session.v2.end_branch(&branch.branch_id);
+        }
+    }
     session.v2.default_through = default_through(&verified);
     Ok(Snapshot {
         states,
@@ -1748,7 +1757,7 @@ impl Replay {
                 let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
                 through = Some(page.through);
                 for event in s.v2.replay_events(branch, page.events)? {
-                    s.v2.observe_submission(&event);
+                    s.v2.observe_submission(branch, &event);
                     if index != chain.current()
                         && matches!(event.content, EventContent::InputApplied(_))
                     {

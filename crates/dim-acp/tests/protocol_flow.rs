@@ -58,6 +58,7 @@ enum Daemon {
     V2Extensions,
     Subagents,
     Script,
+    PendingInputs,
     HoldFirstDetach,
     Missing(&'static str),
     HoldProviders,
@@ -128,6 +129,7 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::PendingInputs
             | Daemon::ResumeConfig
             | Daemon::V2Parity
             | Daemon::CloseCommands
@@ -147,6 +149,7 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
         | Daemon::V2Parity
@@ -277,6 +280,7 @@ async fn start_with(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
                 | Daemon::V2Parity
@@ -317,6 +321,8 @@ async fn start_with(
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));

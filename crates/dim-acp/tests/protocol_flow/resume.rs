@@ -3325,6 +3325,135 @@ async fn cancel_unconfirmed_input_during_gap_never_stops_successor() {
 }
 
 #[tokio::test]
+async fn snapshot_excludes_finished_inputs_but_keeps_a_submit_bound_during_the_read() {
+    for written in [15, 18] {
+        let (mut h, mut c) = initialized_with(Daemon::PendingInputs).await;
+        h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
+        c.answer("session.create", json!({"sessionId":"session"}))
+            .await;
+        c.answer("session.attach", json!({"sequence":8})).await;
+        c.directory("main").await;
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer(
+            "session.input.pending",
+            json!({"branchId":"main","through":8,"inputs":[]}),
+        )
+        .await;
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":8,"turn":null}),
+        )
+        .await;
+        assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+        release_before_start(&mut h, &mut c).await;
+        h.unkeyed(4, "late").await;
+        let submit = c.call("session.submit").await;
+        c.event("main", changed("child", 11));
+        c.answer(
+            "session.turn.get",
+            json!({
+                "branchId":"child", "through":8,
+                "turn":{"turnId":"other","sequence":8,"ended":false}
+            }),
+        )
+        .await;
+        c.answer(
+            "session.input.pending",
+            json!({"branchId":"child","through":8,"inputs":[]}),
+        )
+        .await;
+        c.directory("child").await;
+        h.state("running").await;
+        c.event("main", changed("main", 17));
+        let turn = c.call("session.turn.get").await;
+        c.ok(
+            &turn,
+            json!({
+                "branchId":"main", "through":17,
+                "turn":{"turnId":"past","sequence":16,"ended":true}
+            }),
+        );
+        let scan = c.latest_turn_scan(&turn, 17).await;
+        c.ok(&scan, page(17, json!([])));
+        let pending = c.call("session.input.pending").await;
+        assert_eq!(pending["params"]["through"], 17);
+        c.ok(
+            &submit,
+            receipt("main", input(&submit, "late", written), "released"),
+        );
+        assert_eq!(h.answer(4).await["result"]["messageId"], "late");
+        c.ok(
+            &pending,
+            json!({"branchId":"main","through":17,"inputs":[]}),
+        );
+        c.directory("main").await;
+        h.state("idle").await;
+        h.cancel().await;
+        let stop = c.stop_submission().await;
+        assert_eq!(
+            stop["params"]["submissionId"],
+            submit["params"]["submissionId"]
+        );
+        c.ok(&stop, turn_stopped(19));
+        assert!(collect_stops(&mut h, &mut c, 5).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn switching_back_retires_inputs_consumed_live_or_found_in_history() {
+    for live in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        release_before_start(&mut h, &mut c).await;
+        c.event("main", changed("child", 11));
+        c.answer(
+            "session.turn.get",
+            json!({
+                "branchId":"child", "through":8,
+                "turn":{"turnId":"other","sequence":8,"ended":false}
+            }),
+        )
+        .await;
+        c.directory("child").await;
+        h.state("running").await;
+        let events = [
+            turn("mine", 12, None),
+            terminal("one", 13, "consumed"),
+            turn("mine", 14, Some("done")),
+        ];
+        if live {
+            for event in &events {
+                c.event("main", event.clone());
+            }
+            c.event("main", changed("main", 15));
+        } else {
+            c.frames.send(json!("fixture")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+            c.answer("session.attach", json!({"sequence":15})).await;
+            c.directory("main").await;
+        }
+        let read = c.call("session.turn.get").await;
+        c.ok(
+            &read,
+            json!({
+                "branchId":"main", "through":15,
+                "turn":{"turnId":"mine","sequence":14,"ended":true}
+            }),
+        );
+        let scan = c.latest_turn_scan(&read, 15).await;
+        c.ok(
+            &scan,
+            page(15, if live { json!([]) } else { json!(events) }),
+        );
+        c.directory("main").await;
+        h.state("idle").await;
+        h.cancel().await;
+        assert!(collect_stops(&mut h, &mut c, 4).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn cancel_only_targets_the_old_branch_until_the_new_default_is_known() {
     for reconnect in [false, true] {
         let (mut h, mut c) = open(false).await;
