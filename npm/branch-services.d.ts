@@ -4623,7 +4623,7 @@ export interface ModalityTargets {
   resolve(request: TargetRequest, cancelled: () => Promise<void>): Promise<TargetReply>
 }
 
-export type RunAction = "list" | "start" | "submit" | "status" | "control"
+export type RunAction = "list" | "start" | "submit" | "status" | "read" | "control"
 
 export type RunSource = "submit" | "project" | "user"
 
@@ -4644,6 +4644,9 @@ export type RunRequest = {
   script?: string | null
   args?: import('./plugin.js').BridgeJsonValue | null
   run_id?: string | null
+  call_index?: number | null
+  attempt?: number | null
+  offset?: number | bigint | null
   control?: ControlAction | null
   cursor?: string | null
   limit?: number | null

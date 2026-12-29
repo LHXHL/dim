@@ -19,9 +19,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub struct Script {
     held: Mutex<Option<String>>,
+    answers: Mutex<Vec<(String, String)>>,
     release: tokio::sync::Notify,
     batches: Mutex<std::collections::VecDeque<Vec<ToolCall>>>,
-    requests: Mutex<Vec<String>>,
+    requests: Mutex<Vec<Arc<ModelRequest>>>,
 }
 
 impl Script {
@@ -34,12 +35,44 @@ impl Script {
         self.release.notify_waiters();
     }
 
+    pub fn answer(&self, marker: &str, text: &str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .push((marker.to_owned(), text.to_owned()));
+    }
+
     pub fn push(&self, calls: Vec<ToolCall>) {
         self.batches.lock().unwrap().push_back(calls);
     }
 
     pub fn texts(&self) -> String {
-        self.requests.lock().unwrap().join("\n")
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| format!("{request:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn tool_result(&self, id: &str) -> Option<(String, bool)> {
+        self.requests.lock().unwrap().iter().find_map(|request| {
+            request.messages.iter().find_map(|message| {
+                let MessageContent::Parts(parts) = &message.content else {
+                    return None;
+                };
+                parts.iter().find_map(|part| match part {
+                    MessagePart::ToolResult {
+                        tool_use_id,
+                        content: ToolContent::Text(text),
+                        is_error,
+                        ..
+                    } if tool_use_id == id => Some((text.clone(), is_error == &Some(true))),
+                    _ => None,
+                })
+            })
+        })
     }
 }
 
@@ -56,7 +89,7 @@ impl ModelDriver for Script {
     ) -> HostFuture<'_, ModelStream> {
         Box::pin(async move {
             let rendered = format!("{request:?}");
-            self.requests.lock().unwrap().push(rendered.clone());
+            self.requests.lock().unwrap().push(request);
             loop {
                 let released = self.release.notified();
                 let held = self
@@ -89,7 +122,15 @@ impl ModelDriver for Script {
                     ModelStopReason::ToolUse
                 }
                 None => {
-                    chunks.push(Ok(ModelChunk::Text("done".into())));
+                    let text = self
+                        .answers
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(marker, _)| rendered.contains(marker.as_str()))
+                        .map(|(_, text)| text.clone())
+                        .unwrap_or_else(|| "done".into());
+                    chunks.push(Ok(ModelChunk::Text(text)));
                     chunks.push(Ok(ModelChunk::TextEnd));
                     ModelStopReason::EndTurn
                 }

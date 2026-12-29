@@ -233,7 +233,7 @@ pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
         }
     }
     body.push_str(&format!(
-        "\nEvery stage result is in the run archive; use the workflow tool with action \"status\" and run_id {} to read them.",
+        "\nFull output is in the run archive; call workflow with action \"read\" and run_id {} (add call_index for a stage, or use \"status\" to list stages).",
         run.run_id
     ));
     format!(

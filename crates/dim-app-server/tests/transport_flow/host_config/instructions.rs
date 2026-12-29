@@ -860,15 +860,95 @@ async fn reload_while_busy(task: bool) {
     server.join().await.unwrap();
 }
 
-fn replace_with_fifo(path: &Path) {
-    std::fs::remove_file(path).unwrap();
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(path)
-            .status()
-            .unwrap()
-            .success()
-    );
+struct InstructionFifo {
+    path: PathBuf,
+    link: PathBuf,
+}
+
+struct InstructionWriter {
+    file: std::fs::File,
+    _fifo: InstructionFifo,
+}
+
+impl InstructionWriter {
+    fn finish(mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        self.file.write_all(bytes)
+    }
+}
+
+impl InstructionFifo {
+    fn replace(path: &Path) -> Self {
+        let link = path.with_extension("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&link)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::hard_link(&link, path).unwrap();
+        Self {
+            path: path.to_owned(),
+            link,
+        }
+    }
+
+    fn try_writer(&self) -> std::io::Result<Option<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&self.link)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn writer(self) -> InstructionWriter {
+        let file = settled("reader opens the actual FIFO", async {
+            loop {
+                if let Some(file) = self.try_writer().unwrap() {
+                    break file;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        InstructionWriter { file, _fifo: self }
+    }
+
+    fn release_readers(&self) -> std::io::Result<()> {
+        let start = std::time::Instant::now();
+        while self.try_writer()?.is_some() {
+            if start.elapsed() >= FLOW_GUARD {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InstructionFifo {
+    fn drop(&mut self) {
+        use std::os::unix::fs::FileTypeExt;
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_fifo())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        let released = self.release_readers();
+        let _ = std::fs::remove_file(&self.link);
+        if !std::thread::panicking() {
+            released.expect("instruction FIFO readers must close");
+        }
+    }
 }
 
 pub(super) fn rule_revoked(body: &str, source: &str) -> bool {
@@ -1089,7 +1169,6 @@ async fn busy_instruction_refresh_reaches_continuation_while_switch_waits_for_ne
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_instruction_read_never_restores_a_disabled_source() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -1098,14 +1177,14 @@ async fn a_late_instruction_read_never_restores_a_disabled_source() {
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let first = turn_messages(&mut client, &model, &id, "main", "first").await;
     assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
-    replace_with_fifo(&project);
+    let fifo = InstructionFifo::replace(&project);
     let refresh = client
         .send(
             "session.prompt.refresh",
             json!({"sessionId":id,"branchId":"main"}),
         )
         .await;
-    let mut fifo = r3_writer(&project).await;
+    let writer = fifo.writer().await;
     assert_ok(
         &client
             .rpc(
@@ -1114,8 +1193,9 @@ async fn a_late_instruction_read_never_restores_a_disabled_source() {
             )
             .await,
     );
-    fifo.write_all(b"LATE_PROJECT_RULE").unwrap();
-    drop(fifo);
+    std::fs::remove_file(&project).unwrap();
+    std::fs::write(&project, "CURRENT_RULE_AFTER_OFF").unwrap();
+    writer.finish(b"LATE_PROJECT_RULE").unwrap();
     assert_ok(&client.response(refresh).await);
     let after = turn_messages(&mut client, &model, &id, "main", "after late read").await;
     assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
@@ -1144,7 +1224,6 @@ async fn a_late_instruction_read_never_restores_a_disabled_source() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_read_after_disable_is_dropped() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -1153,14 +1232,14 @@ async fn a_stale_read_after_disable_is_dropped() {
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let first = turn_messages(&mut client, &model, &id, "main", "first").await;
     assert!(first.contains("PROJECT_RULE_2986"));
-    replace_with_fifo(&project);
+    let fifo = InstructionFifo::replace(&project);
     let refresh = client
         .send(
             "session.prompt.refresh",
             json!({"sessionId":id,"branchId":"main"}),
         )
         .await;
-    let mut fifo = r3_writer(&project).await;
+    let writer = fifo.writer().await;
     assert_ok(
         &client
             .rpc(
@@ -1175,8 +1254,7 @@ async fn a_stale_read_after_disable_is_dropped() {
     let next = turn_messages(&mut client, &model, &id, "main", "after off").await;
     assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
     assert!(!next.contains("CURRENT_RULE_AFTER_OFF"), "{next}");
-    fifo.write_all(b"STALE_RULE").unwrap();
-    drop(fifo);
+    writer.finish(b"STALE_RULE").unwrap();
     assert_ok(&client.response(refresh).await);
     let after = turn_messages(&mut client, &model, &id, "main", "after stale read").await;
     assert!(!after.contains("STALE_RULE"), "{after}");
@@ -1199,7 +1277,6 @@ async fn a_stale_read_after_disable_is_dropped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_instruction_batch_never_overrides_the_latest_adoption() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -1208,14 +1285,14 @@ async fn a_stale_instruction_batch_never_overrides_the_latest_adoption() {
     let first = turn_messages(&mut client, &model, &id, "main", "first").await;
     assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
     std::fs::write(&project, "STALE_RULE").unwrap();
-    replace_with_fifo(&user);
+    let fifo = InstructionFifo::replace(&user);
     let refresh = client
         .send(
             "session.prompt.refresh",
             json!({"sessionId":id,"branchId":"main"}),
         )
         .await;
-    let mut fifo = r3_writer(&user).await;
+    let writer = fifo.writer().await;
     assert_ok(
         &client
             .rpc(
@@ -1226,8 +1303,7 @@ async fn a_stale_instruction_batch_never_overrides_the_latest_adoption() {
     );
     let next = turn_messages(&mut client, &model, &id, "main", "disabled").await;
     assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
-    fifo.write_all(b"USER_RULE_2986").unwrap();
-    drop(fifo);
+    writer.finish(b"USER_RULE_2986").unwrap();
     assert_ok(&client.response(refresh).await);
     let after = turn_messages(&mut client, &model, &id, "main", "after stale batch").await;
     assert!(after.contains("USER_RULE_2986"), "{after}");
@@ -1242,7 +1318,6 @@ async fn a_stale_instruction_batch_never_overrides_the_latest_adoption() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn opening_a_child_branch_while_the_project_source_is_disabled_stays_valid() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -1252,7 +1327,7 @@ async fn opening_a_child_branch_while_the_project_source_is_disabled_stays_valid
     let first = turn_messages(&mut client, &model, &id, "main", "first").await;
     assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
     std::fs::write(&user, "USER_RULE_B").unwrap();
-    replace_with_fifo(&project);
+    let fifo = InstructionFifo::replace(&project);
     let at = session.line("main").unwrap().sequence();
     let create = client
         .send(
@@ -1260,7 +1335,7 @@ async fn opening_a_child_branch_while_the_project_source_is_disabled_stays_valid
             json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child"}),
         )
         .await;
-    let mut fifo = r3_writer(&project).await;
+    let writer = fifo.writer().await;
     assert_ok(
         &client
             .rpc(
@@ -1269,8 +1344,7 @@ async fn opening_a_child_branch_while_the_project_source_is_disabled_stays_valid
             )
             .await,
     );
-    fifo.write_all(&[0xff]).unwrap();
-    drop(fifo);
+    writer.finish(&[0xff]).unwrap();
     let opened = client.response(create).await;
     assert_ok(&opened);
     let child = opened["result"]["branch"]["branchId"]
@@ -2180,7 +2254,6 @@ async fn disabling_a_source_adopts_and_revokes_once_across_retries_and_tool_cont
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn periodic_checks_carry_stamps_and_never_restore_a_disabled_source() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
@@ -2190,16 +2263,15 @@ async fn periodic_checks_carry_stamps_and_never_restore_a_disabled_source() {
     turn_messages(&mut client, &model, &id, "main", "prime").await;
 
     std::fs::write(&project, "POLL_OLD_PROJECT").unwrap();
-    replace_with_fifo(&user);
-    let mut fifo = r3_writer(&user).await;
+    let fifo = InstructionFifo::replace(&user);
+    let writer = fifo.writer().await;
     std::fs::remove_file(&user).unwrap();
     std::fs::write(&user, "POLL_USER_CHANGED").unwrap();
 
     set_project_mode(&mut client, &id, "off").await;
     let revoked = turn_messages(&mut client, &model, &id, "main", "after off").await;
     let after_off = active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS);
-    fifo.write_all(b"POLL_USER_CHANGED").unwrap();
-    drop(fifo);
+    writer.finish(b"POLL_USER_CHANGED").unwrap();
 
     settled("the periodic batch published user instructions", async {
         while !active_instruction_body(&server, &id, USER_INSTRUCTIONS)
@@ -2782,34 +2854,15 @@ async fn r3_idle_partial_project_reload_hands_over_shared_user_without_reread() 
     server.join().await.unwrap();
 }
 
-async fn r3_park_poll(user: &Path) -> std::fs::File {
-    replace_with_fifo(user);
-    let writer = r3_writer(user).await;
+async fn r3_park_poll(user: &Path) -> InstructionWriter {
+    let fifo = InstructionFifo::replace(user);
+    let writer = fifo.writer().await;
     std::fs::remove_file(user).unwrap();
     std::fs::write(user, "NEW_USER").unwrap();
     writer
 }
 
-async fn r3_writer(user: &Path) -> std::fs::File {
-    use std::os::unix::fs::OpenOptionsExt;
-    settled("reader opens the actual FIFO", async {
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(user)
-            {
-                Ok(file) => break file,
-                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => tokio::task::yield_now().await,
-                Err(e) => panic!("{e}"),
-            }
-        }
-    })
-    .await
-}
-
 async fn r3_late_poll(off: bool) {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
@@ -2818,7 +2871,7 @@ async fn r3_late_poll(off: bool) {
     let session = server.agent().unwrap().get_session(&id).unwrap();
     r3_busy(&mut client, &model, &id, "prime").await;
     std::fs::write(&project, "R3_EARLIER_PROJECT").unwrap();
-    let mut writer = r3_park_poll(&user).await;
+    let writer = r3_park_poll(&user).await;
     std::fs::write(&project, "R3_LATER_PROJECT").unwrap();
     if off {
         set_project_mode(&mut client, &id, "off").await;
@@ -2827,8 +2880,7 @@ async fn r3_late_poll(off: bool) {
     model.release.notify_one();
     session.idle("main").await.unwrap();
     let before_release = instruction_reads(&user);
-    writer.write_all(b"OLDER_USER").unwrap();
-    drop(writer);
+    writer.finish(b"OLDER_USER").unwrap();
     settled("late periodic batch settled", async {
         while instruction_reads(&user) == before_release {
             tokio::task::yield_now().await;
@@ -3058,7 +3110,6 @@ async fn r3_cancel_before_settlement_then_retry_and_tool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_unchanged_newer_refresh_before_delayed_patrol() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
@@ -3067,15 +3118,14 @@ async fn r3_unchanged_newer_refresh_before_delayed_patrol() {
     let session = server.agent().unwrap().get_session(&id).unwrap();
     r3_busy(&mut client, &model, &id, "first").await;
     std::fs::write(&project, "OBSOLETE_PROJECT").unwrap();
-    let mut writer = r3_park_poll(&user).await;
+    let writer = r3_park_poll(&user).await;
     std::fs::write(&project, "PROJECT_RULE_2986").unwrap();
     std::fs::write(&user, "USER_RULE_2986").unwrap();
     let refresh = refresh_main(&mut client, &id).await;
     model.release.notify_one();
     session.idle("main").await.unwrap();
     let second = turn_messages(&mut client, &model, &id, "main", "second").await;
-    writer.write_all(b"OBSOLETE_USER").unwrap();
-    drop(writer);
+    writer.finish(b"OBSOLETE_USER").unwrap();
     let n = instruction_reads(&project);
     settled("periodic result or next poll", async {
         while !active_instruction_body(&server, &id, USER_INSTRUCTIONS)
@@ -3280,7 +3330,6 @@ async fn r3_old_host_events_and_switch_back_to_creation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_child_open_after_project_load_before_user_finishes() {
-    use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -3292,15 +3341,14 @@ async fn r3_child_open_after_project_load_before_user_finishes() {
     let before = model.requests.lock().unwrap().len();
     let n = instruction_reads(&project);
     std::fs::write(&project, "LATE_OPEN_PROJECT").unwrap();
-    replace_with_fifo(&user);
+    let fifo = InstructionFifo::replace(&user);
     let pending = client.send("session.branch_create",json!({"sessionId":id,"parentBranchId":"main","at":root_line.sequence(),"prompt":"child"})).await;
-    let mut fifo = r3_writer(&user).await;
+    let writer = fifo.writer().await;
     assert_eq!(instruction_reads(&project), n + 1);
     set_project_mode(&mut client, &id, "off").await;
     std::fs::remove_file(&user).unwrap();
     std::fs::write(&user, "CHILD_USER").unwrap();
-    fifo.write_all(b"CHILD_USER").unwrap();
-    drop(fifo);
+    writer.finish(b"CHILD_USER").unwrap();
     let branch = client.response(pending).await;
     assert_ok(&branch);
     let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
@@ -3935,7 +3983,6 @@ async fn r5_late_link_must_not_reclassify_project_text() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r6_empty_separate_user_refresh_survives_project_disable() {
-    use std::io::Write;
     for disable in [false, true] {
         let home = private_temp_dir("di-");
         let root = home.path().canonicalize().unwrap();
@@ -3945,21 +3992,20 @@ async fn r6_empty_separate_user_refresh_survives_project_disable() {
         let first = turn_messages(&mut client, &model, &id, "main", "prime").await;
         assert!(first.contains("USER_RULE_2986") && first.contains("PROJECT_RULE_2986"));
         let reads = instruction_reads(&user);
-        replace_with_fifo(&user);
+        let fifo = InstructionFifo::replace(&user);
         let refresh = client
             .send(
                 "session.prompt.refresh",
                 json!({"sessionId":id,"branchId":"main"}),
             )
             .await;
-        let mut writer = r3_writer(&user).await;
+        let writer = fifo.writer().await;
         std::fs::remove_file(&user).unwrap();
         std::fs::write(&user, " \n").unwrap();
         if disable {
             set_project_mode(&mut client, &id, "off").await;
         }
-        writer.write_all(b" \n").unwrap();
-        drop(writer);
+        writer.finish(b" \n").unwrap();
         let reply = client.response(refresh).await;
         assert_ok(&reply);
         let after_refresh = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
@@ -4806,7 +4852,6 @@ async fn child_open_keeps_eligible_instructions_on_env_reattach_without_disable(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn child_open_keeps_eligible_user_on_env_change_and_disable_during_initial_read() {
-    use std::io::Write;
     let home = private_temp_dir("di-env-init-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -4821,7 +4866,7 @@ async fn child_open_keeps_eligible_user_on_env_change_and_disable_during_initial
     let other_project = other.join("AGENTS.md");
     std::fs::write(&other_project, "R10_INIT_OTHER_PROJECT").unwrap();
     std::fs::write(&project, "R10_INIT_OLD_PROJECT").unwrap();
-    replace_with_fifo(&user);
+    let fifo = InstructionFifo::replace(&user);
     let before = model.requests.lock().unwrap().len();
     let reads = (
         instruction_reads(&project),
@@ -4839,7 +4884,7 @@ async fn child_open_keeps_eligible_user_on_env_change_and_disable_during_initial
             }),
         )
         .await;
-    let mut fifo = r3_writer(&user).await;
+    let writer = fifo.writer().await;
     assert_eq!(instruction_reads(&project), reads.0 + 1);
     assert_eq!(instruction_reads(&user), reads.1 + 1);
     std::fs::remove_file(&user).unwrap();
@@ -4855,8 +4900,7 @@ async fn child_open_keeps_eligible_user_on_env_change_and_disable_during_initial
     )
     .await;
     assert_ok(&attached);
-    fifo.write_all(b"R10_INIT_USER_NEW").unwrap();
-    drop(fifo);
+    writer.finish(b"R10_INIT_USER_NEW").unwrap();
     let branch = settled("child branch opens cleanly", client.response(pending)).await;
     assert_ok(&branch);
     let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
@@ -5103,7 +5147,6 @@ async fn postgres_sequential_disables_and_fork_cuts_preserve_modes_and_reads() {
 
 async fn child_switch_during_periodic_check(open_user_fifo: bool) {
     use dim_agent_capabilities::prompt::testing::hold_read_after_check;
-    use std::io::Write;
     let home = private_temp_dir("di-poll-child-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
@@ -5172,10 +5215,10 @@ async fn child_switch_during_periodic_check(open_user_fifo: bool) {
         }
     }
     let user_writer = if open_user_fifo {
-        replace_with_fifo(&user);
+        let fifo = InstructionFifo::replace(&user);
         between.release();
         let writer = tokio::select! {
-            writer = r3_writer(&user) => writer,
+            writer = fifo.writer() => writer,
             reply = &mut switch_reply => {
                 let (_, reply) = reply.unwrap();
                 panic!("env attach finished before child opened user FIFO: {reply}");
@@ -5190,8 +5233,8 @@ async fn child_switch_during_periodic_check(open_user_fifo: bool) {
     let mut reconciled = hold_read_after_check(&id, &format!("periodic-reconciled:{child}"));
     child_ready.release();
     settled("child periodic check reconciled", reconciled.arrived()).await;
-    if let Some(mut writer) = user_writer {
-        let _ = writer.write_all(b"CHILD_SWITCH_USER_EDIT");
+    if let Some(writer) = user_writer {
+        let _ = writer.finish(b"CHILD_SWITCH_USER_EDIT");
     } else {
         between.release();
     }
@@ -5239,7 +5282,6 @@ async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_
     };
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
-    use std::io::Write;
     let home = private_temp_dir("di-poll-bad-");
     let root = home.path().canonicalize().unwrap();
     let clock_file = root.join("clock");
@@ -5297,7 +5339,7 @@ async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_
     std::fs::write(&clock_file, "2026-12-25").unwrap();
     settled("parent periodic check ready", parent_ready.arrived()).await;
     settled("child periodic check ready", child_ready.arrived()).await;
-    replace_with_fifo(&project);
+    let fifo = InstructionFifo::replace(&project);
     let prompt = session.line(&child).unwrap().service::<Prompt>().unwrap();
     let mut single = tokio::spawn(async move {
         prompt
@@ -5312,8 +5354,8 @@ async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_
             })
             .await
     });
-    let mut writer = tokio::select! {
-        writer = r3_writer(&project) => writer,
+    let writer = tokio::select! {
+        writer = fifo.writer() => writer,
         outcome = &mut single => {
             panic!(
                 "single-source refresh finished before opening project FIFO: {:?}",
@@ -5325,8 +5367,7 @@ async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_
     std::fs::write(&project, "VALID_POLL_PROJECT").unwrap();
     child_ready.release();
     settled("child periodic check finished", child_done.arrived()).await;
-    let _ = writer.write_all(&[0xff]);
-    drop(writer);
+    let _ = writer.finish(&[0xff]);
     let _ = settled("single-source refresh completes", single)
         .await
         .unwrap();

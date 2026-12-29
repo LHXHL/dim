@@ -6,7 +6,7 @@ use crate::script_definition::LegacyArtifact;
 use crate::script_engine::{RunControl, RunEngine};
 use crate::script_events::{Events, SessionNotices};
 use crate::script_report::{self, Delivery, ReportSink, Reports};
-use crate::script_run::{self, Control, StartRun, SubmitRun};
+use crate::script_run::{self, Control, ReadOutput, ReadRun, StartRun, SubmitRun};
 use crate::script_stage::{SessionStages, sessions};
 use dim_agent_capabilities::methods::ManagementMethods;
 use dim_agent_capabilities::methods::{
@@ -77,6 +77,7 @@ pub enum RunAction {
     Start,
     Submit,
     Status,
+    Read,
     Control,
 }
 
@@ -115,6 +116,12 @@ pub struct RunRequest {
     #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
+    pub call_index: Option<u32>,
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
     pub control: Option<ControlAction>,
     #[serde(default)]
     pub cursor: Option<String>,
@@ -130,6 +137,7 @@ impl RunRequest {
             RunAction::Start => &["name", "source", "params"],
             RunAction::Submit => &["script", "args"],
             RunAction::Status => &["run_id", "cursor", "limit"],
+            RunAction::Read => &["run_id", "call_index", "attempt", "offset"],
             RunAction::Control => &["run_id", "control"],
         };
         let mut rejected = Vec::new();
@@ -140,6 +148,9 @@ impl RunRequest {
             ("script", self.script.is_some()),
             ("args", self.args.is_some()),
             ("run_id", self.run_id.is_some()),
+            ("call_index", self.call_index.is_some()),
+            ("attempt", self.attempt.is_some()),
+            ("offset", self.offset.is_some()),
             ("control", self.control.is_some()),
             ("cursor", self.cursor.is_some()),
             ("limit", self.limit.is_some()),
@@ -166,6 +177,7 @@ impl RunAction {
             Self::Start => "start",
             Self::Submit => "submit",
             Self::Status => "status",
+            Self::Read => "read",
             Self::Control => "control",
         }
     }
@@ -406,6 +418,23 @@ impl WorkflowRuns {
                     Ok(recent_reply(&value))
                 }
             },
+            RunAction::Read => {
+                let run_id = request
+                    .run_id
+                    .clone()
+                    .ok_or_else(|| WorkflowError::invalid_params("read needs a run id"))?;
+                let output = script_run::read(
+                    &shared.archive,
+                    ReadRun {
+                        run_id,
+                        call_index: request.call_index,
+                        attempt: request.attempt,
+                        offset: request.offset,
+                    },
+                    Some(&caller),
+                )?;
+                Ok(read_reply(&output))
+            }
             RunAction::Control => {
                 let run_id = request
                     .run_id
@@ -481,17 +510,66 @@ fn list_reply(value: &Value) -> RunReply {
     RunReply::with_structured(content, value.clone())
 }
 
+fn read_reply(output: &ReadOutput) -> RunReply {
+    let name = json_string(&output.name);
+    let mut header = match (output.call_index, output.attempt) {
+        (Some(call_index), Some(attempt)) => format!(
+            "workflow {name} stage {call_index}, attempt {attempt}\nrun: {}",
+            output.run_id
+        ),
+        _ => format!("workflow {name} result\nrun: {}", output.run_id),
+    };
+    header.push_str(&format!(
+        "\nbytes: {}..{} of {}",
+        output.offset,
+        output.offset + output.content.len() as u64,
+        output.total_bytes,
+    ));
+    match output.next_offset {
+        Some(next) => header.push_str(&format!("\nnext: offset {next}")),
+        None => header.push_str(" (complete)"),
+    }
+    RunReply::with_structured(
+        format!("{header}\n\n{}", output.content),
+        script_run::to_value(output),
+    )
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
 fn status_reply(value: &Value) -> RunReply {
     let run = &value["run"];
     let activities = &value["activities"];
+    let items = activities["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut content = format!(
         "workflow \"{}\": {}\nrun: {}\nactivities: {}/{}",
         run["name"].as_str().unwrap_or_default(),
         run["state"].as_str().unwrap_or_default(),
         run["run_id"].as_str().unwrap_or_default(),
-        activities["items"].as_array().map_or(0, Vec::len),
+        items.len(),
         activities["total"].as_u64().unwrap_or_default(),
     );
+    for item in items {
+        let call_index = item["call_index"].as_u64().unwrap_or_default();
+        let attempt = item["attempt"].as_u64().unwrap_or_default();
+        let label = item["label"]
+            .as_str()
+            .map(|label| format!(", label {}", json_string(label)))
+            .unwrap_or_default();
+        content.push_str(&format!(
+            "\n  stage {call_index} (attempt {attempt}{label}): {}, {} bytes",
+            item["state"].as_str().unwrap_or_default(),
+            item["output_bytes"].as_u64().unwrap_or_default(),
+        ));
+    }
+    if let Some(cursor) = activities["next_cursor"].as_str() {
+        content.push_str(&format!("\nnext_cursor: {cursor}"));
+    }
     if let Some(preview) = run["result"]["preview"].as_str() {
         content.push_str(&format!("\nresult: {preview}"));
     }
@@ -682,6 +760,7 @@ impl DynPlugin for WorkflowPlugin {
                                     MethodDecl::new("workflow.start", true, Interruption::Drain),
                                     MethodDecl::new("workflow.submit", true, Interruption::Drain),
                                     MethodDecl::new("workflow.status", false, Interruption::Report),
+                                    MethodDecl::new("workflow.read", false, Interruption::Report),
                                     MethodDecl::new("workflow.control", true, Interruption::Drain),
                                 ],
                                 handler(shared.clone()),
@@ -1068,6 +1147,12 @@ async fn dispatch_inner(
                 },
             }
         }
+        "workflow.read" => {
+            let request: ReadRun = params(call.params)?;
+            script_run::read(&shared.archive, request, None)
+                .map(script_run::to_value)
+                .map_err(rpc)?
+        }
         "workflow.control" => {
             let request: ControlParams = params(call.params)?;
             let run = script_run::control(shared, &request.run_id, request.action.into(), None)
@@ -1175,6 +1260,9 @@ mod tests {
             script: None,
             args: None,
             run_id: None,
+            call_index: None,
+            attempt: None,
+            offset: None,
             control: None,
             cursor: None,
             limit: None,
@@ -1218,6 +1306,88 @@ mod tests {
     }
 
     #[test]
+    fn a_status_reply_lists_the_page_and_escapes_labels() {
+        let value = json!({
+            "run": {"run_id": "run-1", "name": "review-changes", "state": "completed"},
+            "activities": {
+                "items": [
+                    {"call_index": 0, "attempt": 1, "label": "line\none", "state": "completed", "output_bytes": 40},
+                    {"call_index": 1, "attempt": 0, "label": null, "state": "failed", "output_bytes": 0}
+                ],
+                "next_cursor": "1:0",
+                "total": 3,
+                "truncated": true
+            }
+        });
+        let reply = status_reply(&value);
+        assert_eq!(
+            reply.content,
+            "workflow \"review-changes\": completed\nrun: run-1\nactivities: 2/3\n  \
+             stage 0 (attempt 1, label \"line\\none\"): completed, 40 bytes\n  \
+             stage 1 (attempt 0): failed, 0 bytes\nnext_cursor: 1:0",
+        );
+        assert_eq!(reply.structured.unwrap(), value);
+    }
+
+    #[test]
+    fn a_read_reply_names_the_stage_or_the_result_with_its_bytes() {
+        let result = ReadOutput {
+            name: "review-changes".into(),
+            run_id: "run-1".into(),
+            call_index: None,
+            attempt: None,
+            content: "12345678".into(),
+            offset: 32_760,
+            total_bytes: 40_000,
+            next_offset: Some(32_768),
+        };
+        let reply = read_reply(&result);
+        assert_eq!(
+            reply.content,
+            "workflow \"review-changes\" result\nrun: run-1\nbytes: 32760..32768 of 40000\nnext: offset 32768\n\n12345678"
+        );
+        assert_eq!(
+            reply.structured.unwrap(),
+            json!({
+                "run_id": "run-1",
+                "content": "12345678",
+                "offset": 32_760,
+                "total_bytes": 40_000,
+                "next_offset": 32_768
+            })
+        );
+
+        let stage = ReadOutput {
+            name: "review-changes".into(),
+            run_id: "run-1".into(),
+            call_index: Some(2),
+            attempt: Some(1),
+            content: "done".into(),
+            offset: 32_764,
+            total_bytes: 32_768,
+            next_offset: None,
+        };
+        let reply = read_reply(&stage);
+        assert_eq!(
+            reply.content,
+            "workflow \"review-changes\" stage 2, attempt 1\nrun: run-1\n\
+             bytes: 32764..32768 of 32768 (complete)\n\ndone"
+        );
+        assert_eq!(
+            reply.structured.unwrap(),
+            json!({
+                "run_id": "run-1",
+                "call_index": 2,
+                "attempt": 1,
+                "content": "done",
+                "offset": 32_764,
+                "total_bytes": 32_768,
+                "next_offset": null
+            })
+        );
+    }
+
+    #[test]
     fn each_action_accepts_only_its_fields() {
         let mut list = request(RunAction::List);
         list.name = Some("review".into());
@@ -1242,6 +1412,13 @@ mod tests {
         status.cursor = Some("0:0".into());
         status.limit = Some(50);
         status.validate_action_fields().unwrap();
+
+        let mut read = request(RunAction::Read);
+        read.run_id = Some("run".into());
+        read.call_index = Some(2);
+        read.attempt = Some(1);
+        read.offset = Some(32_768);
+        read.validate_action_fields().unwrap();
 
         let mut control = request(RunAction::Control);
         control.run_id = Some("run".into());
@@ -1270,6 +1447,14 @@ mod tests {
         assert_eq!(
             control.validate_action_fields().unwrap_err().message,
             "control does not accept limit"
+        );
+
+        let mut read = request(RunAction::Read);
+        read.run_id = Some("run".into());
+        read.limit = Some(1);
+        assert_eq!(
+            read.validate_action_fields().unwrap_err().message,
+            "read does not accept limit"
         );
     }
 }
