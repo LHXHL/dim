@@ -1,10 +1,12 @@
 use crate::{
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params},
     timeline_tree::TimelineTree,
+    tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::*;
 use dim_agent_types::{
-    MCP_IDENTITY_FEATURE, McpToolIdentity, ToolCallView, ToolRead, ToolUseData, ToolUseView,
+    MCP_IDENTITY_FEATURE, McpToolIdentity, TOOL_LIVE_FEATURE, ToolCallView, ToolRead, ToolUseData,
+    ToolUseView,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -21,15 +23,25 @@ struct Params {
     through: Option<u64>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveParams {
+    #[serde(rename = "sessionId")]
+    _session_id: String,
+    branch_id: String,
+}
+
 pub struct ToolMethodsPlugin {
     tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
+    registry: Key<ToolRegistry>,
 }
 impl ToolMethodsPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
         Ok(Self {
             tree: names.key()?,
             methods: names.key()?,
+            registry: names.key()?,
         })
     }
 }
@@ -38,24 +50,42 @@ impl DynPlugin for ToolMethodsPlugin {
         "ToolMethods"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tree.erase(), self.methods.erase()]
+        vec![
+            self.tree.erase(),
+            self.methods.erase(),
+            self.registry.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tree = ctx.require_at(&self.tree)?;
             let methods = ctx.require_at(&self.methods)?;
+            let registry = ctx.require_at(&self.registry)?;
             SessionMethods::register_handler(
                 &methods,
                 ctx,
                 "session.tool",
-                vec![MethodDecl::new(
-                    "session.tool.get",
-                    false,
-                    Interruption::Report,
-                )],
+                vec![
+                    MethodDecl::new("session.tool.get", false, Interruption::Report),
+                    MethodDecl::new(TOOL_LIVE_FEATURE, false, Interruption::Report),
+                ],
                 Arc::new(move |call, cancel, _| {
                     let tree = tree.clone();
+                    let registry = registry.clone();
                     Box::pin(async move {
+                        if call.method == TOOL_LIVE_FEATURE {
+                            let p: LiveParams = params(call.params)?;
+                            tree.line(p.branch_id.clone())?;
+                            let snapshot = registry
+                                .try_live_snapshot(&p.branch_id)
+                                .ok_or_else(RpcError::reloading)?;
+                            return Ok(
+                                serde_json::to_value(snapshot).expect("tool live snapshot is JSON")
+                            );
+                        }
+                        if call.method != "session.tool.get" {
+                            return Err(RpcError::unknown_method());
+                        }
                         let p: Params = params(call.params)?;
                         let mcp_identity = call
                             .origin

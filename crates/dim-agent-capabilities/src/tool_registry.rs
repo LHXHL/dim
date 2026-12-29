@@ -12,7 +12,7 @@ use rutis::host::{
 };
 use rutis::{Ctx, Error, Event};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -561,7 +561,203 @@ pub struct ToolRegistry {
     adoptions: Arc<Mutex<HashMap<AdoptionId, AdoptionRecord>>>,
     claims: Arc<Mutex<HashMap<ClaimKey, ClaimEntry>>>,
     claim_seq: AtomicU64,
+    live: Arc<Mutex<Live>>,
     closed: CancellationToken,
+}
+
+static LIVE_REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn next_live_revision() -> u64 {
+    LIVE_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+type LiveEmitter = Arc<dyn Fn(ToolLiveSnapshot) + Send + Sync>;
+
+pub struct LiveUpdate(Option<(ToolLiveSnapshot, LiveEmitter)>);
+
+impl LiveUpdate {
+    pub fn emit(self) {
+        if let Some((snapshot, emitter)) = self.0 {
+            emitter(snapshot);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Live {
+    branches: BTreeMap<String, LiveBranch>,
+    last_revision: Option<u64>,
+    emitter: Option<LiveEmitter>,
+    sealed: bool,
+}
+
+#[derive(Default)]
+struct LiveBranch {
+    revision: u64,
+    waiting: BTreeSet<(String, String)>,
+    batch: Option<ToolLiveBatch>,
+}
+
+impl LiveBranch {
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.batch.is_none()
+    }
+
+    fn snapshot(&self, branch_id: &str, revision: u64) -> ToolLiveSnapshot {
+        ToolLiveSnapshot {
+            branch_id: branch_id.to_owned(),
+            revision,
+            waiting: self
+                .waiting
+                .iter()
+                .map(|(request_id, call_id)| ToolLiveWaiting {
+                    request_id: request_id.clone(),
+                    call_id: call_id.clone(),
+                })
+                .collect(),
+            batch: self.batch.clone(),
+        }
+    }
+}
+
+impl ToolRegistry {
+    pub fn try_live_snapshot(&self, branch_id: &str) -> Option<ToolLiveSnapshot> {
+        let mut live = self.live.lock().unwrap();
+        if live.sealed {
+            return None;
+        }
+        if let Some(branch) = live.branches.get(branch_id) {
+            return Some(branch.snapshot(branch_id, branch.revision));
+        }
+        let revision = match live.last_revision {
+            Some(revision) => revision,
+            None => {
+                let revision = next_live_revision();
+                live.last_revision = Some(revision);
+                revision
+            }
+        };
+        Some(ToolLiveSnapshot {
+            branch_id: branch_id.to_owned(),
+            revision,
+            waiting: Vec::new(),
+            batch: None,
+        })
+    }
+
+    pub fn set_live_emitter(&self, emitter: LiveEmitter) {
+        let mut live = self.live.lock().unwrap();
+        if !live.sealed {
+            live.emitter = Some(emitter);
+        }
+    }
+
+    pub fn live_waiting_deferred(
+        &self,
+        branch_id: &str,
+        request_id: &str,
+        call_id: &str,
+        waiting: bool,
+    ) -> LiveUpdate {
+        let key = (request_id.to_owned(), call_id.to_owned());
+        self.change_live_deferred(branch_id, move |branch| {
+            if waiting {
+                branch.waiting.insert(key)
+            } else {
+                branch.waiting.remove(&key)
+            }
+        })
+    }
+
+    pub fn live_waiting(&self, branch_id: &str, request_id: &str, call_id: &str, waiting: bool) {
+        self.live_waiting_deferred(branch_id, request_id, call_id, waiting)
+            .emit();
+    }
+
+    pub fn clear_live_waiting_deferred(
+        &self,
+        keys: &[(String, String, String)],
+    ) -> Vec<LiveUpdate> {
+        let mut by_branch: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for (branch_id, request_id, call_id) in keys {
+            by_branch
+                .entry(branch_id.as_str())
+                .or_default()
+                .push((request_id.as_str(), call_id.as_str()));
+        }
+        let mut updates = Vec::with_capacity(by_branch.len());
+        for (branch_id, items) in by_branch {
+            let update = self.change_live_deferred(branch_id, |branch| {
+                let mut changed = false;
+                for (request_id, call_id) in items {
+                    changed |= branch
+                        .waiting
+                        .remove(&(request_id.to_owned(), call_id.to_owned()));
+                }
+                changed
+            });
+            if update.0.is_some() {
+                updates.push(update);
+            }
+        }
+        updates
+    }
+
+    pub fn live_batch(&self, branch_id: &str, batch: Option<ToolLiveBatch>) {
+        self.change_live_deferred(branch_id, move |branch| {
+            if branch.batch == batch {
+                return false;
+            }
+            branch.batch = batch;
+            true
+        })
+        .emit();
+    }
+
+    pub fn clear_live_branch(&self, branch_id: &str) {
+        self.change_live_deferred(branch_id, |branch| {
+            if branch.waiting.is_empty() && branch.batch.is_none() {
+                return false;
+            }
+            branch.waiting.clear();
+            branch.batch = None;
+            true
+        })
+        .emit();
+    }
+
+    fn seal_live(&self) {
+        let mut live = self.live.lock().unwrap();
+        live.sealed = true;
+        live.branches.clear();
+        live.emitter = None;
+    }
+
+    fn change_live_deferred(
+        &self,
+        branch_id: &str,
+        change: impl FnOnce(&mut LiveBranch) -> bool,
+    ) -> LiveUpdate {
+        let mut live = self.live.lock().unwrap();
+        if live.sealed {
+            return LiveUpdate(None);
+        }
+        let mut branch = live.branches.remove(branch_id).unwrap_or_default();
+        if !change(&mut branch) {
+            if !branch.is_empty() {
+                live.branches.insert(branch_id.to_owned(), branch);
+            }
+            return LiveUpdate(None);
+        }
+        let revision = next_live_revision();
+        live.last_revision = Some(revision);
+        let snapshot = branch.snapshot(branch_id, revision);
+        if !branch.is_empty() {
+            branch.revision = revision;
+            live.branches.insert(branch_id.to_owned(), branch);
+        }
+        LiveUpdate(live.emitter.clone().map(|emitter| (snapshot, emitter)))
+    }
 }
 
 pub(crate) fn session_config(registry: &ToolRegistry) -> &SessionConfig {
@@ -590,6 +786,7 @@ impl ToolRegistry {
             adoptions: Arc::default(),
             claims: Arc::default(),
             claim_seq: AtomicU64::new(0),
+            live: Arc::default(),
             closed: CancellationToken::new(),
         }
     }
@@ -1838,8 +2035,23 @@ impl DynPlugin for ToolRegistryPlugin {
                 adoptions: Arc::default(),
                 claims: Arc::default(),
                 claim_seq: AtomicU64::new(0),
+                live: Arc::default(),
                 closed: generation.clone(),
             });
+            let live_ctx = ctx.clone();
+            let live_session_id = registry.session_id.clone();
+            registry.set_live_emitter(Arc::new(move |snapshot| {
+                let data = serde_json::to_value(&snapshot).expect("tool live snapshot is JSON");
+                crate::host::session_broadcast::notify(
+                    &live_ctx,
+                    &live_session_id,
+                    crate::host::session_broadcast::SessionNotice {
+                        source: "ToolRegistry".into(),
+                        kind: "live".into(),
+                        data,
+                    },
+                );
+            }));
             let listener = registry.clone();
             if let Some(inheritance) = ctx
                 .root_ctx()
@@ -1904,6 +2116,7 @@ impl DynPlugin for ToolRegistryPlugin {
             ctx.effect(move || async move {
                 task.abort();
                 let _ = task.await;
+                closing.seal_live();
                 let drained_adoptions = std::mem::take(&mut *closing.adoptions.lock().unwrap());
                 let drained_claims = std::mem::take(&mut *closing.claims.lock().unwrap());
                 for (_, record) in drained_adoptions {
@@ -1977,6 +2190,7 @@ mod tests {
             adoptions: Arc::default(),
             claims: Arc::default(),
             claim_seq: AtomicU64::new(0),
+            live: Arc::default(),
             closed: CancellationToken::new(),
         }
     }
@@ -2013,6 +2227,7 @@ mod tests {
             adoptions: Arc::default(),
             claims: Arc::default(),
             claim_seq: AtomicU64::new(0),
+            live: Arc::default(),
             closed: CancellationToken::new(),
         };
         let names = |definitions: Vec<dim_agent_types::ToolDefinition>| {
@@ -2352,5 +2567,73 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "read_thread")
         );
+    }
+
+    #[test]
+    fn live_revisions_advance_on_change_and_empty_reads_do_not_insert_entries() {
+        let reg = registry(None, Vec::new());
+        let emitted = Arc::new(Mutex::new(Vec::<ToolLiveSnapshot>::new()));
+        let sink = emitted.clone();
+        reg.set_live_emitter(Arc::new(move |snapshot| {
+            sink.lock().unwrap().push(snapshot);
+        }));
+
+        let initial = reg.try_live_snapshot("main").unwrap();
+        assert!(initial.revision > 0);
+        assert!(initial.waiting.is_empty());
+        assert!(initial.batch.is_none());
+        assert!(reg.live.lock().unwrap().branches.is_empty());
+        assert_eq!(reg.try_live_snapshot("main").unwrap(), initial);
+        assert_eq!(
+            reg.try_live_snapshot("other").unwrap().revision,
+            initial.revision
+        );
+        assert!(reg.live.lock().unwrap().branches.is_empty());
+
+        reg.live_waiting("main", "r1", "c1", true);
+        reg.live_waiting("main", "r1", "c1", true);
+        reg.live_waiting("main", "r1", "c2", true);
+        let events = emitted.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].revision > initial.revision);
+        assert!(events[1].revision > events[0].revision);
+        assert_eq!(
+            events[1].waiting,
+            vec![
+                ToolLiveWaiting {
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                ToolLiveWaiting {
+                    request_id: "r1".into(),
+                    call_id: "c2".into(),
+                },
+            ]
+        );
+        assert_eq!(reg.try_live_snapshot("main").unwrap(), events[1]);
+
+        reg.live_waiting("main", "r1", "c1", false);
+        reg.live_waiting("main", "r1", "c2", false);
+        let events = emitted.lock().unwrap().clone();
+        assert_eq!(events.len(), 4);
+        assert!(events[2].revision > events[1].revision);
+        assert!(events[3].revision > events[2].revision);
+        assert!(events[3].waiting.is_empty());
+        assert!(reg.live.lock().unwrap().branches.is_empty());
+        assert_eq!(reg.try_live_snapshot("main").unwrap(), events[3]);
+        assert!(reg.live.lock().unwrap().branches.is_empty());
+
+        let before_seal = events[3].revision;
+        reg.seal_live();
+        assert!(reg.try_live_snapshot("main").is_none());
+        reg.live_waiting("main", "r2", "c3", true);
+        assert_eq!(emitted.lock().unwrap().len(), 4);
+
+        let replacement = registry(None, Vec::new());
+        let fresh = replacement.try_live_snapshot("main").unwrap();
+        assert!(fresh.revision > before_seal);
+        assert!(fresh.waiting.is_empty());
+        assert!(fresh.batch.is_none());
+        assert!(replacement.live.lock().unwrap().branches.is_empty());
     }
 }

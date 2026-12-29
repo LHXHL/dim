@@ -246,8 +246,10 @@ fn result(questions: &[Question], answered: Answered) -> ToolResult {
 }
 
 struct Waiter {
+    id: u64,
     started_at: u64,
     publication: Option<ToolCallPublication>,
+    published: bool,
     questions: Arc<[Question]>,
     sender: oneshot::Sender<Answered>,
 }
@@ -255,13 +257,31 @@ struct Waiter {
 #[derive(Default)]
 struct Waiters {
     closed: bool,
+    next_id: u64,
     table: HashMap<(String, String, String), Waiter>,
+}
+
+impl Waiters {
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn remove_matching(&mut self, key: &(String, String, String), id: u64) -> Option<Waiter> {
+        if self.table.get(key).is_some_and(|waiter| waiter.id == id) {
+            self.table.remove(key)
+        } else {
+            None
+        }
+    }
 }
 
 struct Claim {
     attention: AttentionSource,
+    tools: std::sync::Weak<ToolRegistry>,
     publication_task: Option<tokio::task::JoinHandle<()>>,
     key: (String, String, String),
+    id: u64,
     questions: Arc<[Question]>,
     answer: Mutex<Option<oneshot::Receiver<Answered>>>,
     waiters: Arc<Mutex<Waiters>>,
@@ -285,7 +305,23 @@ impl ToolClaim for Claim {
                 biased;
                 answered = &mut answer => answered,
                 _ = cancel.cancelled() => {
-                    if self.waiters.lock().unwrap().table.remove(&self.key).is_some() {
+                    let removed = {
+                        let mut waiters = self.waiters.lock().unwrap();
+                        waiters.remove_matching(&self.key, self.id).map(|_| {
+                            self.tools.upgrade().map(|tools| {
+                                tools.live_waiting_deferred(
+                                    &self.key.0,
+                                    &self.key.1,
+                                    &self.key.2,
+                                    false,
+                                )
+                            })
+                        })
+                    };
+                    if let Some(update) = removed {
+                        if let Some(update) = update {
+                            update.emit();
+                        }
                         self.attention.changed();
                         return Err(HostError::Cancelled(CANCELLED.into()));
                     }
@@ -304,14 +340,18 @@ impl Drop for Claim {
         if let Some(task) = &self.publication_task {
             task.abort();
         }
-        if self
-            .waiters
-            .lock()
-            .unwrap()
-            .table
-            .remove(&self.key)
-            .is_some()
-        {
+        let removed = {
+            let mut waiters = self.waiters.lock().unwrap();
+            waiters.remove_matching(&self.key, self.id).map(|_| {
+                self.tools.upgrade().map(|tools| {
+                    tools.live_waiting_deferred(&self.key.0, &self.key.1, &self.key.2, false)
+                })
+            })
+        };
+        if let Some(update) = removed {
+            if let Some(update) = update {
+                update.emit();
+            }
             self.attention.changed();
         }
     }
@@ -319,6 +359,7 @@ impl Drop for Claim {
 
 pub struct Questions {
     attention: AttentionSource,
+    tools: std::sync::Weak<ToolRegistry>,
     config: Arc<SessionConfig>,
     waiters: Arc<Mutex<Waiters>>,
 }
@@ -400,14 +441,36 @@ impl Questions {
 
 pub struct InteractiveQuestionWaiter {
     attention: AttentionSource,
+    tools: std::sync::Weak<ToolRegistry>,
     waiters: Arc<Mutex<Waiters>>,
     key: (String, String, String),
+    id: u64,
     questions: Arc<[Question]>,
     answer: Option<oneshot::Receiver<Answered>>,
 }
 
 impl InteractiveQuestionWaiter {
     pub fn notify_published(&self) {
+        let update = {
+            let mut waiters = self.waiters.lock().unwrap();
+            if waiters.closed {
+                return;
+            }
+            let Some(waiter) = waiters
+                .table
+                .get_mut(&self.key)
+                .filter(|waiter| waiter.id == self.id)
+            else {
+                return;
+            };
+            waiter.published = true;
+            self.tools.upgrade().map(|tools| {
+                tools.live_waiting_deferred(&self.key.0, &self.key.1, &self.key.2, true)
+            })
+        };
+        if let Some(update) = update {
+            update.emit();
+        }
         self.attention.changed();
     }
 
@@ -420,7 +483,23 @@ impl InteractiveQuestionWaiter {
             biased;
             answered = &mut answer => answered,
             _ = cancel.cancelled() => {
-                if self.waiters.lock().unwrap().table.remove(&self.key).is_some() {
+                let removed = {
+                    let mut waiters = self.waiters.lock().unwrap();
+                    waiters.remove_matching(&self.key, self.id).map(|_| {
+                        self.tools.upgrade().map(|tools| {
+                            tools.live_waiting_deferred(
+                                &self.key.0,
+                                &self.key.1,
+                                &self.key.2,
+                                false,
+                            )
+                        })
+                    })
+                };
+                if let Some(update) = removed {
+                    if let Some(update) = update {
+                        update.emit();
+                    }
                     self.attention.changed();
                     return Err(AskQuestionsError::Cancelled {
                         message: CANCELLED.into(),
@@ -466,15 +545,18 @@ impl InteractiveQuestionWaiter {
 
 impl Drop for InteractiveQuestionWaiter {
     fn drop(&mut self) {
-        if self.answer.is_some()
-            && self
-                .waiters
-                .lock()
-                .unwrap()
-                .table
-                .remove(&self.key)
-                .is_some()
-        {
+        let removed = {
+            let mut waiters = self.waiters.lock().unwrap();
+            waiters.remove_matching(&self.key, self.id).map(|_| {
+                self.tools.upgrade().map(|tools| {
+                    tools.live_waiting_deferred(&self.key.0, &self.key.1, &self.key.2, false)
+                })
+            })
+        };
+        if let Some(update) = removed {
+            if let Some(update) = update {
+                update.emit();
+            }
             self.attention.changed();
         }
     }
@@ -513,7 +595,7 @@ impl Questions {
         }
         let key = (request.branch_id, request.request_id, request.call_id);
         let (sender, answer) = oneshot::channel();
-        {
+        let id = {
             let mut waiters = self.waiters.lock().unwrap();
             if waiters.closed {
                 return Err(AskQuestionsError::Closed {
@@ -525,20 +607,26 @@ impl Questions {
                     message: format!("Invalid ask_user input: duplicate call id {}", key.2),
                 });
             }
+            let id = waiters.next_id();
             waiters.table.insert(
                 key.clone(),
                 Waiter {
+                    id,
                     started_at: dim_agent_runtime::core::unix_millis(),
                     publication: None,
+                    published: false,
                     questions: questions.clone(),
                     sender,
                 },
             );
-        }
+            id
+        };
         Ok(InteractiveQuestionWaiter {
             attention: self.attention.clone(),
+            tools: self.tools.clone(),
             waiters: self.waiters.clone(),
             key,
+            id,
             questions,
             answer: Some(answer),
         })
@@ -565,10 +653,11 @@ impl Waiters {
         self.table
             .iter()
             .filter(|(_, waiter)| {
-                waiter
-                    .publication
-                    .as_ref()
-                    .is_none_or(ToolCallPublication::is_published)
+                waiter.published
+                    || waiter
+                        .publication
+                        .as_ref()
+                        .is_some_and(ToolCallPublication::is_published)
             })
             .map(|((branch, _, _), waiter)| (branch.as_str(), waiter.started_at))
     }
@@ -593,44 +682,85 @@ impl Questions {
             call.id.clone(),
         );
         let (sender, answer) = oneshot::channel();
-        let mut waiters = self.waiters.lock().unwrap();
-        if waiters.closed {
-            return Err(CAPABILITY_RELOADING.to_owned());
-        }
-        if waiters.table.contains_key(&key) {
-            return Err(format!(
-                "Invalid ask_user input: duplicate call id {}",
-                key.2
-            ));
-        }
-        waiters.table.insert(
-            key.clone(),
-            Waiter {
-                started_at: dim_agent_runtime::core::unix_millis(),
-                publication: publication.clone(),
-                questions: questions.clone(),
-                sender,
-            },
-        );
-        drop(waiters);
+        let immediately_published = publication
+            .as_ref()
+            .is_none_or(ToolCallPublication::is_published);
+        let (id, initial_update) = {
+            let mut waiters = self.waiters.lock().unwrap();
+            if waiters.closed {
+                return Err(CAPABILITY_RELOADING.to_owned());
+            }
+            if waiters.table.contains_key(&key) {
+                return Err(format!(
+                    "Invalid ask_user input: duplicate call id {}",
+                    key.2
+                ));
+            }
+            let id = waiters.next_id();
+            waiters.table.insert(
+                key.clone(),
+                Waiter {
+                    id,
+                    started_at: dim_agent_runtime::core::unix_millis(),
+                    publication: publication.clone(),
+                    published: immediately_published,
+                    questions: questions.clone(),
+                    sender,
+                },
+            );
+            let update = immediately_published
+                .then(|| {
+                    self.tools
+                        .upgrade()
+                        .map(|tools| tools.live_waiting_deferred(&key.0, &key.1, &key.2, true))
+                })
+                .flatten();
+            (id, update)
+        };
         let publication_task = match publication {
-            Some(batch) if !batch.is_published() => {
+            Some(batch) if !immediately_published => {
                 let attention = self.attention.clone();
+                let tools = self.tools.clone();
+                let waiters = self.waiters.clone();
+                let key = key.clone();
                 Some(tokio::spawn(async move {
                     if batch.published().await {
+                        let update = {
+                            let mut waiters = waiters.lock().unwrap();
+                            if waiters.closed {
+                                return;
+                            }
+                            let Some(waiter) =
+                                waiters.table.get_mut(&key).filter(|waiter| waiter.id == id)
+                            else {
+                                return;
+                            };
+                            waiter.published = true;
+                            tools.upgrade().map(|tools| {
+                                tools.live_waiting_deferred(&key.0, &key.1, &key.2, true)
+                            })
+                        };
+                        if let Some(update) = update {
+                            update.emit();
+                        }
                         attention.changed();
                     }
                 }))
             }
             _ => {
+                if let Some(update) = initial_update {
+                    update.emit();
+                }
                 self.attention.changed();
                 None
             }
         };
         Ok(Claim {
             attention: self.attention.clone(),
+            tools: self.tools.clone(),
             publication_task,
             key,
+            id,
             questions,
             answer: Mutex::new(Some(answer)),
             waiters: self.waiters.clone(),
@@ -676,29 +806,38 @@ impl Questions {
             (None, false) => return Err(RpcError::invalid("answers or declined is required")),
             (answers, _) => answers,
         };
-        let mut waiters = self.waiters.lock().unwrap();
-        let key = (p.branch_id, p.request_id, p.call_id);
-        let waiter = waiters.table.get(&key).ok_or_else(|| {
-            RpcError::app(
-                -32000,
-                "question_not_pending",
-                "No ask_user call is waiting for this answer",
-            )
-        })?;
-        let answered = match answers {
-            Some(answers) => Answered {
-                answers: check(&waiter.questions, answers).map_err(RpcError::invalid)?,
-                declined: false,
-            },
-            None => Answered {
-                answers: Vec::new(),
-                declined: true,
-            },
+        let (waiter, update) = {
+            let mut waiters = self.waiters.lock().unwrap();
+            let key = (p.branch_id, p.request_id, p.call_id);
+            let waiter = waiters.table.get(&key).ok_or_else(|| {
+                RpcError::app(
+                    -32000,
+                    "question_not_pending",
+                    "No ask_user call is waiting for this answer",
+                )
+            })?;
+            let answered = match answers {
+                Some(answers) => Answered {
+                    answers: check(&waiter.questions, answers).map_err(RpcError::invalid)?,
+                    declined: false,
+                },
+                None => Answered {
+                    answers: Vec::new(),
+                    declined: true,
+                },
+            };
+            let waiter = waiters.table.remove(&key).expect("checked entry");
+            let update = self
+                .tools
+                .upgrade()
+                .map(|tools| tools.live_waiting_deferred(&key.0, &key.1, &key.2, false));
+            ((waiter, answered), update)
         };
-        let waiter = waiters.table.remove(&key).expect("checked entry");
-        drop(waiters);
+        if let Some(update) = update {
+            update.emit();
+        }
         self.attention.changed();
-        let _ = waiter.sender.send(answered);
+        let _ = waiter.0.sender.send(waiter.1);
         Ok(json!({}))
     }
 }
@@ -831,16 +970,27 @@ impl DynPlugin for QuestionsPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let questions = Arc::new(Questions {
                 attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
+                tools: Arc::downgrade(&tools),
                 config,
                 waiters: Arc::new(Mutex::default()),
             });
             let owner = questions.clone();
             ctx.effect(move || async move {
-                let mut waiters = owner.waiters.lock().unwrap();
-                waiters.closed = true;
-                let changed = !waiters.table.is_empty();
-                waiters.table.clear();
-                drop(waiters);
+                let (changed, updates) = {
+                    let mut waiters = owner.waiters.lock().unwrap();
+                    waiters.closed = true;
+                    let keys: Vec<_> = waiters.table.drain().map(|(key, _)| key).collect();
+                    let changed = !keys.is_empty();
+                    let updates = owner
+                        .tools
+                        .upgrade()
+                        .map(|tools| tools.clear_live_waiting_deferred(&keys))
+                        .unwrap_or_default();
+                    (changed, updates)
+                };
+                for update in updates {
+                    update.emit();
+                }
                 if changed {
                     owner.attention.changed();
                 }

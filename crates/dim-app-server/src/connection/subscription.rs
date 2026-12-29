@@ -345,6 +345,41 @@ fn subscription_changed() -> RpcError {
     )
 }
 
+fn is_tool_live_notice(
+    notice: &dim_agent_capabilities::host::session_broadcast::SessionNotice,
+) -> bool {
+    notice.source == "ToolRegistry" && notice.kind == "live"
+}
+
+fn tool_live_notice_key(event: &SessionBroadcast) -> Option<(&str, u64)> {
+    let SessionBroadcastEvent::Notice(notice) = &event.record else {
+        return None;
+    };
+    if !is_tool_live_notice(notice) {
+        return None;
+    }
+    let branch_id = notice.data.get("branchId").and_then(Value::as_str)?;
+    let revision = notice.data.get("revision").and_then(Value::as_u64)?;
+    Some((branch_id, revision))
+}
+
+fn buffer_event(buffered: &mut Vec<Arc<SessionBroadcast>>, event: Arc<SessionBroadcast>) {
+    if let Some((branch_id, revision)) = tool_live_notice_key(&event) {
+        if let Some(position) = buffered.iter().position(|existing| {
+            tool_live_notice_key(existing).is_some_and(|(branch, _)| branch == branch_id)
+        }) {
+            let existing_revision = tool_live_notice_key(&buffered[position])
+                .map(|(_, rev)| rev)
+                .unwrap_or(0);
+            if existing_revision >= revision {
+                return;
+            }
+            buffered.remove(position);
+        }
+    }
+    buffered.push(event);
+}
+
 enum ForwardState {
     Buffering(Vec<Arc<SessionBroadcast>>),
     Live,
@@ -356,6 +391,7 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
+    tool_live: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -364,9 +400,15 @@ struct Forward {
 }
 impl Forward {
     async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
+        if let SessionBroadcastEvent::Notice(notice) = &event.record
+            && is_tool_live_notice(notice)
+            && !self.tool_live
+        {
+            return Ok(None);
+        }
         let mut state = self.state.lock().await;
         match &mut *state {
-            ForwardState::Buffering(buffered) => buffered.push(event),
+            ForwardState::Buffering(buffered) => buffer_event(buffered, event),
             ForwardState::Live => self.deliver(&event).await,
         }
         Ok(None)
@@ -402,6 +444,9 @@ impl Forward {
                 let _ = self.signals.send(Signal::Closed);
             }
             SessionBroadcastEvent::Notice(notice) => {
+                if is_tool_live_notice(notice) && !self.tool_live {
+                    return;
+                }
                 if !self.ended.load(Ordering::Relaxed)
                     && let Some(connection) = self.connection.upgrade()
                     && connection.protocol_version() >= 3
@@ -964,6 +1009,7 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
+            tool_live: self.tool_live(),
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
