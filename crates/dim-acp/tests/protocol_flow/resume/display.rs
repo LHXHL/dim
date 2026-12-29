@@ -182,6 +182,140 @@ fn tool_events() -> Vec<Value> {
     ]
 }
 
+fn completed_write(seq: u64, bytes: usize) -> [Value; 2] {
+    let id = format!("write-{seq}");
+    [
+        step(
+            seq,
+            "tool-call",
+            json!({"calls":[{"id":id,"name":"write",
+            "input":{"path":"out","content":"x".repeat(bytes)}}]}),
+        ),
+        step(
+            seq + 1,
+            "tool-result",
+            json!({"call_event_id":format!("step-{seq}"),
+            "results":[{"call_id":id,"result":{"content":"written"}}]}),
+        ),
+    ]
+}
+
+async fn resume_with_finished_writes(count: u64) -> (Harness, Controls) {
+    let (mut h, mut c) = initialized().await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    let through = 1 + 2 * count;
+    c.answer("session.attach", json!({"sequence":through}))
+        .await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":through,
+        "turn":{"sequence":1,"turnId":"turn","ended":false}}),
+    )
+    .await;
+    for seq in (2..through).step_by(2) {
+        let [call, mut result] = completed_write(seq, 1024);
+        result["data"]["results"][0]["result"]["content"] = json!([{
+            "type":"image","source":{"type":"base64","mediaType":"image/png","data":"AQID".repeat(32768)}
+        }]);
+        c.answer(
+            "session.history",
+            json!({"events":[call,result],"nextAfter":seq+1,
+            "through":through,"done":seq+1==through}),
+        )
+        .await;
+    }
+    c.directory("main").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 2);
+    (h, c)
+}
+
+#[tokio::test]
+async fn close_after_resume_does_not_publish_unseen_results() {
+    let (mut h, mut c) = resume_with_finished_writes(1).await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.close_alone().await;
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+async fn replay_writes(count: u64) -> usize {
+    let (mut h, mut c) = initialized().await;
+    let mut request = begin(&mut h, &mut c, 2).await;
+    let through = 2 * count + 1;
+    for seq in (1..through).step_by(2) {
+        c.ok(
+            &request,
+            json!({"events":completed_write(seq, 128*1024),
+            "through":through,"nextAfter":seq+1,"done":false}),
+        );
+        let call = update(&mut h, "tool_call_update").await;
+        assert_eq!(call["status"], "completed");
+        assert_eq!(
+            call["rawInput"]["content"].as_str().unwrap().len(),
+            128 * 1024
+        );
+        drop(call);
+        request = c.call("session.history").await;
+        assert_eq!(request["params"]["after"], seq + 1);
+    }
+    let retained = allocation::live();
+    c.ok(&request, page(through, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    h.state("idle").await;
+    assert_eq!(h.frame().await["id"], 2);
+    h.finish().await;
+    retained
+}
+
+#[tokio::test]
+async fn finished_tool_payloads_are_released_during_replay_and_after_resume() {
+    const CHILD: &str = "DIM_TEST_ACP_TOOL_ALLOCATIONS";
+    const COMPLETED: &str = "DIM_TEST_ACP_TOOL_ALLOCATIONS_COMPLETED";
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains(COMPLETED),
+            "allocation child did not complete ({}): {stdout}{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    let short = replay_writes(8).await;
+    let long = replay_writes(48).await;
+    let (h, _c) = resume_with_finished_writes(8).await;
+    let few = allocation::live();
+    h.finish().await;
+    let (h, _c) = resume_with_finished_writes(48).await;
+    let many = allocation::live();
+    h.finish().await;
+    eprintln!(
+        "replay={short}/{long} resume={few}/{many} peak={}",
+        allocation::peak()
+    );
+    assert!(long < short + 512 * 1024);
+    assert!(many < few + 512 * 1024);
+    println!("{COMPLETED}");
+}
+
 type Calls = std::collections::BTreeMap<String, Value>;
 
 async fn batch(h: &mut Harness, branch: &str, replayed: bool) -> Calls {
