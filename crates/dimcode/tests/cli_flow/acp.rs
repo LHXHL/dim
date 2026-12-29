@@ -6071,10 +6071,8 @@ async fn model_connection(mut stream: tokio::net::TcpStream, grant: Option<Strin
             } else {
                 "GRANT_DONE".to_owned()
             };
-            model_frame(
-                json!({"role":"assistant","content":content}),
-                Value::Null,
-            ) + &model_frame(json!({}), json!("stop"))
+            model_frame(json!({"role":"assistant","content":content}), Value::Null)
+                + &model_frame(json!({}), json!("stop"))
         } else if prompt.contains("ACP_QUESTION") {
             let arguments = ask_user_input(&[(false, false)]).to_string();
             model_frame(

@@ -31,13 +31,23 @@ fn acp_protocol_rejects_misplaced_duplicate_missing_and_unknown_values() {
     let home = Home::new();
     for (args, expected) in [
         ("--protocol auto", "--protocol requires acp"),
-        ("acp --protocol v1 --protocol auto", "Supply --protocol only once"),
+        (
+            "acp --protocol v1 --protocol auto",
+            "Supply --protocol only once",
+        ),
         ("acp --protocol", "--protocol requires a value"),
         ("acp --protocol v2", "--protocol is v1 or auto, not v2"),
     ] {
-        let output = home.command().args(args.split_whitespace()).output().unwrap();
+        let output = home
+            .command()
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success() && error.contains(expected), "{args}: {error}");
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{args}: {error}"
+        );
     }
 }
 
@@ -55,34 +65,39 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
         ];
         for (request, version) in requests.into_iter().zip(versions) {
             let home = Home::new();
-            let daemon = home.daemon(move |wire| {
-                let hello = wire.read("hello");
-                let mut offered = vec![
-                    "session.mcp.identity",
-                    "session.approval.tool",
-                    "session.approval.grant",
-                    "session.usage.source",
-                ];
-                let mut features = METHODS.to_vec();
-                features.extend(["session.create", "session.history", "session.history.latestTurn"]);
-                if args == "acp --protocol auto" {
-                    offered.push("session.tool.live");
+            let daemon =
+                home.daemon(move |wire| {
+                    let hello = wire.read("hello");
+                    let mut offered = vec![
+                        "session.mcp.identity",
+                        "session.approval.tool",
+                        "session.approval.grant",
+                        "session.usage.source",
+                    ];
+                    let mut features = METHODS.to_vec();
                     features.extend([
-                        "session.turn.get",
-                        "session.input.acrossBranches",
-                        "session.stop.turnId",
-                        "session.tool.live",
-                        "session.submit.requireDefault",
-                        "session.branches",
+                        "session.create",
+                        "session.history",
+                        "session.history.latestTurn",
                     ]);
-                }
-                assert_eq!(hello["params"]["features"], json!(offered), "{args}");
-                wire.reply(&hello, json!({
+                    if args == "acp --protocol auto" {
+                        offered.push("session.tool.live");
+                        features.extend([
+                            "session.turn.get",
+                            "session.input.acrossBranches",
+                            "session.stop.turnId",
+                            "session.tool.live",
+                            "session.submit.requireDefault",
+                            "session.branches",
+                        ]);
+                    }
+                    assert_eq!(hello["params"]["features"], json!(offered), "{args}");
+                    wire.reply(&hello, json!({
                     "instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),
                     "protocolVersion":3,"daemonProfile":{"kind":"product"},"features":features
                 }));
-                detached_eof(wire);
-            });
+                    detached_eof(wire);
+                });
             let mut peer = Peer::spawn(home.command().args(args.split_whitespace()));
             peer.send(1, "initialize", request);
             let reply = peer.response(1);
@@ -222,7 +237,9 @@ fn acp_auto_lody_approves_answers_cancels_and_resumes_after_stdio_disconnect() {
             }
         }
         let request = request.unwrap();
-        peer.wait_update("blocked tool", &|f| f["params"]["update"]["state"] == "requires_action");
+        peer.wait_update("blocked tool", &|f| {
+            f["params"]["update"]["state"] == "requires_action"
+        });
         if number == 5 {
             writeln!(
                 peer.input,
@@ -230,21 +247,30 @@ fn acp_auto_lody_approves_answers_cancels_and_resumes_after_stdio_disconnect() {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}})
             )
             .unwrap();
-            peer.wait_update("cancelled turn", &|f| f["params"]["update"]["stopReason"] == "cancelled");
+            peer.wait_update("cancelled turn", &|f| {
+                f["params"]["update"]["stopReason"] == "cancelled"
+            });
             break;
         }
         let (answer, expected) = if number == 3 {
-            (json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}), "GRANT_DONE")
+            (
+                json!({"outcome":{"outcome":"selected","optionId":"allow_session"}}),
+                "GRANT_DONE",
+            )
         } else {
             answered = message.unwrap();
             (json!({"action":"accept","content":{"q0":"B"}}), "-> B")
         };
         peer.answer(&request, answer);
-        peer.wait_update("completed turn", &|f| f["params"]["update"]["stopReason"] == "end_turn");
+        peer.wait_update("completed turn", &|f| {
+            f["params"]["update"]["stopReason"] == "end_turn"
+        });
         if number == 3 {
             assert!(completed_grant(&peer), "{:?}", peer.updates);
         }
-        let output: String = peer.updates.iter()
+        let output: String = peer
+            .updates
+            .iter()
             .map(|f| &f["params"]["update"])
             .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
             .filter_map(|u| u["content"]["text"].as_str())
@@ -260,7 +286,9 @@ fn acp_auto_lody_approves_answers_cancels_and_resumes_after_stdio_disconnect() {
     );
     let resumed = peer.response(2);
     assert!(resumed["result"].is_object(), "{resumed}");
-    peer.wait_update("replay complete", &|f| f["params"]["update"]["sessionUpdate"] == "replay_complete");
+    peer.wait_update("replay complete", &|f| {
+        f["params"]["update"]["sessionUpdate"] == "replay_complete"
+    });
     assert!(peer.updates.iter().any(|f| {
         let update = &f["params"]["update"];
         update["sessionUpdate"] == "user_message" && update["messageId"] == answered

@@ -1008,9 +1008,10 @@ async fn run_acp(
     locale: locale::Locale,
 ) -> Result<i32> {
     let mut signals = client::Signals::listen()?;
-    let linked = client::connect_inner_with_features(options, true, locale, protocols.native_features())
-        .await?
-        .ok_or("App Server did not start")?;
+    let linked =
+        client::connect_inner_with_features(options, true, locale, protocols.native_features())
+            .await?
+            .ok_or("App Server did not start")?;
     if let Some(notice) = &linked.notice {
         eprintln!("{}", daemon_notice(locale, notice));
     }
@@ -1140,10 +1141,19 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         return commands::login::login(&mut client, &options, Some(&provider)).await;
     }
     if let Action::Acp {
-        agent_id, protocols, ..
+        agent_id,
+        protocols,
+        ..
     } = &options.action
     {
-        return run_acp(root, &options, agent_id.clone(), protocols.unwrap_or_default(), locale).await;
+        return run_acp(
+            root,
+            &options,
+            agent_id.clone(),
+            protocols.unwrap_or_default(),
+            locale,
+        )
+        .await;
     }
     let starts_tui = match options.action {
         Action::Tui => true,
