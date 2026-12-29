@@ -1453,3 +1453,123 @@ async fn stop_refused_precedes_branch_not_default_and_preserves_existing_receipt
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_stops_at_fifo_cap_preserve_linearizable_cancellations() {
+    let (server, _agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let mut other = Client::new_version(&server, false, 3).await;
+    let created = stopper
+        .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut ids = Vec::with_capacity(1024);
+    for _ in 0..1024 {
+        let id = uuid::Uuid::new_v4().to_string();
+        let reply = stopper
+            .rpc(
+                "session.stop",
+                json!({"sessionId": session_id, "submissionId": id}),
+            )
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({"stopped": true, "outcome": "refused"}),
+            "{reply}"
+        );
+        ids.push(id);
+    }
+
+    let mut oldest = ids[0].clone();
+    let mut second_oldest = ids[1].clone();
+    let mut next_index = 2usize;
+
+    for _ in 0..16 {
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let req_fresh = stopper
+            .send(
+                "session.stop",
+                json!({"sessionId": session_id, "submissionId": fresh}),
+            )
+            .await;
+        let req_oldest = stopper
+            .send(
+                "session.stop",
+                json!({"sessionId": session_id, "submissionId": oldest}),
+            )
+            .await;
+        let reply_fresh = stopper.response(req_fresh).await;
+        let reply_oldest = stopper.response(req_oldest).await;
+        assert_eq!(
+            reply_fresh["result"],
+            json!({"stopped": true, "outcome": "refused"}),
+            "{reply_fresh}"
+        );
+        assert_eq!(
+            reply_oldest["result"],
+            json!({"stopped": true, "outcome": "refused"}),
+            "{reply_oldest}"
+        );
+
+        let refused_fresh = other
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": fresh,
+                    "text": "fresh must stay cancelled",
+                }),
+            )
+            .await;
+        assert_eq!(
+            refused_fresh["error"]["data"]["appError"], "submission_cancelled",
+            "{refused_fresh}"
+        );
+
+        let check_oldest = other
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": oldest,
+                    "text": "check oldest",
+                }),
+            )
+            .await;
+        let check_second = other
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": second_oldest,
+                    "text": "check second oldest",
+                }),
+            )
+            .await;
+        let oldest_cancelled =
+            check_oldest["error"]["data"]["appError"] == json!("submission_cancelled");
+        let second_cancelled =
+            check_second["error"]["data"]["appError"] == json!("submission_cancelled");
+        assert!(
+            oldest_cancelled ^ second_cancelled,
+            "exactly one of oldest ({check_oldest}) and second_oldest ({check_second}) must stay cancelled"
+        );
+        if oldest_cancelled {
+            oldest = ids[next_index].clone();
+            second_oldest = ids[next_index + 1].clone();
+            next_index += 2;
+        } else {
+            oldest = second_oldest;
+            second_oldest = ids[next_index].clone();
+            next_index += 1;
+        }
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

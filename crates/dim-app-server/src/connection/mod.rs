@@ -501,19 +501,16 @@ pub(super) struct ConnectionCancelledSubmissions {
 }
 
 impl ConnectionCancelledSubmissions {
-    fn record(&mut self, key: (String, String)) -> Option<(String, String)> {
+    fn record(&mut self, key: (String, String)) {
         if !self.entries.insert(key.clone()) {
-            return None;
+            return;
         }
-        let evicted = if self.order.len() >= MAX_CANCELLED_SUBMISSIONS {
-            self.order.pop_front().inspect(|oldest| {
-                self.entries.remove(oldest);
-            })
-        } else {
-            None
-        };
+        if self.order.len() >= MAX_CANCELLED_SUBMISSIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
         self.order.push_back(key);
-        evicted
     }
 
     fn contains(&self, key: &(String, String)) -> bool {
@@ -525,9 +522,8 @@ impl ConnectionCancelledSubmissions {
         self.order.retain(|(session, _)| session != session_id);
     }
 
-    fn take_all(&mut self) -> Vec<(String, String)> {
-        self.entries.clear();
-        self.order.drain(..).collect()
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -555,13 +551,13 @@ pub(crate) struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let keys = self
+        if !self
             .cancelled_submissions
             .get_mut()
             .expect("cancelled submissions")
-            .take_all();
-        if !keys.is_empty() {
-            self.hub.prune_cancelled_submissions(&keys);
+            .is_empty()
+        {
+            self.hub.prune_cancelled_owners();
         }
     }
 }
@@ -1338,12 +1334,11 @@ impl Connection {
         submission_id: &str,
     ) {
         let key = (session_id.to_owned(), submission_id.to_owned());
-        let evicted = self
-            .cancelled_submissions
+        self.cancelled_submissions
             .lock()
             .expect("cancelled submissions")
-            .record(key.clone());
-        self.hub.register_cancelled_submission(self, key, evicted);
+            .record(key);
+        self.hub.register_cancelled_owner(self);
     }
     pub(super) fn has_cancelled_submission(&self, key: &(String, String)) -> bool {
         self.cancelled_submissions
