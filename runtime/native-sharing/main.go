@@ -73,14 +73,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	op := args[2]
 	rest := args[3:]
-	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
-		return err
-	}
-	if err := mkdirPrivate(dir); errors.Is(err, os.ErrExist) {
-		if err := secureDirectory(dir); err != nil {
-			return err
-		}
-	} else if err != nil {
+	if err := ensurePrivateDir(dir); err != nil {
 		return err
 	}
 	switch op {

@@ -3702,7 +3702,7 @@ async fn exposure_peers_lists_and_revokes_paired_computers() {
         "peers": after_revoke_peers
     });
     let helper_script = format!(
-        "#!/bin/sh\nif [ \"$3\" = \"peers\" ]; then\n  if [ -f '{}' ]; then\n    printf '%s\\n' '{}'\n  else\n    printf '%s\\n' '{}'\n  fi\n  exit 0\nfi\nif [ \"$3\" = \"revoke\" ]; then\n  if [ \"$4\" = \"peer-lan-1\" ]; then\n    printf '%s' \"$4\" > '{}'\n    printf '%s\\n' '{}'\n    exit 0\n  fi\n  echo 'paired computer not found' >&2\n  exit 1\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$3\" = \"peers\" ]; then\n  if [ -f '{}' ]; then\n    printf '%s\\n' '{}'\n  else\n    printf '%s\\n' '{}'\n  fi\n  exit 0\nfi\nif [ \"$3\" = \"revoke\" ]; then\n  if [ \"$4\" = \"peer-lan-1\" ]; then\n    printf '%s' \"$4\" > '{}'\n    printf '%s\\n' '{}'\n    exit 0\n  fi\n  if [ \"$4\" = \"peer-stuck\" ]; then\n    echo 'credential revoked for Stuck (peer-stuck), but 1 active connection(s) did not finish disconnecting: context deadline exceeded' >&2\n    exit 1\n  fi\n  echo 'paired computer not found' >&2\n  exit 1\nfi\nexit 1\n",
         state_file.display(),
         after_revoke_peers,
         initial_peers,
@@ -3743,6 +3743,17 @@ async fn exposure_peers_lists_and_revokes_paired_computers() {
     assert_eq!(
         missing["error"]["data"]["appError"],
         "exposure_peer_not_found"
+    );
+
+    let incomplete = client
+        .rpc(
+            "environments.exposure.revoke",
+            json!({ "id": "peer-stuck" }),
+        )
+        .await;
+    assert_eq!(
+        incomplete["error"]["data"]["appError"],
+        "exposure_revoke_disconnect_incomplete"
     );
 
     let revoked = client

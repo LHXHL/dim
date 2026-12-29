@@ -15,11 +15,140 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
+	"github.com/arcships/rutis/go/rutis"
+	"github.com/gofrs/flock"
 )
+
+func writeTestFrame(w io.Writer, body []byte) error {
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(body)))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	_, err := w.Write(body)
+	return err
+}
+
+func readTestFrame(r io.Reader) ([]byte, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	body := make([]byte, size)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+type testTerminalController struct {
+	mu           sync.Mutex
+	admitted     int
+	nextGate     chan struct{}
+	nextCanceled chan struct{}
+}
+
+func (c *testTerminalController) admittedCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.admitted
+}
+
+func (c *testTerminalController) holdNextSettled() (canceled <-chan struct{}, release func()) {
+	gate := make(chan struct{})
+	cancelCh := make(chan struct{})
+	c.mu.Lock()
+	c.nextGate = gate
+	c.nextCanceled = cancelCh
+	c.mu.Unlock()
+	var once sync.Once
+	return cancelCh, func() { once.Do(func() { close(gate) }) }
+}
+
+func (c *testTerminalController) starter() terminalPeerStarter {
+	return func(_ *rutis.Ctx, ctx context.Context, cancel context.CancelFunc, far tcp.Far, _ int, _ bool, _ ...string) (func(context.Context, []byte) error, <-chan struct{}, error) {
+		c.mu.Lock()
+		c.admitted++
+		gate := c.nextGate
+		cancelCh := c.nextCanceled
+		c.nextGate = nil
+		c.nextCanceled = nil
+		c.mu.Unlock()
+
+		settled := make(chan struct{})
+		go func() {
+			<-ctx.Done()
+			if cancelCh != nil {
+				close(cancelCh)
+			}
+			if gate != nil {
+				<-gate
+			}
+			close(settled)
+			far.Close(tcp.CloseReason{Kind: "done"})
+		}()
+
+		deliver := func(_ context.Context, frame []byte) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			reply := append([]byte("rpc:"), frame...)
+			return far.Send(reply)
+		}
+		return deliver, settled, nil
+	}
+}
+
+type testFramedPeer struct {
+	conn   net.Conn
+	target targetInfo
+}
+
+func openTestTerminalClient(conn net.Conn) (*testFramedPeer, error) {
+	frame, err := readTestFrame(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var decision terminalAdmission
+	if err := json.Unmarshal(frame, &decision); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if decision.Error != "" {
+		_ = conn.Close()
+		return nil, admissionRefusal(decision.Error)
+	}
+	if decision.Target == nil {
+		_ = conn.Close()
+		return nil, errors.New("missing target info")
+	}
+	return &testFramedPeer{conn: conn, target: *decision.Target}, nil
+}
+
+func (p *testFramedPeer) rpc(payload string) (string, error) {
+	if err := writeTestFrame(p.conn, []byte(payload)); err != nil {
+		return "", err
+	}
+	reply, err := readTestFrame(p.conn)
+	if err != nil {
+		return "", err
+	}
+	return string(reply), nil
+}
+
+func (p *testFramedPeer) close() {
+	_ = p.conn.Close()
+}
 
 type testLANServer struct {
 	dir        string
@@ -28,6 +157,7 @@ type testLANServer struct {
 	ca         lanIssuer
 	ln         net.Listener
 	peers      *peerSessionRegistry
+	terminal   *testTerminalController
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 }
@@ -60,10 +190,18 @@ func startTestLANServer(t *testing.T, dir string) *testLANServer {
 	}
 	caPool := x509.NewCertPool()
 	caPool.AddCert(ca.cert)
+	ctrl := &testTerminalController{}
 	cfg := terminalSessionConfig{
-		Link:        "lan",
-		SettingsDir: dir,
-		Generation:  gen,
+		Link:             "lan",
+		Endpoint:         "test-endpoint",
+		SettingsDir:      dir,
+		WorkingDirectory: dir,
+		Generation:       gen,
+	}
+	sessions := &terminalSessions{
+		ctx:       ctx,
+		config:    cfg,
+		startPeer: ctrl.starter(),
 	}
 	srv := &testLANServer{
 		dir:        dir,
@@ -72,72 +210,13 @@ func startTestLANServer(t *testing.T, dir string) *testLANServer {
 		ca:         ca,
 		ln:         ln,
 		peers:      peers,
+		terminal:   ctrl,
 		cancel:     cancel,
 	}
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
-		for {
-			raw, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			srv.wg.Add(1)
-			go func() {
-				defer srv.wg.Done()
-				connCtx, connCancel := context.WithCancel(ctx)
-				defer connCancel()
-				stopClose := context.AfterFunc(connCtx, func() { _ = raw.Close() })
-				defer stopClose()
-
-				var peerID string
-				tlsCfg := &tls.Config{
-					MinVersion:             tls.VersionTLS13,
-					NextProtos:             []string{lanAdmissionALPN},
-					SessionTicketsDisabled: true,
-					Certificates:           []tls.Certificate{serverCert},
-					ClientCAs:              caPool,
-					ClientAuth:             tls.RequireAndVerifyClientCert,
-					VerifyConnection: func(cs tls.ConnectionState) error {
-						if cs.NegotiatedProtocol != lanAdmissionALPN || len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 {
-							return errCredential
-						}
-						id := peerIDFromCertificate(cs.PeerCertificates[0])
-						latest, err := readSettings(dir)
-						if err != nil || latest.admissionError(gen, "lan") != "" || !latest.peerAllowed(id) {
-							return errCredential
-						}
-						peerID = id
-						return nil
-					},
-				}
-				secure := tls.Server(raw, tlsCfg)
-				if err := secure.HandshakeContext(connCtx); err != nil {
-					_ = secure.Close()
-					return
-				}
-				if err := confirmLANAdmission(secure, cfg, peerID); err != nil {
-					_ = secure.Close()
-					return
-				}
-				connID, ok := peers.track(peerID, connCancel)
-				if !ok {
-					_ = secure.Close()
-					return
-				}
-				defer peers.untrack(peerID, connID)
-				buf := make([]byte, 256)
-				for {
-					n, err := secure.Read(buf)
-					if err != nil {
-						return
-					}
-					if _, err := secure.Write(buf[:n]); err != nil {
-						return
-					}
-				}
-			}()
-		}
+		serveLANTerminal(ctx, ctx, ln, caPool, serverCert, cfg, sessions, peers, newLANTerminalControl())
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -148,7 +227,7 @@ func startTestLANServer(t *testing.T, dir string) *testLANServer {
 	return srv
 }
 
-func (s *testLANServer) dialWithCert(leafDER []byte, key ed25519.PrivateKey) (*tls.Conn, error) {
+func (s *testLANServer) dialWithCert(leafDER []byte, key ed25519.PrivateKey) (*testFramedPeer, error) {
 	serverPool := x509.NewCertPool()
 	serverX509, err := x509.ParseCertificate(s.serverCert.Certificate[0])
 	if err != nil {
@@ -185,7 +264,7 @@ func (s *testLANServer) dialWithCert(leafDER []byte, key ed25519.PrivateKey) (*t
 		_ = conn.Close()
 		return nil, errCredential
 	}
-	return conn, nil
+	return openTestTerminalClient(conn)
 }
 
 func pairPeerInTests(t *testing.T, dir, link, deviceName string) credential {
@@ -263,6 +342,21 @@ func waitForPeerConnections(t *testing.T, dir, id string, wantCount int) pairedP
 	return pairedPeerView{}
 }
 
+func findPeerByName(t *testing.T, dir, name string) pairedPeerView {
+	t.Helper()
+	peers, err := listPairedPeers(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range peers {
+		if p.Name == name {
+			return p
+		}
+	}
+	t.Fatalf("peer %q not found in %+v", name, peers)
+	return pairedPeerView{}
+}
+
 func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := mutate(dir, "enable", ""); err != nil {
@@ -289,13 +383,13 @@ func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial A failed: %v", err)
 	}
-	defer connA.Close()
+	defer connA.close()
 
 	connB, err := srv.dialWithCert(leafB, keyB)
 	if err != nil {
 		t.Fatalf("dial B failed: %v", err)
 	}
-	defer connB.Close()
+	defer connB.close()
 
 	peers, err := listPairedPeers(dir)
 	if err != nil || len(peers) != 2 {
@@ -315,8 +409,7 @@ func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 
 	droppedA := make(chan error, 1)
 	go func() {
-		var b [16]byte
-		_, err := connA.Read(b[:])
+		_, err := readTestFrame(connA.conn)
 		droppedA <- err
 	}()
 
@@ -334,16 +427,12 @@ func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 		t.Fatal("revoked LAN connection did not disconnect immediately")
 	}
 
-	if _, err := connB.Write([]byte("ping")); err != nil {
-		t.Fatalf("other peer LAN connection was interrupted on write: %v", err)
-	}
-	replyBuf := make([]byte, 4)
-	if _, err := io.ReadFull(connB, replyBuf); err != nil || string(replyBuf) != "ping" {
-		t.Fatalf("other peer LAN connection was interrupted on read: %q %v", replyBuf, err)
+	if got, err := connB.rpc("ping"); err != nil || got != "rpc:ping" {
+		t.Fatalf("other peer LAN connection was interrupted: %q %v", got, err)
 	}
 
 	if badConn, err := srv.dialWithCert(leafA, keyA); err == nil {
-		_ = badConn.Close()
+		badConn.close()
 		t.Fatal("removed peer reconnected with revoked LAN leaf certificate")
 	}
 	if _, _, enrollAgain := enrollLANLeafInTests(t, dir, credA.Secret, srv.ca.cert.Raw); enrollAgain.Error != "admission-denied" {
@@ -354,7 +443,7 @@ func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("other peer failed to reconnect with existing leaf cert: %v", err)
 	}
-	_ = connB2.Close()
+	connB2.close()
 
 	credA2 := pairPeerInTests(t, dir, "lan", "Laptop-A")
 	leafA2, keyA2, replyA2 := enrollLANLeafInTests(t, dir, credA2.Secret, srv.ca.cert.Raw)
@@ -365,7 +454,7 @@ func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-paired peer A failed to connect: %v", err)
 	}
-	_ = connA2.Close()
+	connA2.close()
 
 	finalPeers, err := listPairedPeers(dir)
 	if err != nil || len(finalPeers) != 2 {
@@ -374,11 +463,18 @@ func TestLANPerPeerLifecycleAndRevocation(t *testing.T) {
 }
 
 type testTailnetPeer struct {
-	conn *tls.Conn
-	cred credential
+	framed *testFramedPeer
+	cred   credential
 }
 
-func startTestTailnetServer(t *testing.T, dir string) (*tailnetSessions, func(net.Conn)) {
+type testTailnetServer struct {
+	sessions *tailnetSessions
+	peers    *peerSessionRegistry
+	terminal *testTerminalController
+	serve    func(net.Conn)
+}
+
+func startTestTailnetServer(t *testing.T, dir string) *testTailnetServer {
 	t.Helper()
 	st, err := readSettings(dir)
 	if err != nil {
@@ -395,13 +491,19 @@ func startTestTailnetServer(t *testing.T, dir string) (*tailnetSessions, func(ne
 		cancel()
 		t.Fatal(err)
 	}
+	ctrl := &testTerminalController{}
+	var wg sync.WaitGroup
 	srv := &tailnetSessions{
 		terminal: terminalSessions{
+			ctx: ctx,
 			config: terminalSessionConfig{
-				Link:        "tailscale",
-				SettingsDir: dir,
-				Generation:  gen,
+				Link:             "tailscale",
+				Endpoint:         "test-endpoint",
+				SettingsDir:      dir,
+				WorkingDirectory: dir,
+				Generation:       gen,
 			},
+			startPeer: ctrl.starter(),
 		},
 		tls: &tls.Config{
 			MinVersion:             tls.VersionTLS13,
@@ -410,8 +512,14 @@ func startTestTailnetServer(t *testing.T, dir string) (*tailnetSessions, func(ne
 			Certificates:           []tls.Certificate{cert},
 		},
 		peers: peers,
+		goFn: func(fn func(context.Context) error) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = fn(ctx)
+			}()
+		},
 	}
-	var wg sync.WaitGroup
 	t.Cleanup(func() {
 		cancel()
 		peers.close()
@@ -421,38 +529,44 @@ func startTestTailnetServer(t *testing.T, dir string) (*tailnetSessions, func(ne
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			connCtx, connCancel := context.WithCancel(ctx)
-			defer connCancel()
-			stopClose := context.AfterFunc(connCtx, func() { _ = raw.Close() })
-			defer stopClose()
-
-			admitted, peerID, err := srv.admit(connCtx, raw)
+			defer raw.Close()
+			var closeOnce sync.Once
+			closeRaw := func() { closeOnce.Do(func() { _ = raw.Close() }) }
+			near, err := srv.Open(ctx, tcp.Far{
+				Send: func(b []byte) error {
+					_, err := raw.Write(b)
+					return err
+				},
+				Close: func(tcp.CloseReason) {
+					closeRaw()
+				},
+			})
 			if err != nil {
-				_ = raw.Close()
 				return
 			}
-			connID, ok := peers.track(peerID, connCancel)
-			if !ok {
-				_ = admitted.Close()
-				return
-			}
-			defer peers.untrack(peerID, connID)
-			buf := make([]byte, 256)
+			buf := make([]byte, 32<<10)
 			for {
-				n, err := admitted.Read(buf)
+				n, err := raw.Read(buf)
 				if err != nil {
+					_ = near.End(ctx, tcp.CloseReason{Kind: "done"})
 					return
 				}
-				if _, err := admitted.Write(buf[:n]); err != nil {
+				if err := near.Receive(ctx, buf[:n]); err != nil {
+					_ = near.End(ctx, tcp.CloseReason{Kind: "error", Reason: err.Error()})
 					return
 				}
 			}
 		}()
 	}
-	return srv, serveConn
+	return &testTailnetServer{
+		sessions: srv,
+		peers:    peers,
+		terminal: ctrl,
+		serve:    serveConn,
+	}
 }
 
-func dialTailnetInTests(t *testing.T, serveConn func(net.Conn), dir string, pair *pairInput, token *credential) (testTailnetPeer, error) {
+func dialTailnetInTests(t *testing.T, serveConn func(net.Conn), _ string, pair *pairInput, token *credential) (testTailnetPeer, error) {
 	t.Helper()
 	clientRaw, serverRaw := net.Pipe()
 	serveConn(serverRaw)
@@ -460,6 +574,7 @@ func dialTailnetInTests(t *testing.T, serveConn func(net.Conn), dir string, pair
 	readyDir := t.TempDir()
 	clientSession := &tailnetSessions{
 		terminal: terminalSessions{
+			ctx:    t.Context(),
 			config: terminalSessionConfig{Ready: filepath.Join(readyDir, "ready")},
 		},
 		pair:  pair,
@@ -475,12 +590,16 @@ func dialTailnetInTests(t *testing.T, serveConn func(net.Conn), dir string, pair
 		clientSession.token = &credential{}
 		clientSession.tls.NextProtos = []string{"dim-tailnet-pair/1"}
 	}
-	admitted, _, err := clientSession.admit(t.Context(), clientRaw)
+	admitted, _, err := clientSession.admit(t.Context(), clientRaw, func() {})
 	if err != nil {
 		_ = clientRaw.Close()
 		return testTailnetPeer{}, err
 	}
-	return testTailnetPeer{conn: admitted.(*tls.Conn), cred: *clientSession.token}, nil
+	framed, err := openTestTerminalClient(admitted)
+	if err != nil {
+		return testTailnetPeer{}, err
+	}
+	return testTailnetPeer{framed: framed, cred: *clientSession.token}, nil
 }
 
 func TestTailscalePerPeerLifecycleAndRevocation(t *testing.T) {
@@ -488,27 +607,27 @@ func TestTailscalePerPeerLifecycleAndRevocation(t *testing.T) {
 	if _, err := mutate(dir, "enable", ""); err != nil {
 		t.Fatal(err)
 	}
-	_, serveConn := startTestTailnetServer(t, dir)
+	tsSrv := startTestTailnetServer(t, dir)
 
 	codeA, err := issuePairingCode(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerConnA, err := dialTailnetInTests(t, serveConn, dir, &pairInput{Code: codeA.Code, DeviceName: "Mac-TS"}, nil)
+	peerConnA, err := dialTailnetInTests(t, tsSrv.serve, dir, &pairInput{Code: codeA.Code, DeviceName: "Mac-TS"}, nil)
 	if err != nil {
 		t.Fatalf("pair/connect Mac-TS failed: %v", err)
 	}
-	defer peerConnA.conn.Close()
+	defer peerConnA.framed.close()
 
 	codeB, err := issuePairingCode(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerConnB, err := dialTailnetInTests(t, serveConn, dir, &pairInput{Code: codeB.Code, DeviceName: "Linux-TS"}, nil)
+	peerConnB, err := dialTailnetInTests(t, tsSrv.serve, dir, &pairInput{Code: codeB.Code, DeviceName: "Linux-TS"}, nil)
 	if err != nil {
 		t.Fatalf("pair/connect Linux-TS failed: %v", err)
 	}
-	defer peerConnB.conn.Close()
+	defer peerConnB.framed.close()
 
 	if bytes.Equal(peerConnA.cred.Secret, peerConnB.cred.Secret) {
 		t.Fatal("Tailscale peers must receive independent secrets")
@@ -532,8 +651,7 @@ func TestTailscalePerPeerLifecycleAndRevocation(t *testing.T) {
 
 	droppedA := make(chan error, 1)
 	go func() {
-		var b [16]byte
-		_, err := peerConnA.conn.Read(b[:])
+		_, err := readTestFrame(peerConnA.framed.conn)
 		droppedA <- err
 	}()
 
@@ -550,33 +668,612 @@ func TestTailscalePerPeerLifecycleAndRevocation(t *testing.T) {
 		t.Fatal("revoked Tailscale connection did not disconnect immediately")
 	}
 
-	if _, err := peerConnB.conn.Write([]byte("pong")); err != nil {
-		t.Fatalf("other Tailscale peer write failed: %v", err)
-	}
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(peerConnB.conn, buf); err != nil || string(buf) != "pong" {
-		t.Fatalf("other Tailscale peer read failed: %q %v", buf, err)
+	if got, err := peerConnB.framed.rpc("pong"); err != nil || got != "rpc:pong" {
+		t.Fatalf("other Tailscale peer rpc failed: %q %v", got, err)
 	}
 
-	if _, err := dialTailnetInTests(t, serveConn, dir, nil, &peerConnA.cred); err == nil {
+	if _, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &peerConnA.cred); err == nil {
 		t.Fatal("removed Tailscale peer reconnected with revoked secret")
 	}
 
-	peerConnB2, err := dialTailnetInTests(t, serveConn, dir, nil, &peerConnB.cred)
+	peerConnB2, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &peerConnB.cred)
 	if err != nil {
 		t.Fatalf("other Tailscale peer failed to reconnect: %v", err)
 	}
-	_ = peerConnB2.conn.Close()
+	peerConnB2.framed.close()
 
 	codeA2, err := issuePairingCode(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerConnA2, err := dialTailnetInTests(t, serveConn, dir, &pairInput{Code: codeA2.Code, DeviceName: "Mac-TS"}, nil)
+	peerConnA2, err := dialTailnetInTests(t, tsSrv.serve, dir, &pairInput{Code: codeA2.Code, DeviceName: "Mac-TS"}, nil)
 	if err != nil {
 		t.Fatalf("removed Tailscale peer failed to re-pair: %v", err)
 	}
-	_ = peerConnA2.conn.Close()
+	peerConnA2.framed.close()
+}
+
+func TestLANRevocationAuthorizationFence(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := mutate(dir, "enable", ""); err != nil {
+		t.Fatal(err)
+	}
+	srv := startTestLANServer(t, dir)
+
+	credB := pairPeerInTests(t, dir, "lan", "Desktop-B")
+	leafB, keyB, replyB := enrollLANLeafInTests(t, dir, credB.Secret, srv.ca.cert.Raw)
+	if replyB.Error != "" {
+		t.Fatalf("enroll B failed: %+v", replyB)
+	}
+	connB, err := srv.dialWithCert(leafB, keyB)
+	if err != nil {
+		t.Fatalf("dial B failed: %v", err)
+	}
+	defer connB.close()
+	if got, err := connB.rpc("steady-0"); err != nil || got != "rpc:steady-0" {
+		t.Fatalf("peer B initial rpc failed: %q %v", got, err)
+	}
+
+	type barrierPhase struct {
+		name      string
+		install   func(targetPeerID string, entered chan struct{}, release <-chan struct{})
+		clear     func()
+		revokeBlk bool
+	}
+
+	phases := []barrierPhase{
+		{
+			name: "before-admit",
+			install: func(targetPeerID string, entered chan struct{}, release <-chan struct{}) {
+				var once sync.Once
+				srv.peers.beforeAdmit = func(id string) {
+					if id == targetPeerID {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				}
+			},
+			clear:     func() { srv.peers.beforeAdmit = nil },
+			revokeBlk: false,
+		},
+		{
+			name: "after-admit-before-terminal",
+			install: func(targetPeerID string, entered chan struct{}, release <-chan struct{}) {
+				var once sync.Once
+				srv.peers.afterAdmit = func(id string) {
+					if id == targetPeerID {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				}
+			},
+			clear:     func() { srv.peers.afterAdmit = nil },
+			revokeBlk: true,
+		},
+		{
+			name: "before-terminal-open",
+			install: func(targetPeerID string, entered chan struct{}, release <-chan struct{}) {
+				var once sync.Once
+				srv.peers.beforeTerminalOpen = func(id string) {
+					if id == targetPeerID {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				}
+			},
+			clear:     func() { srv.peers.beforeTerminalOpen = nil },
+			revokeBlk: true,
+		},
+	}
+
+	for _, phase := range phases {
+		t.Run(phase.name, func(t *testing.T) {
+			peerName := "Laptop-" + phase.name
+			credA := pairPeerInTests(t, dir, "lan", peerName)
+			peerA := findPeerByName(t, dir, peerName)
+			leafA, keyA, replyA := enrollLANLeafInTests(t, dir, credA.Secret, srv.ca.cert.Raw)
+			if replyA.Error != "" {
+				t.Fatalf("enroll A failed: %+v", replyA)
+			}
+
+			admittedBefore := srv.terminal.admittedCount()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			phase.install(peerA.ID, entered, release)
+			defer phase.clear()
+
+			type dialResult struct {
+				peer *testFramedPeer
+				err  error
+			}
+			dialDone := make(chan dialResult, 1)
+			go func() {
+				peer, err := srv.dialWithCert(leafA, keyA)
+				dialDone <- dialResult{peer, err}
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: connection did not reach barrier", phase.name)
+			}
+
+			type revokeOutcome struct {
+				res revokePeerResult
+				err error
+			}
+			revokeDone := make(chan revokeOutcome, 1)
+			go func() {
+				res, err := revokePairedPeer(dir, peerA.ID)
+				revokeDone <- revokeOutcome{res, err}
+			}()
+
+			if phase.revokeBlk {
+				select {
+				case out := <-revokeDone:
+					t.Fatalf("%s: revoke returned before paused peer settled: %+v err=%v", phase.name, out.res, out.err)
+				case <-time.After(80 * time.Millisecond):
+				}
+				close(release)
+				select {
+				case out := <-revokeDone:
+					if out.err != nil || !out.res.Revoked {
+						t.Fatalf("%s: revoke failed after barrier release: %+v err=%v", phase.name, out.res, out.err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("%s: revoke did not finish after barrier release", phase.name)
+				}
+			} else {
+				select {
+				case out := <-revokeDone:
+					if out.err != nil || !out.res.Revoked {
+						t.Fatalf("%s: revoke failed while paused before admit: %+v err=%v", phase.name, out.res, out.err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("%s: revoke timed out while paused before admit", phase.name)
+				}
+				close(release)
+			}
+
+			select {
+			case res := <-dialDone:
+				if res.err == nil {
+					_, rpcErr := res.peer.rpc("must-fail")
+					res.peer.close()
+					if rpcErr == nil {
+						t.Fatalf("%s: revoked LAN peer completed RPC after barrier release", phase.name)
+					}
+					t.Fatalf("%s: revoked LAN peer unexpectedly passed terminal admission", phase.name)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: dial did not fail after revocation", phase.name)
+			}
+
+			if got := srv.terminal.admittedCount(); got != admittedBefore {
+				t.Fatalf("%s: post-revoke terminal admission occurred (before=%d after=%d)", phase.name, admittedBefore, got)
+			}
+
+			if got, err := connB.rpc("steady-" + phase.name); err != nil || got != "rpc:steady-"+phase.name {
+				t.Fatalf("%s: other LAN device was disrupted: %q %v", phase.name, got, err)
+			}
+		})
+	}
+
+	t.Run("revoke-waits-for-terminal-settled", func(t *testing.T) {
+		credA := pairPeerInTests(t, dir, "lan", "Laptop-Active")
+		peerA := findPeerByName(t, dir, "Laptop-Active")
+		leafA, keyA, replyA := enrollLANLeafInTests(t, dir, credA.Secret, srv.ca.cert.Raw)
+		if replyA.Error != "" {
+			t.Fatalf("enroll A failed: %+v", replyA)
+		}
+		canceled, releaseSettled := srv.terminal.holdNextSettled()
+		defer releaseSettled()
+
+		connA, err := srv.dialWithCert(leafA, keyA)
+		if err != nil {
+			t.Fatalf("dial A failed: %v", err)
+		}
+		defer connA.close()
+		if got, err := connA.rpc("before-revoke"); err != nil || got != "rpc:before-revoke" {
+			t.Fatalf("peer A initial rpc failed: %q %v", got, err)
+		}
+
+		revokeDone := make(chan error, 1)
+		go func() {
+			_, err := revokePairedPeer(dir, peerA.ID)
+			revokeDone <- err
+		}()
+
+		select {
+		case <-canceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("revoked LAN terminal was not canceled immediately")
+		}
+		select {
+		case err := <-revokeDone:
+			t.Fatalf("revoke returned before terminal settled (err=%v)", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		releaseSettled()
+		select {
+		case err := <-revokeDone:
+			if err != nil {
+				t.Fatalf("revoke failed after terminal settled: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("revoke did not finish after terminal settled")
+		}
+
+		if _, err := connA.rpc("after-revoke"); err == nil {
+			t.Fatal("revoked LAN peer continued RPC after revoke completed")
+		}
+		if got, err := connB.rpc("steady-final"); err != nil || got != "rpc:steady-final" {
+			t.Fatalf("other LAN device was disrupted after active revoke: %q %v", got, err)
+		}
+	})
+}
+
+func TestTailscaleRevocationAuthorizationFence(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := mutate(dir, "enable", ""); err != nil {
+		t.Fatal(err)
+	}
+	tsSrv := startTestTailnetServer(t, dir)
+
+	codeB, err := issuePairingCode(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerConnB, err := dialTailnetInTests(t, tsSrv.serve, dir, &pairInput{Code: codeB.Code, DeviceName: "Linux-TS"}, nil)
+	if err != nil {
+		t.Fatalf("pair/connect B failed: %v", err)
+	}
+	defer peerConnB.framed.close()
+	if got, err := peerConnB.framed.rpc("steady-0"); err != nil || got != "rpc:steady-0" {
+		t.Fatalf("peer B initial rpc failed: %q %v", got, err)
+	}
+
+	type barrierPhase struct {
+		name      string
+		install   func(targetPeerID string, entered chan struct{}, release <-chan struct{})
+		clear     func()
+		revokeBlk bool
+	}
+
+	phases := []barrierPhase{
+		{
+			name: "before-admit",
+			install: func(targetPeerID string, entered chan struct{}, release <-chan struct{}) {
+				var once sync.Once
+				tsSrv.peers.beforeAdmit = func(id string) {
+					if id == targetPeerID {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				}
+			},
+			clear:     func() { tsSrv.peers.beforeAdmit = nil },
+			revokeBlk: false,
+		},
+		{
+			name: "after-admit-before-terminal",
+			install: func(targetPeerID string, entered chan struct{}, release <-chan struct{}) {
+				var once sync.Once
+				tsSrv.peers.afterAdmit = func(id string) {
+					if id == targetPeerID {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				}
+			},
+			clear:     func() { tsSrv.peers.afterAdmit = nil },
+			revokeBlk: true,
+		},
+		{
+			name: "before-terminal-open",
+			install: func(targetPeerID string, entered chan struct{}, release <-chan struct{}) {
+				var once sync.Once
+				tsSrv.peers.beforeTerminalOpen = func(id string) {
+					if id == targetPeerID {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				}
+			},
+			clear:     func() { tsSrv.peers.beforeTerminalOpen = nil },
+			revokeBlk: true,
+		},
+	}
+
+	for _, phase := range phases {
+		t.Run(phase.name, func(t *testing.T) {
+			peerName := "Mac-" + phase.name
+			credA := pairPeerInTests(t, dir, "tailscale", peerName)
+			peerA := findPeerByName(t, dir, peerName)
+
+			admittedBefore := tsSrv.terminal.admittedCount()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			phase.install(peerA.ID, entered, release)
+			defer phase.clear()
+
+			type dialResult struct {
+				peer testTailnetPeer
+				err  error
+			}
+			dialDone := make(chan dialResult, 1)
+			go func() {
+				peer, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &credA)
+				dialDone <- dialResult{peer, err}
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: tailnet connection did not reach barrier", phase.name)
+			}
+
+			type revokeOutcome struct {
+				res revokePeerResult
+				err error
+			}
+			revokeDone := make(chan revokeOutcome, 1)
+			go func() {
+				res, err := revokePairedPeer(dir, peerA.ID)
+				revokeDone <- revokeOutcome{res, err}
+			}()
+
+			if phase.revokeBlk {
+				select {
+				case out := <-revokeDone:
+					t.Fatalf("%s: revoke returned before paused tailnet peer settled: %+v err=%v", phase.name, out.res, out.err)
+				case <-time.After(80 * time.Millisecond):
+				}
+				close(release)
+				select {
+				case out := <-revokeDone:
+					if out.err != nil || !out.res.Revoked {
+						t.Fatalf("%s: revoke failed after barrier release: %+v err=%v", phase.name, out.res, out.err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("%s: revoke did not finish after barrier release", phase.name)
+				}
+			} else {
+				select {
+				case out := <-revokeDone:
+					if out.err != nil || !out.res.Revoked {
+						t.Fatalf("%s: revoke failed while paused before admit: %+v err=%v", phase.name, out.res, out.err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("%s: revoke timed out while paused before admit", phase.name)
+				}
+				close(release)
+			}
+
+			select {
+			case res := <-dialDone:
+				if res.err == nil {
+					_, rpcErr := res.peer.framed.rpc("must-fail")
+					res.peer.framed.close()
+					if rpcErr == nil {
+						t.Fatalf("%s: revoked Tailscale peer completed RPC after barrier release", phase.name)
+					}
+					t.Fatalf("%s: revoked Tailscale peer unexpectedly passed terminal admission", phase.name)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s: tailnet dial did not fail after revocation", phase.name)
+			}
+
+			if got := tsSrv.terminal.admittedCount(); got != admittedBefore {
+				t.Fatalf("%s: post-revoke Tailscale terminal admission occurred (before=%d after=%d)", phase.name, admittedBefore, got)
+			}
+
+			if got, err := peerConnB.framed.rpc("steady-" + phase.name); err != nil || got != "rpc:steady-"+phase.name {
+				t.Fatalf("%s: other Tailscale device was disrupted: %q %v", phase.name, got, err)
+			}
+		})
+	}
+
+	t.Run("revoke-waits-for-terminal-settled", func(t *testing.T) {
+		credA := pairPeerInTests(t, dir, "tailscale", "Mac-Active")
+		peerA := findPeerByName(t, dir, "Mac-Active")
+		canceled, releaseSettled := tsSrv.terminal.holdNextSettled()
+		defer releaseSettled()
+
+		connA, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &credA)
+		if err != nil {
+			t.Fatalf("dial tailnet A failed: %v", err)
+		}
+		defer connA.framed.close()
+		if got, err := connA.framed.rpc("before-revoke"); err != nil || got != "rpc:before-revoke" {
+			t.Fatalf("tailnet peer A initial rpc failed: %q %v", got, err)
+		}
+
+		revokeDone := make(chan error, 1)
+		go func() {
+			_, err := revokePairedPeer(dir, peerA.ID)
+			revokeDone <- err
+		}()
+
+		select {
+		case <-canceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("revoked Tailscale terminal was not canceled immediately")
+		}
+		select {
+		case err := <-revokeDone:
+			t.Fatalf("revoke returned before Tailscale terminal settled (err=%v)", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		releaseSettled()
+		select {
+		case err := <-revokeDone:
+			if err != nil {
+				t.Fatalf("revoke failed after Tailscale terminal settled: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("revoke did not finish after Tailscale terminal settled")
+		}
+
+		if _, err := connA.framed.rpc("after-revoke"); err == nil {
+			t.Fatal("revoked Tailscale peer continued RPC after revoke completed")
+		}
+		if got, err := peerConnB.framed.rpc("steady-final"); err != nil || got != "rpc:steady-final" {
+			t.Fatalf("other Tailscale device was disrupted after active revoke: %q %v", got, err)
+		}
+	})
+}
+
+func TestRevokeDistinguishesPendingAndFailedDisconnect(t *testing.T) {
+	t.Run("pending-disconnect-timeout", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		srv := startTestLANServer(t, dir)
+
+		credA := pairPeerInTests(t, dir, "lan", "Stuck-A")
+		credB := pairPeerInTests(t, dir, "lan", "Healthy-B")
+		peerA := findPeerByName(t, dir, "Stuck-A")
+
+		leafA, keyA, _ := enrollLANLeafInTests(t, dir, credA.Secret, srv.ca.cert.Raw)
+		leafB, keyB, _ := enrollLANLeafInTests(t, dir, credB.Secret, srv.ca.cert.Raw)
+
+		connB, err := srv.dialWithCert(leafB, keyB)
+		if err != nil {
+			t.Fatalf("dial B failed: %v", err)
+		}
+		defer connB.close()
+
+		canceled, releaseSettled := srv.terminal.holdNextSettled()
+		defer releaseSettled()
+
+		connA, err := srv.dialWithCert(leafA, keyA)
+		if err != nil {
+			t.Fatalf("dial A failed: %v", err)
+		}
+		defer connA.close()
+		if got, err := connA.rpc("hello"); err != nil || got != "rpc:hello" {
+			t.Fatalf("peer A initial rpc failed: %q %v", got, err)
+		}
+
+		res, err := revokePairedPeerWithTimeout(dir, peerA.ID, 120*time.Millisecond)
+		if err == nil || res.Revoked {
+			t.Fatalf("revoke must fail when active disconnect is still pending: res=%+v err=%v", res, err)
+		}
+		if !errors.Is(err, errPeerDisconnectIncomplete) {
+			t.Fatalf("expected errPeerDisconnectIncomplete, got %v", err)
+		}
+		var discErr *peerRevokeDisconnectError
+		if !errors.As(err, &discErr) || discErr.PendingConnections != 1 {
+			t.Fatalf("expected PendingConnections=1, got %+v (%v)", discErr, err)
+		}
+
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("stuck peer terminal was not canceled during revoke")
+		}
+
+		if bad, dialErr := srv.dialWithCert(leafA, keyA); dialErr == nil {
+			bad.close()
+			t.Fatal("credential must already be revoked even when active disconnect timed out")
+		}
+		if got, rpcErr := connB.rpc("still-alive"); rpcErr != nil || got != "rpc:still-alive" {
+			t.Fatalf("healthy peer B was disrupted: %q %v", got, rpcErr)
+		}
+	})
+
+	t.Run("corrupt-live-registry-metadata-fails-closed", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		_ = pairPeerInTests(t, dir, "lan", "Peer-Corrupt")
+		peer := findPeerByName(t, dir, "Peer-Corrupt")
+
+		activeDir := activeConnectionsDir(dir)
+		if err := ensurePrivateDir(activeDir); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(activeDir, "lan-corrupt.lock")
+		filePath := filepath.Join(activeDir, "lan-corrupt.json")
+		lock := flock.New(lockPath)
+		if err := lock.Lock(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = lock.Unlock()
+			_ = os.Remove(filePath)
+			_ = os.Remove(lockPath)
+		}()
+		if err := os.WriteFile(filePath, []byte("{not-json"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := revokePairedPeerWithTimeout(dir, peer.ID, 200*time.Millisecond)
+		if err == nil || res.Revoked || !errors.Is(err, errPeerDisconnectIncomplete) {
+			t.Fatalf("corrupt live registry metadata must fail disconnect verification: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("unreachable-live-registry-control-fails-closed", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := mutate(dir, "enable", ""); err != nil {
+			t.Fatal(err)
+		}
+		_ = pairPeerInTests(t, dir, "lan", "Peer-Unreachable")
+		peer := findPeerByName(t, dir, "Peer-Unreachable")
+
+		deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadAddr := deadLn.Addr().String()
+		_ = deadLn.Close()
+
+		activeDir := activeConnectionsDir(dir)
+		if err := ensurePrivateDir(activeDir); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(activeDir, "lan-unreachable.lock")
+		filePath := filepath.Join(activeDir, "lan-unreachable.json")
+		lock := flock.New(lockPath)
+		if err := lock.Lock(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = lock.Unlock()
+			_ = os.Remove(filePath)
+			_ = os.Remove(lockPath)
+		}()
+		if err := save(filePath, activeRegistryFile{
+			Link:           "lan",
+			ControlAddress: deadAddr,
+			ControlToken:   "0123456789abcdef",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := revokePairedPeerWithTimeout(dir, peer.ID, 250*time.Millisecond)
+		if err == nil || res.Revoked || !errors.Is(err, errPeerDisconnectIncomplete) {
+			t.Fatalf("unreachable live registry control must fail disconnect verification: res=%+v err=%v", res, err)
+		}
+	})
 }
 
 func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
@@ -608,7 +1305,7 @@ func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
 	}
 
 	lanSrv := startTestLANServer(t, dir)
-	_, serveTailnet := startTestTailnetServer(t, dir)
+	tsSrv := startTestTailnetServer(t, dir)
 
 	_, legacyKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -622,14 +1319,14 @@ func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pre-upgrade LAN leaf cert must still connect: %v", err)
 	}
-	defer legacyLANConn.Close()
+	defer legacyLANConn.close()
 
 	legacyCred := id.credential()
-	legacyTSConn, err := dialTailnetInTests(t, serveTailnet, dir, nil, &legacyCred)
+	legacyTSConn, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &legacyCred)
 	if err != nil {
 		t.Fatalf("pre-upgrade Tailscale shared secret must still connect: %v", err)
 	}
-	defer legacyTSConn.conn.Close()
+	defer legacyTSConn.framed.close()
 
 	legacyView := waitForPeerConnections(t, dir, legacyPeerID, 2)
 	if legacyView.LastConnectedAt == nil || legacyView.ActiveConnections != 2 {
@@ -645,7 +1342,7 @@ func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("modern peer connect failed: %v", err)
 	}
-	defer modernConn.Close()
+	defer modernConn.close()
 
 	bothPeers, err := listPairedPeers(dir)
 	if err != nil || len(bothPeers) != 2 {
@@ -654,14 +1351,12 @@ func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
 
 	droppedLAN := make(chan error, 1)
 	go func() {
-		var b [8]byte
-		_, err := legacyLANConn.Read(b[:])
+		_, err := readTestFrame(legacyLANConn.conn)
 		droppedLAN <- err
 	}()
 	droppedTS := make(chan error, 1)
 	go func() {
-		var b [8]byte
-		_, err := legacyTSConn.conn.Read(b[:])
+		_, err := readTestFrame(legacyTSConn.framed.conn)
 		droppedTS <- err
 	}()
 
@@ -681,22 +1376,18 @@ func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
 		}
 	}
 
-	if _, err := modernConn.Write([]byte("ok")); err != nil {
-		t.Fatalf("modern peer connection was interrupted by legacy removal: %v", err)
-	}
-	echo := make([]byte, 2)
-	if _, err := io.ReadFull(modernConn, echo); err != nil || string(echo) != "ok" {
-		t.Fatalf("modern peer echo failed after legacy removal: %q %v", echo, err)
+	if got, err := modernConn.rpc("ok"); err != nil || got != "rpc:ok" {
+		t.Fatalf("modern peer rpc failed after legacy removal: %q %v", got, err)
 	}
 
 	if bad, err := lanSrv.dialWithCert(legacyLeaf, legacyKey); err == nil {
-		_ = bad.Close()
+		bad.close()
 		t.Fatal("removed legacy LAN cert was still accepted")
 	}
 	if _, _, rep := enrollLANLeafInTests(t, dir, id.Secret, lanSrv.ca.cert.Raw); rep.Error != "admission-denied" {
 		t.Fatalf("removed legacy shared secret still enrolled: %+v", rep)
 	}
-	if _, err := dialTailnetInTests(t, serveTailnet, dir, nil, &legacyCred); err == nil {
+	if _, err := dialTailnetInTests(t, tsSrv.serve, dir, nil, &legacyCred); err == nil {
 		t.Fatal("removed legacy shared secret still connected over Tailscale")
 	}
 
@@ -704,7 +1395,7 @@ func TestLegacySharedCredentialCompatibilityAndRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("modern peer failed to reconnect after legacy removal: %v", err)
 	}
-	_ = modernConn2.Close()
+	modernConn2.close()
 
 	if _, err := revokePairedPeer(dir, legacyPeerID); !errors.Is(err, errPeerNotFound) {
 		t.Fatalf("revoking legacy twice must report not found, got %v", err)
@@ -816,12 +1507,13 @@ func TestStaleActiveConnectionFileIgnoredWhenLockReleased(t *testing.T) {
 		t.Fatalf("expected 1 peer, got %+v (err=%v)", peers, err)
 	}
 	activeDir := activeConnectionsDir(dir)
-	if err := os.MkdirAll(activeDir, 0700); err != nil {
+	if err := ensurePrivateDir(activeDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(filepath.Join(activeDir, "lan-dead.json"), activeConnectionsFile{
-		Link:  "lan",
-		Peers: map[string]int{peers[0].ID: 3},
+	if err := save(filepath.Join(activeDir, "lan-dead.json"), activeRegistryFile{
+		Link:           "lan",
+		ControlAddress: "127.0.0.1:1",
+		ControlToken:   "stale",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -831,5 +1523,39 @@ func TestStaleActiveConnectionFileIgnoredWhenLockReleased(t *testing.T) {
 	got, err := listPairedPeers(dir)
 	if err != nil || len(got) != 1 || got[0].Connected || got[0].ActiveConnections != 0 {
 		t.Fatalf("unlocked stale connection file must not mark peer online: %+v (err=%v)", got, err)
+	}
+}
+
+func TestEnsurePrivateDirAndConcurrentRegistries(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := mutate(dir, "enable", ""); err != nil {
+		t.Fatal(err)
+	}
+	activeDir := activeConnectionsDir(dir)
+	if err := ensurePrivateDir(activeDir); err != nil {
+		t.Fatalf("first ensurePrivateDir failed: %v", err)
+	}
+	if err := ensurePrivateDir(activeDir); err != nil {
+		t.Fatalf("second ensurePrivateDir failed: %v", err)
+	}
+	st, err := readSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened atomic.Int32
+	reg1, err := newPeerSessionRegistry(t.Context(), dir, "lan", st.Identity.generation())
+	if err != nil {
+		t.Fatalf("first registry failed: %v", err)
+	}
+	opened.Add(1)
+	defer reg1.close()
+	reg2, err := newPeerSessionRegistry(t.Context(), dir, "tailscale", st.Identity.generation())
+	if err != nil {
+		t.Fatalf("second registry failed: %v", err)
+	}
+	opened.Add(1)
+	defer reg2.close()
+	if opened.Load() != 2 {
+		t.Fatalf("expected 2 live registries, got %d", opened.Load())
 	}
 }

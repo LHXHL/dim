@@ -950,7 +950,8 @@ impl RemoteAccess {
                 Ok(Reply::PairedPeers(peers)) => {
                     self.paired_peers = peers;
                     self.paired_peers_loaded = true;
-                    if let Page::PairedPeer(p) | Page::RevokePeer(p) = &self.page
+                    if self.error.is_none()
+                        && let Page::PairedPeer(p) | Page::RevokePeer(p) = &self.page
                         && !self.paired_peers.iter().any(|item| item.id == p.id)
                     {
                         self.route(Page::PairedPeers, None);

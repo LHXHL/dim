@@ -147,7 +147,7 @@ var lanTerminalRow = rutis.Define(rutis.Plugin[lanTerminalConfig]{
 
 func serveLANTerminal(
 	ctx context.Context,
-	row *rutis.Ctx,
+	rowCtx context.Context,
 	ln net.Listener,
 	caPool *x509.CertPool,
 	serverCert tls.Certificate,
@@ -180,14 +180,14 @@ func serveLANTerminal(
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
-			handleLANTerminalConn(ctx, row, raw, caPool, serverCert, cfg, sessions, peers)
+			handleLANTerminalConn(ctx, rowCtx, raw, caPool, serverCert, cfg, sessions, peers)
 		}()
 	}
 }
 
 func handleLANTerminalConn(
 	ctx context.Context,
-	row *rutis.Ctx,
+	rowCtx context.Context,
 	raw net.Conn,
 	caPool *x509.CertPool,
 	serverCert tls.Certificate,
@@ -253,53 +253,63 @@ func handleLANTerminalConn(
 		_ = secure.Close()
 		return
 	}
-	if err := confirmLANAdmission(secure, cfg, peerID); err != nil {
-		_ = secure.Close()
-		return
-	}
-	if err := secure.SetDeadline(time.Time{}); err != nil {
-		_ = secure.Close()
-		return
-	}
-	connID, ok := peers.track(peerID, cancel)
-	if !ok {
-		_ = secure.Close()
-		return
-	}
-	defer peers.untrack(peerID, connID)
-
-	done, err := tcp.OpenManaged(connCtx, row, secure, tcp.Sessions{Open: sessions.Open})
+	lease, err := confirmLANAdmission(connCtx, secure, peerID, cancel, peers)
 	if err != nil {
 		_ = secure.Close()
+		return
+	}
+	defer func() {
+		cancel()
+		_ = secure.Close()
+		lease.finish()
+	}()
+	if err := secure.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+	if connCtx.Err() != nil {
+		return
+	}
+
+	done, err := tcp.OpenManaged(connCtx, rowCtx, secure, tcp.Sessions{Open: sessions.openForPeer(connCtx, lease)})
+	if err != nil {
 		return
 	}
 	<-done
 }
 
-func confirmLANAdmission(conn net.Conn, cfg terminalSessionConfig, peerID string) error {
+func confirmLANAdmission(ctx context.Context, conn net.Conn, peerID string, cancel context.CancelFunc, peers *peerSessionRegistry) (*peerSessionLease, error) {
 	var header [4]byte
 	if _, err := io.ReadFull(conn, header[:]); err != nil {
-		return err
+		return nil, err
 	}
 	size := binary.BigEndian.Uint32(header[:])
 	if size == 0 || size > 65536 {
 		_ = writeLANAdmissionRecord(conn, lanAdmissionRejectTag, []byte{4})
-		return errors.New("admission-malformed")
+		return nil, errors.New("admission-malformed")
 	}
 	payload := make([]byte, size)
 	if _, err := io.ReadFull(conn, payload); err != nil {
-		return err
+		return nil, err
 	}
 	if payload[0] != lanAdmissionOpenTag || len(payload) != 1 {
 		_ = writeLANAdmissionRecord(conn, lanAdmissionRejectTag, []byte{4})
-		return errors.New("admission-malformed")
+		return nil, errors.New("admission-malformed")
 	}
-	st, err := readSettings(cfg.SettingsDir)
-	if err != nil || st.admissionError(cfg.Generation, cfg.Link) != "" || !st.peerAllowed(peerID) {
+	lease, err := peers.admitPeer(peerID, cancel)
+	if err != nil {
 		_ = writeLANAdmissionRecord(conn, lanAdmissionRejectTag, []byte{1})
-		return errCredential
+		return nil, err
 	}
-	return writeLANAdmissionRecord(conn, lanAdmissionReadyTag, nil)
+	if ctx.Err() != nil {
+		_ = writeLANAdmissionRecord(conn, lanAdmissionRejectTag, []byte{1})
+		lease.finish()
+		return nil, errCredential
+	}
+	if err := writeLANAdmissionRecord(conn, lanAdmissionReadyTag, nil); err != nil {
+		lease.finish()
+		return nil, err
+	}
+	return lease, nil
 }
 
 func writeLANAdmissionRecord(w io.Writer, tag byte, data []byte) error {

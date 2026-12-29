@@ -6,7 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,13 +27,40 @@ import (
 )
 
 const (
-	legacyPeerID          = "legacy"
-	legacyPeerName        = "Pre-upgrade pairings (shared credential)"
-	defaultPairedPeerName = "Paired computer"
-	peerIDByteLength      = 10
+	legacyPeerID                = "legacy"
+	legacyPeerName              = "Pre-upgrade pairings (shared credential)"
+	defaultPairedPeerName       = "Paired computer"
+	peerIDByteLength            = 10
+	peerControlTokenBytes       = 32
+	peerControlMaxRequestBytes  = 4096
+	peerRevokeDisconnectTimeout = 5 * time.Second
+	peerCountsQueryTimeout      = time.Second
+	peerControlCloseGrace       = 200 * time.Millisecond
+	peerRegistryCloseWait       = 2 * time.Second
 )
 
-var errPeerNotFound = errors.New("paired computer not found")
+var (
+	errPeerNotFound             = errors.New("paired computer not found")
+	errPeerDisconnectIncomplete = errors.New("paired computer disconnect incomplete")
+)
+
+type peerRevokeDisconnectError struct {
+	ID                 string
+	Name               string
+	PendingConnections int
+	Cause              error
+}
+
+func (e *peerRevokeDisconnectError) Error() string {
+	if e.PendingConnections > 0 {
+		return fmt.Sprintf("credential revoked for %s (%s), but %d active connection(s) did not finish disconnecting: %v", e.Name, e.ID, e.PendingConnections, e.Cause)
+	}
+	return fmt.Sprintf("credential revoked for %s (%s), but active session disconnect failed: %v", e.Name, e.ID, e.Cause)
+}
+
+func (e *peerRevokeDisconnectError) Unwrap() error {
+	return errors.Join(errPeerDisconnectIncomplete, e.Cause)
+}
 
 type pairedPeer struct {
 	ID        string    `json:"id"`
@@ -67,9 +99,42 @@ type peerActivityStore struct {
 	Peers   map[string]peerActivity `json:"peers"`
 }
 
-type activeConnectionsFile struct {
-	Link  string         `json:"link"`
-	Peers map[string]int `json:"peers"`
+type activeRegistryFile struct {
+	Link           string `json:"link"`
+	ControlAddress string `json:"controlAddress"`
+	ControlToken   string `json:"controlToken"`
+}
+
+type peerControlRequest struct {
+	Token     string `json:"token"`
+	Action    string `json:"action"`
+	PeerID    string `json:"peerId,omitempty"`
+	TimeoutMs int64  `json:"timeoutMs,omitempty"`
+}
+
+type peerControlReply struct {
+	OK        bool           `json:"ok"`
+	Peers     map[string]int `json:"peers,omitempty"`
+	Remaining int            `json:"remaining,omitempty"`
+	Error     string         `json:"error,omitempty"`
+}
+
+type liveRegistry struct {
+	lockPath string
+	filePath string
+	meta     activeRegistryFile
+}
+
+func ensurePrivateDir(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	if err := mkdirPrivate(path); errors.Is(err, os.ErrExist) {
+		return secureDirectory(path)
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
 func newPeerID() (string, error) {
@@ -283,38 +348,224 @@ func activeConnectionsDir(dir string) string {
 	return filepath.Join(dir, "active-connections")
 }
 
-func activeConnections(dir string) map[string]int {
-	counts := map[string]int{}
-	entries, err := os.ReadDir(activeConnectionsDir(dir))
-	if err != nil {
-		return counts
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".json") {
-			continue
+func isRegistryLockFree(lockPath string) (bool, error) {
+	deadline := time.Now().Add(peerControlCloseGrace)
+	for {
+		if _, err := os.Stat(lockPath); errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		} else if err != nil {
+			if isSharingViolation(err) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			return false, err
 		}
-		stem := strings.TrimSuffix(name, ".json")
-		lock := flock.New(filepath.Join(activeConnectionsDir(dir), stem+".lock"))
+		lock := flock.New(lockPath)
 		free, err := lock.TryLock()
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			if isSharingViolation(err) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			return false, err
 		}
 		if free {
 			_ = lock.Unlock()
+			return true, nil
+		}
+		return false, nil
+	}
+}
+
+func waitRegistryLockFree(lockPath string, grace time.Duration) bool {
+	deadline := time.Now().Add(grace)
+	for {
+		free, err := isRegistryLockFree(lockPath)
+		if err == nil && free {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func inspectLiveRegistriesLocked(dir string) ([]liveRegistry, error) {
+	var live []liveRegistry
+	_, err := withSettingsLock(dir, func(settings) error {
+		var err error
+		live, err = inspectLiveRegistries(dir)
+		return err
+	})
+	return live, err
+}
+
+func inspectLiveRegistries(dir string) ([]liveRegistry, error) {
+	activeDir := activeConnectionsDir(dir)
+	entries, err := os.ReadDir(activeDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	stems := map[string]struct{}{}
+	for _, entry := range entries {
+		if entry.IsDir() {
 			continue
 		}
-		var snapshot activeConnectionsFile
-		if err := load(filepath.Join(activeConnectionsDir(dir), name), &snapshot); err != nil {
+		name := entry.Name()
+		switch {
+		case strings.HasSuffix(name, ".lock"):
+			stems[strings.TrimSuffix(name, ".lock")] = struct{}{}
+		case strings.HasSuffix(name, ".json"):
+			stems[strings.TrimSuffix(name, ".json")] = struct{}{}
+		}
+	}
+	var live []liveRegistry
+	for stem := range stems {
+		lockPath := filepath.Join(activeDir, stem+".lock")
+		filePath := filepath.Join(activeDir, stem+".json")
+		free, err := isRegistryLockFree(lockPath)
+		if err != nil {
+			return nil, fmt.Errorf("inspect active listener %s: %w", stem, err)
+		}
+		if free {
+			_ = os.Remove(filePath)
+			_ = os.Remove(lockPath)
 			continue
 		}
-		for id, count := range snapshot.Peers {
+		var meta activeRegistryFile
+		if err := load(filePath, &meta); err != nil {
+			if freeAgain, checkErr := isRegistryLockFree(lockPath); checkErr == nil && freeAgain {
+				_ = os.Remove(filePath)
+				_ = os.Remove(lockPath)
+				continue
+			}
+			return nil, fmt.Errorf("read active listener %s: %w", stem, err)
+		}
+		if meta.ControlAddress == "" || meta.ControlToken == "" {
+			if freeAgain, checkErr := isRegistryLockFree(lockPath); checkErr == nil && freeAgain {
+				_ = os.Remove(filePath)
+				_ = os.Remove(lockPath)
+				continue
+			}
+			return nil, fmt.Errorf("active listener %s has incomplete control metadata", stem)
+		}
+		live = append(live, liveRegistry{
+			lockPath: lockPath,
+			filePath: filePath,
+			meta:     meta,
+		})
+	}
+	return live, nil
+}
+
+func queryRegistryControl(ctx context.Context, reg liveRegistry, req peerControlRequest) (peerControlReply, bool, error) {
+	req.Token = reg.meta.ControlToken
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", reg.meta.ControlAddress)
+	if err != nil {
+		if waitRegistryLockFree(reg.lockPath, peerControlCloseGrace) {
+			return peerControlReply{OK: true}, true, nil
+		}
+		return peerControlReply{}, false, err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		if waitRegistryLockFree(reg.lockPath, peerControlCloseGrace) {
+			return peerControlReply{OK: true}, true, nil
+		}
+		return peerControlReply{}, false, err
+	}
+	var reply peerControlReply
+	if err := json.NewDecoder(io.LimitReader(conn, peerControlMaxRequestBytes)).Decode(&reply); err != nil {
+		if waitRegistryLockFree(reg.lockPath, peerControlCloseGrace) {
+			return peerControlReply{OK: true}, true, nil
+		}
+		return peerControlReply{}, false, err
+	}
+	return reply, false, nil
+}
+
+func activeConnections(dir string) map[string]int {
+	counts := map[string]int{}
+	registries, err := inspectLiveRegistriesLocked(dir)
+	if err != nil {
+		return counts
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), peerCountsQueryTimeout)
+	defer cancel()
+	for _, reg := range registries {
+		reply, closed, err := queryRegistryControl(ctx, reg, peerControlRequest{Action: "counts"})
+		if err != nil || closed || !reply.OK {
+			continue
+		}
+		for id, count := range reply.Peers {
 			if count > 0 {
 				counts[id] += count
 			}
 		}
 	}
 	return counts
+}
+
+func disconnectRevokedPeer(dir, peerID string, timeout time.Duration) (int, error) {
+	registries, err := inspectLiveRegistriesLocked(dir)
+	if err != nil {
+		return 0, err
+	}
+	if len(registries) == 0 {
+		return 0, nil
+	}
+	const peerControlReplyGrace = 500 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+peerControlReplyGrace)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		pending int
+		errs    []error
+		wg      sync.WaitGroup
+	)
+	timeoutMs := max(timeout.Milliseconds(), 1)
+	for _, reg := range registries {
+		wg.Add(1)
+		go func(reg liveRegistry) {
+			defer wg.Done()
+			reply, closed, err := queryRegistryControl(ctx, reg, peerControlRequest{
+				Action:    "revoke",
+				PeerID:    peerID,
+				TimeoutMs: timeoutMs,
+			})
+			if closed {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s listener: %w", reg.meta.Link, err))
+				return
+			}
+			if !reply.OK || reply.Remaining > 0 {
+				pending += reply.Remaining
+				detail := reply.Error
+				if detail == "" {
+					detail = "active session did not close before timeout"
+				}
+				errs = append(errs, fmt.Errorf("%s listener: %s", reg.meta.Link, detail))
+			}
+		}(reg)
+	}
+	wg.Wait()
+	return pending, errors.Join(errs...)
 }
 
 func buildPairedPeerViews(s settings, activity peerActivityStore, live map[string]int) []pairedPeerView {
@@ -377,6 +628,10 @@ func listPairedPeers(dir string) ([]pairedPeerView, error) {
 }
 
 func revokePairedPeer(dir, id string) (revokePeerResult, error) {
+	return revokePairedPeerWithTimeout(dir, id, peerRevokeDisconnectTimeout)
+}
+
+func revokePairedPeerWithTimeout(dir, id string, disconnectTimeout time.Duration) (revokePeerResult, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return revokePeerResult{}, errPeerNotFound
@@ -405,10 +660,15 @@ func revokePairedPeer(dir, id string) (revokePeerResult, error) {
 	if err != nil {
 		return revokePeerResult{}, err
 	}
+	pending, disconnectErr := disconnectRevokedPeer(dir, id, disconnectTimeout)
 	_ = deletePeerActivity(dir, id)
-	deadline := time.Now().Add(2 * time.Second)
-	for activeConnections(dir)[id] > 0 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	if disconnectErr != nil {
+		return revokePeerResult{}, &peerRevokeDisconnectError{
+			ID:                 id,
+			Name:               removedName,
+			PendingConnections: pending,
+			Cause:              disconnectErr,
+		}
 	}
 	activity, err := readPeerActivity(dir)
 	if err != nil {
@@ -423,61 +683,182 @@ func revokePairedPeer(dir, id string) (revokePeerResult, error) {
 	}, nil
 }
 
+type trackedPeerSession struct {
+	id      uint64
+	peerID  string
+	cancel  context.CancelFunc
+	done    chan struct{}
+	mu      sync.Mutex
+	settled []<-chan struct{}
+}
+
+func (s *trackedPeerSession) attachSettled(ch <-chan struct{}) {
+	if ch == nil {
+		return
+	}
+	s.mu.Lock()
+	s.settled = append(s.settled, ch)
+	s.mu.Unlock()
+}
+
+func (s *trackedPeerSession) waitSettled() {
+	for {
+		s.mu.Lock()
+		pending := s.settled
+		s.settled = nil
+		s.mu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		for _, ch := range pending {
+			<-ch
+		}
+	}
+}
+
+type peerSessionLease struct {
+	registry *peerSessionRegistry
+	session  *trackedPeerSession
+	once     sync.Once
+}
+
+func (l *peerSessionLease) peerID() string {
+	return l.session.peerID
+}
+
+func (l *peerSessionLease) attachTerminal(settled <-chan struct{}) {
+	l.session.attachSettled(settled)
+}
+
+func (l *peerSessionLease) isActive() bool {
+	r := l.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	conns := r.active[l.session.peerID]
+	return conns != nil && conns[l.session.id] == l.session
+}
+
+func (l *peerSessionLease) authorizeTerminal(connCtx context.Context) (settings, error) {
+	if l.registry.beforeTerminalOpen != nil {
+		l.registry.beforeTerminalOpen(l.session.peerID)
+	}
+	return withSettingsLock(l.registry.dir, func(st settings) error {
+		if connCtx != nil && connCtx.Err() != nil {
+			return admissionRefusal("revoked")
+		}
+		if reason := st.admissionError(l.registry.generation, l.registry.link); reason != "" {
+			return admissionRefusal(reason)
+		}
+		if !st.peerAllowed(l.session.peerID) || !l.isActive() {
+			return admissionRefusal("revoked")
+		}
+		return nil
+	})
+}
+
+func (l *peerSessionLease) finish() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.session.waitSettled()
+		l.registry.untrack(l.session)
+	})
+}
+
 type peerSessionRegistry struct {
-	dir        string
-	link       string
-	generation string
-	filePath   string
-	lockPath   string
-	lock       *flock.Flock
-	mu         sync.Mutex
-	next       uint64
-	active     map[string]map[uint64]context.CancelFunc
-	closed     bool
-	stopWatch  context.CancelFunc
-	watchDone  chan struct{}
+	dir                string
+	link               string
+	generation         string
+	filePath           string
+	lockPath           string
+	lock               *flock.Flock
+	ctrlLn             net.Listener
+	controlToken       string
+	ctrlWG             sync.WaitGroup
+	ctrlDone           chan struct{}
+	mu                 sync.Mutex
+	next               uint64
+	active             map[string]map[uint64]*trackedPeerSession
+	closed             bool
+	stopWatch          context.CancelFunc
+	watchDone          chan struct{}
+	beforeAdmit        func(peerID string)
+	afterAdmit         func(peerID string)
+	beforeTerminalOpen func(peerID string)
 }
 
 func newPeerSessionRegistry(parent context.Context, dir, link, generation string) (*peerSessionRegistry, error) {
 	activeDir := activeConnectionsDir(dir)
-	if err := os.MkdirAll(activeDir, 0700); err != nil {
+	if err := ensurePrivateDir(activeDir); err != nil {
 		return nil, err
 	}
-	if err := secureDirectory(activeDir); err != nil {
+	tokenRaw, err := randomBytes(peerControlTokenBytes)
+	if err != nil {
+		return nil, err
+	}
+	controlToken := hex.EncodeToString(tokenRaw)
+	ctrlLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		_ = ctrlLn.Close()
+		return nil, err
+	}
+	if err := watcher.Add(dir); err != nil {
+		_ = watcher.Close()
+		_ = ctrlLn.Close()
 		return nil, err
 	}
 	stem := link + "-" + strings.ToLower(rand.Text()[:12])
 	lockPath := filepath.Join(activeDir, stem+".lock")
 	filePath := filepath.Join(activeDir, stem+".json")
 	lock := flock.New(lockPath)
-	if err := lock.Lock(); err != nil {
-		return nil, err
-	}
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		_ = lock.Unlock()
-		_ = os.Remove(lockPath)
-		return nil, err
-	}
-	if err := watcher.Add(dir); err != nil {
-		_ = watcher.Close()
-		_ = lock.Unlock()
-		_ = os.Remove(lockPath)
-		return nil, err
+	meta := activeRegistryFile{
+		Link:           link,
+		ControlAddress: ctrlLn.Addr().String(),
+		ControlToken:   controlToken,
 	}
 	watchCtx, stopWatch := context.WithCancel(parent)
 	reg := &peerSessionRegistry{
-		dir:        dir,
-		link:       link,
-		generation: generation,
-		filePath:   filePath,
-		lockPath:   lockPath,
-		lock:       lock,
-		active:     map[string]map[uint64]context.CancelFunc{},
-		stopWatch:  stopWatch,
-		watchDone:  make(chan struct{}),
+		dir:          dir,
+		link:         link,
+		generation:   generation,
+		filePath:     filePath,
+		lockPath:     lockPath,
+		lock:         lock,
+		ctrlLn:       ctrlLn,
+		controlToken: controlToken,
+		ctrlDone:     make(chan struct{}),
+		active:       map[string]map[uint64]*trackedPeerSession{},
+		stopWatch:    stopWatch,
+		watchDone:    make(chan struct{}),
 	}
-	_ = reg.writeSnapshotLocked()
+	go reg.serveControl()
+	_, err = withSettingsLock(dir, func(settings) error {
+		if err := lock.Lock(); err != nil {
+			return err
+		}
+		if err := save(filePath, meta); err != nil {
+			_ = lock.Unlock()
+			_ = os.Remove(lockPath)
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		stopWatch()
+		_ = watcher.Close()
+		_ = ctrlLn.Close()
+		<-reg.ctrlDone
+		reg.ctrlWG.Wait()
+		return nil, err
+	}
 	go func() {
 		defer close(reg.watchDone)
 		defer watcher.Close()
@@ -508,65 +889,206 @@ func newPeerSessionRegistry(parent context.Context, dir, link, generation string
 	return reg, nil
 }
 
-func (r *peerSessionRegistry) hasActive() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.active) > 0
+func (r *peerSessionRegistry) serveControl() {
+	defer close(r.ctrlDone)
+	for {
+		conn, err := r.ctrlLn.Accept()
+		if err != nil {
+			return
+		}
+		r.ctrlWG.Add(1)
+		go func(c net.Conn) {
+			defer r.ctrlWG.Done()
+			r.handleControlConn(c)
+		}(conn)
+	}
 }
 
-func (r *peerSessionRegistry) writeSnapshotLocked() error {
+func (r *peerSessionRegistry) handleControlConn(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var req peerControlRequest
+	if err := json.NewDecoder(io.LimitReader(conn, peerControlMaxRequestBytes)).Decode(&req); err != nil {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(r.controlToken)) != 1 {
+		return
+	}
+	var reply peerControlReply
+	switch req.Action {
+	case "counts":
+		reply = peerControlReply{OK: true, Peers: r.snapshotCounts()}
+	case "revoke":
+		timeout := peerRevokeDisconnectTimeout
+		if req.TimeoutMs > 0 {
+			timeout = min(time.Duration(req.TimeoutMs)*time.Millisecond, 10*time.Second)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		remaining, err := r.revokePeer(ctx, req.PeerID)
+		cancel()
+		reply = peerControlReply{
+			OK:        err == nil && remaining == 0,
+			Remaining: remaining,
+		}
+		if err != nil {
+			reply.Error = err.Error()
+		}
+	default:
+		reply = peerControlReply{OK: false, Error: "unknown control action"}
+	}
+	_ = json.NewEncoder(conn).Encode(reply)
+}
+
+func (r *peerSessionRegistry) snapshotCounts() map[string]int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	counts := make(map[string]int, len(r.active))
 	for id, conns := range r.active {
 		if len(conns) > 0 {
 			counts[id] = len(conns)
 		}
 	}
-	return save(r.filePath, activeConnectionsFile{Link: r.link, Peers: counts})
+	return counts
 }
 
-func (r *peerSessionRegistry) track(peerID string, cancel context.CancelFunc) (uint64, bool) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return 0, false
-	}
-	r.next++
-	id := r.next
-	if r.active[peerID] == nil {
-		r.active[peerID] = map[uint64]context.CancelFunc{}
-	}
-	r.active[peerID][id] = cancel
-	r.mu.Unlock()
-
-	st, err := readSettings(r.dir)
-	if err != nil || st.admissionError(r.generation, r.link) != "" || !st.peerAllowed(peerID) {
-		cancel()
-		r.untrack(peerID, id)
-		return 0, false
-	}
-	_ = recordPeerConnected(r.dir, peerID, r.link, time.Now().UTC())
-	r.mu.Lock()
-	if !r.closed {
-		_ = r.writeSnapshotLocked()
-	}
-	r.mu.Unlock()
-	return id, true
-}
-
-func (r *peerSessionRegistry) untrack(peerID string, id uint64) {
+func (r *peerSessionRegistry) activeCount(peerID string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	conns := r.active[peerID]
-	if conns == nil {
-		return
+	return len(r.active[peerID])
+}
+
+func (r *peerSessionRegistry) hasActive() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.active) > 0
+}
+
+func (r *peerSessionRegistry) registerLocked(peerID string, cancel context.CancelFunc) (*peerSessionLease, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, net.ErrClosed
 	}
-	delete(conns, id)
-	if len(conns) == 0 {
-		delete(r.active, peerID)
+	r.next++
+	session := &trackedPeerSession{
+		id:     r.next,
+		peerID: peerID,
+		cancel: cancel,
+		done:   make(chan struct{}),
 	}
-	if !r.closed {
-		_ = r.writeSnapshotLocked()
+	if r.active[peerID] == nil {
+		r.active[peerID] = map[uint64]*trackedPeerSession{}
 	}
+	r.active[peerID][session.id] = session
+	return &peerSessionLease{registry: r, session: session}, nil
+}
+
+func (r *peerSessionRegistry) admitPeer(peerID string, cancel context.CancelFunc) (*peerSessionLease, error) {
+	if r.beforeAdmit != nil {
+		r.beforeAdmit(peerID)
+	}
+	var lease *peerSessionLease
+	_, err := withSettingsLock(r.dir, func(st settings) error {
+		if reason := st.admissionError(r.generation, r.link); reason != "" {
+			return admissionRefusal(reason)
+		}
+		if !st.peerAllowed(peerID) {
+			return errCredential
+		}
+		var err error
+		lease, err = r.registerLocked(peerID, cancel)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = recordPeerConnected(r.dir, peerID, r.link, time.Now().UTC())
+	if r.afterAdmit != nil {
+		r.afterAdmit(peerID)
+	}
+	return lease, nil
+}
+
+func (r *peerSessionRegistry) admitSecret(secret []byte, cancel context.CancelFunc) (*peerSessionLease, byte, error) {
+	if r.beforeAdmit != nil {
+		peekID := ""
+		if st, err := readSettings(r.dir); err == nil {
+			if id, ok := st.matchSecret(secret); ok {
+				peekID = id
+			}
+		}
+		r.beforeAdmit(peekID)
+	}
+	var lease *peerSessionLease
+	code := byte(1)
+	_, err := withSettingsLock(r.dir, func(st settings) error {
+		switch {
+		case !st.methodEnabled(r.link):
+			code = 2
+			return nil
+		case st.Identity.generation() != r.generation:
+			code = 3
+			return nil
+		default:
+			matchedID, matched := st.matchSecret(secret)
+			if !matched {
+				code = 4
+				return nil
+			}
+			var err error
+			lease, err = r.registerLocked(matchedID, cancel)
+			return err
+		}
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	if code != 1 {
+		return nil, code, nil
+	}
+	_ = recordPeerConnected(r.dir, lease.peerID(), r.link, time.Now().UTC())
+	if r.afterAdmit != nil {
+		r.afterAdmit(lease.peerID())
+	}
+	return lease, 1, nil
+}
+
+func (r *peerSessionRegistry) untrack(session *trackedPeerSession) {
+	r.mu.Lock()
+	if conns := r.active[session.peerID]; conns != nil {
+		if conns[session.id] == session {
+			delete(conns, session.id)
+		}
+		if len(conns) == 0 {
+			delete(r.active, session.peerID)
+		}
+	}
+	r.mu.Unlock()
+	close(session.done)
+}
+
+func (r *peerSessionRegistry) revokePeer(ctx context.Context, peerID string) (int, error) {
+	r.mu.Lock()
+	var targets []*trackedPeerSession
+	for _, s := range r.active[peerID] {
+		targets = append(targets, s)
+	}
+	r.mu.Unlock()
+
+	for _, s := range targets {
+		s.cancel()
+	}
+	for _, s := range targets {
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			return r.activeCount(peerID), ctx.Err()
+		}
+	}
+	if remaining := r.activeCount(peerID); remaining > 0 {
+		return remaining, errors.New("revoked peer still has active connections")
+	}
+	return 0, nil
 }
 
 func (r *peerSessionRegistry) enforcePolicy() {
@@ -575,17 +1097,17 @@ func (r *peerSessionRegistry) enforcePolicy() {
 		return
 	}
 	r.mu.Lock()
-	var revoked []context.CancelFunc
+	var revoked []*trackedPeerSession
 	for peerID, conns := range r.active {
 		if !st.peerAllowed(peerID) {
-			for _, cancel := range conns {
-				revoked = append(revoked, cancel)
+			for _, s := range conns {
+				revoked = append(revoked, s)
 			}
 		}
 	}
 	r.mu.Unlock()
-	for _, cancel := range revoked {
-		cancel()
+	for _, s := range revoked {
+		s.cancel()
 	}
 }
 
@@ -597,18 +1119,28 @@ func (r *peerSessionRegistry) close() {
 	<-r.watchDone
 	r.mu.Lock()
 	r.closed = true
-	var cancels []context.CancelFunc
+	var sessions []*trackedPeerSession
 	for _, conns := range r.active {
-		for _, cancel := range conns {
-			cancels = append(cancels, cancel)
+		for _, s := range conns {
+			sessions = append(sessions, s)
 		}
 	}
-	clear(r.active)
 	r.mu.Unlock()
-	for _, cancel := range cancels {
-		cancel()
+	for _, s := range sessions {
+		s.cancel()
 	}
-	_ = os.Remove(r.filePath)
+	waitCtx, stopWait := context.WithTimeout(context.Background(), peerRegistryCloseWait)
+	for _, s := range sessions {
+		select {
+		case <-s.done:
+		case <-waitCtx.Done():
+		}
+	}
+	stopWait()
+	_ = r.ctrlLn.Close()
+	<-r.ctrlDone
+	r.ctrlWG.Wait()
 	_ = r.lock.Unlock()
+	_ = os.Remove(r.filePath)
 	_ = os.Remove(r.lockPath)
 }

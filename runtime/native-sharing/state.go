@@ -136,7 +136,44 @@ func storedSettings(dir string) (settings, error) {
 	return s, err
 }
 func readSettings(dir string) (settings, error) {
-	return editSettings(dir, nil)
+	return withSettingsLock(dir, nil)
+}
+
+func withSettingsLock(dir string, fn func(settings) error) (settings, error) {
+	lock := flock.New(filepath.Join(dir, "settings.lock"))
+	if err := lock.Lock(); err != nil {
+		return settings{}, err
+	}
+	defer lock.Unlock()
+	s, err := storedSettings(dir)
+	if err != nil {
+		return s, err
+	}
+	switch s.Version {
+	case 0:
+		s.Grant = nil
+		s.Identity.Secret, err = randomBytes(secretSize)
+		if err != nil {
+			return s, err
+		}
+		s.Version = 2
+		s.PeerCredentials = true
+		s.LegacyEnabled = false
+		s.Peers = nil
+		s.Revision++
+		if err := writeJSON(filepath.Join(dir, "sharing.json"), s, replaceDurably); err != nil {
+			return s, err
+		}
+	case 2, 3, 4:
+	default:
+		return s, errors.New("unsupported sharing settings version")
+	}
+	if fn != nil {
+		if err := fn(s); err != nil {
+			return s, err
+		}
+	}
+	return s, nil
 }
 
 func editSettings(dir string, edit func(*settings) error) (settings, error) {

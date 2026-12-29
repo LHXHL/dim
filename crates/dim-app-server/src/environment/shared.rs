@@ -43,6 +43,7 @@ use crate::protocol::Empty;
 
 const EXPOSURE_FILE_NAME: &str = "environment-exposure.json";
 const SHARING_PEERS_TIMEOUT: Duration = Duration::from_secs(8);
+const SHARING_REVOKE_TIMEOUT: Duration = Duration::from_secs(12);
 const SHARING_TUNNEL_TIMEOUT: Duration = Duration::from_secs(25);
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_MOUNT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1453,7 +1454,7 @@ impl SharedEnvService {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(SHARING_PEERS_TIMEOUT, command.output())
+        let output = tokio::time::timeout(SHARING_REVOKE_TIMEOUT, command.output())
             .await
             .map_err(|_| {
                 RpcError::service(
@@ -1466,6 +1467,10 @@ impl SharedEnvService {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             let code = if stderr.contains("not found") {
                 "exposure_peer_not_found"
+            } else if stderr.contains("did not finish disconnecting")
+                || stderr.contains("active session disconnect failed")
+            {
+                "exposure_revoke_disconnect_incomplete"
             } else {
                 "exposure_revoke_failed"
             };

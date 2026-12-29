@@ -476,3 +476,47 @@ fn legacy_paired_computer_uses_localized_label_in_zh_cn() {
     assert!(screen.contains("升级前的配对（共用凭据）"), "{screen}");
     assert!(screen.contains("局域网 / Tailscale"), "{screen}");
 }
+
+#[test]
+fn paired_computer_revoke_error_survives_background_peer_refresh() {
+    let mut panel = RemoteAccess::fixture(status());
+    let peer = PairedPeer {
+        id: "peer-stuck".into(),
+        name: "Stuck Laptop".into(),
+        transport: "lan".into(),
+        legacy: false,
+        paired_at: Some("2026-12-29T01:00:00Z".into()),
+        last_connected_at: Some("2026-12-29T05:15:00Z".into()),
+        connected: true,
+        active_connections: 1,
+    };
+    panel.paired_peers = vec![peer.clone()];
+    panel.paired_peers_loaded = true;
+    panel.route(Page::RevokePeer(peer), Some("confirm"));
+
+    let (rtx, rrx) = channel();
+    panel.peers_pending = Some((rrx, true));
+    rtx.send(Err(
+        "credential revoked for Stuck Laptop (peer-stuck), but 1 active connection(s) did not finish disconnecting".into(),
+    ))
+    .unwrap();
+    assert!(panel.tick());
+    assert!(
+        panel
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("did not finish disconnecting"))
+    );
+
+    let (ptx, prx) = channel();
+    panel.peers_pending = Some((prx, false));
+    ptx.send(Ok(Reply::PairedPeers(vec![]))).unwrap();
+    assert!(panel.tick());
+    assert!(
+        panel
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("did not finish disconnecting"))
+    );
+    assert!(drawn(&panel, 120).contains("did not finish disconnecting"));
+}
