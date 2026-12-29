@@ -200,6 +200,52 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn unsupported_prompt_blocks_return_version_specific_errors() {
+    for version in [1, 2] {
+        let (mut h, _controls) = if version == 1 {
+            let (mut h, mut c) = start(Daemon::Script).await;
+            h.initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+                .await;
+            h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+                .await;
+            c.answer("session.create", json!({"sessionId":"session"}))
+                .await;
+            v1_attach(&mut c, 8, false, &[]).await;
+            assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+            (h, c)
+        } else {
+            open(false).await
+        };
+        let audio = json!({"type":"audio","data":"AA==","mimeType":"audio/wav"});
+        let unknown = json!({"type":"_tck_unknown","payload":"tck"});
+        let unsupported = json!({"code":"unsupported_content"});
+        let cases = if version == 1 {
+            [
+                (3, audio, -32001, unsupported),
+                (4, unknown, -32602, Value::Null),
+            ]
+        } else {
+            [
+                (3, audio, -32602, unsupported.clone()),
+                (4, unknown, -32602, unsupported),
+            ]
+        };
+        for (id, block, code, data) in cases {
+            h.request(
+                id,
+                "session/prompt",
+                json!({"sessionId":"session","prompt":[block]}),
+            )
+            .await;
+            let reply = h.answer(id).await;
+            assert_eq!(reply["error"]["code"], code, "v{version} {block}: {reply}");
+            assert_eq!(reply["error"]["data"], data, "v{version} {block}: {reply}");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_a_turn() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "key").await;
