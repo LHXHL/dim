@@ -206,6 +206,23 @@ impl QueueState {
                 }
                 Vec::new()
             }
+            EventKind::InputDeleted(data) => {
+                if let Some(index) = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.id == data.input_id)
+                {
+                    let entry = self.entries.remove(index);
+                    self.queued -= usize::from(matches!(entry.kind, EntryKind::Input { .. }));
+                    if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
+                        self.turn = TurnSlot::Idle;
+                        if !self.ending {
+                            return self.release_next_queue();
+                        }
+                    }
+                }
+                Vec::new()
+            }
             EventKind::InputWithdraw(data) => self.withdraw(&data.input_id, data.steer.clone()),
             _ => Vec::new(),
         }
@@ -310,22 +327,6 @@ impl QueueState {
             )
         })
     }
-    fn disarm(&mut self, id: &str) -> Vec<Decision> {
-        for entry in &mut self.entries {
-            if entry.id == id
-                && let EntryKind::Input { will_open, .. } = &mut entry.kind
-            {
-                *will_open = false;
-            }
-        }
-        if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
-            self.turn = TurnSlot::Idle;
-            if !self.ending {
-                return self.release_next_queue();
-            }
-        }
-        Vec::new()
-    }
     fn release(&mut self, id: &str) -> Vec<Decision> {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
             return Vec::new();
@@ -421,7 +422,6 @@ pub struct InputQueue {
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
     ctx: Ctx,
-    agent_loop: Option<Key<super::AgentLoop>>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
     prompt: Key<crate::prompt::Prompt>,
@@ -564,17 +564,6 @@ pub(crate) fn inspect_for_stop(
     }
 }
 
-pub(crate) fn disarm_input(queue: &InputQueue, input_id: &str) -> Result<Option<u64>> {
-    let mut state = queue.state.lock().unwrap();
-    let decisions = state.disarm(input_id);
-    if decisions.is_empty() {
-        return Ok(None);
-    }
-    let (published, _) = queue.write(&mut state, decisions, queue.timeline.sequence())?;
-    queue.publish(published, state.queued);
-    Ok(Some(published))
-}
-
 #[rutis::service]
 impl InputQueue {
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
@@ -603,10 +592,7 @@ impl InputQueue {
         }
     }
     async fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
-        if matches!(
-            event.kind,
-            EventKind::InputApplied(_) | EventKind::InputDeleted(_)
-        ) {
+        if matches!(event.kind, EventKind::InputApplied(_)) {
             self.publish_ready(&mut self.pending_snapshot.lock().unwrap());
             return Ok(());
         }
@@ -1103,7 +1089,6 @@ pub struct InputQueuePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
-    agent_loop: Option<Key<super::AgentLoop>>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
     prompt: Key<crate::prompt::Prompt>,
@@ -1117,10 +1102,6 @@ impl InputQueuePlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             checks: names.key()?,
-            agent_loop: names
-                .registered::<super::AgentLoop>()
-                .then(|| names.key())
-                .transpose()?,
             skills_branch: Key::of().instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
             prompt: names.key()?,
@@ -1156,7 +1137,6 @@ impl DynPlugin for InputQueuePlugin {
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
                 ctx: ctx.clone(),
-                agent_loop: self.agent_loop.clone(),
                 skills_branch: self.skills_branch.clone(),
                 skills_config: self.skills_config.clone(),
                 prompt: self.prompt.clone(),

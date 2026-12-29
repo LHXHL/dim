@@ -136,7 +136,6 @@ struct Applied {
     id: String,
     sequence: u64,
     mode: InputMode,
-    disarmed: bool,
 }
 impl Applied {
     fn new(event: &AgentEvent, data: &InputAppliedData) -> Self {
@@ -144,7 +143,6 @@ impl Applied {
             id: data.input_id.clone(),
             sequence: event.sequence,
             mode: data.mode.unwrap_or_default(),
-            disarmed: false,
         }
     }
 }
@@ -175,7 +173,7 @@ pub const ALREADY_IN_PROGRESS: &str = "a compaction is already in progress";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopSubmissionAction {
     Turn { turn_id: String, interrupt: u64 },
-    Disarmed,
+    Deleted { sequence: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,13 +185,6 @@ pub enum SubmissionStopOutcome {
 
 pub struct AgentLoop(LoopDriver);
 
-pub(crate) fn is_disarmed(owner: &AgentLoop, input_id: &str) -> bool {
-    match &owner.0 {
-        LoopDriver::Native(native) => native.is_disarmed(input_id),
-        LoopDriver::External(external) => (external.is_disarmed)(input_id),
-    }
-}
-
 enum LoopDriver {
     Native(Arc<NativeAgentLoop>),
     External(ExternalLoop),
@@ -202,13 +193,11 @@ enum LoopDriver {
 type ExternalStop = dyn Fn(&str, String) -> Result<Option<u64>> + Send + Sync;
 type ExternalSubmissionStop =
     dyn Fn(&str, String) -> Result<Option<StopSubmissionAction>> + Send + Sync;
-type ExternalDisarmed = dyn Fn(&str) -> bool + Send + Sync;
 
 struct ExternalLoop {
     observable: Arc<StateCell<LoopSnapshot>>,
     stop_turn: Box<ExternalStop>,
     stop_submission: Box<ExternalSubmissionStop>,
-    is_disarmed: Box<ExternalDisarmed>,
     branch: String,
     lifecycle: CancellationToken,
     branch_lifecycle: Arc<BranchLifecycle>,
@@ -280,14 +269,12 @@ pub fn external_agent_loop(
     + Send
     + Sync
     + 'static,
-    is_disarmed: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Arc<AgentLoop> {
     let branch = branch_lifecycle.identity().branch_id;
     Arc::new(AgentLoop(LoopDriver::External(ExternalLoop {
         observable,
         stop_turn: Box::new(stop_turn),
         stop_submission: Box::new(stop_submission),
-        is_disarmed: Box::new(is_disarmed),
         branch,
         lifecycle,
         branch_lifecycle,
@@ -363,16 +350,9 @@ async fn stop_released(
             let sequence = line.wait_turn_stopped(&turn_id, interrupt).await?;
             Ok(SubmissionStopOutcome::TurnStopped { sequence })
         }
-        Some(StopSubmissionAction::Disarmed) => {
-            let queue = line.service::<input_queue::InputQueue>()?;
-            let sequence = match input_queue::disarm_input(&queue, input_id)? {
-                Some(published) => {
-                    queue.wait_published(published).await?;
-                    line.reached(published).await.map_err(AgentError::from)?;
-                    published
-                }
-                None => line.dispatch().sequence,
-            };
+        Some(StopSubmissionAction::Deleted { sequence }) => {
+            line.context().wait_published(sequence).await?;
+            line.reached(sequence).await.map_err(AgentError::from)?;
             Ok(SubmissionStopOutcome::TurnStopped { sequence })
         }
         None => Ok(SubmissionStopOutcome::None),
@@ -694,13 +674,6 @@ impl NativeAgentLoop {
         }
         Ok(())
     }
-    fn is_disarmed(&self, input_id: &str) -> bool {
-        self.pending
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|input| input.id == input_id && input.disarmed)
-    }
     fn clear_projection(&self) {
         *self.projection.lock().unwrap() = None;
     }
@@ -732,7 +705,6 @@ impl NativeAgentLoop {
             .find(|input| {
                 input.mode != InputMode::Append
                     && input.sequence > interrupted_at
-                    && !input.disarmed
                     && !claimed.contains(&input.id)
             })
             .map(|input| input.id.clone())
@@ -808,19 +780,26 @@ impl NativeAgentLoop {
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();
-        let Some(first) = pending.iter_mut().find(|input| {
+        let Some(index) = pending.iter().position(|input| {
             input.mode != InputMode::Append
                 && input.sequence > interrupted_at
-                && !input.disarmed
                 && !claimed.contains(&input.id)
         }) else {
             return Ok(None);
         };
-        if first.id != input_id {
+        if pending[index].id != input_id {
             return Ok(None);
         }
-        first.disarmed = true;
-        Ok(Some(StopSubmissionAction::Disarmed))
+        let event = self.timeline.append(
+            EventKind::InputDeleted(InputDeletedData {
+                input_id: input_id.to_owned(),
+            })
+            .into(),
+        )?;
+        pending.remove(index);
+        Ok(Some(StopSubmissionAction::Deleted {
+            sequence: event.sequence,
+        }))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
         if slot.is_some()
@@ -1311,7 +1290,6 @@ impl NativeAgentLoop {
                     sequence: sequence
                         .as_u64()
                         .expect("applied sequences are unsigned integers"),
-                    disarmed: false,
                 });
             }
             let Some(next) = reply.next else {
