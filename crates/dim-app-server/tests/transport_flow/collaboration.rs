@@ -2320,6 +2320,15 @@ async fn leader_delegates_and_team_members_communicate() {
         )
         .await;
     assert_ok(&pending);
+    let row = &pending["result"]["requests"][0];
+    let timeline = events(&lead_session).await;
+    let request = timeline
+        .iter()
+        .find(|event| row["eventId"] == event.id)
+        .unwrap();
+    assert!(matches!(request.kind, EventKind::CollaborationRequest(_)));
+    assert_eq!(row["startedAt"], request.create_at);
+    assert_eq!(row["sequence"], request.sequence);
     assert_eq!(
         pending["result"]["requests"][0]["request"]["title"],
         "Wait for review"

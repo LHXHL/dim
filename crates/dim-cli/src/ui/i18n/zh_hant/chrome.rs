@@ -289,6 +289,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} 只接受文字；移除 {label} 後再傳送"
         }
         "e edit · b branch · f fork" => "e 編輯 · b 分支 · f 派生",
+        "[Copy]" => "[複製]",
+        "[Copy with attachments]" => "[複製含附件]",
         "e edit" => "e 編輯",
         "Fork the session before “{message}”?" => "在「{message}」之前派生會話？",
         "Fork the session after the last turn?" => "在最近一個回合之後派生會話？",
@@ -419,6 +421,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "未啟動",
         "Reason: {reason}" => "原因：{reason}",
         "Copied to clipboard" => "已複製到剪貼簿",
+        "Copy shortened for privacy." => "為保護隱私，複製內容已省略部分文字。",
         "Opened link" => "已開啟連結",
         "Link: {url}" => "連結：{url}",
         "Not available" => "無法使用",

@@ -2650,7 +2650,8 @@ pub(super) fn pending_clipboard_allows_file_selection_but_waits_before_submissio
     assert!(expected.ends_with(" appended"));
     press(&mut app, KeyCode::Enter);
     assert!(
-        matches!(sent.borrow().as_slice(), [Command::Submit { text, .. }] if text == &expected)
+        matches!(sent.borrow().as_slice(), [Command::SubmitDraft { parts, submission_id, .. }]
+            if parts == &[DraftPart::Text(expected)] && app.sent_files[submission_id].len() == 2)
     );
 }
 

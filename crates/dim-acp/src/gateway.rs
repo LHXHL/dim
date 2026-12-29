@@ -1244,13 +1244,15 @@ impl Gateway {
         let (target_session, include_subject) = match &ready.detail {
             Ok(dim_agent_types::MemberApprovalDetail::Pending { descriptor, .. }) => {
                 let mut sent = Vec::new();
+                let before = session.v2.subagents.background();
                 let child = session.v2.subagents.ensure_announced(
                     &root,
-                    &ready.approval.branch_id,
                     &descriptor.member.session_id,
                     &descriptor.delegation_id,
+                    &ready.approval.branch_id,
                     &mut sent,
                 );
+                session.subagent_background(before, &mut sent);
                 for item in sent {
                     session.send_subagent(&self.cx, &self.outbox, &root, item)?;
                 }
@@ -4725,14 +4727,11 @@ impl Gateway {
                 for update in session.tool_updates(&notice.event, view, &mut images) {
                     session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
                 }
-                if !recovering {
-                    for sent in session.subagent_updates(
-                        &notice.session_id,
-                        Some(&notice.branch_id),
-                        &notice.event,
-                    ) {
-                        session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
-                    }
+                if !recovering && notice.branch_id == session.projection.branch {
+                    session
+                        .v2
+                        .subagents
+                        .remember_request(&notice.branch_id, &notice.event);
                 }
                 for (input, read) in images {
                     self.load_image(notice.session_id.clone(), input, read);
@@ -5402,14 +5401,10 @@ impl Gateway {
             ) {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
             }
-            if notice.branch_id != session.projection.branch {
-                for sent in session.subagent_updates(
-                    &notice.session_id,
-                    Some(&notice.branch_id),
-                    &notice.event,
-                ) {
-                    session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
-                }
+            for sent in
+                session.subagent_updates(&notice.session_id, Some(&notice.branch_id), &notice.event)
+            {
+                session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
             }
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);

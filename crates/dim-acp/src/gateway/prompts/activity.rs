@@ -819,12 +819,20 @@ impl Session {
                 .subagents
                 .event(root, &self.projection.branch, event, &mut sent),
         }
+        self.subagent_background(before, &mut sent);
+        sent
+    }
+
+    pub(in crate::gateway) fn subagent_background(
+        &mut self,
+        before: Vec<v2::BackgroundWork>,
+        sent: &mut Vec<subagents::Sent>,
+    ) {
         if before != self.v2.subagents.background()
             && let Some(update) = self.background_changed()
         {
             sent.push(subagents::Sent::Parent(update));
         }
-        sent
     }
 
     pub(in crate::gateway) fn project_v2(

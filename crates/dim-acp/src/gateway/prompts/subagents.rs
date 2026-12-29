@@ -2,6 +2,9 @@ use super::*;
 use std::collections::BTreeMap;
 use v2::{BackgroundSubagent, BackgroundWork, SessionUpdate as Update, StateUpdate};
 
+#[cfg(test)]
+mod tests;
+
 pub(in crate::gateway) type Reported = HashMap<String, (Option<StateUpdate>, Option<String>)>;
 
 pub(in crate::gateway) enum Sent {
@@ -12,6 +15,7 @@ pub(in crate::gateway) enum Sent {
 enum Sink<'a> {
     Live(&'a mut Vec<Sent>),
     Replay(&'a mut Vec<Update>),
+    Snapshot,
 }
 
 pub(in crate::gateway) fn child_id(root: &str, member: &str) -> String {
@@ -51,31 +55,183 @@ fn outcome_state(outcome: &dim_agent_types::CollaborationOutcome) -> StateUpdate
     }
 }
 
+#[derive(Default)]
+struct Op {
+    branch: String,
+    title: Option<String>,
+    member: Option<String>,
+    request: Option<(u64, u64)>,
+    delivery: Option<(u64, u64)>,
+    result: Option<(u64, u64)>,
+    outcome: Option<StateUpdate>,
+    pending: bool,
+    live: bool,
+    ended: bool,
+    stale: bool,
+}
+
+impl Op {
+    fn merge(&mut self, other: Self) {
+        self.branch = other.branch;
+        self.title = other.title.or(self.title.take());
+        self.member = other.member.or(self.member.take());
+        self.request = self.request.or(other.request);
+        self.delivery = self.delivery.or(other.delivery);
+        self.result = self.result.or(other.result);
+        self.outcome = self.outcome.take().or(other.outcome);
+        self.ended |= other.ended;
+        self.live = !self.ended && (self.live || other.live);
+        self.pending = other.pending;
+        self.stale &= !other.pending;
+    }
+
+    fn interval(&self) -> Option<(u64, u64)> {
+        Some((
+            self.delivery.or(self.result)?.1,
+            self.result.or(self.delivery)?.1,
+        ))
+    }
+
+    fn strictly_older(&self, other: &Self) -> bool {
+        let superseded = (self.ended || self.stale) && !other.ended && !other.stale;
+        if self.branch == other.branch {
+            return match (
+                self.result.or(self.delivery),
+                other.result.or(other.delivery),
+            ) {
+                (Some(a), Some(b)) => a.0 < b.0,
+                _ => self
+                    .request
+                    .zip(other.request)
+                    .map_or(superseded, |(a, b)| a.0 < b.0),
+            };
+        }
+        match (self.interval(), other.interval()) {
+            (Some(a), Some(b)) => a < b,
+            (Some((start, _)), None) => other.request.is_some_and(|(_, at)| start < at),
+            (None, Some((start, _))) => {
+                self.request.is_none_or(|(_, at)| at <= start)
+                    && (self.ended || self.stale)
+                    && !other.ended
+            }
+            (None, None) => superseded,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Member {
     session: String,
     title: Option<String>,
     announced: bool,
     state: Option<StateUpdate>,
-    state_op: Option<String>,
-    current: Option<String>,
-    position: Option<(String, u64)>,
+    candidates: Vec<String>,
 }
 
 impl Member {
-    fn set_title(&mut self, title: Option<String>) -> Option<String> {
-        let update = title.filter(|t| self.title.as_deref() != Some(t.as_str()));
-        if let Some(t) = &update {
-            self.title = Some(t.clone());
+    fn reconcile(
+        &mut self,
+        ops: &HashMap<String, Op>,
+        incoming: &[String],
+        snapshot: bool,
+        sink: &mut Sink<'_>,
+    ) {
+        let previous = std::mem::take(&mut self.candidates);
+        let active = snapshot && incoming.iter().any(|id| ops[id].pending && !ops[id].ended);
+        for id in previous.iter().filter(|_| !active).chain(incoming) {
+            let op = &ops[id];
+            if self
+                .candidates
+                .iter()
+                .any(|other| other == id || op.strictly_older(&ops[other]))
+            {
+                continue;
+            }
+            self.candidates
+                .retain(|other| !ops[other].strictly_older(op));
+            self.candidates.push(id.clone());
         }
-        update
+        let single = match self.candidates.as_slice() {
+            [] => return,
+            [id] => Some(&ops[id]),
+            ids => ids
+                .iter()
+                .find(|id| {
+                    let op = &ops[*id];
+                    !op.ended
+                        && op.interval().is_some()
+                        && ids.iter().all(|other| {
+                            other == *id
+                                || ops[other].ended && ops[other].interval() == op.interval()
+                        })
+                })
+                .map(|id| &ops[id]),
+        };
+        let state = if self.candidates.iter().all(|id| ops[id].ended) {
+            Some(
+                single
+                    .and_then(|op| op.outcome.clone())
+                    .unwrap_or_else(|| StateUpdate::Idle(v2::IdleStateUpdate::new())),
+            )
+        } else if single.is_some_and(|op| op.live) {
+            Some(StateUpdate::Running(v2::RunningStateUpdate::new()))
+        } else if self.state.is_none()
+            && single.is_some_and(|op| op.delivery.is_none() && !op.pending)
+        {
+            None
+        } else {
+            Some(unknown_state())
+        };
+        let title = single.and_then(|op| op.title.clone());
+        let state_changed = self.state != state;
+        self.state = state;
+        let changed = title.is_some() && title != self.title;
+        if changed {
+            self.title = title;
+        }
+        let was_announced = self.announced;
+        if !was_announced || changed {
+            self.announce(sink);
+        }
+        if let Sink::Live(sent) = sink
+            && (state_changed || changed)
+            && let Some(state) = &self.state
+        {
+            self.report(state.clone(), was_announced && changed, sent);
+        }
+    }
+
+    fn announce(&mut self, sink: &mut Sink<'_>) {
+        let mut announce = v2::SubagentUpdate::new(self.session.clone());
+        if let Some(title) = &self.title {
+            announce = announce.title(title.clone());
+        }
+        match sink {
+            Sink::Live(sent) if !self.announced || self.state.is_none() => {
+                sent.push(Sent::Parent(Update::SubagentUpdate(announce)))
+            }
+            Sink::Replay(updates) => updates.push(Update::SubagentUpdate(announce)),
+            Sink::Live(_) | Sink::Snapshot => return,
+        }
+        self.announced = true;
+    }
+
+    fn report(&self, state: StateUpdate, include_title: bool, sent: &mut Vec<Sent>) {
+        sent.push(Sent::Child(
+            self.session.clone(),
+            Update::StateUpdate(state.clone()),
+        ));
+        let mut mirror = v2::SubagentUpdate::new(self.session.clone()).state(state);
+        if include_title && let Some(title) = &self.title {
+            mirror = mirror.title(title.clone());
+        }
+        sent.push(Sent::Parent(Update::SubagentUpdate(mirror)));
     }
 }
 
 #[derive(Default)]
 pub(in crate::gateway) struct Subagents {
-    pending: HashMap<String, Option<String>>,
-    ops: HashMap<String, String>,
-    ended: HashSet<String>,
+    ops: HashMap<String, Op>,
     members: BTreeMap<String, Member>,
 }
 
@@ -107,20 +263,22 @@ impl Subagents {
     pub(in crate::gateway) fn ensure_announced(
         &mut self,
         root: &str,
-        branch: &str,
         session_id: &str,
         delegation_id: &str,
+        branch: &str,
         sent: &mut Vec<Sent>,
     ) -> String {
-        if let Some(member) = self.members.get(session_id)
-            && member.announced
-        {
-            return member.session.clone();
+        let op = self.op(branch, delegation_id);
+        if !op.ended {
+            op.member = Some(session_id.to_owned());
+            op.stale = false;
+            self.register(root, delegation_id, &mut Sink::Live(sent));
         }
-        let title = self.pending.remove(delegation_id).flatten();
-        self.register(root, branch, 0, session_id, delegation_id, title);
-        self.announce_if_needed(session_id, sent);
-        self.members[session_id].session.clone()
+        let member = self.members.get_mut(session_id).unwrap();
+        if !member.announced {
+            member.announce(&mut Sink::Live(sent));
+        }
+        member.session.clone()
     }
 
     pub(in crate::gateway) fn event(
@@ -140,17 +298,13 @@ impl Subagents {
         event: &Event,
         sent: &mut Vec<Sent>,
     ) {
-        let tracked = match &event.content {
-            EventContent::CollaborationDelivered(data) => {
-                self.pending.contains_key(&data.op_event_id)
-            }
-            EventContent::CollaborationResult(data) => {
-                self.ops.contains_key(&data.request_event_id)
-                    || self.pending.contains_key(&data.request_event_id)
-            }
-            _ => false,
+        let op = match &event.content {
+            EventContent::CollaborationRequest(_) => &event.id,
+            EventContent::CollaborationDelivered(data) => &data.op_event_id,
+            EventContent::CollaborationResult(data) => &data.request_event_id,
+            _ => return,
         };
-        if tracked {
+        if self.ops.contains_key(op) {
             self.event(root, branch, event, sent);
         }
     }
@@ -165,111 +319,82 @@ impl Subagents {
         self.apply_event(root, branch, event, &mut Sink::Replay(updates));
     }
 
-    fn apply_event(&mut self, root: &str, branch: &str, event: &Event, sink: &mut Sink<'_>) {
-        match &event.content {
-            EventContent::CollaborationRequest(data) => {
-                self.pending.insert(event.id.clone(), data.title.clone());
-            }
-            EventContent::CollaborationDelivered(data) => match &data.delivery {
-                dim_agent_types::CollaborationDelivery::Ok { session_id, .. } => {
-                    let title = if let Some(title) = self.pending.remove(&data.op_event_id) {
-                        title
-                    } else if self
-                        .ops
-                        .get(&data.op_event_id)
-                        .is_some_and(|member| member == session_id)
-                        && self.members.get(session_id).is_some_and(|member| {
-                            member.current.as_deref() == Some(data.op_event_id.as_str())
-                                && member.state.is_none()
-                        })
-                    {
-                        None
-                    } else {
-                        return;
-                    };
-                    let title_update = self.register(
-                        root,
-                        branch,
-                        event.sequence,
-                        session_id,
-                        &data.op_event_id,
-                        title,
-                    );
-                    self.emit_announce(session_id, title_update.as_deref(), sink);
-                    if let Some(member) = self.members.get_mut(session_id) {
-                        member.state_op = Some(data.op_event_id.clone());
-                    }
-                    match sink {
-                        Sink::Live(sent) => {
-                            let running = StateUpdate::Running(v2::RunningStateUpdate::new());
-                            self.report(session_id, running, title_update, sent);
-                        }
-                        Sink::Replay(_) => {
-                            if let Some(member) = self.members.get_mut(session_id) {
-                                member.state = Some(unknown_state());
-                            }
-                        }
-                    }
-                }
-                dim_agent_types::CollaborationDelivery::Error { .. } => {
-                    self.pending.remove(&data.op_event_id);
-                }
-            },
-            EventContent::CollaborationResult(data) => {
-                self.ended.insert(data.request_event_id.clone());
-                let (session_id, title_update) =
-                    if let Some(member_id) = self.ops.get(&data.request_event_id) {
-                        (member_id.clone(), None)
-                    } else if let Some(title) = self.pending.remove(&data.request_event_id) {
-                        let title_update = self.register(
-                            root,
-                            branch,
-                            event.sequence,
-                            &data.session_id,
-                            &data.request_event_id,
-                            title,
-                        );
-                        self.emit_announce(&data.session_id, title_update.as_deref(), sink);
-                        (data.session_id.clone(), title_update)
-                    } else {
-                        return;
-                    };
-                if self
-                    .members
-                    .get(&session_id)
-                    .is_none_or(|member| member.current.as_deref() != Some(&data.request_event_id))
-                {
-                    return;
-                }
-                let state = outcome_state(&data.outcome);
-                if let Some(member) = self.members.get_mut(&session_id) {
-                    member.current = None;
-                    member.position = None;
-                    member.state_op = Some(data.request_event_id.clone());
-                }
-                match sink {
-                    Sink::Live(sent) => self.report(&session_id, state, title_update, sent),
-                    Sink::Replay(_) => {
-                        if let Some(member) = self.members.get_mut(&session_id) {
-                            member.state = Some(state);
-                        }
-                    }
-                }
-            }
-            _ => {}
+    fn op(&mut self, branch: &str, id: &str) -> &mut Op {
+        self.ops.entry(id.to_owned()).or_insert_with(|| Op {
+            branch: branch.to_owned(),
+            ..Op::default()
+        })
+    }
+
+    fn register(&mut self, root: &str, id: &str, sink: &mut Sink<'_>) {
+        let (key, op) = self.ops.get_key_value(id).unwrap();
+        let Some(session_id) = &op.member else { return };
+        let member = self
+            .members
+            .entry(session_id.to_owned())
+            .or_insert_with(|| Member {
+                session: child_id(root, session_id),
+                ..Member::default()
+            });
+        member.reconcile(
+            &self.ops,
+            std::slice::from_ref(key),
+            matches!(sink, Sink::Snapshot),
+            sink,
+        );
+    }
+
+    pub(in crate::gateway) fn remember_request(&mut self, branch: &str, event: &Event) {
+        if let EventContent::CollaborationRequest(data) = &event.content {
+            let op = self.op(branch, &event.id);
+            op.request = Some((event.sequence, event.create_at));
+            op.title = data.title.clone();
         }
     }
 
-    pub(in crate::gateway) fn leave_ancestor(&mut self) {
-        for member in self.members.values_mut() {
-            if member.current.is_some() {
-                member.current = None;
-                member.position = None;
-                member.state = None;
-                member.state_op = None;
+    fn apply_event(&mut self, root: &str, branch: &str, event: &Event, sink: &mut Sink<'_>) {
+        let position = Some((event.sequence, event.create_at));
+        let id = match &event.content {
+            EventContent::CollaborationRequest(_) => {
+                self.remember_request(branch, event);
+                &event.id
             }
+            EventContent::CollaborationDelivered(data) => {
+                let dim_agent_types::CollaborationDelivery::Ok { session_id, .. } = &data.delivery
+                else {
+                    self.ops.remove(&data.op_event_id);
+                    return;
+                };
+                let Some(op) = self.ops.get_mut(&data.op_event_id) else {
+                    return;
+                };
+                op.live |= op.delivery.is_none() && !op.ended && matches!(sink, Sink::Live(_));
+                op.delivery = op.delivery.or(position);
+                op.member = Some(session_id.clone());
+                &data.op_event_id
+            }
+            EventContent::CollaborationResult(data) => {
+                let op = self.op(branch, &data.request_event_id);
+                op.result = op.result.or(position);
+                op.member = Some(data.session_id.clone());
+                op.ended = true;
+                op.live = false;
+                op.outcome
+                    .get_or_insert_with(|| outcome_state(&data.outcome));
+                &data.request_event_id
+            }
+            _ => return,
+        };
+        self.register(root, id, sink);
+    }
+
+    pub(in crate::gateway) fn leave_ancestor(&mut self) {
+        self.ops.retain(|_, op| op.ended);
+        for member in self.members.values_mut() {
+            member.candidates.retain(|id| self.ops.contains_key(id));
+            member.state = None;
+            member.reconcile(&self.ops, &[], false, &mut Sink::Snapshot);
         }
-        self.pending.clear();
     }
 
     pub(in crate::gateway) fn sync_pending(
@@ -279,28 +404,22 @@ impl Subagents {
         delegations: &[dim_agent_types::PendingDelegation],
     ) {
         for delegation in delegations {
-            match &delegation.delivery {
-                Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) => {
-                    self.register(
-                        root,
-                        branch,
-                        delegation.sequence,
-                        session_id,
-                        &delegation.event_id,
-                        delegation.request.title.clone(),
-                    );
-                    if let Some(member) = self.members.get_mut(session_id) {
-                        member.state = Some(unknown_state());
-                        member.state_op = Some(delegation.event_id.clone());
-                    }
-                }
-                None => {
-                    self.pending
-                        .entry(delegation.event_id.clone())
-                        .or_insert_with(|| delegation.request.title.clone());
-                }
-                Some(dim_agent_types::CollaborationDelivery::Error { .. }) => {}
+            if matches!(
+                delegation.delivery,
+                Some(dim_agent_types::CollaborationDelivery::Error { .. })
+            ) {
+                continue;
             }
+            let op = self.op(branch, &delegation.event_id);
+            op.request = Some((delegation.sequence, delegation.started_at));
+            op.title = delegation.request.title.clone();
+            op.pending = true;
+            if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
+                &delegation.delivery
+            {
+                op.member = Some(session_id.clone());
+            }
+            self.register(root, &delegation.event_id, &mut Sink::Snapshot);
         }
     }
 
@@ -325,132 +444,43 @@ impl Subagents {
 
     pub(in crate::gateway) fn adopt(
         &mut self,
-        mut snapshot: Self,
+        snapshot: Self,
         checked_branches: &HashMap<String, u64>,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
-        let existing_ids: Vec<String> = self.members.keys().cloned().collect();
-        for member_id in existing_ids {
-            let next = snapshot.members.remove(&member_id);
-            let (report_state, title_update) = {
-                let existing = self.members.get_mut(&member_id).unwrap();
-                match next {
-                    Some(next)
-                        if next
-                            .current
-                            .as_deref()
-                            .is_some_and(|op| self.ended.contains(op)) =>
-                    {
-                        (None, None)
-                    }
-                    Some(next) if next.current.is_some() => {
-                        let same_op = existing.current == next.current;
-                        existing.current = next.current;
-                        existing.position = next.position;
-                        let title = existing.set_title(next.title);
-                        let state = (!same_op || existing.state.is_none())
-                            .then_some(next.state)
-                            .flatten();
-                        if state.is_some() {
-                            existing.state_op = next.state_op.or_else(|| existing.current.clone());
-                        }
-                        (state, title)
-                    }
-                    next => {
-                        let latest_op =
-                            existing.current.as_deref().or(existing.state_op.as_deref());
-                        let snapshot_has_latest =
-                            latest_op.is_none_or(|op| snapshot.ops.contains_key(op));
-                        let ended_offline = matches!(
-                            (&existing.current, &existing.position),
-                            (Some(op), Some((branch, sequence)))
-                                if checked_branches.get(branch)
-                                    .is_some_and(|through| sequence <= through)
-                                    && !snapshot.pending.contains_key(op)
-                        );
-                        if ended_offline {
-                            let op = existing.current.take();
-                            if let Some(op) = &op {
-                                self.ended.insert(op.clone());
-                            }
-                            existing.state_op = op;
-                            existing.position = None;
-                        }
-                        if !ended_offline && existing.current.is_some() {
-                            (None, None)
-                        } else {
-                            let bare_idle = StateUpdate::Idle(v2::IdleStateUpdate::new());
-                            match next {
-                                Some(next) if snapshot_has_latest => {
-                                    if let Some(state) = next.state {
-                                        existing.state_op = next.state_op;
-                                        let title = existing.set_title(next.title);
-                                        let report = (ended_offline
-                                            || existing.state.as_ref() != Some(&state))
-                                        .then_some(state);
-                                        (report, title)
-                                    } else {
-                                        (ended_offline.then_some(bare_idle), None)
-                                    }
-                                }
-                                _ if ended_offline => (Some(bare_idle), None),
-                                Some(next)
-                                    if next.state.is_some()
-                                        && !next
-                                            .state_op
-                                            .as_deref()
-                                            .is_some_and(|op| self.ops.contains_key(op)) =>
-                                {
-                                    (
-                                        (existing.state.as_ref() != Some(&bare_idle))
-                                            .then_some(bare_idle),
-                                        None,
-                                    )
-                                }
-                                _ => (None, None),
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(state) = report_state {
-                let was_announced = self.members[&member_id].announced;
-                self.announce_if_needed(&member_id, &mut sent);
-                self.report(
-                    &member_id,
-                    state,
-                    was_announced.then_some(title_update).flatten(),
-                    &mut sent,
-                );
+        for op in self.ops.values_mut() {
+            op.pending = false;
+        }
+        for (id, op) in snapshot.ops {
+            self.ops.entry(id).or_default().merge(op);
+        }
+        for op in self.ops.values_mut() {
+            if !op.ended
+                && op.member.is_some()
+                && !op.pending
+                && checked_branches.get(&op.branch).is_some_and(|through| {
+                    op.result
+                        .or(op.delivery)
+                        .or(op.request)
+                        .is_none_or(|(seq, _)| seq <= *through)
+                })
+            {
+                op.ended = true;
+                op.live = false;
             }
         }
-        for (op, member_id) in snapshot.ops {
-            self.pending.remove(&op);
-            self.ops.entry(op).or_insert(member_id);
+        for (id, next) in &snapshot.members {
+            self.members.entry(id.clone()).or_insert_with(|| Member {
+                session: next.session.clone(),
+                ..Member::default()
+            });
         }
-        for op in snapshot.ended {
-            self.pending.remove(&op);
-            self.ended.insert(op);
-        }
-        for (op, title) in snapshot.pending {
-            if !self.ops.contains_key(&op) && !self.ended.contains(&op) {
-                self.pending.entry(op).or_insert(title);
-            }
-        }
-        for (member_id, next) in snapshot.members {
-            let state = next.state.clone();
-            self.members.insert(
-                member_id.clone(),
-                Member {
-                    announced: false,
-                    state: None,
-                    ..next
-                },
-            );
-            self.announce_if_needed(&member_id, &mut sent);
-            if let Some(state) = state {
-                self.report(&member_id, state, None, &mut sent);
-            }
+        for (id, member) in &mut self.members {
+            let incoming = snapshot
+                .members
+                .get(id)
+                .map_or(&[][..], |next| next.candidates.as_slice());
+            member.reconcile(&self.ops, incoming, true, &mut Sink::Live(&mut sent));
         }
         sent
     }
@@ -486,18 +516,10 @@ impl Subagents {
             if state_changed {
                 let state = member.state.clone().unwrap();
                 entry.0 = Some(state.clone());
-                sent.push(Sent::Child(
-                    member.session.clone(),
-                    Update::StateUpdate(state.clone()),
-                ));
-                let mut mirror = v2::SubagentUpdate::new(member.session.clone()).state(state);
                 if title_changed {
                     entry.1 = member.title.clone();
-                    if let Some(title) = &member.title {
-                        mirror = mirror.title(title.clone());
-                    }
                 }
-                sent.push(Sent::Parent(Update::SubagentUpdate(mirror)));
+                member.report(state, title_changed, &mut sent);
             } else if title_changed {
                 entry.1 = member.title.clone();
                 if let Some(title) = &member.title {
@@ -512,106 +534,13 @@ impl Subagents {
 
     pub(in crate::gateway) fn disconnected(&mut self) -> Vec<Sent> {
         let mut sent = Vec::new();
+        for op in self.ops.values_mut() {
+            op.live = false;
+            op.stale = !op.ended && op.interval().is_none();
+        }
         for member in self.members.values_mut() {
-            if member.announced
-                && matches!(
-                    member.state,
-                    Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
-                )
-            {
-                let state = unknown_state();
-                member.state = Some(state.clone());
-                sent.push(Sent::Child(
-                    member.session.clone(),
-                    Update::StateUpdate(state.clone()),
-                ));
-                sent.push(Sent::Parent(Update::SubagentUpdate(
-                    v2::SubagentUpdate::new(member.session.clone()).state(state),
-                )));
-            }
+            member.reconcile(&self.ops, &[], false, &mut Sink::Live(&mut sent));
         }
         sent
-    }
-
-    fn register(
-        &mut self,
-        root: &str,
-        branch: &str,
-        sequence: u64,
-        session_id: &str,
-        op_event_id: &str,
-        title: Option<String>,
-    ) -> Option<String> {
-        self.pending.remove(op_event_id);
-        self.ops
-            .insert(op_event_id.to_owned(), session_id.to_owned());
-        if let Some(member) = self.members.get_mut(session_id) {
-            member.current = Some(op_event_id.to_owned());
-            member.position = Some((branch.to_owned(), sequence));
-            let announced = member.announced;
-            return member.set_title(title).filter(|_| announced);
-        }
-        self.members.insert(
-            session_id.to_owned(),
-            Member {
-                session: child_id(root, session_id),
-                title,
-                announced: false,
-                state: None,
-                state_op: None,
-                current: Some(op_event_id.to_owned()),
-                position: Some((branch.to_owned(), sequence)),
-            },
-        );
-        None
-    }
-
-    fn announce_if_needed(&mut self, session_id: &str, sent: &mut Vec<Sent>) {
-        self.emit_announce(session_id, None, &mut Sink::Live(sent));
-    }
-
-    fn emit_announce(&mut self, session_id: &str, title_update: Option<&str>, sink: &mut Sink<'_>) {
-        let Some(member) = self.members.get_mut(session_id) else {
-            return;
-        };
-        if !member.announced {
-            let mut announce = v2::SubagentUpdate::new(member.session.clone());
-            if let Some(title) = &member.title {
-                announce = announce.title(title.clone());
-            }
-            member.announced = true;
-            match sink {
-                Sink::Live(sent) => sent.push(Sent::Parent(Update::SubagentUpdate(announce))),
-                Sink::Replay(updates) => updates.push(Update::SubagentUpdate(announce)),
-            }
-        } else if let Sink::Replay(updates) = sink
-            && let Some(title) = title_update
-        {
-            updates.push(Update::SubagentUpdate(
-                v2::SubagentUpdate::new(member.session.clone()).title(title.to_owned()),
-            ));
-        }
-    }
-
-    fn report(
-        &mut self,
-        session_id: &str,
-        state: StateUpdate,
-        title: Option<String>,
-        sent: &mut Vec<Sent>,
-    ) {
-        let Some(member) = self.members.get_mut(session_id) else {
-            return;
-        };
-        member.state = Some(state.clone());
-        sent.push(Sent::Child(
-            member.session.clone(),
-            Update::StateUpdate(state.clone()),
-        ));
-        let mut mirror = v2::SubagentUpdate::new(member.session.clone()).state(state);
-        if let Some(title) = title {
-            mirror = mirror.title(title);
-        }
-        sent.push(Sent::Parent(Update::SubagentUpdate(mirror)));
     }
 }

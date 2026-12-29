@@ -307,6 +307,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name}은(는) 텍스트만 받습니다. {label}을(를) 지우고 보내세요"
         }
         "e edit · b branch · f fork" => "e 편집 · b 브랜치 · f 포크",
+        "[Copy]" => "[복사]",
+        "[Copy with attachments]" => "[첨부 파일 포함 복사]",
         "e edit" => "e 편집",
         "Fork the session before “{message}”?" => "“{message}” 앞에서 세션을 포크할까요?",
         "Fork the session after the last turn?" => "마지막 턴 뒤에서 세션을 포크할까요?",
@@ -437,6 +439,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "시작 안 함",
         "Reason: {reason}" => "이유: {reason}",
         "Copied to clipboard" => "클립보드에 복사됨",
+        "Copy shortened for privacy." => "개인정보 보호를 위해 일부 내용을 생략하고 복사했습니다.",
         "Opened link" => "링크 열림",
         "Link: {url}" => "링크: {url}",
         "Not available" => "사용 불가",

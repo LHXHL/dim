@@ -181,6 +181,28 @@ fn context_builder(
     builder
 }
 
+pub(super) async fn launch_context_with_store(
+    gate: Option<Arc<CompactionGate>>,
+    mut config: ServerConfig,
+) -> RunningServer {
+    use std::os::unix::fs::PermissionsExt;
+    let builder = context_builder(Some(initial_configuration()), gate);
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-server-test-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a socket directory under /tmp");
+    if config.unix_path.is_none() {
+        config.unix_path = Some(socket_dir.path().join("server.sock"));
+    }
+    let server = serve(builder, config).await.unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
+    server
+}
+
 pub(super) async fn launch_context(gate: Option<Arc<CompactionGate>>) -> RunningServer {
     let persistent = gate.is_some();
     let mut builder = context_builder(Some(initial_configuration()), gate);

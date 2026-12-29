@@ -2060,6 +2060,11 @@ impl App {
     }
 
     pub(super) fn switch_session(&mut self, session_id: String, kind: SwitchKind) {
+        self.copying = None;
+        self.copied = None;
+        if !self.session_id.is_empty() {
+            self.sent_files.clear();
+        }
         if kind != SwitchKind::New {
             self.switches.end(kind);
         }

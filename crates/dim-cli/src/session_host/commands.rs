@@ -39,7 +39,12 @@ impl Worker {
         }
     }
 
-    pub(super) async fn submit_draft(&mut self, mut parts: Vec<DraftPart>, mode: &str) {
+    pub(super) async fn submit_draft(
+        &mut self,
+        mut parts: Vec<DraftPart>,
+        mode: &str,
+        submission_id: String,
+    ) {
         if let Err(error) = prepare_draft(
             &mut self.client,
             &self.session_id,
@@ -55,7 +60,11 @@ impl Worker {
             });
             return;
         }
-        let key = SubmissionKey::new(&self.session_id, &self.focus);
+        let key = SubmissionKey {
+            session_id: self.session_id.clone(),
+            branch_id: self.focus.clone(),
+            submission_id,
+        };
         match self.send_prepared(&key, &parts, mode).await {
             Delivery::Accepted => {}
             Delivery::Refused(message) => self.send(Update::DraftNotSent { parts, message }),
@@ -240,6 +249,7 @@ impl Worker {
                 preparation: Some(_),
                 session: Origin::Session(session),
                 line,
+                ..
             } => {
                 self.send(Update::RemoteDraftPrepared {
                     session: session.clone(),
@@ -284,9 +294,12 @@ impl Worker {
                     result,
                 });
             }
-            Command::SubmitDraft { parts, mode, .. } => {
-                self.submit_draft(parts, mode.as_str()).await
-            }
+            Command::SubmitDraft {
+                parts,
+                mode,
+                submission_id,
+                ..
+            } => self.submit_draft(parts, mode.as_str(), submission_id).await,
             Command::FocusLine(line) => self.focus_line(line).await,
             Command::CloseSide => {
                 self.side = None;
