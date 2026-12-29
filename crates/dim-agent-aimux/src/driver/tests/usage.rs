@@ -473,6 +473,7 @@ async fn relay_chat_write_only_details_do_not_prove_zero_reads() {
     for (protocol, write) in [
         (ModelProtocol::OpenaiChat, Some(256.0)),
         (ModelProtocol::OpenaiCompatible, None),
+        (ModelProtocol::Xai, None),
     ] {
         let usage = streamed_usage(connection(protocol), frames.clone())
             .await
