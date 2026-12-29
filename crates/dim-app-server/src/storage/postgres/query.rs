@@ -1073,7 +1073,7 @@ pub(super) async fn execute_at_head(
     key: &dim_agent_runtime::TimelineKey,
     query: &QuerySpec,
     page: Option<&QueryPage>,
-) -> Result<QueryResult> {
+) -> Result<dim_agent_runtime::TimelineQueryReply> {
     query.validate(page)?;
     if page.is_some_and(|page| page.after.is_some()) {
         return Err(AgentError::InvalidInput(
@@ -1110,7 +1110,12 @@ pub(super) async fn execute_at_head(
         }],
     };
     let plan = Plan::build(&scope, query, page)?;
-    execute_plan(tx, plan, &scope, query, page).await
+    let reply = execute_plan(tx, plan, &scope, query, page).await?;
+    Ok(dim_agent_runtime::TimelineQueryReply {
+        through: head,
+        result: reply.result,
+        next: reply.next,
+    })
 }
 
 async fn execute_plan(

@@ -904,7 +904,7 @@ impl PostgresTimelineStore {
         key: &TimelineKey,
         query: &QuerySpec,
         page: Option<&QueryPage>,
-    ) -> Result<QueryResult> {
+    ) -> Result<dim_agent_runtime::TimelineQueryReply> {
         super::query::execute_at_head(&self.db, key, query, page).await
     }
 }

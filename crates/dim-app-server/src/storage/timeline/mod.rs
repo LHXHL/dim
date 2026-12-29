@@ -1347,7 +1347,7 @@ impl SqliteTimelineStore {
         key: &TimelineKey,
         query: &dim_agent_runtime::QuerySpec,
         page: Option<&dim_agent_runtime::QueryPage>,
-    ) -> Result<dim_agent_runtime::QueryResult> {
+    ) -> Result<dim_agent_runtime::TimelineQueryReply> {
         query.validate(page)?;
         if page.is_some_and(|page| page.after.is_some()) {
             return Err(AgentError::InvalidInput(
@@ -1395,7 +1395,12 @@ impl SqliteTimelineStore {
                     &operation,
                     #[cfg(feature = "testing")]
                     &statistics,
-                );
+                )
+                .map(|reply| dim_agent_runtime::TimelineQueryReply {
+                    through: head,
+                    result: reply.result,
+                    next: reply.next,
+                });
                 drop(snapshot);
                 Ok((result, reader))
             })

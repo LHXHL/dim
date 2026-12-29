@@ -74,6 +74,36 @@ pub(crate) fn generate(root: &Path, existing_declarations: &str) -> Result<Strin
         &[("BranchExternalCursor", "BranchExternalCursor")],
         &mut items,
     )?;
+    collect_named_items(
+        &root.join("crates/dim-agent-capabilities/src/tool_registry/host_config.rs"),
+        &[
+            ("Creation", "HostConfigCreatedData"),
+            ("Origin", "HostConfigOrigin"),
+            ("Settings", "HostConfigSettings"),
+            ("Snapshot", "HostConfigUpdatedData"),
+            ("Mount", "HostConfigAdoptedData"),
+        ],
+        &mut items,
+    )?;
+    collect_named_items(
+        &root.join("crates/dim-agent-runtime/src/config.rs"),
+        &[("InstructionMode", "InstructionMode")],
+        &mut items,
+    )?;
+    collect_named_items(
+        &root.join("crates/dim-agent-capabilities/src/prompt/recovery.rs"),
+        &[
+            ("EntryReference", "PromptEntryReference"),
+            ("RecoveryState", "PromptRecoveryState"),
+            ("Recovered", "PromptStateRecoveredData"),
+        ],
+        &mut items,
+    )?;
+    collect_named_items(
+        &root.join("crates/dim-agent-capabilities/src/context/usage/mod.rs"),
+        &[("Covered", "ContextUsageCoveredData")],
+        &mut items,
+    )?;
 
     let mut emitter = Emitter::new(already_declared, items);
 
@@ -94,17 +124,68 @@ pub(crate) fn generate(root: &Path, existing_declarations: &str) -> Result<Strin
         ("auto-review", "decision", "AutoReviewDecisionRecord"),
         ("goal", "state", "GoalStateData"),
         ("external_agent", "cursor", "BranchExternalCursor"),
+        ("host-config", "created", "HostConfigCreatedData"),
+        ("host-config", "updated", "HostConfigUpdatedData"),
+        ("host-config", "adopted", "HostConfigAdoptedData"),
+        ("prompt-state", "recovered", "PromptStateRecoveredData"),
+        ("context-usage", "covered", "ContextUsageCoveredData"),
     ] {
         let data_ty = emitter.emit_named(payload)?;
         extension_union.push((domain, name, data_ty));
     }
+    if !emitter
+        .already_declared
+        .contains("ContextUsageRecoveredData")
+    {
+        emitter.emitted.push(
+            "export type ContextUsageRecoveredData = import('./plugin.js').BridgeJsonObject & {\n  schema: string\n  source_through: number | bigint\n}\n"
+                .to_owned(),
+        );
+    }
+    extension_union.push((
+        "context-usage",
+        "recovered",
+        "ContextUsageRecoveredData".to_owned(),
+    ));
+    if !emitter
+        .already_declared
+        .contains("PortableImportProvenanceData")
+    {
+        emitter.emitted.push(
+            "export type PortableImportProvenanceData = {\n  formatVersion: number | bigint\n  source: string\n  importedEventCount: number | bigint\n  meaning: string\n  sourceSessionId?: string\n  sourceBranchId?: string\n  cutSeq?: number | bigint\n  exportedAtMs?: number | bigint\n}\n"
+                .to_owned(),
+        );
+    }
+    if !emitter
+        .already_declared
+        .contains("MigrationImportProvenanceData")
+    {
+        emitter.emitted.push(
+            "export type MigrationImportProvenanceData = {\n  version: number | bigint\n  source: string\n  sourceId: string\n  meaning: string\n}\n"
+                .to_owned(),
+        );
+    }
     if !emitter.already_declared.contains("ImportProvenanceData") {
         emitter.emitted.push(
-            "export type ImportProvenanceData = {\n  formatVersion: number | bigint\n  source: string\n  importedEventCount: number | bigint\n  meaning: string\n  sourceSessionId?: string\n  sourceBranchId?: string\n  cutSeq?: number | bigint\n  exportedAtMs?: number | bigint\n}\n"
+            "export type ImportProvenanceData = PortableImportProvenanceData | MigrationImportProvenanceData\n"
                 .to_owned(),
         );
     }
     extension_union.push(("import", "imported", "ImportProvenanceData".to_owned()));
+    if !emitter
+        .already_declared
+        .contains("LegacyMigrationProvenanceData")
+    {
+        emitter.emitted.push(
+            "export type LegacyMigrationProvenanceData = {\n  version: number | bigint\n  source: string\n  sourceSessionId: string\n  meaning: string\n}\n"
+                .to_owned(),
+        );
+    }
+    extension_union.push((
+        "migration",
+        "imported",
+        "LegacyMigrationProvenanceData".to_owned(),
+    ));
 
     let mut out = String::new();
     for decl in &emitter.emitted {
@@ -716,6 +797,21 @@ impl Emitter {
                     }
                     "State" if owner == "GoalStateData" => self.emit_named("GoalEventState"),
                     "Judge" if owner == "GoalStateData" => self.emit_named("GoalEventJudge"),
+                    "Origin" if owner == "HostConfigSettings" => {
+                        self.emit_named("HostConfigOrigin")
+                    }
+                    "Settings" if owner == "HostConfigUpdatedData" => {
+                        self.emit_named("HostConfigSettings")
+                    }
+                    "Creation" if owner == "HostConfigUpdatedData" => {
+                        self.emit_named("HostConfigCreatedData")
+                    }
+                    "RecoveryState" if owner == "PromptStateRecoveredData" => {
+                        self.emit_named("PromptRecoveryState")
+                    }
+                    "EntryReference" if owner == "PromptRecoveryState" => {
+                        self.emit_named("PromptEntryReference")
+                    }
                     other => self.emit_named(other),
                 }
             }

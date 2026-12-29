@@ -4038,7 +4038,7 @@ export interface StoreService {
   /** @throws {StoreErrorThrown} */
   sessionConfig(request: SessionIdRequest): Promise<import('./plugin.js').SessionConfig | null>
   /** @throws {StoreErrorThrown} */
-  query(request: TimelineQueryRequest): Promise<QueryResult>
+  query(request: TimelineQueryRequest): Promise<TimelineQueryReply>
   /** @throws {StoreErrorThrown} */
   metadata(request: SessionIdRequest): Promise<SessionMetadata>
   /** @throws {StoreErrorThrown} */
@@ -5682,7 +5682,75 @@ export type BranchExternalCursor = {
   resumeToken?: string
 }
 
-export type ImportProvenanceData = {
+export type HostConfigCreatedData = {
+  appendBytes: number | bigint | null
+}
+
+export type HostConfigOrigin = "created" | "update" | "text"
+
+export type InstructionMode = "auto" | "off"
+
+export type HostConfigSettings = {
+  tools?: string[]
+  origin?: HostConfigOrigin
+  appendSystemPrompt?: string
+  basePrompt?: string
+  skillsInstructions?: string
+  skills?: string[]
+  projectInstructions?: InstructionMode
+  userInstructions?: InstructionMode
+  projectGeneration?: number | bigint
+  userGeneration?: number | bigint
+}
+
+export type HostConfigUpdatedData = {
+  settings: HostConfigSettings
+  creation: HostConfigCreatedData | null
+}
+
+export type HostConfigAdoptedData = {
+  separated: boolean
+  version: number | bigint
+  tools: string[] | null
+  skills?: string[]
+}
+
+export type TimelinePosition = {
+  branch_id: string
+  sequence: number | bigint
+}
+
+export type PromptEntryReference = {
+  source: string
+  scope: PromptScope
+  event_id: string
+  element_index: number | bigint
+}
+
+export type PromptRecoveryState = {
+  entries: PromptEntryReference[]
+  revision: PromptReference | null
+  system_revision: PromptReference | null
+}
+
+export type PromptStateRecoveredData = {
+  schema: string
+  changed_through: TimelinePosition | null
+  state: PromptRecoveryState
+}
+
+export type ContextUsageCoveredData = {
+  schema: string
+  result_id: string
+  source_through: number | bigint
+}
+
+export type ContextUsageRecoveredData = import('./plugin.js').BridgeJsonObject & {
+  schema: string
+  source_through: number | bigint
+}
+
+export type PortableImportProvenanceData = {
   formatVersion: number | bigint
   source: string
   importedEventCount: number | bigint
@@ -5691,6 +5759,22 @@ export type ImportProvenanceData = {
   sourceBranchId?: string
   cutSeq?: number | bigint
   exportedAtMs?: number | bigint
+}
+
+export type MigrationImportProvenanceData = {
+  version: number | bigint
+  source: string
+  sourceId: string
+  meaning: string
+}
+
+export type ImportProvenanceData = PortableImportProvenanceData | MigrationImportProvenanceData
+
+export type LegacyMigrationProvenanceData = {
+  version: number | bigint
+  source: string
+  sourceSessionId: string
+  meaning: string
 }
 
 export type BranchEventEnvelope = {
@@ -5762,7 +5846,14 @@ export type BuiltinExtensionBranchEvent =
   | (BranchEventEnvelope & { type: "auto-review"; name: "decision"; data: AutoReviewDecisionRecord; context_render?: boolean; context_state?: boolean })
   | (BranchEventEnvelope & { type: "goal"; name: "state"; data: GoalStateData; context_render?: boolean; context_state?: boolean })
   | (BranchEventEnvelope & { type: "external_agent"; name: "cursor"; data: BranchExternalCursor; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "host-config"; name: "created"; data: HostConfigCreatedData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "host-config"; name: "updated"; data: HostConfigUpdatedData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "host-config"; name: "adopted"; data: HostConfigAdoptedData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "prompt-state"; name: "recovered"; data: PromptStateRecoveredData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "context-usage"; name: "covered"; data: ContextUsageCoveredData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "context-usage"; name: "recovered"; data: ContextUsageRecoveredData; context_render?: boolean; context_state?: boolean })
   | (BranchEventEnvelope & { type: "import"; name: "imported"; data: ImportProvenanceData; context_render?: boolean; context_state?: boolean })
+  | (BranchEventEnvelope & { type: "migration"; name: "imported"; data: LegacyMigrationProvenanceData; context_render?: boolean; context_state?: boolean })
 
 export type KnownBranchEvent = CoreBranchEvent | BuiltinExtensionBranchEvent
 

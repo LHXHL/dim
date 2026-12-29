@@ -88,6 +88,65 @@ pub mod testing {
 const RESOURCE_PREFIX: &str = ".dim-file-storage-";
 const LOCK_DIRECTORY: &str = ".dim-file-storage-locks";
 const TEMPORARY_DIRECTORY: &str = ".dim-file-storage-temps";
+const FORMAT_DIRECTORY: &str = ".dim-file-storage-formats";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoredFormat {
+    Raw,
+    VersionedText,
+}
+
+fn read_format_marker(parent: &File, name: &OsString) -> Result<Option<StoredFormat>> {
+    let Some(formats) = native::reserved_directory(parent, OsStr::new(FORMAT_DIRECTORY))? else {
+        return Ok(None);
+    };
+    let mut file = match native::read_user_file(&formats, name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut buf = [0u8; 16];
+    let len = file.read(&mut buf)?;
+    Ok(match &buf[..len] {
+        b"raw" => Some(StoredFormat::Raw),
+        b"vtext" => Some(StoredFormat::VersionedText),
+        _ => None,
+    })
+}
+
+fn write_format_marker(
+    parent: &File,
+    name: &OsString,
+    format: StoredFormat,
+    owner: &Arc<FileStorage>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    native::create_directory(parent, OsStr::new(FORMAT_DIRECTORY))?;
+    native::sync_directory(parent).map_err(FileStorageError::Unsynced)?;
+    let formats = native::reserved_directory(parent, OsStr::new(FORMAT_DIRECTORY))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "format directory missing"))?;
+    let tag: &[u8] = match format {
+        StoredFormat::Raw => b"raw",
+        StoredFormat::VersionedText => b"vtext",
+    };
+    replace_file(
+        &formats,
+        name,
+        Permissions::Private.mode(),
+        owner,
+        cancel,
+        |temp, _, _| {
+            temp.write_all(tag)?;
+            Ok(())
+        },
+    )
+}
+
+fn remove_format_marker(parent: &File, name: &OsStr) -> Result<()> {
+    let Some(formats) = native::reserved_directory(parent, OsStr::new(FORMAT_DIRECTORY))? else {
+        return Ok(());
+    };
+    absent_is_removed(native::remove(&formats, name))
+}
 
 pub(crate) type Result<T> = std::result::Result<T, FileStorageError>;
 
@@ -1150,7 +1209,9 @@ fn remove_entry(
     match physical_lock_waiting(parent, name, owner, cancel) {
         Ok((name, _lock)) => {
             owner.check(cancel)?;
-            Ok(native::remove(parent, &name)?)
+            native::remove(parent, &name)?;
+            let _ = remove_format_marker(parent, &name);
+            Ok(())
         }
         Err(error)
             if !matches!(

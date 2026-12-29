@@ -482,7 +482,7 @@ impl SessionStore {
         key: &dim_agent_runtime::TimelineKey,
         query: &dim_agent_runtime::QuerySpec,
         page: Option<dim_agent_runtime::QueryPage>,
-    ) -> Result<dim_agent_runtime::QueryResult> {
+    ) -> Result<dim_agent_runtime::TimelineQueryReply> {
         match &self.backend {
             SessionBackend::Sqlite(timeline) => {
                 timeline.query_at_head(key, query, page.as_ref()).await

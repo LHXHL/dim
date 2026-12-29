@@ -440,12 +440,20 @@ const coldFlatQuery = await store.query({
   query: { select: { kind: 'events' }, order_by: [] },
   page: { limit: 50 },
 });
+const coldBound: number | bigint = coldFlatQuery.through;
+const coldNextPage = coldFlatQuery.next
+  ? await store.query({
+      scope: { sessionId: at.sessionId, branchId: 'main', through: coldBound },
+      query: { select: { kind: 'events' }, order_by: [] },
+      page: { limit: 50, after: coldFlatQuery.next },
+    })
+  : null;
 const coldKeyedQuery = await store.query({
   scope: { key: { sessionId: at.sessionId, branchId: 'main' } },
   query: { select: { kind: 'count' } },
 });
 const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
-void [rows, listedDefault, coldFlatQuery, coldKeyedQuery];
+void [rows, listedDefault, coldFlatQuery, coldBound, coldNextPage, coldKeyedQuery];
 void store.catalog({ request: { cwd: ['/work', '/other'], limit: 10 }, agent: 'agent', version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
 void store.catalog({ request: { limit: null }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
@@ -1141,6 +1149,48 @@ test('packed BranchEvent union rejects misspelled usage fields with TS2551 and b
   cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
     path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
 
+  const positiveFixture = path.join(directory, 'branch-events-positive.mts');
+  writeFileSync(positiveFixture, `
+import type { BranchEvent } from 'dimcode/plugin';
+
+function inspectBuiltinExtensions(event: BranchEvent) {
+  if (event.type === 'host-config' && event.name === 'updated') {
+    const tools: string[] | undefined = event.data.settings.tools;
+    return tools ?? null;
+  }
+  if (event.type === 'host-config' && event.name === 'created') {
+    const appendBytes: number | bigint | null = event.data.appendBytes;
+    return appendBytes;
+  }
+  if (event.type === 'host-config' && event.name === 'adopted') {
+    const version: number | bigint = event.data.version;
+    return version;
+  }
+  if (event.type === 'import' && event.name === 'imported') {
+    if ('importedEventCount' in event.data) {
+      const count: number | bigint = event.data.importedEventCount;
+      return count;
+    }
+    const sourceId: string = event.data.sourceId;
+    return sourceId;
+  }
+  if (event.type === 'migration' && event.name === 'imported') {
+    const sourceSessionId: string = event.data.sourceSessionId;
+    return sourceSessionId;
+  }
+  if (event.type === 'prompt-state' && event.name === 'recovered') {
+    return event.data.state.entries.length;
+  }
+  if (event.type === 'context-usage' && event.name === 'covered') {
+    return event.data.result_id;
+  }
+  if (event.type === 'context-usage' && event.name === 'recovered') {
+    return event.data.source_through;
+  }
+  return null;
+}
+void inspectBuiltinExtensions;
+`);
   const negativeFixture = path.join(directory, 'branch-events-negative.mts');
   writeFileSync(negativeFixture, `
 import type { BranchEvent, CustomBranchEvent } from 'dimcode/plugin';
@@ -1150,6 +1200,9 @@ function onCoreEvent(event: BranchEvent) {
     const cached: number = event.data.usage.cacheReadTokens ?? 0;
     const bad = event.data.usage.cache_read_tokens;
     return [cached, bad];
+  }
+  if (event.type === 'import' && event.name === 'imported') {
+    return event.data.importedEventCount;
   }
   return null;
 }
@@ -1166,11 +1219,16 @@ const badReserved: BadReservedEvent = {
 void [onCoreEvent, badReserved];
 `);
   const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
+  const positiveChecked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    positiveFixture], { encoding: 'utf8' });
+  assert.equal(positiveChecked.status, 0, positiveChecked.stdout + positiveChecked.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
     negativeFixture], { encoding: 'utf8' });
   const diagnostics = checked.stdout + checked.stderr;
-  assert.notEqual(checked.status, 0, 'expected TypeScript compile failure for misspelled usage field and reserved domain');
+  assert.notEqual(checked.status, 0, 'expected TypeScript compile failure for misspelled usage field, unnarrowed import count, and reserved domain');
   assert.match(diagnostics, /TS2551:.*cache_read_tokens.*cacheReadTokens/, diagnostics);
+  assert.match(diagnostics, /TS2339:.*importedEventCount[\s\S]*MigrationImportProvenanceData/, diagnostics);
   assert.match(diagnostics, /not assignable to type 'never'/, diagnostics);
 });

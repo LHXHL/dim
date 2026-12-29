@@ -1854,11 +1854,11 @@ export interface Sessions {
     fn generated_event_union_covers_core_and_builtin_extension_events_and_sdk_check() {
         let root = crate::root();
         let existing = std::fs::read_to_string(file(&root)).unwrap_or_default();
-        let without_events = existing
-            .split("\nexport type BranchEventEnvelope = {")
-            .next()
-            .unwrap_or(&existing);
-        let generated = crate::events_types::generate(&root, without_events).unwrap();
+        let prefix_end = existing
+            .find("\nexport type BranchServices = {")
+            .and_then(|start| existing[start..].find("\n}\n").map(|end| start + end + 3))
+            .unwrap_or(existing.len());
+        let generated = crate::events_types::generate(&root, &existing[..prefix_end]).unwrap();
         for required in [
             "export type CoreBranchEvent =",
             "export type BuiltinExtensionBranchEvent =",
@@ -1877,6 +1877,15 @@ export interface Sessions {
             "type: \"attachments\"; name: \"referenced\"; data: ReferencedAttachments",
             "type: \"auto-review\"; name: \"decision\"; data: AutoReviewDecisionRecord",
             "type: \"goal\"; name: \"state\"; data: GoalStateData",
+            "type: \"host-config\"; name: \"created\"; data: HostConfigCreatedData",
+            "type: \"host-config\"; name: \"updated\"; data: HostConfigUpdatedData",
+            "type: \"host-config\"; name: \"adopted\"; data: HostConfigAdoptedData",
+            "type: \"import\"; name: \"imported\"; data: ImportProvenanceData",
+            "type: \"migration\"; name: \"imported\"; data: LegacyMigrationProvenanceData",
+            "type: \"prompt-state\"; name: \"recovered\"; data: PromptStateRecoveredData",
+            "type: \"context-usage\"; name: \"recovered\"; data: ContextUsageRecoveredData",
+            "type: \"context-usage\"; name: \"covered\"; data: ContextUsageCoveredData",
+            "export type ImportProvenanceData = PortableImportProvenanceData | MigrationImportProvenanceData",
         ] {
             assert!(
                 generated.contains(required),

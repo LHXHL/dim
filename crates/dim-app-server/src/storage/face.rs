@@ -2,8 +2,8 @@ use super::{MetadataError, SessionMetadata, SessionStore, SqliteStorage, Storage
 use crate::protocol::{Catalog, CatalogResult, PROTOCOL_VERSION};
 use dim_agent_capabilities::host::CancelledFn;
 use dim_agent_runtime::{
-    AgentError, QueryPage, QueryResult, QuerySpec, SessionConfig, TimelineKey, TimelineReadScope,
-    TimelineReadSegment,
+    AgentError, QueryPage, QuerySpec, SessionConfig, TimelineKey, TimelineQueryReply,
+    TimelineReadScope, TimelineReadSegment,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -188,7 +188,7 @@ impl StoreService {
     pub async fn query(
         &self,
         request: TimelineQueryRequest,
-    ) -> std::result::Result<QueryResult, StoreError> {
+    ) -> std::result::Result<TimelineQueryReply, StoreError> {
         let (key, through, segments) = match request.scope {
             StoreQueryScope::Keyed(scope) => (scope.key, scope.through, scope.segments),
             StoreQueryScope::Branch(scope) => (
@@ -207,10 +207,15 @@ impl StoreService {
                     through,
                     segments,
                 };
-                self.store
+                let reply = self
+                    .store
                     .query(&scope, &request.query, request.page)
-                    .await
-                    .map_err(Into::into)
+                    .await?;
+                Ok(TimelineQueryReply {
+                    through,
+                    result: reply.result,
+                    next: reply.next,
+                })
             }
             (Some(through), None) => {
                 let scope = TimelineReadScope {
@@ -224,10 +229,15 @@ impl StoreService {
                     key,
                     through,
                 };
-                self.store
+                let reply = self
+                    .store
                     .query(&scope, &request.query, request.page)
-                    .await
-                    .map_err(Into::into)
+                    .await?;
+                Ok(TimelineQueryReply {
+                    through,
+                    result: reply.result,
+                    next: reply.next,
+                })
             }
             (None, Some(segments)) if !segments.is_empty() => Err(StoreError::InvalidInput {
                 message: "query with explicit segments requires through".into(),
@@ -466,6 +476,7 @@ mod tests {
         }))
         .unwrap();
         let empty_reply = face.query(empty_head_req).await.unwrap();
+        assert_eq!(empty_reply.through, 0);
         let QueryOutput::Events { events } = empty_reply.result else {
             panic!("expected events output");
         };
@@ -481,6 +492,7 @@ mod tests {
         }))
         .unwrap();
         let flat_reply = face.query(flat_req).await.unwrap();
+        assert_eq!(flat_reply.through, 2);
         let QueryOutput::Events { events } = flat_reply.result else {
             panic!("expected events output");
         };
@@ -496,6 +508,7 @@ mod tests {
         }))
         .unwrap();
         let keyed_reply = face.query(keyed_req).await.unwrap();
+        assert_eq!(keyed_reply.through, 3);
         let QueryOutput::Events { events } = keyed_reply.result else {
             panic!("expected events output");
         };
@@ -509,6 +522,7 @@ mod tests {
         }))
         .unwrap();
         let capped_reply = face.query(capped_req).await.unwrap();
+        assert_eq!(capped_reply.through, 2);
         let QueryOutput::Events { events } = capped_reply.result else {
             panic!("expected events output");
         };
@@ -536,7 +550,21 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(first_page.through, 3);
+        let QueryOutput::Events { events: page1 } = first_page.result else {
+            panic!("expected events output");
+        };
+        assert_eq!(
+            page1
+                .iter()
+                .map(|row| row.event.sequence)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         let cursor = first_page.next.expect("cursor for remaining events");
+
+        append_text(&store, "sess-01", "main", 4, "fourth").await;
+
         let continued_err = face
             .query(TimelineQueryRequest {
                 scope: StoreQueryScope::Branch(BranchQueryScope {
@@ -553,12 +581,46 @@ mod tests {
                 },
                 page: Some(QueryPage {
                     limit: NonZeroU64::new(1).unwrap(),
-                    after: Some(cursor),
+                    after: Some(cursor.clone()),
                 }),
             })
             .await
             .unwrap_err();
         assert!(matches!(continued_err, StoreError::InvalidInput { .. }));
+
+        let second_page = face
+            .query(TimelineQueryRequest {
+                scope: StoreQueryScope::Branch(BranchQueryScope {
+                    session_id: "sess-01".into(),
+                    branch_id: "main".into(),
+                    through: Some(first_page.through),
+                }),
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: Vec::new(),
+                    pick: None,
+                    order_by: Vec::new(),
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::new(10).unwrap(),
+                    after: Some(cursor),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(second_page.through, 3);
+        assert!(second_page.next.is_none());
+        let QueryOutput::Events { events: page2 } = second_page.result else {
+            panic!("expected events output");
+        };
+        assert_eq!(
+            page2
+                .iter()
+                .map(|row| row.event.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
 
         if let SessionBackend::Sqlite(timeline) = &store.backend {
             timeline.close().await.unwrap();

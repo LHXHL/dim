@@ -560,3 +560,211 @@ async fn mixing_versioned_text_and_raw_bytes_returns_distinct_errors_without_clo
         expected_envelope
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_json_matching_envelope_round_trips_and_legacy_and_lock_guards_hold() {
+    let directory = Directory::new();
+    let (files, _storage) = mount(&directory.0).await;
+    files
+        .create_directory(NameRequest { name: "fmt".into() })
+        .await
+        .unwrap();
+
+    let envelope_like = br#"{"version":1,"text":"hello"}"#;
+    files
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "fmt/raw-json.json".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(envelope_like),
+            },
+        )
+        .await
+        .unwrap();
+
+    let read_whole = files
+        .read_bytes(NameRequest {
+            name: "fmt/raw-json.json".into(),
+        })
+        .await
+        .unwrap()
+        .expect("raw json bytes");
+    assert_eq!(read_whole.decode().unwrap(), envelope_like);
+
+    let read_page = files
+        .read(Read {
+            name: "fmt/raw-json.json".into(),
+            offset: 0,
+            length: 64,
+        })
+        .await
+        .unwrap();
+    assert_eq!(read_page.data.unwrap().decode().unwrap(), envelope_like);
+
+    let lock_err = files
+        .with_lock(
+            &Ctx::root().unwrap(),
+            WithLock {
+                name: "fmt/raw-json.json".into(),
+            },
+            |_| Box::pin(async { Ok(Some(change(Some("clobber"), Value::Null))) }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(lock_err, PluginFileError::RawFileNotVersionedText(_)),
+        "raw file matching envelope shape must still be rejected by withLock: {lock_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(directory.0.join("fmt/raw-json.json")).unwrap(),
+        envelope_like
+    );
+
+    let legacy_raw = br#"{"version":1,"text":"legacy"}"#;
+    std::fs::write(directory.0.join("fmt/legacy.json"), legacy_raw).unwrap();
+    let legacy_read = files
+        .read_bytes(NameRequest {
+            name: "fmt/legacy.json".into(),
+        })
+        .await
+        .unwrap()
+        .expect("unmarked legacy file remains readable as raw");
+    assert_eq!(legacy_read.decode().unwrap(), legacy_raw);
+
+    let upgraded = files
+        .with_lock(
+            &Ctx::root().unwrap(),
+            WithLock {
+                name: "fmt/legacy.json".into(),
+            },
+            |current| {
+                Box::pin(async move {
+                    assert_eq!(current.as_deref(), Some("legacy"));
+                    Ok(Some(change(Some("upgraded"), json!(current))))
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(upgraded, json!("legacy"));
+    let post_upgrade_err = files
+        .read_bytes(NameRequest {
+            name: "fmt/legacy.json".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        post_upgrade_err,
+        PluginFileError::VersionedTextNotRaw(_)
+    ));
+
+    let listing = files
+        .list(ListRequest {
+            prefix: "fmt".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        listing
+            .iter()
+            .all(|entry| !entry.name.contains(".dim-file-storage-")),
+        "format metadata must stay hidden from list: {listing:?}"
+    );
+
+    files
+        .remove(
+            &Ctx::root().unwrap(),
+            NameRequest {
+                name: "fmt/legacy.json".into(),
+            },
+        )
+        .await
+        .unwrap();
+    files
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "fmt/legacy.json".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(b"reused-raw"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        files
+            .read_bytes(NameRequest {
+                name: "fmt/legacy.json".into(),
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .decode()
+            .unwrap(),
+        b"reused-raw"
+    );
+
+    let (entered, entered_rx) = oneshot::channel();
+    let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+    let (release, released) = oneshot::channel();
+    let released = Arc::new(tokio::sync::Mutex::new(Some(released)));
+    let locker = files.clone();
+    let lock_task = tokio::spawn(async move {
+        locker
+            .with_lock(
+                &Ctx::root().unwrap(),
+                WithLock {
+                    name: "fmt/raced.json".into(),
+                },
+                move |_| {
+                    let entered = entered.clone();
+                    let released = released.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        if let Some(released) = released.lock().await.take() {
+                            let _ = released.await;
+                        }
+                        Ok(Some(change(Some("locked-vtext"), Value::Null)))
+                    })
+                },
+            )
+            .await
+    });
+    entered_rx.await.unwrap();
+
+    let writer = files.clone();
+    let raw_task = tokio::spawn(async move {
+        writer
+            .replace_bytes(
+                &Ctx::root().unwrap(),
+                WriteRequestBytes {
+                    name: "fmt/raced.json".into(),
+                    bytes: dim_agent_capabilities::file_storage::Bytes::new(b"race-raw"),
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(
+        !raw_task.is_finished(),
+        "replace_bytes must wait on the per-file write lock"
+    );
+    release.send(()).unwrap();
+    lock_task.await.unwrap().unwrap();
+    let raced_err = raw_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(raced_err, PluginFileError::VersionedTextNotRaw(_)),
+        "replace_bytes must check destination format under the write lock: {raced_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(directory.0.join("fmt/raced.json")).unwrap(),
+        br#"{"version":1,"text":"locked-vtext"}"#
+    );
+
+    files
+        .remove(&Ctx::root().unwrap(), NameRequest { name: "fmt".into() })
+        .await
+        .unwrap();
+    assert!(!directory.0.join("fmt").exists());
+}

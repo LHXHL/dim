@@ -1,6 +1,6 @@
 use super::{
     Bytes, EntryKind, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget,
-    RootRef, UpdateRequest, WriteRequest,
+    RootRef, StoredFormat, UpdateRequest, WriteRequest,
 };
 use dim_agent_runtime::Names;
 use rutis::Ctx;
@@ -199,70 +199,43 @@ fn versioned_text_not_raw_message(name: &str) -> String {
     )
 }
 
-fn is_versioned_text_envelope(bytes: &[u8]) -> bool {
-    matches!(
-        serde_json::from_slice::<StoredFile>(bytes),
-        Ok(StoredFile {
-            version: FORMAT_VERSION,
-            ..
-        })
-    )
-}
-
-fn decode_text(name: &str, bytes: &[u8]) -> Result<String, PluginFileError> {
-    match serde_json::from_slice::<StoredFile>(bytes) {
-        Ok(StoredFile {
-            version: FORMAT_VERSION,
-            text,
-        }) => Ok(text),
-        Ok(StoredFile { .. }) => Err(PluginFileError::InvalidData),
-        Err(_) => Err(PluginFileError::RawFileNotVersionedText(
+fn decode_versioned_text(
+    name: &str,
+    bytes: &[u8],
+    format: Option<StoredFormat>,
+) -> Result<String, PluginFileError> {
+    match format {
+        Some(StoredFormat::Raw) => Err(PluginFileError::RawFileNotVersionedText(
             raw_file_not_versioned_text_message(name),
         )),
+        Some(StoredFormat::VersionedText) => match serde_json::from_slice::<StoredFile>(bytes) {
+            Ok(StoredFile {
+                version: FORMAT_VERSION,
+                text,
+            }) => Ok(text),
+            _ => Err(PluginFileError::InvalidData),
+        },
+        None => match serde_json::from_slice::<StoredFile>(bytes) {
+            Ok(StoredFile {
+                version: FORMAT_VERSION,
+                text,
+            }) => Ok(text),
+            Ok(StoredFile { .. }) => Err(PluginFileError::InvalidData),
+            Err(_) => Err(PluginFileError::RawFileNotVersionedText(
+                raw_file_not_versioned_text_message(name),
+            )),
+        },
     }
 }
 
-async fn ensure_not_versioned_text(
-    storage: &FileStorage,
-    path: &str,
+fn ensure_raw_destination(
     name: &str,
-) -> Result<(), PluginFileError> {
-    let peek = storage
-        .read(ReadRequest {
-            path: path.to_owned(),
-            offset: Some(0),
-            length: Some(64),
-        })
-        .await
-        .map_err(file_error)?;
-    let Some(prefix) = peek.data else {
-        return Ok(());
-    };
-    if peek.size > super::WHOLE_LIMIT {
-        return Ok(());
-    }
-    let bytes = prefix.decode().map_err(file_error)?;
-    if !bytes.starts_with(b"{") {
-        return Ok(());
-    }
-    let full = if peek.eof {
-        bytes
-    } else {
-        let whole = storage
-            .read(ReadRequest {
-                path: path.to_owned(),
-                offset: None,
-                length: None,
-            })
-            .await
-            .map_err(file_error)?;
-        match whole.data {
-            Some(data) => data.decode().map_err(file_error)?,
-            None => return Ok(()),
-        }
-    };
-    if is_versioned_text_envelope(&full) {
-        return Err(PluginFileError::VersionedTextNotRaw(
+    exists: bool,
+    format: Option<StoredFormat>,
+) -> Result<(), FileError> {
+    if exists && format == Some(StoredFormat::VersionedText) {
+        return Err(FileError::rejected(
+            "versioned_text_not_raw",
             versioned_text_not_raw_message(name),
         ));
     }
@@ -356,7 +329,7 @@ impl PluginFiles {
                 let value = Arc::new(Mutex::new(Value::Null));
                 let slot = value.clone();
                 let change = Arc::new(Mutex::new(Some(change)));
-                FileStorage::update_with_cancel(
+                FileStorage::update_versioned_with_cancel(
                     &files.storage,
                     &cancel,
                     UpdateRequest { path },
@@ -367,11 +340,11 @@ impl PluginFiles {
                         Box::pin(async move {
                             let text = match current {
                                 None => None,
-                                Some(data) => {
+                                Some((data, format)) => {
                                     let bytes = data.decode().map_err(|error| {
                                         FileError::rejected("invalid_data", error.to_string())
                                     })?;
-                                    Some(decode_text(&name, &bytes).map_err(
+                                    Some(decode_versioned_text(&name, &bytes, format).map_err(
                                         |error| match error {
                                             PluginFileError::RawFileNotVersionedText(message) => {
                                                 FileError::rejected(
@@ -429,15 +402,15 @@ impl PluginFiles {
         let cancel = cancel.clone();
         plugin_files
             .run(move |files| async move {
-                ensure_not_versioned_text(&files.storage, &path, &name).await?;
                 let bytes = Arc::new(Mutex::new(Some(bytes)));
-                FileStorage::write_with_cancel(
+                FileStorage::write_raw_checked_with_cancel(
                     &files.storage,
                     &cancel,
                     WriteRequest {
                         path,
                         permissions: Permissions::Private,
                     },
+                    move |exists, format| ensure_raw_destination(&name, exists, format),
                     move || {
                         let bytes = Arc::new(bytes.clone());
                         Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
@@ -464,15 +437,15 @@ impl PluginFiles {
         let cancel = cancel.clone();
         plugin_files
             .run(move |files| async move {
-                ensure_not_versioned_text(&files.storage, &path, &name).await?;
                 let source = source;
-                FileStorage::write_with_cancel(
+                FileStorage::write_raw_checked_with_cancel(
                     &files.storage,
                     &cancel,
                     WriteRequest {
                         path,
                         permissions: Permissions::Private,
                     },
+                    move |exists, format| ensure_raw_destination(&name, exists, format),
                     move || {
                         let source = source();
                         Box::pin(async move { source.await.map_err(to_file_error) })
@@ -541,26 +514,19 @@ impl PluginFiles {
         let name = request.name;
         let path = self.path(&name).await?;
         self.run(move |files| async move {
-            let reply = files
+            let (reply, format) = files
                 .storage
-                .read(ReadRequest {
-                    path: path.clone(),
+                .read_with_format(ReadRequest {
+                    path,
                     offset: Some(request.offset),
                     length: Some(request.length),
                 })
                 .await
                 .map_err(file_error)?;
-            if let Some(ref data) = reply.data {
-                if request.offset == 0 && reply.eof {
-                    let bytes = data.decode().map_err(file_error)?;
-                    if is_versioned_text_envelope(&bytes) {
-                        return Err(PluginFileError::VersionedTextNotRaw(
-                            versioned_text_not_raw_message(&name),
-                        ));
-                    }
-                } else {
-                    ensure_not_versioned_text(&files.storage, &path, &name).await?;
-                }
+            if reply.data.is_some() && format == Some(StoredFormat::VersionedText) {
+                return Err(PluginFileError::VersionedTextNotRaw(
+                    versioned_text_not_raw_message(&name),
+                ));
             }
             Ok(ReadReply {
                 data: reply.data,
@@ -575,22 +541,19 @@ impl PluginFiles {
         let name = request.name;
         let path = self.path(&name).await?;
         self.run(move |files| async move {
-            let reply = files
+            let (reply, format) = files
                 .storage
-                .read(ReadRequest {
+                .read_with_format(ReadRequest {
                     path,
                     offset: None,
                     length: None,
                 })
                 .await
                 .map_err(file_error)?;
-            if let Some(ref data) = reply.data {
-                let bytes = data.decode().map_err(file_error)?;
-                if is_versioned_text_envelope(&bytes) {
-                    return Err(PluginFileError::VersionedTextNotRaw(
-                        versioned_text_not_raw_message(&name),
-                    ));
-                }
+            if reply.data.is_some() && format == Some(StoredFormat::VersionedText) {
+                return Err(PluginFileError::VersionedTextNotRaw(
+                    versioned_text_not_raw_message(&name),
+                ));
             }
             Ok(reply.data)
         })
