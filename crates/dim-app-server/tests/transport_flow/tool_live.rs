@@ -1476,12 +1476,8 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
             }
         }
     };
-    let plain_result = tokio::time::timeout(Duration::from_secs(20), try_ping(plain))
-        .await
-        .unwrap();
-    let live_result = tokio::time::timeout(Duration::from_secs(20), try_ping(slow))
-        .await
-        .unwrap();
+    let plain_result = settled("plain client answered ping", try_ping(plain)).await;
+    let live_result = settled("slow live observer answered ping", try_ping(slow)).await;
     assert!(
         plain_result.is_ok(),
         "plain client failed: {:?}",
@@ -1538,9 +1534,11 @@ async fn interactive_question_survives_tool_binding_reload() {
         )
         .await
     });
-    let first = tokio::time::timeout(Duration::from_secs(10), next_live_notice(&mut client))
-        .await
-        .unwrap();
+    let first = settled(
+        "interactive question entered live waiting",
+        next_live_notice(&mut client),
+    )
+    .await;
     assert_eq!(first.waiting.len(), 1);
 
     let binding = session
@@ -1792,7 +1790,7 @@ fn delayed_approval_recheck_keeps_next_segment_pending_without_flashing_denied_c
             let (entered, ready) = tokio::sync::oneshot::channel();
             let worker = tokio::task::spawn_blocking(move || {
                 entered.send(()).unwrap();
-                held.recv_timeout(Duration::from_secs(8)).is_ok()
+                held.recv_timeout(FLOW_GUARD).is_ok()
             });
             ready.await.unwrap();
 
@@ -2081,16 +2079,18 @@ async fn oversized_live_snapshot_is_skipped_without_stalling_subsequent_notices(
 
     let probe = register("probe", "after-large");
     probe.notify_published();
-    let probe_notice = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = next_live_notice(&mut client).await;
-            if snap.branch_id == "probe" {
-                break snap;
+    let probe_notice = settled(
+        "oversized live snapshot is skipped without stalling subsequent notices",
+        async {
+            loop {
+                let snap = next_live_notice(&mut client).await;
+                if snap.branch_id == "probe" {
+                    break snap;
+                }
             }
-        }
-    })
-    .await
-    .expect("oversized live snapshot must be skipped without stalling subsequent notices");
+        },
+    )
+    .await;
     assert_eq!(probe_notice.waiting.len(), 1);
 
     drop(probe);
@@ -2098,32 +2098,36 @@ async fn oversized_live_snapshot_is_skipped_without_stalling_subsequent_notices(
     drop(small);
     let cleared = read_live(&mut client, &sid, "main").await;
     assert!(cleared.waiting.is_empty());
-    let delivered_cleared = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = next_live_notice(&mut client).await;
-            if snap.branch_id == "main" && snap.revision >= cleared.revision {
-                break snap;
+    let delivered_cleared = settled(
+        "cleared snapshot after oversized snapshot is delivered without resubscribing",
+        async {
+            loop {
+                let snap = next_live_notice(&mut client).await;
+                if snap.branch_id == "main" && snap.revision >= cleared.revision {
+                    break snap;
+                }
             }
-        }
-    })
-    .await
-    .expect("cleared snapshot after oversized snapshot must be delivered without resubscribing");
+        },
+    )
+    .await;
     assert_eq!(delivered_cleared, cleared);
 
     let another = register("main", "another");
     another.notify_published();
     let current = read_live(&mut client, &sid, "main").await;
     assert_eq!(current.waiting.len(), 1);
-    let delivered_next = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = next_live_notice(&mut client).await;
-            if snap.branch_id == "main" && snap.revision >= current.revision {
-                break snap;
+    let delivered_next = settled(
+        "new small snapshot after oversized snapshot is delivered without resubscribing",
+        async {
+            loop {
+                let snap = next_live_notice(&mut client).await;
+                if snap.branch_id == "main" && snap.revision >= current.revision {
+                    break snap;
+                }
             }
-        }
-    })
-    .await
-    .expect("new small snapshot after oversized snapshot must be delivered without resubscribing");
+        },
+    )
+    .await;
     assert_eq!(delivered_next, current);
 
     drop(another);
