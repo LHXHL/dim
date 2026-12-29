@@ -390,7 +390,11 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn active_compactions(&self, through: Option<u64>) -> Vec<Update> {
+    pub(in crate::gateway) fn active_compactions(
+        &self,
+        through: Option<u64>,
+        ended: Option<&HashSet<String>>,
+    ) -> Vec<Update> {
         let mut active: Vec<_> = self
             .v2
             .activity
@@ -403,10 +407,9 @@ impl Session {
         active
             .into_iter()
             .filter(|&start| {
-                !self
-                    .v2
-                    .compaction_ended
-                    .contains(&compaction_id(&self.projection.branch, start))
+                let id = compaction_id(&self.projection.branch, start);
+                !self.v2.compaction_ended.contains(&id)
+                    && !ended.is_some_and(|set| set.contains(&id))
             })
             .map(|start| {
                 compaction_update(

@@ -4847,7 +4847,9 @@ async fn live_compaction_reports_completed_and_failed_before_idle() {
         assert_eq!(idle["stopReason"], stop_reason);
     }
     c.event("main", compacted(18, 10, "completed"));
-    h.barrier(&mut c, 4).await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
 }
 
@@ -4922,7 +4924,53 @@ async fn branch_switch_cancels_open_compaction_and_announces_target_compaction()
     assert_eq!(child_end["status"], "cancelled");
     assert_eq!(update(&mut h, "state_update").await["state"], "idle");
     c.event("main", compacted(13, 10, "completed"));
-    h.barrier(&mut c, 4).await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn returning_to_still_compacting_branch_does_not_reannounce_cancelled_compaction() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    let start = update(&mut h, "compaction_update").await;
+    assert_eq!(start["status"], "in_progress");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    let cancelled = update(&mut h, "compaction_update").await;
+    assert_eq!(cancelled["compactionId"], start["compactionId"]);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+
+    c.event("main", changed("main", 12));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":12,"turn":null}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(
+            12,
+            json!([compacting(10), changed("child", 11), changed("main", 12)]),
+        ),
+    )
+    .await;
+    c.directory("main").await;
+    let running = h.frame().await["params"]["update"].clone();
+    assert_eq!(running["sessionUpdate"], "state_update", "{running}");
+    assert_eq!(running["state"], "running", "{running}");
+
+    c.event("main", compacted(13, 10, "completed"));
+    let idle = h.frame().await["params"]["update"].clone();
+    assert_eq!(idle["sessionUpdate"], "state_update", "{idle}");
+    assert_eq!(idle["state"], "idle", "{idle}");
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
 }
 

@@ -2859,3 +2859,94 @@ async fn fork_copies_history_accepts_prompt_and_replays_on_real_server() {
     observer.finish().await;
     f.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_real_server() {
+    let gate = Arc::new(super::super::branch_context::CompactionGate::default());
+    let server = super::super::branch_context::launch_context(Some(gate.clone())).await;
+    let home = temp_dir("acp-compact-return-");
+    let cwd = home.path().canonicalize().unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let opened = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":cwd,
+                "tools":["branch"],
+                "permissionPolicy":{"allowedTools":["branch"]},
+                "model":{"provider":"mock","modelId":"initial"}
+            }),
+        )
+        .await;
+    assert_ok(&opened);
+    let id = opened["result"]["sessionId"].as_str().unwrap();
+    let main = json!({"sessionId":id,"branchId":"main"});
+    for n in 1..=3 {
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":format!("{}-{n}","hello ".repeat(24))}),
+                )
+                .await,
+        );
+        assert_ok(&native.rpc("session.idle", main.clone()).await);
+    }
+    let at = native.rpc("session.turn.get", main.clone()).await;
+    let branch = native
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at["result"]["through"],"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = json!({"sessionId":id,"branchId":branch["result"]["branch"]["branchId"]});
+    assert_ok(&native.rpc("session.idle", child.clone()).await);
+    assert_ok(&native.rpc("session.idle", main.clone()).await);
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    peer.updates.clear();
+
+    let mut owner = Client::new_version(&server, false, 3).await;
+    let compact = owner.send("session.context.compact", main.clone()).await;
+    settled("compaction started", gate.ready.notified()).await;
+    peer.wait_update(|u| u["state"] == "running").await;
+    assert_ok(&native.rpc("session.branch_set_default", child).await);
+    peer.wait_update(|u| u["state"] == "idle").await;
+    let first = std::mem::take(&mut peer.updates);
+
+    assert_ok(&native.rpc("session.branch_set_default", main).await);
+    peer.wait_update(|u| u["state"] == "running").await;
+    gate.proceed.notify_one();
+    assert_eq!(
+        owner.response(compact).await["result"]["status"],
+        "completed"
+    );
+    peer.wait_update(|u| u["state"] == "idle").await;
+    let later = std::mem::take(&mut peer.updates);
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let first_statuses: Vec<_> = first
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .map(|u| (u["compactionId"].as_str(), u["status"].as_str()))
+        .collect();
+    assert_eq!(first_statuses.len(), 2, "{first_statuses:?}");
+    assert_eq!(first_statuses[0].1, Some("in_progress"));
+    assert_eq!(first_statuses[1].1, Some("cancelled"));
+    assert_eq!(first_statuses[0].0, first_statuses[1].0);
+    let later_compactions: Vec<_> = later
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .collect();
+    assert!(
+        later_compactions.is_empty(),
+        "unexpected compaction_update after return: {later_compactions:?}"
+    );
+}

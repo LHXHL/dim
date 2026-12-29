@@ -1114,7 +1114,7 @@ async fn snapshot(
     let (mut updates, mut questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
         updates = session.v2.tools.calls(false);
-        updates.extend(session.active_compactions(None));
+        updates.extend(session.active_compactions(None, None));
     }
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
@@ -1904,7 +1904,8 @@ impl Gateway {
 
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
-                        updates.extend(session.active_compactions(None));
+                        updates
+                            .extend(session.active_compactions(None, Some(&s.v2.compaction_ended)));
                         let old = if moved {
                             s.switch_v2()
                         } else {
@@ -2415,7 +2416,7 @@ impl Gateway {
                 s.v2.activity.reported = false;
                 s.title_revision = None;
                 let mut updates = s.v2.tools.calls(false);
-                updates.extend(s.active_compactions(Some(s.projection.through)));
+                updates.extend(s.active_compactions(Some(s.projection.through), None));
                 updates
             }
             ResumeState::Snapshot(Snapshot {
@@ -2457,7 +2458,9 @@ impl Gateway {
                             .v2
                             .tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
-                        updates.extend(session.active_compactions(None));
+                        updates.extend(
+                            session.active_compactions(None, Some(&previous.v2.compaction_ended)),
+                        );
                     }
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
