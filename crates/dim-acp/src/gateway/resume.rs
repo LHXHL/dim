@@ -776,7 +776,7 @@ impl<'a> Read<'a> {
         if s.config.methods.contains("session.collaboration.pending") {
             let delegations = self.delegations(rpc).await?;
             s.v2.subagents
-                .sync_pending(self.session_id, self.branch_id, &delegations, false);
+                .sync_pending(self.session_id, self.branch_id, &delegations);
         }
         let updates = if let Some(tasks) = tasks {
             if !replaying && s.config.methods.contains("session.tool.get") {
@@ -1267,7 +1267,7 @@ async fn open_delegations(
         let delegations = Read::new(session_id, &branch.branch_id)
             .delegations(rpc)
             .await?;
-        subagents.sync_pending(session_id, &branch.branch_id, &delegations, true);
+        subagents.sync_pending(session_id, &branch.branch_id, &delegations);
         checked.insert(branch.branch_id.clone());
     }
     Ok(())
