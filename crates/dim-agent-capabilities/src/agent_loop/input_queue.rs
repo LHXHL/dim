@@ -108,13 +108,18 @@ impl TurnSlot {
     }
 }
 
+struct InFlightWithdrawal {
+    sequence: u64,
+    by_submission_stop: bool,
+}
+
 #[derive(Default)]
 struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
     turn: TurnSlot,
     compactions: HashSet<u64>,
-    withdrawing: HashMap<String, u64>,
+    withdrawing: HashMap<String, InFlightWithdrawal>,
     ending: bool,
 }
 impl QueueState {
@@ -531,8 +536,8 @@ pub(crate) fn inspect_for_stop(
         EntryKind::Input {
             released: false, ..
         } => {
-            if let Some(&sequence) = state.withdrawing.get(input_id) {
-                return Ok(StopInspection::WaitWithdrawal(sequence));
+            if let Some(pending) = state.withdrawing.get(input_id) {
+                return Ok(StopInspection::WaitWithdrawal(pending.sequence));
             }
             let command = InputWithdrawData {
                 input_id: input_id.to_owned(),
@@ -544,7 +549,13 @@ pub(crate) fn inspect_for_stop(
             let Some(sequence) = line.append_if_active(EventKind::InputWithdraw(command))? else {
                 return Ok(StopInspection::Ended);
             };
-            state.withdrawing.insert(input_id.to_owned(), sequence);
+            state.withdrawing.insert(
+                input_id.to_owned(),
+                InFlightWithdrawal {
+                    sequence,
+                    by_submission_stop: true,
+                },
+            );
             queue.answers.lock().unwrap().insert(sequence, None);
             Ok(StopInspection::AppendedWithdrawal(sequence))
         }
@@ -843,7 +854,9 @@ impl InputQueue {
             };
             withdrawal = suffix
                 .iter()
-                .find_map(|(id, _)| state.withdrawing.get(id).copied());
+                .filter_map(|(id, _)| state.withdrawing.get(id))
+                .find(|pending| pending.by_submission_stop)
+                .map(|pending| pending.sequence);
             if withdrawal.is_some() || suffix.iter().any(|(id, _)| !loaded.contains_key(id)) {
                 continue;
             }
@@ -1021,7 +1034,10 @@ impl InputQueue {
             state
                 .withdrawing
                 .entry(command.input_id.clone())
-                .or_insert(events[0].sequence);
+                .or_insert(InFlightWithdrawal {
+                    sequence: events[0].sequence,
+                    by_submission_stop: false,
+                });
             self.answers
                 .lock()
                 .unwrap()

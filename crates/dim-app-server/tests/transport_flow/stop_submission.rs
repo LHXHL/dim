@@ -1633,6 +1633,103 @@ async fn concurrent_stops_at_fifo_cap_preserve_linearizable_cancellations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_withdrawal_allows_edit_before_dispatch() {
+    edit_during_ordinary_withdrawal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submission_stop_follows_edit_during_ordinary_withdrawal() {
+    edit_during_ordinary_withdrawal(true).await;
+}
+
+async fn edit_during_ordinary_withdrawal(stop: bool) {
+    use dim_agent_capabilities::agent_loop::input_queue::{InputQueue, InputUpdate, Withdrawal};
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+    use dim_agent_types::{InputMode, InputWithdrawData, ROOT_BRANCH_ID};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = super::deletion::session(&mut client).await;
+    let session = agent.get_session(&sid).unwrap();
+    let mut running = hold_first_preparation(&sid, ROOT_BRANCH_ID);
+    session
+        .submit("A".into(), InputMode::Queue, ROOT_BRANCH_ID)
+        .await
+        .unwrap();
+    settled("first turn running", running.arrived()).await;
+    let submission = uuid::Uuid::new_v4().to_string();
+    let mut params = json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID,"text":"B","mode":"queue"});
+    if stop {
+        params["submissionId"] = json!(submission);
+    }
+    let queued = client.rpc("session.submit", params).await;
+    assert_ok(&queued);
+    let input = queued["result"]["event"]["id"].as_str().unwrap();
+    let line = session.line(ROOT_BRANCH_ID).unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let queue = line.service::<InputQueue>().unwrap();
+    let mut gate = hold_publication(&sid, ROOT_BRANCH_ID, "input/withdraw");
+    let withdraw = queue.withdraw(InputWithdrawData {
+        input_id: input.into(),
+        reason: None,
+        steer: None,
+    });
+    tokio::pin!(withdraw);
+    assert!(futures_util::poll!(&mut withdraw).is_pending());
+    settled("ordinary withdrawal committed", gate.arrived()).await;
+    let through = line.timeline().committed();
+    let edit = queue.update(
+        serde_json::from_value(json!({
+            "inputId":input, "user":{"content":[{"type":"text","text":"edited B"}]},
+        }))
+        .unwrap(),
+    );
+    tokio::pin!(edit);
+    tokio::select! {
+        result = &mut edit => panic!("edit finished before publication: {result:?}"),
+        committed = tokio::time::timeout(Duration::from_secs(5), async {
+            while line.timeline().committed() == through {
+                tokio::task::yield_now().await;
+            }
+        }) => committed.expect("ordinary withdrawal blocked the edit commit"),
+    }
+    gate.release();
+    let updated = settled("edit returned", edit).await.unwrap();
+    let InputUpdate::Updated { input_id, .. } = updated.update else {
+        panic!("{updated:?}")
+    };
+    assert_eq!(
+        settled("withdraw returned", withdraw)
+            .await
+            .unwrap()
+            .withdrawal,
+        Withdrawal::NotHeld
+    );
+    if stop {
+        let stopped = client
+            .rpc(
+                "session.stop",
+                json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID,"submissionId":submission}),
+            )
+            .await;
+        assert_eq!(stopped["result"]["outcome"], "withdrawn", "{stopped}");
+        let events = branch_events(&session, ROOT_BRANCH_ID, ..).await.unwrap();
+        let withdrawn: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::InputWithdraw(data) => Some(data.input_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, [input, input_id.as_str()]);
+    }
+    running.release();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edit_while_stop_waits_still_withdraws_latest_version() {
     use dim_app_server::storage::timeline_testing::hold_publication;
     let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
