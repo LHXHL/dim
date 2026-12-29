@@ -816,7 +816,10 @@ impl App {
             target.runtime.spawn(async move {
                 tokio::select! {
                     _ = send.closed() => return,
-                    _ = tokio::time::timeout(Duration::from_secs(5), message.load(&config, &instance, &session, &branch, sequence)) => {}
+                    _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        message.load(&config, &instance, &session, &branch, sequence),
+                    ) => {}
                 }
                 let _ = send.send(message);
             });
