@@ -608,7 +608,7 @@ fn build_decision_model(
             let Some(preset_name) = preset else {
                 return Err(missing());
             };
-            if aimux_providers::preset::lookup(preset_name).is_none() {
+            if !protocol.supports_decision_model(preset) {
                 return Err(missing());
             }
             let provider = aimux_providers::preset::create(
