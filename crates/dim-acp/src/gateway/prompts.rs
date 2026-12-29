@@ -3,7 +3,7 @@ mod receipts;
 pub(super) mod tools;
 use super::*;
 pub(super) use activity::{ImageRead, InteractionChange};
-use receipts::{Disposition, Receipt, lookup, submit, withdraw};
+use receipts::{Disposition, Receipt, lookup, stop_result, stop_submission, submit};
 use sha2::{Digest, Sha256};
 use std::sync::{
     OnceLock,
@@ -27,6 +27,7 @@ pub(super) struct State {
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
     seen: HashMap<String, Notice>,
+    pub(super) opening: Option<(String, String)>,
     stops: Vec<Stop>,
     close_error: Option<Error>,
     pub(super) close_report: Option<CloseReport>,
@@ -42,6 +43,7 @@ pub(super) enum CloseReport {
 #[derive(PartialEq)]
 enum StopTarget {
     Turn(String),
+    Submission(String),
     Compaction {
         operation: Option<u64>,
         command: Option<Uuid>,
@@ -71,10 +73,13 @@ impl Stop {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StopRequest<'a> {
-    #[serde(flatten)]
-    pub(super) target: Target<'a>,
+    pub(super) session_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) branch_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) turn_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) submission_id: Option<&'a str>,
 }
 
 struct Local {
@@ -166,7 +171,7 @@ struct Operation {
 }
 enum Stage {
     Queued,
-    Sending(Arc<OnceLock<bool>>, CancellationToken),
+    Sending(Arc<OnceLock<bool>>, CancellationToken, bool),
     Reading(Operation),
     Held,
     Retry(Uuid),
@@ -194,14 +199,14 @@ impl Pending {
         self.abort_preparation();
     }
     fn abort_preparation(&self) {
-        if let Stage::Sending(sent, abort) = &self.stage
+        if let Stage::Sending(sent, abort, _) = &self.stage
             && sent.set(false).is_ok()
         {
             abort.cancel();
         }
     }
     fn written(&self) -> bool {
-        self.sent || matches!(&self.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
+        self.sent || matches!(&self.stage, Stage::Sending(sent, _, _) if sent.get() == Some(&true))
     }
     fn operation(&self) -> Option<Uuid> {
         match &self.stage {
@@ -215,7 +220,7 @@ impl Pending {
 pub(crate) enum Action {
     Cancel(Uuid),
     Command(Uuid, Result<Option<String>, Error>, Option<u64>),
-    Stopped(Uuid, Result<(), Error>),
+    Stopped(Uuid, Result<bool, Error>),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
 }
@@ -268,7 +273,7 @@ impl State {
             stop.branch != branch
                 || matches!(stop.stage, StopStage::Sent(_))
                 || match stop.target {
-                    StopTarget::Turn(_) => true,
+                    StopTarget::Turn(_) | StopTarget::Submission(_) => true,
                     StopTarget::Compaction { operation, .. } => !expired(operation),
                 }
         });
@@ -331,6 +336,55 @@ impl State {
         });
     }
 
+    fn stopping_submission(&self, sid: &str) -> bool {
+        self.stops
+            .iter()
+            .any(|stop| matches!(&stop.target, StopTarget::Submission(id) if id == sid))
+    }
+
+    fn push_stop(&mut self, branch: &str, target: StopTarget, waiting: HashSet<Uuid>) {
+        use StopTarget::{Compaction, Submission};
+        for stop in self
+            .stops
+            .iter_mut()
+            .filter(|s| matches!(target, Submission(_)) || s.branch == branch)
+        {
+            if matches!(stop.stage, StopStage::Waiting(_))
+                && (stop.target == target
+                    || matches!(
+                        (&stop.target, &target),
+                        (Compaction { .. }, Compaction { .. })
+                    ))
+            {
+                stop.target = target;
+                stop.stage = StopStage::Waiting(waiting);
+                return;
+            }
+            match (&stop.target, &target) {
+                (
+                    Compaction { operation, command },
+                    Compaction {
+                        operation: selected,
+                        command: local,
+                    },
+                ) => {
+                    if selected.is_some() && operation == selected
+                        || selected.is_none() && command == local
+                    {
+                        return;
+                    }
+                }
+                (a, b) if a == b => return,
+                _ => {}
+            }
+        }
+        self.stops.push(Stop {
+            branch: branch.to_owned(),
+            target,
+            stage: StopStage::Waiting(waiting),
+        });
+    }
+
     fn next_stop<'a>(
         &'a mut self,
         session_id: &'a str,
@@ -376,8 +430,9 @@ impl State {
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
-        let turn_id = match &mut stop.target {
-            StopTarget::Turn(id) => Some(id.as_str()),
+        let (branch_id, turn_id, submission_id) = match &mut stop.target {
+            StopTarget::Turn(id) => (Some(stop.branch.as_str()), Some(id.as_str()), None),
+            StopTarget::Submission(id) => (None, None, Some(id.as_str())),
             StopTarget::Compaction { operation, command } => {
                 *operation = manual;
                 if let Some(local) = self.commands.front()
@@ -385,17 +440,16 @@ impl State {
                 {
                     local.cancel.cancel();
                 }
-                None
+                (Some(stop.branch.as_str()), None, None)
             }
         };
         Some((
             token,
             StopRequest {
-                target: Target {
-                    session_id,
-                    branch_id: &stop.branch,
-                },
+                session_id,
+                branch_id,
                 turn_id,
+                submission_id,
             },
         ))
     }
@@ -409,18 +463,20 @@ impl State {
         }
         self.close_error = None;
         self.seen.clear();
+        self.opening = None;
         self.stops.retain(|stop| {
             matches!(stop.stage, StopStage::Waiting(_))
-                && !matches!(
+                && matches!(
                     stop.target,
-                    StopTarget::Compaction {
-                        operation: None,
-                        ..
-                    }
+                    StopTarget::Turn(_)
+                        | StopTarget::Compaction {
+                            operation: Some(_),
+                            ..
+                        }
                 )
         });
         for p in &mut self.pending {
-            if let Stage::Sending(sent, abort) = &p.stage {
+            if let Stage::Sending(sent, abort, _) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);
                 abort.cancel();
                 if p.sent && p.key.is_none() {
@@ -438,13 +494,24 @@ impl State {
             };
         }
     }
-    fn observe(&mut self, i: usize, mut notice: Notice) -> Result<(), Error> {
+    fn observe(
+        &mut self,
+        i: usize,
+        mut notice: Notice,
+        session: &str,
+        track_opening: bool,
+    ) -> Result<(), Error> {
         loop {
             let p = &mut self.pending[i];
             let input = p.input.as_mut().unwrap();
             match notice {
                 Notice::Released => {
                     let id = input.id.clone();
+                    if track_opening {
+                        let branch = input.branch.clone();
+                        let sid = p.sid(session);
+                        self.opening.get_or_insert((branch, sid));
+                    }
                     return self.finish(i, Ok(id));
                 }
                 Notice::Deleted(Some(next)) => {
@@ -523,11 +590,11 @@ impl State {
         }
     }
 
-    pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
+    pub(super) fn event(&mut self, notice: &EventNotice, track_opening: bool) -> Result<(), Error> {
         if let EventContent::Input(d) = &notice.event.content
             && let Some(sid) = &d.submission_id
             && let Some(i) = self.pending.iter().position(|p| {
-                matches!(&p.stage, Stage::Sending(sent, _) if sent.get() == Some(&true))
+                matches!(&p.stage, Stage::Sending(sent, _, _) if sent.get() == Some(&true))
                     && p.sid(&notice.session_id) == *sid
             })
         {
@@ -546,25 +613,35 @@ impl State {
                 notice.branch_id.clone(),
                 notice.event.id.clone(),
                 Origin::Inserted,
+                &notice.session_id,
+                track_opening,
             )?;
         }
         self.observe_submission(&notice.event);
         if self.pending.is_empty() {
             return Ok(());
         }
-        let (id, notice) = match &notice.event.content {
+        let (id, kind) = match &notice.event.content {
             EventContent::InputApplied(d) => (&d.input_id, Notice::Released),
             EventContent::InputDeleted(d) => (&d.input_id, Notice::Deleted(d.replaced_by.clone())),
             _ => return Ok(()),
         };
         if let Some(i) = self.pending.iter().position(|p| p.holds(id)) {
-            self.observe(i, notice)
+            self.observe(i, kind, &notice.session_id, track_opening)
         } else {
-            self.seen.entry(id.clone()).or_insert(notice);
+            self.seen.entry(id.clone()).or_insert(kind);
             Ok(())
         }
     }
-    fn bind(&mut self, i: usize, branch: String, id: String, origin: Origin) -> Result<(), Error> {
+    fn bind(
+        &mut self,
+        i: usize,
+        branch: String,
+        id: String,
+        origin: Origin,
+        session: &str,
+        track_opening: bool,
+    ) -> Result<(), Error> {
         let p = &mut self.pending[i];
         if !p.holds(&id) {
             p.withdraw_failed = None;
@@ -578,7 +655,7 @@ impl State {
         });
         p.stage = Stage::Held;
         if let Some(notice) = early {
-            self.observe(i, notice)?;
+            self.observe(i, notice, session, track_opening)?;
         }
         Ok(())
     }
@@ -597,6 +674,7 @@ impl State {
         Ok(())
     }
     pub(super) fn abandon(&mut self) -> Result<(), Error> {
+        self.opening = None;
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -618,18 +696,21 @@ impl State {
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
             if p.operation().is_some() {
+                let sid = p.sid(id);
+                self.stops
+                    .retain(|stop| !matches!(&stop.target, StopTarget::Submission(s) if *s == sid));
                 if matches!(p.stage, Stage::Sending(..)) && p.written() {
                     self.awaiting_receipt.insert(
                         p.token,
                         Outstanding {
                             keyed: p.key.is_some(),
                             input: None,
-                            submission: p.sid(id),
+                            submission: sid.clone(),
                             timed_out: true,
                         },
                     );
                 }
-                self.finish(i, Err(submission_unknown(id, &p.sid(id))))?;
+                self.finish(i, Err(submission_unknown(id, &sid)))?;
             }
         }
         Ok(())
@@ -669,78 +750,56 @@ impl Session {
         let v = &mut self.v2;
         let branch = &self.projection.branch;
         v.cancel_pending();
-        let (branch, target) = if let Some(next) = &v.destination {
-            let (Some(branch), Some(turn)) = (&next.branch, &next.turn) else {
-                return;
-            };
-            (branch, StopTarget::Turn(turn.clone()))
-        } else if v
-            .switching
+        let waiting = |v: &State, branch: &str| {
+            v.pending
+                .iter()
+                .filter(|p| p.queued_on(branch))
+                .map(|p| p.token)
+                .collect()
+        };
+        if let Some(next) = &v.destination {
+            if let (Some(branch), Some(turn)) = (&next.branch, &next.turn) {
+                let branch = branch.clone();
+                let target = StopTarget::Turn(turn.clone());
+                let wait = waiting(v, &branch);
+                v.push_stop(&branch, target, wait);
+            }
+            return;
+        }
+        if v.switching
             .as_ref()
             .is_some_and(|switch| !switch.reconnecting())
         {
             return;
-        } else if let Some(turn) = &self.projection.turn {
-            (branch, StopTarget::Turn(turn.clone()))
-        } else {
-            let running = v.activity.manual();
-            let command = v
-                .commands
-                .front()
-                .and_then(|local| local.sent_compaction(branch));
-            if command.is_none() && running.is_none() {
-                return;
-            }
-            (
+        }
+        if let Some(turn) = &self.projection.turn {
+            let wait = waiting(v, branch);
+            v.push_stop(branch, StopTarget::Turn(turn.clone()), wait);
+            return;
+        }
+        if let Some((open_branch, sid)) = &v.opening
+            && open_branch == branch
+        {
+            let sid = sid.clone();
+            let wait = waiting(v, branch);
+            v.push_stop(branch, StopTarget::Submission(sid), wait);
+        }
+        let running = v.activity.manual();
+        let command = v
+            .commands
+            .front()
+            .and_then(|local| local.sent_compaction(branch));
+        if command.is_some() || running.is_some() {
+            let wait = waiting(v, branch);
+            v.push_stop(
                 branch,
                 StopTarget::Compaction {
                     operation: running.or(v.activity.pending_manual),
                     command,
                 },
-            )
-        };
-        let waiting = v
-            .pending
-            .iter()
-            .filter(|p| p.queued_on(branch))
-            .map(|p| p.token)
-            .collect();
-        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
-            use StopTarget::Compaction;
-            if matches!(stop.stage, StopStage::Waiting(_))
-                && (stop.target == target
-                    || matches!(
-                        (&stop.target, &target),
-                        (Compaction { .. }, Compaction { .. })
-                    ))
-            {
-                stop.target = target;
-                stop.stage = StopStage::Waiting(waiting);
-                return;
-            }
-            match (&stop.target, &target) {
-                (
-                    Compaction { operation, command },
-                    Compaction {
-                        operation: selected,
-                        command: local,
-                    },
-                ) => {
-                    if selected.is_some() && operation == selected
-                        || selected.is_none() && command == local
-                    {
-                        return;
-                    }
-                }
-                (a, b) if a == b => return,
-                _ => {}
-            }
+                wait,
+            );
         }
-        v.stops.push(Stop {
-            branch: branch.clone(),
-            target,
-            stage: StopStage::Waiting(waiting),
-        });
     }
 
     pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
@@ -942,12 +1001,23 @@ impl Gateway {
                 return Ok(());
             }
             let received = s.received_through();
+            let branch = s.projection.branch.clone();
             let v = &mut s.v2;
             for i in (0..v.pending.len()).rev() {
+                if v.pending[i].cancelled
+                    && let Stage::Sending(sent, _, stopped) = &mut v.pending[i].stage
+                    && !*stopped
+                    && sent.get() == Some(&true)
+                {
+                    *stopped = true;
+                    let sid = v.pending[i].sid(&id);
+                    v.push_stop(&branch, StopTarget::Submission(sid), HashSet::new());
+                    continue 'drive;
+                }
                 let (prior, rest) = v.pending.split_at_mut(i);
                 let p = &mut rest[0];
                 let cancelled = p.cancelled;
-                let mut job = None;
+                let mut stop = false;
                 match p.stage {
                     Stage::Queued => {
                         if let Some(mid) = p.key.as_ref().and_then(|key| v.done.get(key)) {
@@ -963,11 +1033,14 @@ impl Gateway {
                         }
                     }
                     Stage::Held | Stage::Retry(_) if cancelled && p.withdraw_failed.is_none() => {
-                        let input = p.input.as_ref().unwrap();
-                        job = Some((input.branch.clone(), input.id.clone()));
+                        stop = true;
                     }
                     Stage::Held if p.input.as_ref().unwrap().unchecked => {}
                     _ => continue,
+                }
+                let sid = p.sid(&id);
+                if stop && v.stopping_submission(&sid) {
+                    continue;
                 }
                 let token = Uuid::new_v4();
                 let done = CancellationToken::new();
@@ -975,8 +1048,7 @@ impl Gateway {
                     id: token,
                     _cancel: done.clone().drop_guard(),
                 };
-                let sid = p.sid(&id);
-                p.stage = if job.is_some() {
+                v.pending[i].stage = if stop {
                     Stage::Withdrawing(op)
                 } else {
                     Stage::Reading(op)
@@ -984,11 +1056,10 @@ impl Gateway {
                 let session = id.clone();
                 self.spawn(async move {
                     let work = async {
-                        match job {
-                            Some((branch, input)) => {
-                                withdraw(&rpc, &session, &sid, &branch, &input).await
-                            }
-                            None => lookup(&rpc, &session, &sid).await,
+                        if stop {
+                            stop_submission(&rpc, &session, &sid).await
+                        } else {
+                            lookup(&rpc, &session, &sid).await
                         }
                     };
                     let result = tokio::select! {
@@ -1001,10 +1072,15 @@ impl Gateway {
                 continue 'drive;
             }
             if let Some((token, request)) = v.next_stop(&id, &s.projection, received) {
+                let by_submission = request.submission_id.is_some();
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
-                    let result = rpc.call("session.stop", args).await.map(drop);
+                    let result = if by_submission {
+                        stop_result(&rpc, args).await
+                    } else {
+                        rpc.call("session.stop", args).await.map(|_| false)
+                    };
                     Work::PromptV2(session, Action::Stopped(token, result))
                 });
                 continue;
@@ -1062,7 +1138,7 @@ impl Gateway {
             let config = s.config.clone();
             let abort = CancellationToken::new();
             let sent = Arc::new(OnceLock::new());
-            p.stage = Stage::Sending(sent.clone(), abort.clone());
+            p.stage = Stage::Sending(sent.clone(), abort.clone(), false);
             let managed = self.managed();
             let mcp = self.mcp.clone();
             self.spawn(async move {
@@ -1196,7 +1272,35 @@ impl Gateway {
                     .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
                 {
                     let stop = v.stops.remove(i);
-                    if self.rpc.ready()
+                    if let StopTarget::Submission(sid) = &stop.target {
+                        match result {
+                            Ok(true) => {
+                                if v.opening.as_ref().is_some_and(|(_, open)| open == sid) {
+                                    v.opening = None;
+                                }
+                                if let Some(i) = v.pending.iter().position(|p| {
+                                    p.cancelled
+                                        && matches!(p.stage, Stage::Held | Stage::Retry(_))
+                                        && p.sid(&id) == *sid
+                                }) {
+                                    v.finish(i, Err(Error::request_cancelled()))?;
+                                }
+                            }
+                            Ok(false) => {
+                                if let Some(p) = v.pending.iter_mut().find(|p| {
+                                    p.cancelled
+                                        && p.withdraw_failed.is_none()
+                                        && matches!(p.stage, Stage::Held | Stage::Retry(_))
+                                        && p.sid(&id) == *sid
+                                }) {
+                                    p.withdraw_failed = Some(submission_unknown(&id, sid));
+                                    p.input.as_mut().unwrap().unchecked = true;
+                                    p.stage = Stage::Held;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    } else if self.rpc.ready()
                         && s.removal.is_none()
                         && let Some((branch, turn)) = stop.turn()
                     {
@@ -1344,6 +1448,7 @@ impl Gateway {
                                 v.finish(i, Err(Error::request_cancelled()))?
                             }
                             Some(Disposition::Released) => {
+                                let sid = p.sid(&id);
                                 if r.branch_id == s.projection.branch {
                                     let unseen =
                                         (p.sent || p.input.is_some()) && !v.seen.contains_key(&mid);
@@ -1355,6 +1460,13 @@ impl Gateway {
                                             v2::UserMessage::new(mid.clone())
                                                 .content(std::mem::take(&mut p.blocks)),
                                         ))?;
+                                    }
+                                    if !cancelled
+                                        && unseen
+                                        && s.projection.turn.is_none()
+                                        && r.event.sequence >= received
+                                    {
+                                        v.opening.get_or_insert((r.branch_id.clone(), sid));
                                     }
                                     v.discard_compaction_stop(&r.branch_id, |operation| {
                                         unseen || r.event.sequence > operation.unwrap_or(received)
@@ -1370,7 +1482,9 @@ impl Gateway {
                                 } else {
                                     Origin::Existing
                                 };
-                                v.bind(i, r.branch_id, mid, origin)?
+                                let track_opening = r.branch_id == s.projection.branch
+                                    && s.projection.turn.is_none();
+                                v.bind(i, r.branch_id, mid, origin, &id, track_opening)?
                             }
                         }
                     }

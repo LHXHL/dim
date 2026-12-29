@@ -270,11 +270,10 @@ async fn stop(
                     None
                 };
                 let request = prompts::StopRequest {
-                    target: Target {
-                        session_id: id,
-                        branch_id: target.branch_id,
-                    },
+                    session_id: id,
+                    branch_id: Some(target.branch_id),
                     turn_id: turn.as_deref(),
+                    submission_id: None,
                 };
                 rpc.call("session.stop", encode_native(request)?).await?;
                 Ok(())

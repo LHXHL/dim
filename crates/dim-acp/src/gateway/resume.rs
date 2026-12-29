@@ -111,8 +111,8 @@ impl Pending {
             next.observe(&notice);
         }
         Gateway::observe_interactions(s, interactions, &notice, true);
-        s.v2.event(&notice)?;
         let current = notice.branch_id == s.projection.branch && seq > s.received_through();
+        s.v2.event(&notice, current && s.projection.turn.is_none())?;
         let updates = if current {
             s.v2.delivery.through = Some(seq);
             s.activity_v2(&notice.event, images)
@@ -435,8 +435,11 @@ impl Session {
         if self.projection.branch != session.projection.branch
             || self.received_through() < session.projection.through
         {
+            self.v2.opening = None;
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
+        } else if session.projection.turn.is_some() {
+            self.v2.opening = None;
         }
         self.v2.activity = session.v2.activity;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
