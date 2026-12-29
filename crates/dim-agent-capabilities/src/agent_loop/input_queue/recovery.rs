@@ -658,7 +658,6 @@ impl InputQueue {
                                 mode,
                                 released,
                                 will_open: false,
-                                withdrawing: false,
                             },
                         },
                     ));

@@ -85,7 +85,6 @@ enum EntryKind {
         mode: InputMode,
         released: bool,
         will_open: bool,
-        withdrawing: bool,
     },
     Handover {
         turn_id: String,
@@ -115,6 +114,7 @@ struct QueueState {
     queued: usize,
     turn: TurnSlot,
     compactions: HashSet<u64>,
+    withdrawing: HashSet<String>,
     ending: bool,
 }
 impl QueueState {
@@ -131,10 +131,9 @@ impl QueueState {
                 EntryKind::Input {
                     mode: InputMode::Queue,
                     released: false,
-                    withdrawing: false,
                     ..
                 }
-            )
+            ) && !self.withdrawing.contains(&entry.id)
         }) else {
             return Vec::new();
         };
@@ -226,7 +225,10 @@ impl QueueState {
                 }
                 Vec::new()
             }
-            EventKind::InputWithdraw(data) => self.withdraw(&data.input_id, data.steer.clone()),
+            EventKind::InputWithdraw(data) => {
+                self.withdrawing.remove(&data.input_id);
+                self.withdraw(&data.input_id, data.steer.clone())
+            }
             _ => Vec::new(),
         }
     }
@@ -258,10 +260,9 @@ impl QueueState {
                 mode,
                 released: false,
                 will_open: false,
-                withdrawing: false,
             },
         });
-        if self.ending {
+        if self.ending || self.withdrawing.contains(id) {
             return Vec::new();
         }
         let held_queue = self.entries.iter().any(|entry| {
@@ -270,10 +271,10 @@ impl QueueState {
                 EntryKind::Input {
                     mode: InputMode::Queue,
                     released: false,
-                    withdrawing: false,
                     ..
                 }
             ) && entry.id != id
+                && !self.withdrawing.contains(&entry.id)
         });
         match mode {
             InputMode::Queue if !self.can_release_queue() || held_queue => Vec::new(),
@@ -522,16 +523,14 @@ pub(crate) fn inspect_for_stop(
     if state.ending || ended {
         return Ok(StopInspection::Ended);
     }
-    let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == input_id) else {
+    let Some(entry) = state.entries.iter().find(|entry| entry.id == input_id) else {
         return Ok(StopInspection::Missing {
             through: queue.timeline.committed(),
         });
     };
-    match &mut entry.kind {
+    match &entry.kind {
         EntryKind::Input {
-            released: false,
-            withdrawing,
-            ..
+            released: false, ..
         } => {
             let mut answers = queue.answers.lock().unwrap();
             if let Some((&sequence, _)) = answers
@@ -549,7 +548,7 @@ pub(crate) fn inspect_for_stop(
                 .timeline
                 .append_batch(vec![EventKind::InputWithdraw(command).into()])?;
             let sequence = events[0].sequence;
-            *withdrawing = true;
+            state.withdrawing.insert(input_id.to_owned());
             answers.insert(
                 sequence,
                 PendingWithdrawal {
@@ -1009,6 +1008,7 @@ impl InputQueue {
                     return Ok((Withdrawal::NotHeld, None));
                 }
             }
+            let mut state = self.state.lock().unwrap();
             let mut answers = self.answers.lock().unwrap();
             let drafts = vec![EventKind::InputWithdraw(command.clone()).into()];
             let Some(events) = (match through {
@@ -1017,6 +1017,7 @@ impl InputQueue {
             }) else {
                 continue;
             };
+            state.withdrawing.insert(command.input_id.clone());
             answers.insert(
                 events[0].sequence,
                 PendingWithdrawal {
