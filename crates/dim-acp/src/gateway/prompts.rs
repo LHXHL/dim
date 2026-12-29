@@ -1,5 +1,6 @@
 mod activity;
 mod receipts;
+pub(super) mod subagents;
 pub(super) mod tools;
 use super::*;
 pub(crate) use activity::Live;
@@ -20,7 +21,10 @@ pub(super) struct State {
     pub(super) compaction_ended: HashSet<String>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
+    pub(super) subagents: subagents::Subagents,
     pub(super) switching: Option<resume::Switch>,
+    pub(super) after_fork: std::collections::VecDeque<(UntypedMessage, Responder)>,
+    pub(super) after_fork_configuring: bool,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
     pub(super) destination: Option<resume::Destination>,
@@ -84,8 +88,14 @@ pub(super) struct StopRequest<'a> {
 }
 
 pub(crate) enum LocalKind {
-    Slash { name: String, words: String },
-    Goal(crate::lody::Action),
+    Slash {
+        name: String,
+        words: String,
+    },
+    Goal {
+        control: crate::lody::Action,
+        branch: String,
+    },
 }
 
 struct Local {
@@ -151,7 +161,7 @@ struct Pending {
     key: Option<v2::IdempotencyKey>,
     attempt: u32,
     blocks: Vec<Block>,
-    goal: Option<crate::lody::Action>,
+    goal: Option<(crate::lody::Action, String)>,
     replies: Vec<Responder>,
     done: CancellationToken,
     stage: Stage,
@@ -434,6 +444,7 @@ impl State {
     fn lost(&mut self) {
         self.switching = None;
         self.live.clear();
+        self.after_fork_configuring = false;
         self.reset_turn();
         self.awaiting_receipt
             .retain(|_, receipt| !receipt.keyed && receipt.input.is_none());
@@ -629,7 +640,21 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn abandon(&mut self) -> Result<(), Error> {
+    pub(super) fn fail_after_fork(&mut self, error: Error) -> Result<(), Error> {
+        while let Some((_, reply)) = self.after_fork.pop_front() {
+            let err = if reply.cancellation().is_cancelled() {
+                Error::request_cancelled()
+            } else {
+                error.clone()
+            };
+            reply.respond_with_error(err)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn abandon(&mut self, post_fork_error: Error) -> Result<(), Error> {
+        self.after_fork_configuring = false;
+        self.fail_after_fork(post_fork_error)?;
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -776,7 +801,7 @@ impl Session {
         });
     }
 
-    pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
+    pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
         let mut updates = self.v2.tools.calls(true);
         let background = self.v2.tools.release();
         let announced = !background.is_empty();
@@ -791,7 +816,7 @@ impl Session {
             .as_ref()
             .map_or_else(|| self.active_v2(), |last| *last == CloseReport::Running);
         updates.extend(self.cancel_active_compactions("Cancelled: session closed"));
-        self.v2.abandon()?;
+        self.v2.abandon(v2::Error::session_not_found(id).into())?;
         self.projection.turn = None;
         self.v2.activity.pending_manual = None;
         updates.extend(if running {
@@ -834,7 +859,7 @@ impl Gateway {
     ) -> Result<(), Error> {
         let goal = match crate::lody::goal_control_v2(
             r.meta.as_ref(),
-            self.declarations.lody,
+            self.declarations.goal,
             self.rpc.supports("session.goal"),
         ) {
             Ok(goal) => goal,
@@ -884,6 +909,7 @@ impl Gateway {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
             let blocks = if goal.is_some() { Vec::new() } else { r.prompt };
+            let goal = goal.map(|action| (action, s.projection.branch.clone()));
             s.v2.pending.push(Pending {
                 token,
                 key,
@@ -972,7 +998,20 @@ impl Gateway {
                     Work::PromptV2(id, Action::Command(token, result, through, None))
                 });
             }
-            LocalKind::Goal(control) => {
+            LocalKind::Goal {
+                control,
+                branch: target,
+            } => {
+                if *target != branch {
+                    local.cancel();
+                    self.spawn(async move {
+                        Work::PromptV2(
+                            id,
+                            Action::Command(token, Err(Error::request_cancelled()), None, None),
+                        )
+                    });
+                    return;
+                }
                 let control = control.clone();
                 let owner = s.goal.owner;
                 self.spawn(async move {
@@ -995,7 +1034,7 @@ impl Gateway {
                             let current = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return Err(Error::request_cancelled()),
-                                read = super::read_goal(&rpc, &id, &branch, 0) => read?,
+                                read = super::read_goal_for(true, &rpc, &id, &branch, 0) => read?,
                             };
                             if current.goal.is_none() {
                                 return Err(Error::invalid_params());
@@ -1023,7 +1062,7 @@ impl Gateway {
                             }
                             error
                         })?;
-                        let read = super::read_goal(&rpc, &id, &branch, at).await.ok();
+                        let read = super::read_goal_optional(&rpc, &id, &branch, at).await;
                         Ok(GoalOutcome { owner, at, read })
                     }
                     .await;
@@ -1152,7 +1191,11 @@ impl Gateway {
                     return self.close_v2(id);
                 }
             }
-            if s.removal.is_some() || !v.stops.is_empty() {
+            if s.removal.is_some()
+                || !v.stops.is_empty()
+                || v.after_fork_configuring
+                || !v.after_fork.is_empty()
+            {
                 return Ok(());
             }
             let Some(i) = v
@@ -1193,8 +1236,8 @@ impl Gateway {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&id).await;
                     }
-                    if let Some(goal) = goal {
-                        return Ok(Delivery::Command(LocalKind::Goal(goal)));
+                    if let Some((control, branch)) = goal {
+                        return Ok(Delivery::Command(LocalKind::Goal { control, branch }));
                     }
                     if let [Block::Text(t)] = blocks.as_slice()
                         && let Some((name, words)) = crate::commands::parse_text(&t.text)
@@ -1496,16 +1539,10 @@ impl Gateway {
                                         && r.replaced_by.is_none()
                                         && v.activity.echoed.insert(mid.clone())
                                     {
-                                        let mut message = v2::UserMessage::new(mid.clone())
+                                        let message = v2::UserMessage::new(mid.clone())
                                             .content(std::mem::take(&mut p.blocks));
-                                        if self.declarations.lody {
-                                            if let Some(turn) = s.projection.turn.as_deref() {
-                                                message =
-                                                    message.meta(crate::lody::turn_meta_v2(turn));
-                                            }
-                                            v.activity
-                                                .user_turns
-                                                .insert(mid.clone(), s.projection.turn.clone());
+                                        if self.declarations.fork_at_turn {
+                                            v.activity.user_messages.insert(mid.clone());
                                         }
                                         notify(v2::SessionUpdate::UserMessage(message))?;
                                     }

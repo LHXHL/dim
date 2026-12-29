@@ -1372,6 +1372,8 @@ async fn cancel_stops_manual_compaction_before_start() {
     let id = opened["sessionId"].as_str().unwrap();
     peer.ok("session/prompt", prompt(id, "hello")).await;
     peer.ended(1).await;
+    peer.wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     peer.updates.clear();
     gate.hold_resolution.store(true, Ordering::SeqCst);
     peer.ok("session/prompt", prompt(id, "/compact")).await;
@@ -2870,6 +2872,45 @@ async fn fork_copies_history_accepts_prompt_and_replays_on_real_server() {
     f.finish().await;
 }
 
+#[tokio::test]
+async fn fork_immediately_resumes_with_replay_on_same_connection() {
+    let mut f = Fixture::start().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    f.peer
+        .ok("session/prompt", prompt(&f.id, "before fork"))
+        .await;
+    f.peer.ended(1).await;
+
+    let cwd = f.store.0.canonicalize().unwrap();
+    let forked = f
+        .peer
+        .ok("session/fork", json!({"sessionId": f.id, "cwd": cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, f.id);
+
+    f.peer.updates.clear();
+    f.peer
+        .ok(
+            "session/resume",
+            json!({"sessionId": fork_id, "cwd": cwd, "replayFrom": {"type": "start"}}),
+        )
+        .await;
+    let replay_pos = f
+        .peer
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    let user_texts: Vec<_> = f.peer.updates[..replay_pos]
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .filter_map(|u| u["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(user_texts, ["before fork"]);
+    f.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_real_server() {
     let gate = Arc::new(super::super::branch_context::CompactionGate::default());
@@ -3340,6 +3381,92 @@ async fn v2_fork_at_turn_uses_live_and_replayed_turn_ids_on_real_server() {
     }
     plain.finish().await;
 
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_unconsumed_append_gets_turn_id_only_when_consumed_on_real_server() {
+    let store = super::super::deletion::Store::new();
+    let cwd = store.0.canonicalize().unwrap();
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(true)));
+    let (server, _) = launch_with_model(Arc::new(MockTools), model, store.config()).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.ok(
+        "initialize",
+        json!({
+            "protocolVersion": 2,
+            "info": {"name": "test", "version": "1"},
+            "capabilities": {"_meta": {"ai.lody/fork_at_turn": {"version": 1}}}
+        }),
+    )
+    .await;
+    let opened = peer.ok("session/new", json!({"cwd": cwd})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId": id})).await);
+
+    peer.ok("session/prompt", prompt(id, "first")).await;
+    let first = settled("first model call", calls.recv()).await.unwrap();
+    let added = native
+        .rpc(
+            "session.submit",
+            json!({"sessionId": id, "branchId": "main", "mode": "append", "text": "note"}),
+        )
+        .await;
+    assert_ok(&added);
+    let note = added["result"]["event"]["id"].as_str().unwrap();
+    peer.wait_update(|u| u["messageId"] == note).await;
+    first.send(Ok(())).unwrap();
+    peer.ended(1).await;
+
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == note))
+    );
+    let note_after_first: Vec<_> = peer
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == note)
+        .collect();
+    assert_eq!(note_after_first.len(), 1, "{note_after_first:?}");
+    assert!(
+        note_after_first[0].get("_meta").is_none(),
+        "unconsumed append must not carry turn_id: {:?}",
+        note_after_first[0]
+    );
+
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "second")).await;
+    let second = settled("second model call", calls.recv()).await.unwrap();
+    second.send(Ok(())).unwrap();
+    peer.ended(1).await;
+
+    let second_turn = peer
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .unwrap()["_meta"]["ai.lody/turn_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let patch = peer
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == note)
+        .expect("consumed append gets turn_id patch");
+    assert!(patch.get("content").is_none(), "{patch}");
+    assert_eq!(
+        patch["_meta"],
+        json!({"ai.lody/turn_id": second_turn, "lody": {"turnId": second_turn}})
+    );
+
+    peer.ok("session/list", json!({})).await;
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();

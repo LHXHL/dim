@@ -4,6 +4,8 @@ use super::*;
 mod display;
 #[path = "resume/questions.rs"]
 mod questions;
+#[path = "resume/subagents.rs"]
+mod subagents;
 
 fn replay() -> Value {
     json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}})
@@ -4975,6 +4977,49 @@ async fn returning_to_still_compacting_branch_does_not_reannounce_cancelled_comp
 }
 
 #[tokio::test]
+async fn branch_switch_preserves_buffered_compaction_outcomes() {
+    for (outcome, status, error, stop_reason) in [
+        ("completed", "completed", None, "end_turn"),
+        ("failed", "failed", Some("compaction failed"), "error"),
+        (
+            "cancelled",
+            "cancelled",
+            Some("Cancelled: stopped"),
+            "cancelled",
+        ),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        let start = update(&mut h, "compaction_update").await;
+        assert_eq!(start["compactionId"], r#"["compaction",10]"#);
+        assert_eq!(start["status"], "in_progress");
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+
+        c.event("main", changed("child", 11));
+        let turn_read = c.call("session.turn.get").await;
+        c.event("main", compacted(12, 10, outcome));
+        c.ok(
+            &turn_read,
+            json!({"branchId":"child","through":5,"turn":null}),
+        );
+        c.answer("session.history", page(5, json!([]))).await;
+        c.directory("child").await;
+
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], r#"["compaction",10]"#);
+        assert_eq!(end["status"], status, "{end}");
+        assert_eq!(end.get("error").and_then(Value::as_str), error, "{end}");
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle", "{idle}");
+        assert_eq!(idle["stopReason"], stop_reason, "{idle}");
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn closing_session_cancels_open_compaction_before_idle() {
     let (mut h, c) = open(false).await;
     c.event("main", compacting(10));
@@ -5297,6 +5342,28 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
         .collect();
     assert!(commands.contains(&"compact"));
     assert!(!commands.contains(&"usage"));
+
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "forked");
+    c.ok(
+        &catchup_attach,
+        json!({
+            "sequence":6,
+            "title":"Copied title",
+            "titleRevision":2,
+            "model":{"providerId":"plain","modelId":"beta"}
+        }),
+    );
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]}),
+    )
+    .await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let catchup_history = c.call("session.history").await;
+    assert_eq!(catchup_history["params"]["after"], 6);
+    c.ok(&catchup_history, page(6, json!([])));
+
     let title = h.frame().await;
     assert_eq!(title["method"], "session/update", "{title}");
     assert_eq!(title["params"]["sessionId"], "forked");
@@ -6022,6 +6089,8 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
             4,
             json!({"ai.lody/fork_at_turn": {"version": 1, "turnId": ""}}),
         ),
+        (41, json!({"ai.lody/fork_at_turn": [1, "t1"]})),
+        (42, json!({"lody": {"forkAtTurn": [1, "t1"]}})),
     ] {
         h.request(
             id,
@@ -6112,9 +6181,312 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         .await;
         c.answer("session.permission.get", policy("workspace-write"))
             .await;
-        c.answer("session.branches", tree).await;
+        c.answer("session.branches", tree.clone()).await;
         assert_eq!(h.answer(id).await["result"]["sessionId"], forked_id);
+        c.answer(
+            "session.attach",
+            json!({"sequence":seq,"model":{"providerId":"plain","modelId":"beta"}}),
+        )
+        .await;
+        c.answer("session.branches", tree).await;
+        c.answer("session.history", page(seq, json!([]))).await;
     }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_reconciles_model_change_during_mcp_bind() {
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":configured_event(6, "plain", "beta")
+        }}))
+        .unwrap();
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert!(command_names(&reply["result"]).contains(&"usage"));
+
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({"sequence":6,"model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]});
+    c.answer("session.branches", tree).await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["after"], 5);
+    c.ok(
+        &history,
+        page(6, json!([configured_event(6, "plain", "beta")])),
+    );
+
+    let config = update(&mut h, "config_option_update").await;
+    let model = config["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta");
+    let commands = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&commands).contains(&"usage"));
+
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_reconciles_turn_approval_and_title_during_mcp_bind() {
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    let approval = json!({
+        "sessionId":"forked",
+        "branchId":"main",
+        "requestId":"approval-c1",
+        "env":"local",
+        "source":{"kind":"tool","turn_id":"t2","request_id":"r2","call_id":"c1"},
+        "call":{"name":"confirm","input":{}},
+        "reason":"Needs review"
+    });
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"approval.request","params":approval}))
+        .unwrap();
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({
+            "sequence":12,
+            "title":"Renamed in window",
+            "titleRevision":1,
+            "model":{"providerId":"quota","modelId":"alpha"}
+        }),
+    );
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"approval.request","params":approval}))
+        .unwrap();
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":12}]}),
+    )
+    .await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["after"], 5);
+    c.ok(
+        &history,
+        page(
+            12,
+            json!([
+                message("other", 6),
+                terminal("other", 7, "applied"),
+                turn("t1", 8, None),
+                {"id":"text-9","sequence":9,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","turn_id":"t1","delta":"done"}},
+                turn("t1", 10, Some("end_turn")),
+                turn("t2", 11, None),
+                {"id":"calls-12","sequence":12,"create_at":1,"type":"step","name":"tool-call",
+                 "data":{"request_id":"r2","turn_id":"t2","calls":[{"id":"c1","name":"confirm","input":{}}]}}
+            ]),
+        ),
+    );
+
+    let mut titles = Vec::new();
+    let mut texts = Vec::new();
+    let mut idle_count = 0;
+    let mut permissions = Vec::new();
+    let mut saw_requires_action = false;
+    let mut saw_config = false;
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    loop {
+        let frame = h.frame().await;
+        if frame["id"] == 3 {
+            break;
+        }
+        if frame["method"] == "session/request_permission" {
+            permissions.push(frame);
+            continue;
+        }
+        let u = &frame["params"]["update"];
+        match u["sessionUpdate"].as_str() {
+            Some("session_info_update") => {
+                if let Some(title) = u["title"].as_str() {
+                    titles.push(title.to_owned());
+                }
+            }
+            Some("agent_message_chunk") => {
+                if let Some(text) = u["content"]["text"].as_str() {
+                    texts.push(text.to_owned());
+                }
+            }
+            Some("state_update") if u["state"] == "idle" => idle_count += 1,
+            Some("state_update") if u["state"] == "requires_action" => saw_requires_action = true,
+            Some("config_option_update") => saw_config = true,
+            _ => {}
+        }
+    }
+    assert_eq!(titles, ["Renamed in window"]);
+    assert_eq!(texts, ["done"]);
+    assert_eq!(idle_count, 1);
+    assert_eq!(permissions.len(), 1, "{permissions:?}");
+    assert!(saw_requires_action);
+    assert!(!saw_config);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_reconciles_default_branch_switch_during_mcp_bind() {
+    let (mut h, mut c, mcp) = fork_until_mcp().await;
+    c.ok(&mcp, json!({}));
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert!(command_names(&reply["result"]).contains(&"usage"));
+
+    let attach = c.call("session.attach").await;
+    assert_eq!(attach["params"]["sessionId"], "forked");
+    c.ok(
+        &attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    let moved_tree = json!({
+        "defaultBranchId":"child",
+        "branches":[
+            {"branchId":"main","state":"open","head":5},
+            {"branchId":"child","state":"open","head":7}
+        ]
+    });
+    c.answer("session.branches", moved_tree.clone()).await;
+    c.answer("session.mcp_temporary.renew", json!({})).await;
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
+    ]});
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":7,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":7,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(7, json!([]))).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":7,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", moved_tree).await;
+
+    let config = update(&mut h, "config_option_update").await;
+    let model = config["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta");
+    let commands = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&commands).contains(&"usage"));
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_without_changes_emits_no_extra_updates_and_queues_prompt_during_catchup() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}}
+    ]});
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree.clone()).await;
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "forked");
+    h.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":"forked","prompt":[{"type":"text","text":"queued"}]}),
+    )
+    .await;
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    let history = c.call("session.history").await;
+    assert_eq!(history["params"]["after"], 5);
+    c.ok(&history, page(5, json!([])));
+
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "forked");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 6)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":terminal("m1", 7, "applied")
+        }}))
+        .unwrap();
+    let accepted = h.frame().await;
+    assert_eq!(accepted["id"], 3, "no extra updates expected: {accepted}");
+    assert_eq!(accepted["result"]["messageId"], "m1");
     h.finish().await;
 }
 
@@ -6122,26 +6494,46 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
 async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared() {
     let cwd = std::fs::canonicalize("/tmp").unwrap();
     let models = json!({"models":[{"providerId":"plain","model":{"id":"beta","name":"Beta"}}]});
-    let expected_meta = json!({"ai.lody/turn_id": "t1", "lody": {"turnId": "t1"}});
+    let meta = |turn: &str| json!({"ai.lody/turn_id": turn, "lody": {"turnId": turn}});
 
     let events = vec![
         json!({
             "id":"u1","sequence":1,"create_at":1,"type":"input","name":"message",
-            "data":{"user":{"content":[{"type":"text","text":"ask"}]}}
+            "data":{"user":{"content":[{"type":"text","text":"ask one"}]}}
         }),
         terminal("u1", 2, "applied"),
         turn("t1", 3, None),
         json!({"id":"cons1","sequence":4,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"u1"}}),
-        json!({"id":"th1","sequence":5,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t1","request_id":"r1","delta":"plan"}}),
-        json!({"id":"tx1","sequence":6,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t1","request_id":"r1","delta":"answer"}}),
+        json!({"id":"th1","sequence":5,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t1","request_id":"r1","delta":"plan one"}}),
+        json!({"id":"tx1","sequence":6,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t1","request_id":"r1","delta":"answer one"}}),
         json!({"id":"tc1","sequence":7,"create_at":1,"type":"step","name":"tool-call","data":{"turn_id":"t1","request_id":"r1","calls":[{"id":"c1","name":"read","input":{"path":"a.rs"}}]}}),
         json!({"id":"tr1","sequence":8,"create_at":1,"type":"step","name":"tool-result","data":{"turn_id":"t1","request_id":"r1","results":[{"call_id":"c1","result":{"content":"ok"}}]}}),
         json!({"id":"me1","sequence":9,"create_at":1,"type":"step","name":"model-output-end","data":{"turn_id":"t1","request_id":"r1","status":"completed","finish_reason":"end_turn"}}),
         json!({"id":"cs1","sequence":10,"create_at":1,"type":"context","name":"compaction-start","data":{"trigger":"threshold","strategy":"summary","through":9,"turn_id":"t1"}}),
         compacted(11, 10, "completed"),
         turn("t1", 12, Some("done")),
-        compacting(13),
-        compacted(14, 13, "completed"),
+        json!({
+            "id":"u2","sequence":13,"create_at":1,"type":"input","name":"message",
+            "data":{"user":{"content":[{"type":"text","text":"ask two"}]}}
+        }),
+        terminal("u2", 14, "applied"),
+        turn("t2", 15, None),
+        json!({"id":"cons2","sequence":16,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"u2"}}),
+        json!({"id":"th2","sequence":17,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t2","request_id":"r2","delta":"plan two"}}),
+        json!({"id":"tx2","sequence":18,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t2","request_id":"r2","delta":"answer two"}}),
+        json!({"id":"tc2","sequence":19,"create_at":1,"type":"step","name":"tool-call","data":{"turn_id":"t2","request_id":"r2","calls":[{"id":"c2","name":"read","input":{"path":"b.rs"}}]}}),
+        json!({"id":"tr2","sequence":20,"create_at":1,"type":"step","name":"tool-result","data":{"turn_id":"t2","request_id":"r2","results":[{"call_id":"c2","result":{"content":"ok"}}]}}),
+        json!({"id":"me2","sequence":21,"create_at":1,"type":"step","name":"model-output-end","data":{"turn_id":"t2","request_id":"r2","status":"completed","finish_reason":"end_turn"}}),
+        json!({"id":"cs2","sequence":22,"create_at":1,"type":"context","name":"compaction-start","data":{"trigger":"threshold","strategy":"summary","through":21,"turn_id":"t2"}}),
+        compacted(23, 22, "completed"),
+        turn("t2", 24, Some("done")),
+        compacting(25),
+        compacted(26, 25, "completed"),
+    ];
+
+    let turns = [
+        ("t1", "u1", "r1", "c1", r#"["compaction",10]"#),
+        ("t2", "u2", "r2", "c2", r#"["compaction",22]"#),
     ];
 
     let (mut h, mut c, _) = parity_client(true).await;
@@ -6180,7 +6572,7 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         if frame["method"] == "session/update" {
             let u = frame["params"]["update"].clone();
             let done = u["sessionUpdate"] == "compaction_update"
-                && u["compactionId"] == r#"["compaction",13]"#
+                && u["compactionId"] == r#"["compaction",25]"#
                 && u["status"] == "completed";
             live_updates.push(u);
             if done {
@@ -6188,43 +6580,66 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
             }
         }
     }
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "user_message"
-                && u["messageId"] == "u1"
-                && u["_meta"] == expected_meta
-        }),
-        "missing user_message turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "agent_thought_chunk" && u["_meta"] == expected_meta
-        }),
-        "missing thought turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "agent_message_chunk" && u["_meta"] == expected_meta
-        }),
-        "missing message turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates
+    for (turn_id, user_id, req_id, call_id, compact_id) in turns {
+        let expected = meta(turn_id);
+        let user_frames: Vec<_> = live_updates
             .iter()
-            .any(|u| { u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta }),
-        "missing tool_call_update turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "compaction_update"
-                && u["compactionId"] == r#"["compaction",10]"#
-                && u["_meta"] == expected_meta
-        }),
-        "missing in-turn compaction turn_id: {live_updates:?}"
-    );
-    for u in live_updates.iter().filter(|u| {
-        u["sessionUpdate"] == "compaction_update" && u["compactionId"] == r#"["compaction",13]"#
-    }) {
+            .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == user_id)
+            .collect();
+        assert_eq!(user_frames.len(), 2, "{turn_id}: {user_frames:?}");
+        assert!(user_frames[0].get("_meta").is_none(), "{user_frames:?}");
+        assert!(user_frames[1].get("content").is_none(), "{user_frames:?}");
+        assert_eq!(user_frames[1]["_meta"], expected);
+        assert!(
+            live_updates.iter().any(|u| {
+                u["sessionUpdate"] == "agent_thought_chunk"
+                    && u["messageId"] == format!("thought:{req_id}")
+                    && u["_meta"] == expected
+            }),
+            "missing thought turn_id for {turn_id}: {live_updates:?}"
+        );
+        assert!(
+            live_updates.iter().any(|u| {
+                u["sessionUpdate"] == "agent_message_chunk"
+                    && u["messageId"] == req_id
+                    && u["_meta"] == expected
+            }),
+            "missing message turn_id for {turn_id}: {live_updates:?}"
+        );
+        let tool_frames: Vec<_> = live_updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.contains(call_id))
+            })
+            .collect();
+        assert_eq!(tool_frames.len(), 2, "{turn_id}: {tool_frames:?}");
+        assert_eq!(tool_frames[0]["status"], "pending");
+        assert_eq!(tool_frames[0]["_meta"], expected);
+        assert_eq!(tool_frames[1]["status"], "completed");
+        assert_eq!(tool_frames[1]["_meta"], expected);
+        let compact_frames: Vec<_> = live_updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "compaction_update" && u["compactionId"] == compact_id
+            })
+            .collect();
+        assert_eq!(compact_frames.len(), 2, "{turn_id}: {compact_frames:?}");
+        assert_eq!(compact_frames[0]["status"], "in_progress");
+        assert_eq!(compact_frames[0]["_meta"], expected);
+        assert_eq!(compact_frames[1]["status"], "completed");
+        assert_eq!(compact_frames[1]["_meta"], expected);
+    }
+    let manual_live: Vec<_> = live_updates
+        .iter()
+        .filter(|u| {
+            u["sessionUpdate"] == "compaction_update" && u["compactionId"] == r#"["compaction",25]"#
+        })
+        .collect();
+    assert_eq!(manual_live.len(), 2, "{manual_live:?}");
+    for u in manual_live {
         assert!(u.get("_meta").is_none(), "manual compaction has meta: {u}");
     }
     h.finish().await;
@@ -6239,24 +6654,24 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         .await;
         c.answer(
             "session.attach",
-            json!({"sequence":14,"model":{"providerId":"plain","modelId":"beta"}}),
+            json!({"sequence":26,"model":{"providerId":"plain","modelId":"beta"}}),
         )
         .await;
-        let tree = json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":14}]});
+        let tree = json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":26}]});
         c.answer("session.branches", tree.clone()).await;
         c.answer("session.permission.get", policy("workspace-write"))
             .await;
         c.answer("provider.models.query", models.clone()).await;
         c.answer("account.providers", json!([])).await;
         let hist = c.call("session.history").await;
-        c.ok(&hist, page(14, Value::Array(events.clone())));
+        c.ok(&hist, page(26, Value::Array(events.clone())));
         let mut replayed = Vec::new();
         loop {
             tokio::select! {
                 call = timeout_at(c.deadline, c.native.recv()) => {
                     let call = call.unwrap().unwrap();
                     match call["method"].as_str().unwrap_or_default() {
-                        "session.model.get" => c.ok(&call, json!({"branchId":"main","through":14,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}})),
+                        "session.model.get" => c.ok(&call, json!({"branchId":"main","through":26,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}})),
                         "session.permission.get" => c.ok(&call, policy("workspace-write")),
                         "session.branches" => c.ok(&call, tree.clone()),
                         other => panic!("unexpected call {other}: {call}"),
@@ -6273,44 +6688,78 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
             }
         }
         if declared {
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "user_message"
-                        && u["messageId"] == "u1"
-                        && u["_meta"] == expected_meta
-                }),
-                "missing replayed user_message turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "agent_thought" && u["_meta"] == expected_meta
-                }),
-                "missing replayed thought turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "agent_message" && u["_meta"] == expected_meta
-                }),
-                "missing replayed message turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta
-                }),
-                "missing replayed tool_call_update turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
+            for (turn_id, user_id, req_id, call_id, compact_id) in turns {
+                let expected = meta(turn_id);
+                let user_frames: Vec<_> = replayed
+                    .iter()
+                    .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == user_id)
+                    .collect();
+                assert_eq!(user_frames.len(), 2, "replay {turn_id}: {user_frames:?}");
+                assert!(user_frames[0].get("_meta").is_none(), "{user_frames:?}");
+                assert!(user_frames[1].get("content").is_none(), "{user_frames:?}");
+                assert_eq!(user_frames[1]["_meta"], expected);
+                assert!(
+                    replayed.iter().any(|u| {
+                        u["sessionUpdate"] == "agent_thought"
+                            && u["messageId"] == format!("thought:{req_id}")
+                            && u["_meta"] == expected
+                    }),
+                    "missing replayed thought turn_id for {turn_id}: {replayed:?}"
+                );
+                assert!(
+                    replayed.iter().any(|u| {
+                        u["sessionUpdate"] == "agent_message"
+                            && u["messageId"] == req_id
+                            && u["_meta"] == expected
+                    }),
+                    "missing replayed message turn_id for {turn_id}: {replayed:?}"
+                );
+                let tool_frames: Vec<_> = replayed
+                    .iter()
+                    .filter(|u| {
+                        u["sessionUpdate"] == "tool_call_update"
+                            && u["toolCallId"]
+                                .as_str()
+                                .is_some_and(|id| id.contains(call_id))
+                    })
+                    .collect();
+                assert!(
+                    tool_frames
+                        .iter()
+                        .any(|u| u["status"] == "completed" && u["_meta"] == expected),
+                    "missing replayed completed tool turn_id for {turn_id}: {tool_frames:?}"
+                );
+                for u in &tool_frames {
+                    assert_eq!(
+                        u["_meta"], expected,
+                        "replay tool frame missing turn_id: {u}"
+                    );
+                }
+                let compact_frames: Vec<_> = replayed
+                    .iter()
+                    .filter(|u| {
+                        u["sessionUpdate"] == "compaction_update" && u["compactionId"] == compact_id
+                    })
+                    .collect();
+                assert_eq!(
+                    compact_frames.len(),
+                    2,
+                    "replay {turn_id}: {compact_frames:?}"
+                );
+                assert_eq!(compact_frames[0]["status"], "in_progress");
+                assert_eq!(compact_frames[0]["_meta"], expected);
+                assert_eq!(compact_frames[1]["status"], "completed");
+                assert_eq!(compact_frames[1]["_meta"], expected);
+            }
+            let manual_replayed: Vec<_> = replayed
+                .iter()
+                .filter(|u| {
                     u["sessionUpdate"] == "compaction_update"
-                        && u["compactionId"] == r#"["compaction",10]"#
-                        && u["_meta"] == expected_meta
-                }),
-                "missing replayed in-turn compaction turn_id: {replayed:?}"
-            );
-            for u in replayed.iter().filter(|u| {
-                u["sessionUpdate"] == "compaction_update"
-                    && u["compactionId"] == r#"["compaction",13]"#
-            }) {
+                        && u["compactionId"] == r#"["compaction",25]"#
+                })
+                .collect();
+            assert_eq!(manual_replayed.len(), 2, "{manual_replayed:?}");
+            for u in manual_replayed {
                 assert!(
                     u.get("_meta").is_none(),
                     "replayed manual compaction has meta: {u}"
@@ -6326,4 +6775,727 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         }
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn v2_fork_includes_archived_sources_in_summaries_lookup() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let other = std::env::current_dir().unwrap();
+    let models = json!({"models":[
+        {"providerId":"plain","model":{"id":"alpha","name":"Alpha"}}
+    ]});
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+
+    h.request(
+        2,
+        "session/fork",
+        json!({"sessionId":"archived-src","cwd":other}),
+    )
+    .await;
+    let lookup = c.call("session.summaries").await;
+    assert_eq!(lookup["params"], json!({"archived":"include"}), "{lookup}");
+    c.ok(&lookup, json!([{"sessionId":"archived-src","cwd":cwd}]));
+    assert_eq!(h.answer(2).await["error"]["code"], -32602);
+
+    h.request(
+        3,
+        "session/fork",
+        json!({"sessionId":"archived-src","cwd":cwd}),
+    )
+    .await;
+    let lookup = c.call("session.summaries").await;
+    assert_eq!(lookup["params"], json!({"archived":"include"}), "{lookup}");
+    c.ok(&lookup, json!([{"sessionId":"archived-src","cwd":cwd}]));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    let fork_call = c.call("session.fork").await;
+    assert_eq!(
+        fork_call["params"],
+        json!({"sessionId":"archived-src","at":5})
+    );
+    c.ok(&fork_call, json!({"sessionId":"forked-archived"}));
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"plain","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([])).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree.clone()).await;
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3, "{reply}");
+    assert_eq!(reply["result"]["sessionId"], "forked-archived");
+
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"plain","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+async fn fork_holding_catchup() -> (Harness, Controls, String, Value, Value, Value) {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+    ]});
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree.clone()).await;
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "forked");
+    (h, c, cwd, models, tree, catchup_attach)
+}
+
+#[tokio::test]
+async fn v2_fork_queues_resume_and_config_until_catchup_settles() {
+    let (mut h, mut c, cwd, models, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(
+        h.frame().await["id"],
+        4,
+        "queued resume must not reply before catch-up settles"
+    );
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.history",
+        page(
+            5,
+            json!([message("prior", 1), terminal("prior", 2, "applied")]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree).await;
+
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "prior");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    let resumed = h.frame().await;
+    assert_eq!(resumed["id"], 3, "{resumed}");
+    assert!(resumed["result"].is_object(), "{resumed}");
+    h.finish().await;
+
+    let (mut h, mut c, _, models, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(
+        h.frame().await["id"],
+        4,
+        "queued config must not reply before catch-up settles"
+    );
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+
+    let configured = h.frame().await;
+    assert_eq!(configured["id"], 3, "{configured}");
+    let model = configured["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta");
+    update(&mut h, "config_option_update").await;
+    let commands = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&commands).contains(&"usage"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_queued_config_runs_before_queued_prompt() {
+    let (mut h, mut c, _, models, tree, catchup_attach) = fork_holding_catchup().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId":"forked","prompt":[{"type":"text","text":"after model"}]}),
+    )
+    .await;
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "forked");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 7)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":terminal("m1", 8, "applied")
+        }}))
+        .unwrap();
+
+    assert!(h.answer(3).await["result"].is_object());
+    assert_eq!(h.answer(4).await["result"]["messageId"], "m1");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_queued_requests_reply_on_cancel_and_close() {
+    let (mut h, mut c, cwd, _, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.cancel_request(3).await;
+    h.cancel_request(4).await;
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    let mut cancelled = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let frame = h.frame().await;
+        cancelled.insert(
+            frame["id"].as_u64().unwrap(),
+            frame["error"]["code"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(cancelled.get(&3), Some(&-32800));
+    assert_eq!(cancelled.get(&4), Some(&-32800));
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+
+    let (mut h, mut c, _, _, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(4, "session/close", json!({"sessionId":"forked"}))
+        .await;
+    let rejected = h.answer(3).await;
+    assert_eq!(rejected["error"]["code"], -32001, "{rejected}");
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"forked","attachedClients":2}]),
+    )
+    .await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert!(h.answer(4).await["result"].is_object());
+    h.finish().await;
+
+    let (mut h, c, cwd, _, _, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    c.reject(&catchup_attach, "session_closed");
+    let mut closed = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let frame = h.frame().await;
+        closed.insert(
+            frame["id"].as_u64().unwrap(),
+            frame["error"]["code"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(closed.get(&3), Some(&-32002));
+    assert_eq!(closed.get(&4), Some(&-32002));
+    h.finish().await;
+
+    let (mut h, mut c, _, models, tree, _catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    update(&mut h, "config_option_update").await;
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    assert!(h.answer(3).await["result"].is_object());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_close_rejects_queued_resume_without_reattaching() {
+    let (mut h, mut c, cwd, _, tree, catchup_attach) = fork_holding_catchup().await;
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(4, "session/close", json!({"sessionId":"forked"}))
+        .await;
+
+    let rejected = h.frame().await;
+    assert_eq!(rejected["id"], 3, "{rejected}");
+    assert_eq!(
+        rejected["error"]["code"], -32800,
+        "queued resume must fail with -32800 before catch-up settles: {rejected}"
+    );
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer("session.branches", tree).await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"forked","attachedClients":2}]),
+    )
+    .await;
+    assert_eq!(c.next_method().await, "session.detach");
+    let closed = h.frame().await;
+    assert_eq!(closed["id"], 4, "{closed}");
+    assert!(closed["result"].is_object(), "close must succeed: {closed}");
+
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_later_config_does_not_overtake_queued_config() {
+    let (mut h, mut c, cwd, _, tree, catchup_attach) = fork_holding_catchup().await;
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+    ]});
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let mut resume_attach = None;
+    let mut model_update = None;
+    while resume_attach.is_none() {
+        tokio::select! {
+            call = c.native.recv() => {
+                let call = call.expect("daemon call");
+                match call["method"].as_str() {
+                    Some("session.attach") => resume_attach = Some(call),
+                    Some("session.model.update") => model_update = Some(call),
+                    other => panic!("unexpected daemon call {other:?}: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                panic!("unexpected early client frame before resume attach: {frame}");
+            }
+        }
+    }
+    h.request(
+        5,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/gamma"}),
+    )
+    .await;
+
+    let mut late = None;
+    while model_update.is_none() || late.is_none() {
+        tokio::select! {
+            call = c.native.recv(), if model_update.is_none() => {
+                let call = call.expect("daemon call");
+                assert_eq!(call["method"], "session.model.update", "{call}");
+                model_update = Some(call);
+            }
+            frame = h.frame(), if late.is_none() => {
+                assert_eq!(frame["id"], 5, "unexpected client frame while waiting for late config: {frame}");
+                late = Some(frame);
+            }
+        }
+    }
+    let update_call = model_update.unwrap();
+    assert_eq!(
+        update_call["params"]["modelId"], "beta",
+        "later C overtook queued B: {update_call}"
+    );
+    let late = late.unwrap();
+    assert_eq!(late["error"]["code"], -32001, "{late}");
+
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.ok(
+        &resume_attach.unwrap(),
+        json!({"sequence":6,"model":{"providerId":"plain","modelId":"beta"}}),
+    );
+
+    let mut pending_replies = std::collections::HashMap::new();
+    let mut pending_config_get = false;
+    loop {
+        tokio::select! {
+            Some(call) = c.native.recv() => {
+                match call["method"].as_str() {
+                    Some("session.branches") => c.ok(&call, tree.clone()),
+                    Some("session.permission.get") => c.ok(&call, policy("workspace-write")),
+                    Some("provider.models.query") => c.ok(&call, models.clone()),
+                    Some("account.providers") => c.ok(&call, json!([{"providerId":"quota"}])),
+                    Some("session.history") => c.ok(&call, page(6, json!([]))),
+                    Some("session.model.get") => {
+                        pending_config_get = true;
+                        c.ok(&call, json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}));
+                    }
+                    other => panic!("unexpected call {other:?}: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                if let Some(id) = frame["id"].as_u64() {
+                    pending_replies.insert(id, frame);
+                    if pending_replies.contains_key(&3) && pending_replies.contains_key(&4) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(pending_config_get);
+    let b_reply = &pending_replies[&4];
+    let b_model = b_reply["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(b_model["currentValue"], "plain/beta", "{b_reply}");
+    let r_reply = &pending_replies[&3];
+    let r_model = r_reply["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(r_model["currentValue"], "plain/beta", "{r_reply}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn ordinary_v2_config_update_does_not_block_following_prompt() {
+    let (mut h, mut c, _, models) = open_quota_session().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"while configuring"}]}),
+    )
+    .await;
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "session");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 6)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"session","branchId":"main","event":terminal("m1", 7, "applied")
+        }}))
+        .unwrap();
+    let accepted = h.answer(4).await;
+    assert_eq!(accepted["result"]["messageId"], "m1", "{accepted}");
+
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":8,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    assert!(h.answer(3).await["result"].is_object());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_catchup_failure_replies_to_queued_requests_and_retries() {
+    let (mut h, mut c, cwd, models, tree, catchup_attach) = fork_holding_catchup().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(
+        5,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/gamma"}),
+    )
+    .await;
+    h.cancel_request(5).await;
+    h.request(7, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 7);
+
+    c.frames
+        .send(json!({
+            "jsonrpc":"2.0",
+            "id":catchup_attach["id"],
+            "error":{"code":-32602,"message":"Invalid cwd","data":{"appError":"invalid_params"}}
+        }))
+        .unwrap();
+
+    let mut failed = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let frame = h.frame().await;
+        failed.insert(
+            frame["id"].as_u64().unwrap(),
+            frame["error"]["code"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(failed.get(&3), Some(&-32602), "{failed:?}");
+    assert_eq!(failed.get(&4), Some(&-32602), "{failed:?}");
+    assert_eq!(failed.get(&5), Some(&-32800), "{failed:?}");
+
+    let retry_attach = c.call("session.attach").await;
+    assert_eq!(retry_attach["params"]["sessionId"], "forked");
+
+    h.request(
+        6,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(8, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 8);
+    c.ok(
+        &retry_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    let configured = h.answer(6).await;
+    let model = configured["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta", "{configured}");
+    h.finish().await;
 }

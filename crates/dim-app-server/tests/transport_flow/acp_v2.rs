@@ -215,14 +215,21 @@ impl Peer {
             .unwrap();
         self.mounted.dispose().await.unwrap();
         self.root.shutdown().await.unwrap();
-        let mut trailing = String::new();
-        assert_eq!(
-            settled("ACP EOF", self.stream.read_line(&mut trailing))
+        loop {
+            let mut trailing = String::new();
+            if settled("ACP EOF", self.stream.read_line(&mut trailing))
                 .await
-                .unwrap(),
-            0,
-            "unexpected trailing frame {trailing}"
-        );
+                .unwrap()
+                == 0
+            {
+                break;
+            }
+            let frame: Value = serde_json::from_str(&trailing).unwrap();
+            assert_eq!(
+                frame["params"]["update"]["sessionUpdate"], "usage_update",
+                "unexpected trailing frame {trailing}"
+            );
+        }
     }
 }
 
@@ -1824,6 +1831,8 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
     let caps = json!({
         "_meta": {
             "ai.lody/session_title": {"version": 1},
+            "ai.lody/goal": {"version": 1},
+            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/usage": {"version": 1}
         }
     });
@@ -2093,4 +2102,709 @@ async fn fork_failure_after_creation_reports_new_session_id() {
         "created {created_id} not in {listed}"
     );
     assert_eq!(source["model"]["modelId"], "beta");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    async fn mcp_rpc(State(gate): State<Arc<Gate>>, Json(body): Json<Value>) -> impl IntoResponse {
+        let Some(id) = body.get("id").cloned() else {
+            return StatusCode::ACCEPTED.into_response();
+        };
+        let result = match body["method"].as_str().unwrap_or_default() {
+            "initialize" => {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "hold", "version": "1"}
+                })
+            }
+            "tools/list" => json!({"tools": []}),
+            _ => json!({}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+    }
+
+    let gate = Arc::new(Gate::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", post(mcp_rpc))
+                .with_state(gate.clone()),
+        )
+        .with_graceful_shutdown(stop.clone().cancelled_owned())
+        .into_future(),
+    );
+
+    let home = temp_dir("acp-fork-mcp-race-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, true, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let req = peer
+        .send(
+            "session/fork",
+            json!({
+                "sessionId": sid,
+                "cwd": cwd,
+                "mcpServers": [{"type": "http", "name": "hold", "url": mcp_url, "headers": []}]
+            }),
+        )
+        .await;
+
+    settled("mcp bind entered", gate.entered.notified()).await;
+    let listed = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&listed);
+    let fork_id = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["sessionId"].as_str().unwrap())
+        .find(|id| *id != sid)
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": fork_id}))
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.model.update",
+                json!({
+                    "sessionId": fork_id,
+                    "branchId": "main",
+                    "providerId": p2,
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    loop {
+        let notice = native.notice("session.event").await;
+        if notice["params"]["sessionId"] == fork_id
+            && notice["params"]["event"]["type"] == "context"
+            && notice["params"]["event"]["name"] == "configured"
+        {
+            break;
+        }
+    }
+    assert_ok(
+        &native
+            .rpc(
+                "session.rename",
+                json!({"sessionId": fork_id, "title": "Renamed during MCP bind"}),
+            )
+            .await,
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    gate.release.notify_one();
+
+    let response = peer.reply(req).await;
+    assert_eq!(response["result"]["sessionId"], fork_id, "{response}");
+    assert_eq!(
+        option(&response["result"], "model")["currentValue"],
+        format!("{p}/beta"),
+        "{response}"
+    );
+    let target = format!("{p2}/alpha");
+    settled(
+        "config_option_update after fork catch-up",
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "config_option_update"
+                && u["configOptions"].as_array().is_some_and(|opts| {
+                    opts.iter()
+                        .any(|o| o["configId"] == "model" && o["currentValue"] == target)
+                })
+        }),
+    )
+    .await;
+    settled(
+        "session_info_update after fork catch-up",
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed during MCP bind"
+        }),
+    )
+    .await;
+
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    stop.cancel();
+    let _ = mcp_server.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_accepts_archived_source_session_on_real_server() {
+    let home = temp_dir("acp-fork-archived-");
+    let cwd = home.path().canonicalize().unwrap();
+    let other_dir = temp_dir("acp-fork-archived-other-");
+    let other_cwd = other_dir.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd": cwd, "model": {"provider": p, "modelId": "beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let archived = native
+        .rpc("session.archive", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&archived);
+    assert!(archived["result"]["archivedAt"].as_u64().is_some());
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let listed = peer.ok("session/list", json!({"cwd": cwd})).await;
+    assert_eq!(listed["sessions"], json!([]), "{listed}");
+
+    peer.error(
+        "session/fork",
+        json!({"sessionId": sid, "cwd": other_cwd}),
+        -32602,
+    )
+    .await;
+
+    let forked = peer
+        .ok("session/fork", json!({"sessionId": sid, "cwd": cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap();
+    assert_ne!(fork_id, sid);
+    assert_eq!(
+        option(&forked, "model")["currentValue"],
+        format!("{p}/beta"),
+        "{forked}"
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let home = temp_dir("dim-acp-subagent-");
+        let cwd = home.path().canonicalize().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (server, _agent) = launch_with_model(
+            Arc::new(super::collaboration::MemberApprovalTools(runs.clone())),
+            Arc::new(super::collaboration::MemberApprovalModel),
+            ServerConfig {
+                product_home: Some(home.path().to_owned()),
+                target_home: Some(home.path().join("native")),
+                idle_unload_after: Duration::from_secs(3600),
+                session_defaults: dim_agent_runtime::SessionConfig {
+                    tools: Some(vec![
+                        "agent".into(),
+                        "branch".into(),
+                        "echo".into(),
+                        "wait".into(),
+                        "danger".into(),
+                        "member_approval_allow".into(),
+                        "member_approval_reject".into(),
+                    ]),
+                    ..Default::default()
+                },
+                ..ServerConfig::default()
+            },
+        )
+        .await;
+        let mut native = Client::new_version(&server, false, 3).await;
+        let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
+        assert_ok(
+            &native
+                .rpc(
+                    "provider.create",
+                    json!({
+                        "providerId": "018ec73f-0000-7000-8000-000000000004",
+                        "displayName": "Team fixture",
+                        "connection": {
+                            "driverKind": "openai-compatible",
+                            "baseUrl": "http://localhost/v1",
+                            "auth": {"type": "anonymous"}
+                        },
+                        "models": [{
+                            "modelId": "alpha",
+                            "displayName": "alpha",
+                            "status": "active",
+                            "capabilities": capabilities
+                        }],
+                        "enabled": true
+                    }),
+                )
+                .await,
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "provider.select",
+                    json!({
+                        "providerId": "018ec73f-0000-7000-8000-000000000004",
+                        "modelId": "alpha"
+                    }),
+                )
+                .await,
+        );
+        let created = native
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": cwd,
+                    "tools": ["agent", "branch", "echo", "danger", "member_approval_allow", "member_approval_reject"],
+                    "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        drop(native);
+
+        let mut peer = Peer::connect(&server).await;
+        peer.initialize().await;
+        peer.ok("session/resume", json!({"sessionId": lead, "cwd": cwd}))
+            .await;
+        peer.updates.clear();
+
+        let prompt_text = format!(
+            "tool:agent {}",
+            json!({
+                "action": "request",
+                "title": "Verifier",
+                "profile": {
+                    "name": "approval-worker",
+                    "description": "approval fixture",
+                    "systemPrompt": "work",
+                    "tools": ["agent", "danger"]
+                },
+                "prompt": "tool:danger {\"command\":\"cargo test\"}"
+            })
+        );
+        let prompt_id = peer
+            .send(
+                "session/prompt",
+                json!({
+                    "sessionId": lead,
+                    "prompt": [{"type": "text", "text": prompt_text}]
+                }),
+            )
+            .await;
+
+        let mut child_id: Option<String> = None;
+        let mut saw_child_running = false;
+        let mut saw_background = false;
+        let mut saw_permission = false;
+        let mut saw_child_idle = false;
+        let mut saw_parent_idle_mirror = false;
+        let mut saw_report = false;
+        let mut saw_final_idle = false;
+        let mut prompt_answered = false;
+
+        while !(prompt_answered
+            && saw_permission
+            && saw_child_idle
+            && saw_parent_idle_mirror
+            && saw_report
+            && saw_final_idle)
+        {
+            let frame = peer.read().await;
+            if frame["id"] == prompt_id {
+                assert!(frame["result"]["messageId"].is_string(), "{frame}");
+                prompt_answered = true;
+                continue;
+            }
+            if frame["method"] == "session/request_permission" {
+                let expected = child_id
+                    .as_deref()
+                    .expect("subagent must be announced before permission request");
+                assert_eq!(frame["params"]["sessionId"], expected, "{frame}");
+                assert!(frame["params"].get("subject").is_none(), "{frame}");
+                saw_permission = true;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+                });
+                peer.stream
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                continue;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            let session = frame["params"]["sessionId"].as_str().unwrap();
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str().unwrap() {
+                "subagent_update" => {
+                    assert_eq!(session, lead, "{frame}");
+                    assert!(update.get("capabilities").is_none(), "{frame}");
+                    let announced = update["sessionId"].as_str().unwrap().to_owned();
+                    if let Some(existing) = &child_id {
+                        assert_eq!(existing, &announced);
+                    } else {
+                        assert_eq!(update["title"], "Verifier", "{frame}");
+                        child_id = Some(announced);
+                    }
+                    if update["state"]["state"] == "idle" {
+                        assert_eq!(update["state"]["stopReason"], "end_turn", "{frame}");
+                        saw_parent_idle_mirror = true;
+                    }
+                }
+                "agent_message_chunk" => {
+                    if session == lead
+                        && update["content"]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("Action executed"))
+                    {
+                        saw_report = true;
+                    }
+                }
+                "state_update" => {
+                    if Some(session) == child_id.as_deref() {
+                        if update["state"] == "running" {
+                            saw_child_running = true;
+                        } else if update["state"] == "idle" {
+                            assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                            saw_child_idle = true;
+                        }
+                    } else if session == lead {
+                        let bg = update["background"].as_array().unwrap();
+                        if child_id.as_deref().is_some_and(|cid| {
+                            bg.iter()
+                                .any(|item| item["type"] == "subagent" && item["sessionId"] == cid)
+                        }) {
+                            saw_background = true;
+                        } else if saw_report && update["state"] == "idle" && bg.is_empty() {
+                            saw_final_idle = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_child_running);
+        assert!(saw_background);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let child = child_id.unwrap();
+        peer.error(
+            "session/prompt",
+            json!({"sessionId": child, "prompt": [{"type": "text", "text": "no"}]}),
+            -32602,
+        )
+        .await;
+        peer.error("session/close", json!({"sessionId": child}), -32602)
+            .await;
+        peer.finish().await;
+
+        let mut peer2 = Peer::connect(&server).await;
+        peer2.initialize().await;
+        let resume_id = peer2
+            .send(
+                "session/resume",
+                json!({"sessionId": lead, "cwd": cwd, "replayFrom": {"type": "start"}}),
+            )
+            .await;
+        let mut replayed = Vec::new();
+        loop {
+            let frame = peer2.read().await;
+            if frame["id"] == resume_id {
+                assert!(frame["result"].is_object(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            replayed.push((
+                frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                frame["params"]["update"].clone(),
+            ));
+        }
+
+        let root_marker = replayed
+            .iter()
+            .position(|(s, u)| s == &lead && u["sessionUpdate"] == "replay_complete")
+            .expect("root replay_complete");
+        let child_marker = replayed
+            .iter()
+            .position(|(s, u)| s == &child && u["sessionUpdate"] == "replay_complete")
+            .expect("child replay_complete");
+        let announce = replayed
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["sessionId"] == child
+                    && u.get("state").is_none()
+            })
+            .expect("replayed subagent announcement");
+        let child_state = replayed
+            .iter()
+            .position(|(s, u)| {
+                s == &child
+                    && u["sessionUpdate"] == "state_update"
+                    && u["state"] == "idle"
+                    && u["stopReason"] == "end_turn"
+            })
+            .expect("current child idle state");
+        let mirror_state = replayed
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["sessionId"] == child
+                    && u["state"]["state"] == "idle"
+                    && u["state"]["stopReason"] == "end_turn"
+            })
+            .expect("current parent mirror state");
+        assert!(announce < root_marker);
+        assert!(announce < child_marker);
+        assert!(child_marker < child_state);
+        assert!(root_marker < mirror_state);
+        assert!(
+            !replayed[..child_marker]
+                .iter()
+                .any(|(s, u)| s == &child && u["sessionUpdate"] == "state_update")
+        );
+        assert_eq!(replayed[announce].1["title"], "Verifier");
+        peer2.finish().await;
+
+        let mut native = Client::new_version(&server, false, 3).await;
+        assert_ok(&native.rpc("session.attach", json!({"sessionId": lead})).await);
+        let branches = native
+            .rpc("session.branches", json!({"sessionId": lead}))
+            .await;
+        assert_ok(&branches);
+        let branch_point = branches["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["branchId"] == "main")
+            .unwrap()["head"]
+            .as_u64()
+            .unwrap();
+
+        let off_branch_prompt = format!(
+            "tool:agent {}",
+            json!({
+                "action": "request",
+                "title": "OffBranch",
+                "profile": {
+                    "name": "off-branch-worker",
+                    "description": "off-branch fixture",
+                    "systemPrompt": "work",
+                    "tools": ["agent", "danger"]
+                },
+                "prompt": "tool:danger {\"command\":\"cargo check\"}"
+            })
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": lead,
+                        "branchId": "main",
+                        "text": off_branch_prompt,
+                        "mode": "queue"
+                    }),
+                )
+                .await,
+        );
+        let approval = native.notice("approval.request").await;
+        let approval_req_id = approval["params"]["requestId"].as_str().unwrap().to_owned();
+
+        let created_branch = native
+            .rpc(
+                "session.branch_create",
+                json!({
+                    "sessionId": lead,
+                    "parentBranchId": "main",
+                    "at": branch_point,
+                    "prompt": "sibling"
+                }),
+            )
+            .await;
+        assert_ok(&created_branch);
+        let sibling = created_branch["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ok(
+            &native
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": lead, "branchId": sibling}),
+                )
+                .await,
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId": lead, "branchId": sibling}),
+                )
+                .await,
+        );
+
+        let mut peer3 = Peer::connect(&server).await;
+        peer3.initialize().await;
+        let fresh_resume_id = peer3
+            .send(
+                "session/resume",
+                json!({"sessionId": lead, "cwd": cwd, "replayFrom": {"type": "start"}}),
+            )
+            .await;
+        let mut fresh_frames = Vec::new();
+        loop {
+            let frame = peer3.read().await;
+            if frame["id"] == fresh_resume_id {
+                assert!(frame["result"].is_object(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            fresh_frames.push((
+                frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                frame["params"]["update"].clone(),
+            ));
+        }
+        let off_announce = fresh_frames
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["title"] == "OffBranch"
+                    && u.get("state").is_none()
+            })
+            .expect("fresh connection must announce off-branch subagent");
+        let off_child = fresh_frames[off_announce].1["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(off_child, child);
+        let off_marker = fresh_frames
+            .iter()
+            .position(|(s, u)| s == &off_child && u["sessionUpdate"] == "replay_complete")
+            .expect("fresh connection must send replay_complete for off-branch subagent");
+        let off_unknown = fresh_frames
+            .iter()
+            .position(|(s, u)| {
+                s == &off_child && u["sessionUpdate"] == "state_update" && u["state"] == "unknown"
+            })
+            .expect("fresh connection must report off-branch subagent as unknown");
+        assert!(off_announce < off_marker && off_marker < off_unknown);
+        let last_fresh_root = fresh_frames
+            .iter()
+            .rev()
+            .find(|(s, u)| s == &lead && u["sessionUpdate"] == "state_update")
+            .expect("fresh connection root state_update");
+        assert!(
+            last_fresh_root.1["background"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "subagent" && item["sessionId"] == off_child),
+            "off-branch subagent missing from fresh connection background: {last_fresh_root:?}"
+        );
+
+        assert_ok(
+            &native
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": lead,
+                        "branchId": "main",
+                        "requestId": approval_req_id,
+                        "decision": "allow"
+                    }),
+                )
+                .await,
+        );
+
+        let mut saw_off_idle = false;
+        let mut saw_off_mirror = false;
+        let mut saw_off_bg_cleared = false;
+        while !(saw_off_idle && saw_off_mirror && saw_off_bg_cleared) {
+            let frame = peer3.read().await;
+            if frame["method"] != "session/update" {
+                continue;
+            }
+            let session = frame["params"]["sessionId"].as_str().unwrap();
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str().unwrap() {
+                "state_update" if session == off_child && update["state"] == "idle" => {
+                    assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                    saw_off_idle = true;
+                }
+                "subagent_update"
+                    if session == lead
+                        && update["sessionId"] == off_child
+                        && update["state"]["state"] == "idle" =>
+                {
+                    assert_eq!(update["state"]["stopReason"], "end_turn", "{frame}");
+                    saw_off_mirror = true;
+                }
+                "state_update" if session == lead && saw_off_idle => {
+                    let bg = update["background"].as_array().unwrap();
+                    if !bg
+                        .iter()
+                        .any(|item| item["type"] == "subagent" && item["sessionId"] == off_child)
+                    {
+                        saw_off_bg_cleared = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_ok(
+            &native
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": lead, "branchId": "main"}),
+                )
+                .await,
+        );
+        drop(native);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        peer3.finish().await;
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .expect("real app-server subagent flow finished in time");
 }

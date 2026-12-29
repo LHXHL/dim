@@ -14,7 +14,11 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Declarations {
-    pub(crate) lody: bool,
+    pub(crate) session_title: bool,
+    pub(crate) model_capabilities: bool,
+    pub(crate) rate_limits: bool,
+    pub(crate) goal: bool,
+    pub(crate) fork_at_turn: bool,
     pub(crate) usage: bool,
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
@@ -31,9 +35,14 @@ impl Declarations {
                 .and_then(Value::as_object)
                 .and_then(|capability| capability.get("version"))
         };
+        let declared = lody.is_some();
         Self {
-            lody: lody.is_some(),
-            usage: lody.is_some() && version("usage").is_none_or(|v| v == 1),
+            session_title: declared,
+            model_capabilities: declared,
+            rate_limits: declared,
+            goal: declared,
+            fork_at_turn: declared,
+            usage: declared && version("usage").is_none_or(|v| v == 1),
             subagents: version("subagentEvents") == Some(&json!(1)),
             elicitation: version("elicitation") == Some(&json!(1))
                 || meta
@@ -51,35 +60,43 @@ impl Declarations {
         let legacy = meta
             .and_then(|meta| meta.get(crate::protocol::LODY))
             .and_then(Value::as_object);
-        let declared = |top: &str, name: &str| {
-            meta.and_then(|meta| meta.get(&key(top)))
-                .or_else(|| legacy.and_then(|lody| lody.get(name)))
+        let valid = |value: &Value| {
+            value
+                .as_object()
+                .and_then(|capability| capability.get("version"))
+                == Some(&json!(1))
         };
-        let valid = |value: Option<&Value>| {
-            value.is_some_and(|value| {
-                value
-                    .as_object()
-                    .and_then(|capability| capability.get("version"))
-                    == Some(&json!(1))
-            })
+        let feature = |top: &str, name: &str, default_in_legacy: bool| {
+            if let Some(value) = meta.and_then(|meta| meta.get(&key(top))) {
+                return valid(value);
+            }
+            let Some(lody) = legacy else {
+                return false;
+            };
+            match lody.get(name) {
+                Some(value) => valid(value),
+                None => default_in_legacy,
+            }
         };
-        let group = legacy.is_some()
-            || meta.is_some_and(|meta| {
-                meta.iter().any(|(name, value)| {
-                    name.starts_with(crate::protocol::LODY_PREFIX) && valid(Some(value))
-                })
-            });
         Self {
-            lody: group,
-            usage: declared(crate::protocol::USAGE_V2, "usage")
-                .map_or(group, |value| valid(Some(value))),
+            session_title: feature(crate::protocol::SESSION_TITLE, "sessionTitle", true),
+            model_capabilities: feature(
+                crate::protocol::MODEL_CAPABILITIES,
+                "modelCapabilities",
+                true,
+            ),
+            rate_limits: feature(crate::protocol::RATE_LIMITS, "rateLimits", true),
+            goal: feature(crate::protocol::GOAL, "goal", true),
+            fork_at_turn: feature(crate::protocol::FORK_AT_TURN, "forkAtTurn", true),
+            usage: feature(crate::protocol::USAGE_V2, "usage", true),
             subagents: false,
-            elicitation: valid(declared(crate::protocol::ELICITATION_NAME, "elicitation")),
+            elicitation: feature(crate::protocol::ELICITATION_NAME, "elicitation", false),
             history: false,
-            suggestions: valid(declared(
+            suggestions: feature(
                 crate::protocol::PROMPT_SUGGESTIONS_V2,
-                "promptSuggestions",
-            )),
+                crate::protocol::PROMPT_SUGGESTIONS,
+                false,
+            ),
         }
     }
 }
@@ -172,6 +189,9 @@ pub(crate) fn goal_control_v2(
     if !supported {
         return Err(unsupported("goalControl"));
     }
+    if !value.is_object() {
+        return Err(Error::invalid_params());
+    }
     parse_goal_control(value).map(Some)
 }
 
@@ -198,7 +218,8 @@ pub(crate) fn fork_turn_v2(
         return Ok(None);
     }
     match extension_field(meta, crate::protocol::FORK_AT_TURN, "forkAtTurn") {
-        Some(value) => parse_fork_turn(value),
+        Some(value) if value.is_object() => parse_fork_turn(value),
+        Some(_) => Err(Error::invalid_params()),
         None => Ok(None),
     }
 }
@@ -452,16 +473,16 @@ pub(crate) fn capabilities_v2(
     if goals {
         entries.push((crate::protocol::GOAL, goal_capability()));
     }
-    if declarations.lody && session_title {
+    if declarations.session_title && session_title {
         entries.push((crate::protocol::SESSION_TITLE, json!({"version":1})));
     }
     if declarations.usage {
         entries.push((crate::protocol::USAGE_V2, json!({"version":1})));
     }
-    if declarations.lody && fork {
+    if declarations.fork_at_turn && fork {
         entries.push((crate::protocol::FORK_AT_TURN, json!({"version":1})));
     }
-    if declarations.lody && rate_limits {
+    if declarations.rate_limits && rate_limits {
         entries.push((
             crate::protocol::RATE_LIMITS,
             json!({"version":1,"query":true}),
