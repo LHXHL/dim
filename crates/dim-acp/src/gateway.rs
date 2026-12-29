@@ -872,7 +872,7 @@ impl Gateway {
         .all(|method| self.rpc.supports(method))
     }
 
-    fn initialize_v2(&self) -> v2::InitializeResponse {
+    fn initialize_v2(&self, session_title: bool) -> v2::InitializeResponse {
         let rpc = &self.rpc;
         let mcp = self.mcp.supported().then(|| {
             v2::McpCapabilities::new()
@@ -908,11 +908,11 @@ impl Gateway {
         )
         .capabilities(
             v2::AgentCapabilities::new()
-                .meta(
-                    self.declarations
-                        .usage
-                        .then(|| crate::protocol::lody(json!({"usage":{"version":1}}))),
-                )
+                .meta(crate::lody::capabilities_v2(
+                    &self.declarations,
+                    session_title,
+                    self.rate_limits_supported(),
+                ))
                 .session(session)
                 .providers(crate::providers::supported(rpc).then(v2::ProvidersCapabilities::new)),
         )
@@ -1335,8 +1335,8 @@ impl Gateway {
         if request.method == "initialize" {
             let terminal = if v2 {
                 let init = read!(v2::InitializeRequest);
-                self.declarations.usage =
-                    crate::lody::Declarations::read(init.capabilities.meta.as_ref()).usage;
+                self.declarations =
+                    crate::lody::Declarations::read_v2(init.capabilities.meta.as_ref());
                 if ![
                     "session.create",
                     "session.history",
@@ -1454,11 +1454,20 @@ impl Gateway {
                     if !path.is_absolute() {
                         return reply.respond_with_error(Error::invalid_params());
                     }
+                    let declared = self.declarations.lody;
                     let active = if let Some(id) = args.session_id {
                         let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
                             return reply.respond_with_error(self.missing(id.to_string()));
                         };
-                        Some((session.cwd.clone(), session.config.v2_options()))
+                        Some((
+                            session.cwd.clone(),
+                            session.config.v2_options(),
+                            crate::lody::model_capabilities_v2(
+                                &session.config,
+                                session.agent_id.as_deref(),
+                                declared,
+                            ),
+                        ))
                     } else {
                         None
                     };
@@ -1468,11 +1477,11 @@ impl Gateway {
                     self.spawn(async move {
                         let result = async {
                             let cwd = canonical(&path).await?;
-                            let options = if let Some((expected, options)) = active {
+                            let (options, meta) = if let Some((expected, options, meta)) = active {
                                 if cwd != expected {
                                     return Err(Error::invalid_params());
                                 }
-                                options
+                                (options, meta)
                             } else {
                                 let _guard = admission.read().await;
                                 let (config, _) = Config::preview(
@@ -1483,9 +1492,18 @@ impl Gateway {
                                     Vec::new(),
                                 )
                                 .await?;
-                                config.v2_options()
+                                let meta = crate::lody::model_capabilities_v2(
+                                    &config,
+                                    agent.as_deref(),
+                                    declared,
+                                );
+                                (config.v2_options(), meta)
                             };
-                            encode_native(v2::SessionOptionsResponse::new().config_options(options))
+                            encode_native(
+                                v2::SessionOptionsResponse::new()
+                                    .config_options(options)
+                                    .meta(meta),
+                            )
                         }
                         .await;
                         Work::Response { reply, result }
@@ -1494,6 +1512,11 @@ impl Gateway {
                 }
                 "session/delete" if !rpc.supports("session.delete") => {
                     return reply.respond_with_error(Error::method_not_found());
+                }
+                "_lody/rate_limits/get"
+                    if self.declarations.lody && self.rate_limits_supported() =>
+                {
+                    crate::lody::Controls::default()
                 }
                 "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
                     crate::lody::Controls::default()
@@ -2893,7 +2916,7 @@ impl Gateway {
                         self.auth_methods = methods;
                         self.initialized = true;
                         if self.protocol == ProtocolVersion::V2 {
-                            return reply.respond(self.initialize_v2());
+                            return reply.respond(self.initialize_v2(session_title));
                         }
                         reply.respond(
                             acp::InitializeResponse::new(self.protocol)
@@ -3194,9 +3217,21 @@ impl Gateway {
                         }
                         session.projection.through = prepared.through;
                         let opened = (self.protocol == ProtocolVersion::V2).then(|| {
+                            let meta = self
+                                .declarations
+                                .lody
+                                .then(|| {
+                                    crate::lody::model_capabilities_v2(
+                                        &session.config,
+                                        session.agent_id.as_deref(),
+                                        self.declarations.lody,
+                                    )
+                                })
+                                .flatten();
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
                                 .available_commands(crate::commands::v2_commands(&session.config))
+                                .meta(meta)
                         });
                         let state = if opened.is_some() {
                             Default::default()

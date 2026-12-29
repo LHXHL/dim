@@ -6,9 +6,23 @@ pub(crate) const GOAL: &str = "goal";
 pub(crate) const LODY: &str = "lody";
 pub(crate) const TERMINAL_AUTH: &str = "terminal-auth";
 pub(crate) const ELICITATION: &str = "ai.lody/elicitation";
+pub(crate) const LODY_PREFIX: &str = "ai.lody/";
+pub(crate) const MODEL_CAPABILITIES: &str = "model_capabilities";
+pub(crate) const PROMPT_SUGGESTIONS_V2: &str = "prompt_suggestions";
+pub(crate) const RATE_LIMITS: &str = "rate_limits";
+pub(crate) const SESSION_TITLE: &str = "session_title";
+pub(crate) const USAGE_V2: &str = "usage";
+pub(crate) const ELICITATION_NAME: &str = "elicitation";
 
 pub(crate) fn lody(value: Value) -> acp::Meta {
     acp::Meta::from_iter([(LODY.to_owned(), value)])
+}
+
+pub(crate) fn named(entries: impl IntoIterator<Item = (&'static str, Value)>) -> acp::Meta {
+    entries
+        .into_iter()
+        .map(|(name, value)| (format!("{LODY_PREFIX}{name}"), value))
+        .collect()
 }
 
 pub(crate) fn dim(value: Value) -> acp::Meta {

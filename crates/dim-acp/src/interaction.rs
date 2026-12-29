@@ -380,7 +380,7 @@ pub(crate) async fn question(
     lody: bool,
 ) -> Option<Value> {
     macro_rules! form {
-        ($wire:ident, $id:expr) => {{
+        ($wire:ident, $id:expr, $v2:literal) => {{
             let mut schema = $wire::ElicitationSchema::new();
             for (index, question) in call.questions.iter().enumerate() {
                 let choices: Vec<_> = question
@@ -413,8 +413,10 @@ pub(crate) async fn question(
                     let mut custom = $wire::StringPropertySchema::new()
                         .title(format!("Custom answer: {}", question.question));
                     if lody {
-                        custom =
-                            custom.meta(crate::lody::elicitation_meta(Some(&format!("q{index}"))));
+                        custom = custom.meta(crate::lody::elicitation_meta(
+                            Some(&format!("q{index}")),
+                            $v2,
+                        ));
                     }
                     schema = schema.property(format!("custom{index}"), custom, false);
                 }
@@ -429,7 +431,7 @@ pub(crate) async fn question(
                 "Answer the agent's questions",
             );
             if lody {
-                request = request.meta(crate::lody::elicitation_meta(None));
+                request = request.meta(crate::lody::elicitation_meta(None, $v2));
             }
             serde_json::to_value(request).ok()?
         }};
@@ -438,10 +440,11 @@ pub(crate) async fn question(
         if cx.protocol_version() == Some(agent_client_protocol::schema::ProtocolVersion::V2) {
             form!(
                 v2,
-                v2::ToolCallId::new(tool_id(&call.branch_id, &call.request_id, &call.call_id))
+                v2::ToolCallId::new(tool_id(&call.branch_id, &call.request_id, &call.call_id)),
+                true
             )
         } else {
-            form!(acp, tool_call_id(call))
+            form!(acp, tool_call_id(call), false)
         };
     let serialized = params["requestedSchema"]["properties"]
         .as_object_mut()

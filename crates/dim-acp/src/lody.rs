@@ -2,7 +2,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::projection::tool_id;
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, v1::schema as acp};
+use agent_client_protocol::{Error, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
@@ -43,6 +43,43 @@ impl Declarations {
                     == Some(&json!(1)),
             history: version("sessionHistory") == Some(&json!(2)),
             suggestions: version(crate::protocol::PROMPT_SUGGESTIONS) == Some(&json!(1)),
+        }
+    }
+
+    pub(crate) fn read_v2(meta: Option<&v2::Meta>) -> Self {
+        let key = |name: &str| format!("{}{name}", crate::protocol::LODY_PREFIX);
+        let legacy = meta
+            .and_then(|meta| meta.get(crate::protocol::LODY))
+            .and_then(Value::as_object);
+        let declared = |top: &str, name: &str| {
+            meta.and_then(|meta| meta.get(&key(top)))
+                .or_else(|| legacy.and_then(|lody| lody.get(name)))
+        };
+        let valid = |value: Option<&Value>| {
+            value.is_some_and(|value| {
+                value
+                    .as_object()
+                    .and_then(|capability| capability.get("version"))
+                    == Some(&json!(1))
+            })
+        };
+        let group = legacy.is_some()
+            || meta.is_some_and(|meta| {
+                meta.iter().any(|(name, value)| {
+                    name.starts_with(crate::protocol::LODY_PREFIX) && valid(Some(value))
+                })
+            });
+        Self {
+            lody: group,
+            usage: declared(crate::protocol::USAGE_V2, "usage")
+                .map_or(group, |value| valid(Some(value))),
+            subagents: false,
+            elicitation: valid(declared(crate::protocol::ELICITATION_NAME, "elicitation")),
+            history: false,
+            suggestions: valid(declared(
+                crate::protocol::PROMPT_SUGGESTIONS_V2,
+                "promptSuggestions",
+            )),
         }
     }
 }
@@ -293,7 +330,7 @@ fn epoch_seconds(value: &str) -> Option<u64> {
 #[serde(rename_all = "camelCase")]
 struct ModelCapabilities<'a> {
     version: u32,
-    models: BTreeMap<&'a str, ModelEfforts<'a>>,
+    models: BTreeMap<String, ModelEfforts<'a>>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,7 +344,7 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     }
     let models: BTreeMap<_, _> = config
         .declared_efforts()
-        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .map(|(id, effort_values)| (id.to_owned(), ModelEfforts { effort_values }))
         .collect();
     if models.is_empty() {
         return None;
@@ -315,6 +352,50 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     Some(json!({
         "modelCapabilities": ModelCapabilities { version: 1, models }
     }))
+}
+
+pub(crate) fn model_capabilities_v2(
+    config: &Config,
+    agent: Option<&str>,
+    declared: bool,
+) -> Option<acp::Meta> {
+    if !declared || agent.is_some_and(|agent| agent.starts_with("external:")) {
+        return None;
+    }
+    let models: BTreeMap<_, _> = config
+        .v2_declared_efforts()
+        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .collect();
+    (!models.is_empty()).then(|| {
+        crate::protocol::named([(
+            crate::protocol::MODEL_CAPABILITIES,
+            json!(ModelCapabilities { version: 1, models }),
+        )])
+    })
+}
+
+pub(crate) fn capabilities_v2(
+    declarations: &Declarations,
+    session_title: bool,
+    rate_limits: bool,
+) -> Option<acp::Meta> {
+    let mut entries = Vec::new();
+    if declarations.lody && session_title {
+        entries.push((crate::protocol::SESSION_TITLE, json!({"version":1})));
+    }
+    if declarations.usage {
+        entries.push((crate::protocol::USAGE_V2, json!({"version":1})));
+    }
+    if declarations.lody && rate_limits {
+        entries.push((
+            crate::protocol::RATE_LIMITS,
+            json!({"version":1,"query":true}),
+        ));
+    }
+    if declarations.suggestions {
+        entries.push((crate::protocol::PROMPT_SUGGESTIONS_V2, json!({"version":1})));
+    }
+    (!entries.is_empty()).then(|| crate::protocol::named(entries))
 }
 
 pub(crate) fn capabilities(
@@ -352,11 +433,14 @@ pub(crate) fn capabilities(
     value
 }
 
-pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
+pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>, v2: bool) -> acp::Meta {
     let elicitation = match custom_answer_for {
         Some(question) => json!({"version":1,"customAnswerFor":question}),
         None => json!({"version":1}),
     };
+    if v2 {
+        return acp::Meta::from_iter([(crate::protocol::ELICITATION.to_owned(), elicitation)]);
+    }
     crate::protocol::lody(json!({"elicitation": elicitation}))
 }
 

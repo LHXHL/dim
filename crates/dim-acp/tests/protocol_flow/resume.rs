@@ -4257,7 +4257,7 @@ async fn metered_session(new: bool) -> (Harness, Controls) {
         )
         .await;
     assert_eq!(
-        init["result"]["capabilities"]["_meta"]["lody"]["usage"]["version"],
+        init["result"]["capabilities"]["_meta"]["ai.lody/usage"]["version"],
         1
     );
     if new {
