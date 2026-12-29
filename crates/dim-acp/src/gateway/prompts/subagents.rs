@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 use v2::{BackgroundSubagent, BackgroundWork, SessionUpdate as Update, StateUpdate};
 
+pub(in crate::gateway) type Reported = HashMap<String, (Option<StateUpdate>, Option<String>)>;
+
 pub(in crate::gateway) enum Sent {
     Parent(Update),
     Child(String, Update),
@@ -9,10 +11,7 @@ pub(in crate::gateway) enum Sent {
 
 enum Sink<'a> {
     Live(&'a mut Vec<Sent>),
-    Replay {
-        updates: &'a mut Vec<Update>,
-        announced: &'a mut Vec<String>,
-    },
+    Replay(&'a mut Vec<Update>),
 }
 
 pub(in crate::gateway) fn child_id(root: &str, member: &str) -> String {
@@ -161,14 +160,8 @@ impl Subagents {
         branch: &str,
         event: &Event,
         updates: &mut Vec<Update>,
-        announced: &mut Vec<String>,
     ) {
-        self.apply_event(
-            root,
-            branch,
-            event,
-            &mut Sink::Replay { updates, announced },
-        );
+        self.apply_event(root, branch, event, &mut Sink::Replay(updates));
     }
 
     fn apply_event(&mut self, root: &str, branch: &str, event: &Event, sink: &mut Sink<'_>) {
@@ -204,7 +197,7 @@ impl Subagents {
                             let running = StateUpdate::Running(v2::RunningStateUpdate::new());
                             self.report(session_id, running, title_update, sent);
                         }
-                        Sink::Replay { .. } => {
+                        Sink::Replay(_) => {
                             if let Some(member) = self.members.get_mut(session_id) {
                                 member.state = Some(unknown_state());
                             }
@@ -247,7 +240,7 @@ impl Subagents {
                 }
                 match sink {
                     Sink::Live(sent) => self.report(&session_id, state, title_update, sent),
-                    Sink::Replay { .. } => {
+                    Sink::Replay(_) => {
                         if let Some(member) = self.members.get_mut(&session_id) {
                             member.state = Some(state);
                         }
@@ -313,17 +306,21 @@ impl Subagents {
         }
     }
 
-    pub(in crate::gateway) fn record_reported(
-        &self,
-        announced: &mut HashSet<String>,
-        reported_states: &mut HashMap<String, StateUpdate>,
-    ) {
+    pub(in crate::gateway) fn replayed_titles(&self) -> HashMap<String, Option<String>> {
+        self.members
+            .values()
+            .filter(|member| member.announced)
+            .map(|member| (member.session.clone(), member.title.clone()))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn record_reported(&self, reported: &mut Reported) {
         for member in self.members.values() {
             if member.announced {
-                announced.insert(member.session.clone());
-                if let Some(state) = &member.state {
-                    reported_states.insert(member.session.clone(), state.clone());
-                }
+                reported.insert(
+                    member.session.clone(),
+                    (member.state.clone(), member.title.clone()),
+                );
             }
         }
     }
@@ -454,19 +451,19 @@ impl Subagents {
 
     pub(in crate::gateway) fn resync(
         &mut self,
-        announced: &mut HashSet<String>,
         send_markers: bool,
         markers_sent: &mut HashSet<String>,
-        reported_states: &mut HashMap<String, StateUpdate>,
+        reported: &mut Reported,
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
         for member in self.members.values_mut() {
-            if announced.insert(member.session.clone()) {
+            if !reported.contains_key(&member.session) {
                 let mut announce = v2::SubagentUpdate::new(member.session.clone());
                 if let Some(title) = &member.title {
                     announce = announce.title(title.clone());
                 }
                 sent.push(Sent::Parent(Update::SubagentUpdate(announce)));
+                reported.insert(member.session.clone(), (None, member.title.clone()));
             }
             member.announced = true;
             if send_markers && markers_sent.insert(member.session.clone()) {
@@ -477,17 +474,31 @@ impl Subagents {
             }
         }
         for member in self.members.values() {
-            if let Some(state) = &member.state
-                && reported_states.get(&member.session) != Some(state)
-            {
-                reported_states.insert(member.session.clone(), state.clone());
+            let entry = reported.entry(member.session.clone()).or_default();
+            let state_changed = member.state.is_some() && entry.0.as_ref() != member.state.as_ref();
+            let title_changed = member.title.is_some() && entry.1 != member.title;
+            if state_changed {
+                let state = member.state.clone().unwrap();
+                entry.0 = Some(state.clone());
                 sent.push(Sent::Child(
                     member.session.clone(),
                     Update::StateUpdate(state.clone()),
                 ));
-                sent.push(Sent::Parent(Update::SubagentUpdate(
-                    v2::SubagentUpdate::new(member.session.clone()).state(state.clone()),
-                )));
+                let mut mirror = v2::SubagentUpdate::new(member.session.clone()).state(state);
+                if title_changed {
+                    entry.1 = member.title.clone();
+                    if let Some(title) = &member.title {
+                        mirror = mirror.title(title.clone());
+                    }
+                }
+                sent.push(Sent::Parent(Update::SubagentUpdate(mirror)));
+            } else if title_changed {
+                entry.1 = member.title.clone();
+                if let Some(title) = &member.title {
+                    sent.push(Sent::Parent(Update::SubagentUpdate(
+                        v2::SubagentUpdate::new(member.session.clone()).title(title.clone()),
+                    )));
+                }
             }
         }
         sent
@@ -563,12 +574,9 @@ impl Subagents {
             member.announced = true;
             match sink {
                 Sink::Live(sent) => sent.push(Sent::Parent(Update::SubagentUpdate(announce))),
-                Sink::Replay { updates, announced } => {
-                    announced.push(member.session.clone());
-                    updates.push(Update::SubagentUpdate(announce));
-                }
+                Sink::Replay(updates) => updates.push(Update::SubagentUpdate(announce)),
             }
-        } else if let Sink::Replay { updates, .. } = sink
+        } else if let Sink::Replay(updates) = sink
             && let Some(title) = title_update
         {
             updates.push(Update::SubagentUpdate(
