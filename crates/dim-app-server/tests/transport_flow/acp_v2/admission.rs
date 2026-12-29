@@ -15,13 +15,7 @@ async fn permission(peer: &mut Peer, child: &str) -> (Value, Vec<Value>) {
 }
 
 async fn approve(peer: &mut Peer, request: Value, child: &str) {
-    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
-        "outcome":{"outcome":"selected","optionId":"allow_once"}}});
-    peer.stream
-        .get_mut()
-        .write_all(format!("{reply}\n").as_bytes())
-        .await
-        .unwrap();
+    allow(peer, request).await;
     loop {
         let f = peer.read().await;
         if f["params"]["sessionId"] == child && f["params"]["update"]["state"] == "idle" {
@@ -29,6 +23,16 @@ async fn approve(peer: &mut Peer, request: Value, child: &str) {
             break;
         }
     }
+}
+
+async fn allow(peer: &mut Peer, request: Value) {
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
+        "outcome":{"outcome":"selected","optionId":"allow_once"}}});
+    peer.stream
+        .get_mut()
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -43,20 +47,13 @@ async fn first_request_is_dispatched_after_the_second_finishes() {
     tokio::time::timeout(FLOW_GUARD, reuse(true)).await.unwrap();
 }
 
-async fn reuse(reverse: bool) {
-    let home = temp_dir("dim-acp-admission-");
-    let cwd = home.path().canonicalize().unwrap();
-    let mut dispatch = HeldDispatch::new();
-    let (server, mut native, lead) = subagent_server(&home, Arc::new(AtomicUsize::new(0)), |b| {
-        dispatch.install(b)
-    })
-    .await;
+async fn with_default_sibling(server: &RunningServer, native: &mut Client, lead: &str) -> String {
     assert_ok(
         &native
             .rpc("session.attach", json!({"sessionId":lead}))
             .await,
     );
-    let session = server.agent().unwrap().get_session(&lead).unwrap();
+    let session = server.agent().unwrap().get_session(lead).unwrap();
     assert_ok(
         &native
             .rpc(
@@ -86,11 +83,11 @@ async fn reuse(reverse: bool) {
             )
             .await,
     );
-    let mut peer = Peer::connect(&server).await;
-    peer.initialize().await;
-    peer.ok("session/resume", json!({"sessionId":lead,"cwd":cwd}))
-        .await;
-    let mut work = json!({"action":"request","title":"Off branch","profile":{
+    sibling.to_owned()
+}
+
+async fn submit_off_branch(native: &mut Client, lead: &str) -> (Value, Value, Value) {
+    let work = json!({"action":"request","title":"Off branch","profile":{
             "name":"off-branch-worker","description":"work",
             "systemPrompt":"work","tools":["agent","danger"]},
         "prompt":"tool:danger {\"command\":\"cargo check\"}"});
@@ -112,7 +109,30 @@ async fn reuse(reverse: bool) {
         )
         .await;
     assert_ok(&detail);
-    let member = &detail["result"]["descriptor"]["member"];
+    (
+        work,
+        approval["params"]["requestId"].clone(),
+        detail["result"]["descriptor"].clone(),
+    )
+}
+
+async fn reuse(reverse: bool) {
+    let home = temp_dir("dim-acp-admission-");
+    let cwd = home.path().canonicalize().unwrap();
+    let mut dispatch = HeldDispatch::new();
+    let (server, mut native, lead) = subagent_server(&home, Arc::new(AtomicUsize::new(0)), |b| {
+        dispatch.install(b)
+    })
+    .await;
+    let sibling = with_default_sibling(&server, &mut native, &lead).await;
+    let sibling = sibling.as_str();
+    let session = server.agent().unwrap().get_session(&lead).unwrap();
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    peer.ok("session/resume", json!({"sessionId":lead,"cwd":cwd}))
+        .await;
+    let (mut work, _, descriptor) = submit_off_branch(&mut native, &lead).await;
+    let member = &descriptor["member"];
     let child = json!(["subagent", lead, member["sessionId"]]).to_string();
     let (approval, updates) = permission(&mut peer, &child).await;
     assert!(updates.iter().any(|p| p["update"]["sessionId"] == child));
@@ -267,6 +287,233 @@ async fn reuse(reverse: bool) {
         }
     }
     peer.finish().await;
+    drop(native);
+    drop(session);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn result_received_during_switch_to_member_branch() {
+    tokio::time::timeout(FLOW_GUARD, recover_result(false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn result_received_after_reuse_on_reconnected_sibling() {
+    tokio::time::timeout(FLOW_GUARD, recover_result(true))
+        .await
+        .unwrap();
+}
+
+async fn completed(native: &mut Client) -> Value {
+    loop {
+        let notice = native.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "collaboration" && event["name"] == "result" {
+            assert_eq!(event["data"]["status"], "completed");
+            return event.clone();
+        }
+    }
+}
+
+async fn recover_result(reconnect: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_dir("dim-acp-admission-");
+    let cwd = home.path().canonicalize().unwrap();
+    let (server, mut native, lead) =
+        subagent_server(&home, Arc::new(AtomicUsize::new(0)), |_| {}).await;
+    with_default_sibling(&server, &mut native, &lead).await;
+    let session = server.agent().unwrap().get_session(&lead).unwrap();
+    let dir = private_temp_dir("acp-member-");
+    let endpoint = dir.path().join("relay");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path = server.unix_path.clone().unwrap();
+    let (cut, cutting) = oneshot::channel::<()>();
+    let (blocked, paused) = oneshot::channel();
+    let (release, go) = oneshot::channel();
+    let (passed, mut forwarded) = oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut upstream = UnixStream::connect(&path).await.unwrap();
+        let mut gate = Some((blocked, go));
+        if reconnect {
+            tokio::select! {
+                _ = cutting => {},
+                _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream) => {
+                    panic!("early disconnect")
+                },
+            }
+            drop(socket);
+            drop(upstream);
+            let (blocked, go) = gate.take().unwrap();
+            blocked.send(()).unwrap();
+            (socket, _) = listener.accept().await.unwrap();
+            go.await.unwrap();
+            upstream = UnixStream::connect(&path).await.unwrap();
+        }
+        let (requests, mut replies) = socket.into_split();
+        let (responses, mut write) = upstream.into_split();
+        let receive = async {
+            let mut passed = Some(passed);
+            let mut responses = BufReader::new(responses).lines();
+            while let Some(line) = responses.next_line().await.unwrap() {
+                let f: Value = serde_json::from_str(&line).unwrap();
+                if replies
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let event = &f["params"]["event"];
+                if f["method"] == "session.event"
+                    && event["type"] == "collaboration"
+                    && event["name"] == "result"
+                    && let Some(tx) = passed.take()
+                {
+                    tx.send(event["id"].clone()).unwrap();
+                }
+            }
+        };
+        let send = async {
+            let mut requests = BufReader::new(requests).lines();
+            while let Some(line) = requests.next_line().await.unwrap() {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["method"] == "session.turn.get"
+                    && frame["params"]["branchId"] == "main"
+                    && let Some((blocked, go)) = gate.take()
+                {
+                    blocked.send(()).unwrap();
+                    go.await.unwrap();
+                }
+                write
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::select! {
+            _ = send => {},
+            _ = receive => {},
+        }
+    });
+    let mut peer = Peer::connect_to(endpoint, None).await;
+    peer.initialize().await;
+    peer.ok("session/resume", json!({"sessionId":lead,"cwd":cwd}))
+        .await;
+    let (mut work, approval, descriptor) = submit_off_branch(&mut native, &lead).await;
+    let member = &descriptor["member"];
+    let child = json!(["subagent", lead, member["sessionId"]]).to_string();
+    permission(&mut peer, &child).await;
+    let replay = json!({"sessionId":lead,"cwd":cwd,"replayFrom":{"type":"start"}});
+    peer.updates.clear();
+    peer.ok("session/resume", replay.clone()).await;
+    assert!(
+        peer.updates
+            .iter()
+            .any(|u| u["sessionId"] == child && u["state"]["state"] == "unknown")
+    );
+    if reconnect {
+        cut.send(()).unwrap();
+    } else {
+        assert_ok(
+            &native
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId":lead,"branchId":"main"}),
+                )
+                .await,
+        );
+    }
+    paused.await.unwrap();
+    assert_ok(
+        &native
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":lead,"branchId":"main",
+        "requestId":approval,"decision":"allow"}),
+            )
+            .await,
+    );
+    let old = completed(&mut native).await;
+    assert_eq!(old["data"]["request_event_id"], descriptor["delegationId"]);
+    session.idle("main").await.unwrap();
+    if !reconnect {
+        assert_eq!((&mut forwarded).await.unwrap(), old["id"]);
+    }
+    release.send(()).unwrap();
+    let mut frames = vec![];
+    if reconnect {
+        loop {
+            let frame = peer.read().await;
+            if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                break;
+            }
+        }
+        work.as_object_mut().unwrap().remove("profile");
+        work["agentId"] = member["agentId"].clone();
+        work["sessionId"] = member["sessionId"].clone();
+        work["title"] = json!("New task");
+        work["prompt"] = json!("tool:danger {\"command\":\"cargo test\"}");
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":lead,"branchId":"main",
+            "text":format!("tool:agent {work}"),"mode":"queue"}),
+                )
+                .await,
+        );
+        let (request, _) = permission(&mut peer, &child).await;
+        allow(&mut peer, request).await;
+        let new = completed(&mut native).await;
+        assert_eq!(forwarded.await.unwrap(), new["id"]);
+        assert_eq!(new["data"]["session_id"], member["sessionId"]);
+        assert_ne!(
+            new["data"]["request_event_id"],
+            old["data"]["request_event_id"]
+        );
+        assert_eq!(new["data"]["session_id"], old["data"]["session_id"]);
+        session.idle("main").await.unwrap();
+    } else {
+        loop {
+            let frame = peer.read().await;
+            frames.push(frame["params"].clone());
+            let u = &frame["params"]["update"];
+            if u["sessionId"] == child && u["state"]["state"] == "idle" {
+                break;
+            }
+        }
+    }
+    for _ in 0..if reconnect { 2 } else { 1 } {
+        let id = if reconnect {
+            peer.send("session/resume", replay.clone()).await
+        } else {
+            peer.send("session/list", json!({})).await
+        };
+        loop {
+            let f = peer.read().await;
+            if f["id"] == id {
+                assert!(f["result"].is_object(), "{f}");
+                break;
+            }
+            frames.push(f["params"].clone());
+        }
+        assert!(
+            frames
+                .iter()
+                .any(|p| p["sessionId"] == child && p["update"]["stopReason"] == "end_turn"),
+            "{frames:?}"
+        );
+        assert!(frames.iter().any(|p| p["update"]["sessionId"] == child
+            && p["update"]["state"]["stopReason"] == "end_turn"));
+        frames.clear();
+    }
+    peer.finish().await;
+    relay.await.unwrap();
     drop(native);
     drop(session);
     server.shutdown();

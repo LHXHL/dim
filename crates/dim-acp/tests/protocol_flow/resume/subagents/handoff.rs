@@ -12,6 +12,228 @@ async fn until_turn(h: &mut Harness) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn switch_keeps_target_result_at_read_boundary() {
+    let (mut h, mut c) = resume_y(false).await;
+    c.event("main", changed("other", 9));
+    let read = c.call("session.turn.get").await;
+    let y = requested_at(member_request("y", 9, "Y"), 10);
+    let dy = requested_at(collab_delivered_ok(10, "y", "m"), 11);
+    let fy = requested_at(
+        collab_result(11, "y", "m", json!({"status":"failed","reason":"Y failed"})),
+        12,
+    );
+    c.event("other", fy.clone());
+    c.ok(&read, json!({"branchId":"other","through":11,"turn":null}));
+    c.answer("session.history", page(11, json!([y, dy, fy])))
+        .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"other","through":11,"requests":[]}),
+    )
+    .await;
+    c.answer("session.branches", cross_branch_tree(9, 11)).await;
+    c.event("other", turn("barrier", 12, None));
+    let live = until_turn(&mut h).await;
+    assert_member_idle(&live, "error");
+    assert_eq!(
+        live.iter()
+            .filter(|f| f["update"]["error"]["message"] == "Y failed")
+            .count(),
+        1
+    );
+    c.event("other", dy);
+    c.event("other", fy);
+    c.event("other", turn("barrier", 13, Some("done")));
+    c.event("other", turn("next", 14, None));
+    assert_no_member_update(&until_turn(&mut h).await);
+    h.finish().await;
+}
+
+fn assert_no_member_update(frames: &[Value]) {
+    let child = child_session_id("m");
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f["sessionId"] == child || f["update"]["sessionId"] == child),
+        "{frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_live_delivery_and_result_after_replay_and_reconnect() {
+    for reconnect in [false, true] {
+        for ended in [false, true] {
+            let (mut h, mut c) = initialized_subagents().await;
+            open_subagents_session(&mut h, &mut c).await;
+            let [x, dx, fx] = x_events();
+            let mut history = vec![x, dx];
+            if ended {
+                history.push(fx);
+            }
+            for event in &history {
+                c.event("main", event.clone());
+            }
+            let cut = if ended { 11 } else { 10 };
+            if reconnect {
+                c.frames.send(json!("fixture")).unwrap();
+                assert_eq!(c.next_method().await, "reconnected");
+                c.answer("session.attach", json!({"sequence":cut})).await;
+                c.answer("session.branches", tree_with_default(cut, 8, "main"))
+                    .await;
+                c.answer("session.history", page(cut, json!([]))).await;
+                while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update"
+                {
+                }
+            } else {
+                h.request(3, "session/resume", replay()).await;
+                c.answer("session.attach", json!({"sequence":cut})).await;
+                c.answer("session.branches", tree_with_default(cut, 8, "main"))
+                    .await;
+                c.answer("session.history", page(cut, json!(history))).await;
+                let pending = if ended {
+                    json!([])
+                } else {
+                    json!([requested_at(member_pending("x", 9, "X", true), 20)])
+                };
+                c.answer(
+                    "session.collaboration.pending",
+                    json!({"branchId":"main","through":cut,"requests":pending}),
+                )
+                .await;
+                c.answer(
+                    "session.collaboration.pending",
+                    json!({"branchId":"other","through":8,"requests":[]}),
+                )
+                .await;
+                c.answer("session.branches", tree_with_default(cut, 8, "main"))
+                    .await;
+                resume_updates(&mut h, 3).await;
+            }
+            for event in history {
+                c.event("main", event);
+            }
+            c.event("main", turn("barrier", cut + 1, None));
+            assert_no_member_update(&until_turn(&mut h).await);
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_before_delivery_after_approval() {
+    let (mut h, mut c) = initialized_subagents().await;
+    open_subagents_session(&mut h, &mut c).await;
+    let child = child_session_id("m");
+    let y = member_request("y", 9, "Y");
+    let dy = collab_delivered_ok(10, "y", "m");
+    c.event("main", y.clone());
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"approval.request",
+        "params":member_approval_request("p","route","t","call")}))
+        .unwrap();
+    c.answer(MEMBER_DETAIL, member_detail("y", "m", "route"))
+        .await;
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await["sessionId"],
+        child
+    );
+    let perm = next_request(&mut h, "session/request_permission").await;
+    assert_eq!(perm["params"]["sessionId"], child);
+    for (id, cut, delivered) in [(3, 9, false), (4, 10, true), (5, 10, true)] {
+        h.request(id, "session/resume", replay()).await;
+        c.answer("session.attach", json!({"sequence":cut})).await;
+        c.answer("session.branches", tree_with_default(cut, 8, "main"))
+            .await;
+        let history = if delivered {
+            json!([y, dy])
+        } else {
+            json!([y])
+        };
+        c.answer("session.history", page(cut, history)).await;
+        c.answer(
+            "session.collaboration.pending",
+            json!({"branchId":"main","through":cut,
+            "requests":[member_pending("y",9,"Y",delivered)]}),
+        )
+        .await;
+        c.answer(
+            "session.collaboration.pending",
+            json!({"branchId":"other","through":8,"requests":[]}),
+        )
+        .await;
+        let verify = c.call("session.branches").await;
+        if !delivered {
+            c.event("main", dy.clone());
+        }
+        c.ok(&verify, tree_with_default(10, 8, "main"));
+        let frames = resume_updates(&mut h, id).await;
+        assert_eq!(
+            frames.last().unwrap()["update"]["background"],
+            json!([{"type":"subagent","sessionId":child}])
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f["sessionId"] == child && f["update"]["state"] == "idle")
+        );
+    }
+    reply_permission(&mut h, &perm, "reject_once").await;
+    c.answer("approval.respond", json!({})).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn same_sibling_after_disconnect() {
+    let (mut h, mut c) = resume_y(false).await;
+    let child = child_session_id("m");
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.answer("session.branches", tree_with_default(8, 11, "main"))
+        .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    c.event("other", requested_at(member_request("x", 12, "X"), 20));
+    c.event("other", requested_at(collab_delivered_ok(13, "x", "m"), 21));
+    let mut request = member_approval_request("p", "route", "t", "call");
+    request["branchId"] = json!("other");
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"approval.request","params":request}))
+        .unwrap();
+    let detail = member_detail("x", "m", "route");
+    c.answer(MEMBER_DETAIL, detail.clone()).await;
+    let permission = next_request(&mut h, "session/request_permission").await;
+    assert_eq!(permission["params"]["sessionId"], child);
+    reply_permission(&mut h, &permission, "allow_once").await;
+    c.answer(MEMBER_DETAIL, detail).await;
+    c.answer("approval.respond", json!({})).await;
+    c.frames
+        .send(
+            json!({"jsonrpc":"2.0","method":"approval.resolved","params":{
+                "sessionId":"session","branchId":"other","requestId":"p","decision":"allow"
+            }}),
+        )
+        .unwrap();
+    c.event("other", failure(22));
+    c.event("main", turn("barrier", 9, None));
+    let live = until_turn(&mut h).await;
+    for id in [4, 5] {
+        let frames = replay_main_with_open_other(
+            &mut h,
+            &mut c,
+            id,
+            9,
+            22,
+            json!([turn("barrier", 9, None)]),
+        )
+        .await;
+        assert_member_idle(&frames, "error");
+    }
+    assert_live_failure(&live);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn admission_after_approval_only_completion() {
     check_admission(false).await;
 }
