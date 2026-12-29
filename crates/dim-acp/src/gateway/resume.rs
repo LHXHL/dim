@@ -316,6 +316,7 @@ pub(super) struct Switch {
     stale: bool,
     pub(super) refresh: bool,
     provider_moved: bool,
+    moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -520,6 +521,7 @@ impl Session {
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
         self.v2.activity = session.v2.activity;
+        self.v2.turn_inputs.clear();
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.config = session.config;
@@ -1964,6 +1966,9 @@ impl Gateway {
                         if provider_moved {
                             s.v2.switching.as_mut().unwrap().provider_moved = true;
                         }
+                        if moved {
+                            s.v2.switching.as_mut().unwrap().moved = true;
+                        }
                         let reopening = s.v2.close_report.take().is_some();
 
                         let old = if moved { s.switch_v2() } else { None };
@@ -2014,10 +2019,12 @@ impl Gateway {
             self.dispatch_notice(method, params).await?;
         }
         let mut provider_moved = false;
+        let mut branch_moved = false;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
             provider_moved = finished.provider_moved;
+            branch_moved = finished.moved;
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -2031,6 +2038,9 @@ impl Gateway {
                     self.load_image(id.clone(), input, read);
                 }
             }
+        }
+        if branch_moved {
+            self.clear_suggestion(&id)?;
         }
         self.goal_settle(&id, None, true)?;
         self.usage(&id);
@@ -2492,6 +2502,7 @@ impl Gateway {
                     s.v2.activity.config_through = cut;
                 }
                 s.v2.activity.reported = false;
+                s.v2.turn_inputs.clear();
                 s.title_revision = None;
                 s.v2.tools.calls(false)
             }
@@ -2586,6 +2597,7 @@ impl Gateway {
                 .await?;
         }
         self.goal_settle(&id, goal, false)?;
+        self.clear_suggestion(&id)?;
         pending.reply.respond(response)?;
         self.usage(&id);
         if provider_moved {

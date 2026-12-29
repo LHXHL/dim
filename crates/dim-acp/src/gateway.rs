@@ -5214,6 +5214,33 @@ impl Gateway {
             }
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;
+            let suggested_turn = match &notice.event.content {
+                EventContent::TurnStart(_) => {
+                    session.v2.turn_inputs.clear();
+                    None
+                }
+                EventContent::InputConsumed(data) => {
+                    if session.v2.switching.is_none()
+                        && !self.resumes.contains_key(&notice.session_id)
+                        && session.config_delivery == resume::ConfigDelivery::Live
+                    {
+                        session.v2.turn_inputs.push(data.input_id.clone());
+                    }
+                    None
+                }
+                EventContent::TurnEnd(data) => {
+                    let owned = std::mem::take(&mut session.v2.turn_inputs)
+                        .iter()
+                        .any(|input| session.v2.submitted.contains(input));
+                    (owned
+                        && matches!(
+                            &data.outcome,
+                            TurnOutcome::Completed { reason } if reason != "output_limit"
+                        ))
+                    .then(|| data.turn_id.clone())
+                }
+                _ => None,
+            };
             self.questions(&notice.session_id);
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);
@@ -5222,6 +5249,9 @@ impl Gateway {
             if matches!(&notice.event.content, EventContent::TurnEnd(_)) {
                 self.usage(&notice.session_id);
                 self.rate_limits_refresh(&notice.session_id);
+            }
+            if let Some(turn) = suggested_turn {
+                self.suggest(&notice.session_id, turn, self.rpc.generation())?;
             }
             return self.drive_prompts_v2(notice.session_id);
         }
