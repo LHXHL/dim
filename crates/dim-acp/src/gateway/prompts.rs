@@ -36,6 +36,7 @@ pub(super) struct State {
     submissions: Vec<Submission>,
     stops: Vec<Stop>,
     close_error: Option<Error>,
+    recheck_on_close: bool,
     pub(super) close_report: Option<CloseReport>,
 }
 
@@ -192,7 +193,13 @@ impl Submission {
 enum SubmissionStop {
     Idle,
     Wanted,
-    InFlight(Operation),
+    InFlight { op: Operation, progress: bool },
+    Unconfirmed,
+}
+impl SubmissionStop {
+    fn blocking(&self) -> bool {
+        matches!(self, Self::Wanted | Self::InFlight { .. })
+    }
 }
 struct Operation {
     id: Uuid,
@@ -291,8 +298,8 @@ impl State {
 
     fn stopping(&self, token: Option<Uuid>) -> bool {
         self.submissions.iter().any(|r| match token {
-            Some(token) => r.token == token && matches!(r.stop, SubmissionStop::InFlight(_)),
-            None => !matches!(r.stop, SubmissionStop::Idle),
+            Some(token) => r.token == token && matches!(r.stop, SubmissionStop::InFlight { .. }),
+            None => r.stop.blocking(),
         })
     }
 
@@ -306,7 +313,7 @@ impl State {
             match p.stage {
                 Stage::Held | Stage::Retry(_)
                     if self.submissions.iter().any(|r| {
-                        r.token == p.token && matches!(r.stop, SubmissionStop::InFlight(_))
+                        r.token == p.token && matches!(r.stop, SubmissionStop::InFlight { .. })
                     }) =>
                 {
                     p.recheck = true;
@@ -430,6 +437,14 @@ impl State {
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
+            StopStage::Waiting(_)
+                if matches!(stop.target, StopTarget::Compaction { .. })
+                    && self.submissions.iter().any(|r| {
+                        r.released && r.branch.as_ref() == Some(&stop.branch) && r.stop.blocking()
+                    }) =>
+            {
+                false
+            }
             StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
                 waiting.contains(&p.token)
                     && p.withdraw_failed.is_none()
@@ -484,7 +499,7 @@ impl State {
         self.seen.clear();
         self.submissions.retain_mut(|r| match r.stop {
             SubmissionStop::Idle if r.released => false,
-            SubmissionStop::InFlight(_) => {
+            SubmissionStop::InFlight { .. } | SubmissionStop::Unconfirmed => {
                 r.stop = SubmissionStop::Wanted;
                 true
             }
@@ -579,6 +594,21 @@ impl State {
         state
     }
 
+    fn stop_progress(&mut self, branch: &str, deleted: Option<&str>) {
+        for r in &mut self.submissions {
+            if r.branch.as_deref() != Some(branch) || r.consumed || r.input.as_deref() == deleted {
+                continue;
+            }
+            match &mut r.stop {
+                SubmissionStop::Unconfirmed if !self.recheck_on_close => {
+                    r.stop = SubmissionStop::Wanted
+                }
+                SubmissionStop::InFlight { progress, .. } => *progress = true,
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn observe_submission(&mut self, event: &Event) {
         if let EventContent::InputDeleted(d) = &event.content {
             let submitted = self.submitted.remove(&d.input_id);
@@ -597,10 +627,12 @@ impl State {
                     }
                 }
             } else {
-                self.submissions.retain(|r| {
-                    !r.released
-                        || matches!(r.stop, SubmissionStop::InFlight(_))
-                        || r.input.as_deref() != Some(d.input_id.as_str())
+                self.submissions.retain_mut(|r| {
+                    if !r.released || r.input.as_ref() != Some(&d.input_id) {
+                        return true;
+                    }
+                    r.input = None;
+                    matches!(r.stop, SubmissionStop::InFlight { .. })
                 });
             }
         }
@@ -669,6 +701,9 @@ impl State {
                 Origin::Inserted,
             )?;
         }
+        if let EventContent::InputDeleted(d) = &notice.event.content {
+            self.stop_progress(&notice.branch_id, Some(&d.input_id));
+        }
         self.observe_submission(&notice.event);
         if matches!(notice.event.content, EventContent::TurnEnd(_)) {
             self.submissions
@@ -719,7 +754,7 @@ impl State {
         let p = self.pending.remove(i);
         if res.is_err() {
             self.submissions.retain(|r| match (&r.stop, unknown) {
-                (SubmissionStop::InFlight(_), _) | (SubmissionStop::Wanted, true) => true,
+                (SubmissionStop::InFlight { .. }, _) | (SubmissionStop::Wanted, true) => true,
                 _ => r.token != p.token,
             });
         }
@@ -766,6 +801,7 @@ impl State {
         Ok(())
     }
     pub(super) fn close_timeout(&mut self, id: &str) -> Result<(), Error> {
+        self.recheck_on_close = false;
         for receipt in self.awaiting_receipt.values_mut() {
             receipt.timed_out = true;
         }
@@ -794,6 +830,7 @@ impl State {
     }
     pub(super) fn close(&mut self) {
         self.close_error = None;
+        self.recheck_on_close = true;
         self.cancel_pending();
     }
     fn cancel_pending(&mut self) {
@@ -1209,10 +1246,13 @@ impl Gateway {
                 let sid = v.submissions[i].sid.clone();
                 let op = Uuid::new_v4();
                 let done = CancellationToken::new();
-                v.submissions[i].stop = SubmissionStop::InFlight(Operation {
-                    id: op,
-                    _cancel: done.clone().drop_guard(),
-                });
+                v.submissions[i].stop = SubmissionStop::InFlight {
+                    op: Operation {
+                        id: op,
+                        _cancel: done.clone().drop_guard(),
+                    },
+                    progress: false,
+                };
                 let session = id.clone();
                 self.spawn(async move {
                     let result = tokio::select! {
@@ -1242,6 +1282,24 @@ impl Gateway {
                 && v.pending.iter().all(|p| p.operation().is_none())
                 && !v.stopping(None)
             {
+                if std::mem::take(&mut v.recheck_on_close) {
+                    for r in &mut v.submissions {
+                        if !r.consumed
+                            && (matches!(r.stop, SubmissionStop::Unconfirmed)
+                                || matches!(r.stop, SubmissionStop::Idle)
+                                    && r.released
+                                    && s.projection.turn.is_none()
+                                    && r.input
+                                        .as_ref()
+                                        .is_some_and(|mid| v.submitted.contains(mid)))
+                        {
+                            r.stop = SubmissionStop::Wanted;
+                        }
+                    }
+                    if v.stopping(None) {
+                        continue 'drive;
+                    }
+                }
                 if let Some(error) = v
                     .close_error
                     .take()
@@ -1454,16 +1512,16 @@ impl Gateway {
             }
             Action::Delivered(op, mut result) => {
                 let mut stopped_pending = None;
-                if let Some(row) = v.submissions.iter().position(
-                    |r| matches!(&r.stop, SubmissionStop::InFlight(active) if active.id == op),
-                ) {
+                if let Some(row) = v.submissions.iter().position(|r| {
+                    matches!(&r.stop, SubmissionStop::InFlight { op: stop, .. } if stop.id == op)
+                }) {
                     if matches!(&result, Err(e) if !degradable(e))
                         || matches!(result, Ok(Delivery::Aborted))
                     {
                         return Ok(());
                     }
-                    let token = v.submissions[row].token;
-                    let sid = v.submissions[row].sid.clone();
+                    let r = &mut v.submissions[row];
+                    let token = r.token;
                     stopped_pending = v.pending.iter().position(|p| {
                         p.token == token
                             && p.input.is_some()
@@ -1471,21 +1529,38 @@ impl Gateway {
                     });
                     result = match result {
                         Ok(Delivery::Removed | Delivery::Found(_)) => {
-                            v.submissions.remove(row);
+                            let stopped = v.submissions.remove(row);
+                            if matches!(result, Ok(Delivery::Removed))
+                                && let Some(branch) = stopped.branch
+                            {
+                                v.stop_progress(&branch, None);
+                            }
                             result
                         }
+                        Ok(Delivery::Missing) if r.released && r.input.is_some() => {
+                            let progressed = matches!(
+                                r.stop,
+                                SubmissionStop::InFlight { progress: true, .. }
+                            );
+                            r.stop = if !r.consumed && progressed {
+                                SubmissionStop::Wanted
+                            } else {
+                                SubmissionStop::Unconfirmed
+                            };
+                            return self.drive_v2(id);
+                        }
                         Ok(Delivery::Missing) => {
-                            v.submissions.remove(row);
+                            let sid = v.submissions.remove(row).sid;
                             Ok(Delivery::FailedWithdrawal(
                                 submission_unknown(&id, &sid),
                                 true,
                             ))
                         }
                         other => {
-                            if v.submissions[row].released
+                            if r.released && r.input.is_some()
                                 || v.pending.iter().any(|p| p.token == token)
                             {
-                                v.submissions[row].stop = SubmissionStop::Idle;
+                                r.stop = SubmissionStop::Idle;
                             } else {
                                 v.submissions.remove(row);
                             }
@@ -1638,7 +1713,7 @@ impl Gateway {
                                 {
                                     v.submissions.retain(|r| {
                                         r.token != token
-                                            || matches!(r.stop, SubmissionStop::InFlight(_))
+                                            || matches!(r.stop, SubmissionStop::InFlight { .. })
                                     });
                                 } else if let Some(row) =
                                     v.submissions.iter_mut().find(|row| row.token == token)
