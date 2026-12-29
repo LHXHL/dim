@@ -1629,6 +1629,31 @@ async fn history_cancellation_during_disconnect_answers_once() {
 }
 
 #[tokio::test]
+async fn v2_terminal_auth_preserves_the_v1_device_login_command() {
+    let (mut harness, _controls) = start_with(
+        Daemon::V2Auth,
+        true,
+        64 * 1024,
+        "http://127.0.0.1:9/callback".into(),
+    )
+    .await;
+    let init = harness
+        .initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"},
+                "capabilities":{"auth":{"terminal":{}}}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert_eq!(
+        init["result"]["authMethods"],
+        json!([{"type":"terminal","methodId":TERMINAL_ID,"name":"Fixture (device)",
+            "args":["dimcode","--auth-setup",TERMINAL_ID]}])
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn v2_auth_requires_logout_and_does_not_advertise_unavailable_routes() {
     let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = reserved.local_addr().unwrap();
