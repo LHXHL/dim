@@ -5632,6 +5632,15 @@ async fn v2_resume_rebinds_expired_temporary_route_when_valid_model_supplied() {
             .await;
         c.answer("provider.models.query", models.clone()).await;
         c.answer("account.providers", json!([])).await;
+        let preview = c.call("session.model.preview").await;
+        assert_eq!(
+            preview["params"],
+            json!({"cwd":cwd,"model":{"provider":"plain","modelId":"alpha"}})
+        );
+        c.ok(
+            &preview,
+            json!({"model":{"providerId":"plain","modelId":"alpha"}}),
+        );
         let rebind = c.call("session.model.update").await;
         assert_eq!(
             rebind["params"],
@@ -5700,4 +5709,69 @@ async fn v2_resume_rebinds_expired_temporary_route_when_valid_model_supplied() {
         assert_eq!(model_opt["currentValue"], "plain/alpha");
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn v2_resume_keeps_original_route_error_when_target_disabled_or_retry_attach_fails() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"plain","model":{"id":"alpha","name":"Alpha"}}
+    ]});
+    let args = json!({
+        "sessionId":"expired",
+        "cwd":cwd,
+        "configOptions":[{"configId":"model","type":"id","value":"plain/alpha"}]
+    });
+
+    h.request(2, "session/resume", args.clone()).await;
+    let failed = c.call("session.attach").await;
+    c.reject(&failed, "provider_route_unavailable");
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([])).await;
+    let preview = c.call("session.model.preview").await;
+    c.reject(&preview, "provider_route_disabled");
+    let reply = h.answer(2).await;
+    assert_eq!(
+        reply["error"]["data"]["nativeAppError"], "provider_route_unavailable",
+        "{reply}"
+    );
+
+    h.request(3, "session/resume", args).await;
+    let failed = c.call("session.attach").await;
+    c.reject(&failed, "provider_route_unavailable");
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([])).await;
+    let preview = c.call("session.model.preview").await;
+    c.ok(
+        &preview,
+        json!({"model":{"providerId":"plain","modelId":"alpha"}}),
+    );
+    let rebind = c.call("session.model.update").await;
+    c.ok(
+        &rebind,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"alpha"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+    )
+    .await;
+    let retry = c.call("session.attach").await;
+    c.reject(&retry, "provider_route_disabled");
+    let reply = h.answer(3).await;
+    assert_eq!(
+        reply["error"]["data"]["nativeAppError"], "provider_route_unavailable",
+        "{reply}"
+    );
+    h.finish().await;
 }

@@ -1686,3 +1686,57 @@ async fn managed_model_values_survive_a_later_catalog_entry() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_route_recovery_skips_write_for_disabled_target_provider() {
+    let home = temp_dir("acp-rebind-disabled-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let p2 = reasoning_provider(&mut native, BASE).await;
+    let route =
+        json!({"providerId":p,"connection":{"apiFormat":"openai-compatible","baseUrl":ROUTE}});
+    assert_ok(&native.rpc("provider.routes.set", route).await);
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"model":{"provider":p,"modelId":"beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = &created["result"]["sessionId"];
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let no_model = peer
+        .error("session/resume", json!({"sessionId":sid,"cwd":cwd}), -32001)
+        .await;
+    assert_eq!(no_model["nativeAppError"], "provider_route_unavailable");
+    peer.ok("providers/disable", json!({"providerId":p2})).await;
+    let before = adopted_model(&mut native, &created["result"]).await;
+    let failed = peer
+        .error(
+            "session/resume",
+            json!({
+                "sessionId":sid,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{p2}/alpha")}]
+            }),
+            -32001,
+        )
+        .await;
+    let after = adopted_model(&mut native, &created["result"]).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(before["catalogProviderId"], p);
+    assert_eq!(before["model"]["modelId"], "beta");
+    assert_eq!(after["model"], before["model"]);
+    assert_eq!(failed["nativeAppError"], "provider_route_unavailable");
+}

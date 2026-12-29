@@ -519,6 +519,7 @@ impl Config {
     pub(crate) async fn recover_model(
         rpc: &Rpc,
         id: &str,
+        cwd: Option<&str>,
         value: &str,
         v2: bool,
     ) -> Result<Self, Error> {
@@ -539,6 +540,18 @@ impl Config {
             SelectedModel::find(&config.models, value)
         }
         .ok_or_else(Error::invalid_params)?;
+        if let Some(cwd) = cwd
+            && rpc.supports("session.model.preview")
+        {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Preview<'a> {
+                cwd: &'a str,
+                model: &'a SelectedModel,
+            }
+            let args = crate::gateway::encode_native(Preview { cwd, model: &model })?;
+            rpc.call("session.model.preview", args).await?;
+        }
         let root = Self::update_model(rpc, id, ROOT_BRANCH_ID, &model, true).await;
         if branch == ROOT_BRANCH_ID {
             root?;

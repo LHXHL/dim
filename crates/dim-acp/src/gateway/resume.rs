@@ -924,13 +924,15 @@ async fn prepare(
             else {
                 return Err(error);
             };
-            if step(Config::recover_model(rpc, id, &model.0, true))
+            if step(Config::recover_model(rpc, id, Some(&cwd), &model.0, true))
                 .await
                 .is_err()
             {
                 return Err(error);
             }
-            step(attach_session(rpc, id, Some(cwd.clone()), None)).await?
+            step(attach_session(rpc, id, Some(cwd.clone()), None))
+                .await
+                .map_err(|_| error)?
         }
         Err(error) => return Err(error),
     };

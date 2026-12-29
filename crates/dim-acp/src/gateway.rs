@@ -2280,13 +2280,12 @@ impl Gateway {
                     && rpc.supports("session.model.get")
                 {
                     self.spawn(async move {
-                        let result =
-                            Config::recover_model(&rpc, &id, &value, false)
-                                .await
-                                .map(|config| crate::config::UpdatedConfig {
-                                    config,
-                                    model_through: None,
-                                });
+                        let result = Config::recover_model(&rpc, &id, None, &value, false)
+                            .await
+                            .map(|config| crate::config::UpdatedConfig {
+                                config,
+                                model_through: None,
+                            });
                         Work::Configured {
                             id,
                             reply,
