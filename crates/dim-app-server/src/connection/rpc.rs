@@ -92,13 +92,15 @@ impl Connection {
         reason: Option<String>,
         delivery: Option<Arc<subscription::Delivery>>,
     ) -> Result<Reply, RpcError> {
-        use dim_agent_capabilities::agent_loop::input_queue::{
-            ConditionalWithdrawal, withdraw_if_held,
-        };
+        use dim_agent_capabilities::agent_loop::{SubmissionStopOutcome, stop_submission};
         use dim_agent_capabilities::timeline_tree::read::SubmissionMatch;
 
         enum FoundSubmission {
-            Branch { branch: String, input_id: String },
+            Branch {
+                branch: String,
+                input_id: String,
+                sequence: u64,
+            },
             Session(SubmissionMatch),
         }
 
@@ -123,6 +125,7 @@ impl Connection {
                         .map(|event| FoundSubmission::Branch {
                             branch: branch.to_owned(),
                             input_id: event.id.clone(),
+                            sequence: event.sequence,
                         })
                 }
                 None => {
@@ -143,11 +146,19 @@ impl Connection {
             found
         };
 
-        let (branch, input_id) = match found {
-            FoundSubmission::Branch { branch, input_id } => (branch, input_id),
+        let (branch, input_id, input_seq) = match found {
+            FoundSubmission::Branch {
+                branch,
+                input_id,
+                sequence,
+            } => (branch, input_id, sequence),
             FoundSubmission::Session(matched) => {
                 let row = matched.published().await?;
-                (row.position.branch_id, row.event.id.clone())
+                (
+                    row.position.branch_id,
+                    row.event.id.clone(),
+                    row.position.sequence,
+                )
             }
         };
         let line = match self.line(session, &branch) {
@@ -156,66 +167,26 @@ impl Connection {
             Err(error) => return Err(error),
         };
         let tree = crate::agents::session_tree::tree(session)?;
-        let withdrawal = match withdraw_if_held(&line, &tree, &input_id, reason.clone()).await {
-            Ok(withdrawal) => withdrawal,
+        let outcome = match stop_submission(&line, &tree, &input_id, input_seq, reason).await {
+            Ok(outcome) => outcome,
             Err(AgentError::BranchEnded(_)) => return none(),
-            Err(error) => return Err(RpcError::from(error)),
-        };
-        let (input_id, through) = match withdrawal {
-            ConditionalWithdrawal::Deleted { sequence } => {
-                self.barrier(sequence, delivery, &rpc.unloading).await?;
-                return reply(StopSubmissionOutcome::Withdrawn, Some(sequence));
-            }
-            ConditionalWithdrawal::NotHeld { input_id, through } => (input_id, through),
-        };
-        if let Err(error) = line.reached(through).await {
-            let error = AgentError::from(error);
-            if matches!(error, AgentError::BranchEnded(_)) {
-                return none();
-            }
-            return Err(RpcError::from(error));
-        }
-        let interrupt_reason = reason.unwrap_or_else(|| "User interrupted the run.".into());
-        let stopped = match dim_agent_capabilities::agent_loop::stop_submission_turn(
-            &line,
-            &input_id,
-            interrupt_reason,
-        ) {
-            Ok(stopped) => stopped,
-            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. })
+            Err(AgentError::Closed(_))
                 if ended_head(session, &branch).unwrap_or(None).is_some() =>
             {
                 return none();
             }
-            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. }) => {
-                return Err(RpcError::closed());
-            }
-            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Reloading { .. }) => {
-                return Err(RpcError::reloading());
-            }
-            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Commit { message }) => {
-                tracing::error!(error = %message, %session_id, "Submission turn stop failed");
-                return Err(RpcError::wire(-32603, "Session operation failed"));
-            }
+            Err(error) => return Err(RpcError::from(error)),
         };
-        match stopped {
-            Some(dim_agent_capabilities::agent_loop::StopSubmissionTarget::Turn {
-                turn_id,
-                interrupt,
-            }) => {
-                let sequence = line.wait_turn_stopped(&turn_id, interrupt).await?;
+        match outcome {
+            SubmissionStopOutcome::Withdrawn { sequence } => {
+                self.barrier(sequence, delivery, &rpc.unloading).await?;
+                reply(StopSubmissionOutcome::Withdrawn, Some(sequence))
+            }
+            SubmissionStopOutcome::TurnStopped { sequence } => {
                 self.barrier(sequence, delivery, &rpc.unloading).await?;
                 reply(StopSubmissionOutcome::TurnStopped, Some(sequence))
             }
-            Some(dim_agent_capabilities::agent_loop::StopSubmissionTarget::Pending {
-                interrupt,
-            }) => {
-                line.reached(interrupt).await.map_err(AgentError::from)?;
-                line.context().wait_published(interrupt).await?;
-                self.barrier(interrupt, delivery, &rpc.unloading).await?;
-                reply(StopSubmissionOutcome::TurnStopped, Some(interrupt))
-            }
-            None => none(),
+            SubmissionStopOutcome::None => none(),
         }
     }
 }

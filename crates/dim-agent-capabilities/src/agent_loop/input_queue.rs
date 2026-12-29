@@ -81,8 +81,14 @@ struct Entry {
     kind: EntryKind,
 }
 enum EntryKind {
-    Input { mode: InputMode, released: bool },
-    Handover { turn_id: String },
+    Input {
+        mode: InputMode,
+        released: bool,
+        will_open: bool,
+    },
+    Handover {
+        turn_id: String,
+    },
 }
 #[derive(Default)]
 enum TurnSlot {
@@ -123,7 +129,8 @@ impl QueueState {
                 entry.kind,
                 EntryKind::Input {
                     mode: InputMode::Queue,
-                    released: false
+                    released: false,
+                    ..
                 }
             )
         }) else {
@@ -155,6 +162,11 @@ impl QueueState {
                 self.settle()
             }
             EventKind::StopInterrupt(_) => {
+                for entry in &mut self.entries {
+                    if let EntryKind::Input { will_open, .. } = &mut entry.kind {
+                        *will_open = false;
+                    }
+                }
                 if matches!(self.turn, TurnSlot::Starting) {
                     self.turn = TurnSlot::Idle;
                 }
@@ -223,6 +235,7 @@ impl QueueState {
             kind: EntryKind::Input {
                 mode,
                 released: false,
+                will_open: false,
             },
         });
         if self.ending {
@@ -233,7 +246,8 @@ impl QueueState {
                 entry.kind,
                 EntryKind::Input {
                     mode: InputMode::Queue,
-                    released: false
+                    released: false,
+                    ..
                 }
             ) && entry.id != id
         });
@@ -280,17 +294,53 @@ impl QueueState {
             None => Vec::new(),
         }
     }
+    fn has_starting_driver(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry.kind,
+                EntryKind::Input {
+                    released: true,
+                    will_open: true,
+                    ..
+                }
+            )
+        })
+    }
+    fn disarm(&mut self, id: &str) -> Vec<Decision> {
+        for entry in &mut self.entries {
+            if entry.id == id
+                && let EntryKind::Input { will_open, .. } = &mut entry.kind
+            {
+                *will_open = false;
+            }
+        }
+        if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
+            self.turn = TurnSlot::Idle;
+            if !self.ending {
+                return self.release_next_queue();
+            }
+        }
+        Vec::new()
+    }
     fn release(&mut self, id: &str) -> Vec<Decision> {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
             return Vec::new();
         };
-        let EntryKind::Input { mode, released } = &mut entry.kind else {
+        let EntryKind::Input {
+            mode,
+            released,
+            will_open,
+        } = &mut entry.kind
+        else {
             return Vec::new();
         };
         *released = true;
         let mode = *mode;
-        if self.turn.is_idle() && mode != InputMode::Append {
-            self.turn = TurnSlot::Starting;
+        if mode != InputMode::Append {
+            *will_open = true;
+            if self.turn.is_idle() {
+                self.turn = TurnSlot::Starting;
+            }
         }
         vec![Decision::Apply(entry.id.clone(), mode)]
     }
@@ -305,6 +355,7 @@ impl QueueState {
                     EntryKind::Input {
                         mode: InputMode::Queue,
                         released: false,
+                        ..
                     }
                 )
         })?;
@@ -317,6 +368,7 @@ impl QueueState {
                         EntryKind::Input {
                             mode: InputMode::Queue,
                             released: false,
+                            ..
                         }
                     )
                 })
@@ -339,18 +391,32 @@ pub struct PendingReply {
     pub pending: bool,
 }
 
+struct PendingWithdrawal {
+    input_id: String,
+    result: Option<(u64, WithdrawalAnswer)>,
+}
+
+pub(crate) enum StopInspection {
+    Ended,
+    WaitWithdrawal(u64),
+    AppendedWithdrawal(u64),
+    Released { wait_seq: u64 },
+    Missing { through: u64 },
+}
+
 pub struct InputQueue {
     state: Mutex<QueueState>,
     observable: Arc<StateCell<InputSnapshot>>,
     pending_snapshot: Mutex<Option<(u64, usize)>>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
-    answers: Mutex<HashMap<u64, Option<(u64, WithdrawalAnswer)>>>,
+    answers: Mutex<HashMap<u64, PendingWithdrawal>>,
     answered: tokio::sync::Notify,
     update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
     ctx: Ctx,
+    agent_loop: Option<Key<super::AgentLoop>>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
     prompt: Key<crate::prompt::Prompt>,
@@ -374,20 +440,14 @@ enum SteerOrigin {
     Promoted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConditionalWithdrawal {
-    Deleted { sequence: u64 },
-    NotHeld { input_id: String, through: u64 },
-}
-
-async fn latest_replacement(
+pub(crate) async fn latest_replacement(
     tree: &TimelineTree,
     branch: &str,
     input_id: &str,
     through: u64,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, u64)>> {
     let mut current = input_id.to_owned();
-    let mut replaced = false;
+    let mut deleted_at = None;
     loop {
         let result = tree
             .read(
@@ -430,76 +490,81 @@ async fn latest_replacement(
             unreachable!("input deletion selects events");
         };
         let Some(row) = events.first() else {
-            return Ok(replaced.then_some(current));
+            return Ok(deleted_at.map(|sequence| (current, sequence)));
         };
         let deleted = row.position.sequence;
         let Some(next) = input_replacements(tree, branch, deleted)
             .await?
             .remove(&deleted)
         else {
-            return Ok(replaced.then_some(current));
+            return Ok(deleted_at.map(|sequence| (current, sequence)));
         };
         current = next;
-        replaced = true;
+        deleted_at = Some(deleted);
     }
 }
 
-pub async fn withdraw_if_held(
-    line: &dim_agent_runtime::Line,
-    tree: &TimelineTree,
-    initial_input_id: &str,
+pub(crate) fn inspect_for_stop(
+    queue: &InputQueue,
+    input_id: &str,
     reason: Option<String>,
-) -> Result<ConditionalWithdrawal> {
-    let queue = line.service::<InputQueue>()?;
-    let branch = queue.timeline.branch_id();
-    let mut input_id = initial_input_id.to_owned();
-    loop {
-        let through = queue.timeline.committed();
-        queue.wait_dispatched(through).await?;
-        let held = {
-            let state = queue.state.lock().unwrap();
-            !state.ending
-                && state.entries.iter().any(|entry| {
-                    entry.id == input_id
-                        && matches!(
-                            entry.kind,
-                            EntryKind::Input {
-                                released: false,
-                                ..
-                            }
-                        )
-                })
-        };
-        if !held {
-            queue.wait_published(through).await?;
-            if let Some(next) = latest_replacement(tree, &branch, &input_id, through).await? {
-                input_id = next;
-                continue;
-            }
-            return Ok(ConditionalWithdrawal::NotHeld {
-                input_id,
-                through: queue.timeline.committed(),
-            });
-        }
-        let command = InputWithdrawData {
-            input_id: input_id.clone(),
-            reason: reason.clone(),
-            steer: None,
-        };
-        let sequence = {
+    ended: bool,
+) -> Result<StopInspection> {
+    let state = queue.state.lock().unwrap();
+    if state.ending || ended {
+        return Ok(StopInspection::Ended);
+    }
+    let Some(entry) = state.entries.iter().find(|entry| entry.id == input_id) else {
+        return Ok(StopInspection::Missing {
+            through: queue.timeline.committed(),
+        });
+    };
+    match &entry.kind {
+        EntryKind::Input {
+            released: false, ..
+        } => {
             let mut answers = queue.answers.lock().unwrap();
-            let drafts = vec![EventKind::InputWithdraw(command).into()];
-            let Some(events) = queue.timeline.append_at(through, drafts)? else {
-                continue;
+            if let Some((&sequence, _)) = answers
+                .iter()
+                .find(|(_, pending)| pending.input_id == input_id && pending.result.is_none())
+            {
+                return Ok(StopInspection::WaitWithdrawal(sequence));
+            }
+            let command = InputWithdrawData {
+                input_id: input_id.to_owned(),
+                reason,
+                steer: None,
             };
-            answers.insert(events[0].sequence, None);
-            events[0].sequence
-        };
-        let (withdrawal, _) = queue.wait_withdrawal_answer(sequence).await?;
-        if let Withdrawal::Deleted { sequence } = withdrawal {
-            return Ok(ConditionalWithdrawal::Deleted { sequence });
+            let events = queue
+                .timeline
+                .append_batch(vec![EventKind::InputWithdraw(command).into()])?;
+            let sequence = events[0].sequence;
+            answers.insert(
+                sequence,
+                PendingWithdrawal {
+                    input_id: input_id.to_owned(),
+                    result: None,
+                },
+            );
+            Ok(StopInspection::AppendedWithdrawal(sequence))
+        }
+        EntryKind::Input { released: true, .. } | EntryKind::Handover { .. } => {
+            Ok(StopInspection::Released {
+                wait_seq: entry.sequence,
+            })
         }
     }
+}
+
+pub(crate) fn disarm_input(queue: &InputQueue, input_id: &str) -> Result<Option<u64>> {
+    let mut state = queue.state.lock().unwrap();
+    let decisions = state.disarm(input_id);
+    if decisions.is_empty() {
+        return Ok(None);
+    }
+    let (published, _) = queue.write(&mut state, decisions, queue.timeline.sequence())?;
+    queue.publish(published, state.queued);
+    Ok(Some(published))
 }
 
 #[rutis::service]
@@ -557,11 +622,11 @@ impl InputQueue {
         let event = restored.as_ref().unwrap_or(event.as_ref());
         let mut state = self.state.lock().unwrap();
         let decisions = state.step(event);
-        let (published, answer) = self.write(decisions, event.sequence)?;
+        let (published, answer) = self.write(&mut state, decisions, event.sequence)?;
         self.publish(published, state.queued);
         if matches!(event.kind, EventKind::InputWithdraw(_)) {
             if let Some(waiter) = self.answers.lock().unwrap().get_mut(&event.sequence) {
-                *waiter = Some((published, answer));
+                waiter.result = Some((published, answer));
             }
             self.answered.notify_waiters();
         }
@@ -606,7 +671,7 @@ impl InputQueue {
         refused.map_or(Ok(true), Err)
     }
 
-    async fn wait_published(&self, through: u64) -> Result<()> {
+    pub(crate) async fn wait_published(&self, through: u64) -> Result<()> {
         let short = || {
             self.timeline
                 .failure()
@@ -625,7 +690,7 @@ impl InputQueue {
         }
     }
 
-    async fn wait_dispatched(&self, through: u64) -> Result<()> {
+    pub(crate) async fn wait_dispatched(&self, through: u64) -> Result<()> {
         let short = || {
             self.dispatcher
                 .dispatch()
@@ -955,13 +1020,19 @@ impl InputQueue {
             }) else {
                 continue;
             };
-            answers.insert(events[0].sequence, None);
+            answers.insert(
+                events[0].sequence,
+                PendingWithdrawal {
+                    input_id: command.input_id.clone(),
+                    result: None,
+                },
+            );
             break events[0].sequence;
         };
         self.wait_withdrawal_answer(sequence).await
     }
 
-    async fn wait_withdrawal_answer(&self, sequence: u64) -> Result<WithdrawalAnswer> {
+    pub(crate) async fn wait_withdrawal_answer(&self, sequence: u64) -> Result<WithdrawalAnswer> {
         let _waiter = WithdrawalWaiter {
             queue: self,
             sequence,
@@ -977,14 +1048,17 @@ impl InputQueue {
             answered.as_mut().enable();
             let waiting_publish = {
                 let answers = self.answers.lock().unwrap();
-                match answers.get(&sequence) {
-                    Some(Some((published, answer)))
+                match answers
+                    .get(&sequence)
+                    .and_then(|pending| pending.result.as_ref())
+                {
+                    Some((published, answer))
                         if answer.1.is_some() || self.timeline.sequence() >= *published =>
                     {
                         return Ok(answer.clone());
                     }
-                    Some(Some((published, answer))) => Some((*published, answer.clone())),
-                    _ => None,
+                    Some((published, answer)) => Some((*published, answer.clone())),
+                    None => None,
                 }
             };
             if let Some((published, answer)) = waiting_publish {
@@ -1021,6 +1095,7 @@ pub struct InputQueuePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
+    agent_loop: Option<Key<super::AgentLoop>>,
     skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
     prompt: Key<crate::prompt::Prompt>,
@@ -1034,6 +1109,10 @@ impl InputQueuePlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             checks: names.key()?,
+            agent_loop: names
+                .registered::<super::AgentLoop>()
+                .then(|| names.key())
+                .transpose()?,
             skills_branch: Key::of().instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
             prompt: names.key()?,
@@ -1069,6 +1148,7 @@ impl DynPlugin for InputQueuePlugin {
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
                 ctx: ctx.clone(),
+                agent_loop: self.agent_loop.clone(),
                 skills_branch: self.skills_branch.clone(),
                 skills_config: self.skills_config.clone(),
                 prompt: self.prompt.clone(),

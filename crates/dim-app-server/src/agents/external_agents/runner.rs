@@ -12,7 +12,7 @@ use dim_agent_capabilities::agent_loop::external_agent::{
     ExternalHistoryRole, SessionCloseReply, SessionCloseRequest,
     TurnOutcome as ExternalTurnOutcome, TurnRunReply, TurnRunRequest, normalize_utf8_path,
 };
-use dim_agent_capabilities::agent_loop::{AgentLoop, StopSubmissionTarget, external_agent_loop};
+use dim_agent_capabilities::agent_loop::{AgentLoop, StopSubmissionAction, external_agent_loop};
 use dim_agent_capabilities::environment::SessionEnvironments;
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host_config::HostAdoption;
@@ -67,6 +67,7 @@ struct Applied {
     id: String,
     sequence: u64,
     mode: InputMode,
+    disarmed: bool,
 }
 
 impl Applied {
@@ -75,6 +76,7 @@ impl Applied {
             id: data.input_id.clone(),
             sequence: event.sequence,
             mode: data.mode.unwrap_or_default(),
+            disarmed: false,
         }
     }
 }
@@ -149,25 +151,52 @@ impl RunnerState {
         &self,
         input_id: &str,
         reason: String,
-    ) -> dim_agent_runtime::Result<Option<StopSubmissionTarget>> {
+    ) -> dim_agent_runtime::Result<Option<StopSubmissionAction>> {
         let mut slot = self.turn.lock().unwrap();
-        let Some(turn) = slot.as_mut().filter(|turn| {
-            turn.opener.as_deref() == Some(input_id)
-                && !turn.ending
-                && turn.interrupted.is_none()
-                && !turn.cancel.is_cancelled()
+        if let Some(turn) = slot.as_mut()
+            && turn.opener.as_deref() == Some(input_id)
+        {
+            if turn.ending || turn.interrupted.is_some() || turn.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(sequence) =
+                dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
+            else {
+                return Ok(None);
+            };
+            turn.interrupted = Some(reason);
+            return Ok(Some(StopSubmissionAction::Turn {
+                turn_id: turn.turn_id.clone(),
+                interrupt: sequence,
+            }));
+        }
+        if self.ending.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
+        let claimed = self.claimed.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let Some(first) = pending.iter_mut().find(|input| {
+            input.mode != InputMode::Append
+                && input.sequence > interrupted_at
+                && !input.disarmed
+                && !claimed.contains(&input.id)
         }) else {
             return Ok(None);
         };
-        let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
-        else {
+        if first.id != input_id {
             return Ok(None);
-        };
-        turn.interrupted = Some(reason);
-        Ok(Some(StopSubmissionTarget::Turn {
-            turn_id: turn.turn_id.clone(),
-            interrupt: sequence,
-        }))
+        }
+        first.disarmed = true;
+        Ok(Some(StopSubmissionAction::Disarmed))
+    }
+
+    fn is_disarmed(&self, input_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| input.id == input_id && input.disarmed)
     }
 
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
@@ -185,17 +214,27 @@ impl RunnerState {
         }
     }
 
-    fn driven(&self) -> bool {
+    fn first_driving_input(&self) -> Option<String> {
         if self.ending.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
-        self.pending.lock().unwrap().iter().any(|input| {
-            input.mode != InputMode::Append
-                && input.sequence > interrupted_at
-                && !claimed.contains(&input.id)
-        })
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|input| {
+                input.mode != InputMode::Append
+                    && input.sequence > interrupted_at
+                    && !input.disarmed
+                    && !claimed.contains(&input.id)
+            })
+            .map(|input| input.id.clone())
+    }
+
+    fn driven(&self) -> bool {
+        self.first_driving_input().is_some()
     }
 
     async fn rebuild(self: &Arc<Self>) -> dim_agent_runtime::Result<u64> {
@@ -497,13 +536,14 @@ impl RunnerState {
         }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let (opener, input_ids): (Option<String>, Vec<String>) = {
-            let mut pending = self.pending.lock().unwrap();
             let mut claimed = self.claimed.lock().unwrap();
+            let mut pending = self.pending.lock().unwrap();
             let opener = pending
                 .iter()
                 .find(|item| {
                     item.mode != InputMode::Append
                         && item.sequence > interrupted_at
+                        && !item.disarmed
                         && !claimed.contains(&item.id)
                 })
                 .map(|item| item.id.clone());
@@ -1568,12 +1608,14 @@ impl DynPlugin for ExternalProxyBranchPlugin {
 
             let runner = state.clone();
             let submission_runner = state.clone();
+            let disarmed_runner = state.clone();
             let loop_service = external_agent_loop(
                 state.loop_cell.clone(),
                 branch_lifecycle,
                 lifecycle,
                 move |id, reason| runner.stop_turn(id, reason),
                 move |input_id, reason| submission_runner.stop_submission(input_id, reason),
+                move |input_id| disarmed_runner.is_disarmed(input_id),
             );
 
             let teardown = state.clone();
