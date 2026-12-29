@@ -32,6 +32,54 @@ pub mod testing {
     use tokio::sync::oneshot;
     type Watch = (PathBuf, String, oneshot::Sender<String>);
     static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
+    type Pause = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static OPERATOR_PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
+
+    pub struct OperatorConsumedPause {
+        entered: oneshot::Receiver<()>,
+        release: Option<oneshot::Sender<()>>,
+    }
+
+    impl OperatorConsumedPause {
+        pub async fn entered(&mut self) {
+            let _ = (&mut self.entered).await;
+        }
+
+        pub fn release(mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    pub fn pause_operator_consumed(cwd: &Path) -> OperatorConsumedPause {
+        let (enter_tx, enter_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        OPERATOR_PAUSES.lock().unwrap().push((
+            cwd.canonicalize().expect("an existing working directory"),
+            enter_tx,
+            release_rx,
+        ));
+        OperatorConsumedPause {
+            entered: enter_rx,
+            release: Some(release_tx),
+        }
+    }
+
+    pub(super) async fn wait_operator_consumed(cwd: &Path) {
+        let Ok(cwd) = cwd.canonicalize() else {
+            return;
+        };
+        let pause = {
+            let mut pauses = OPERATOR_PAUSES.lock().unwrap();
+            let index = pauses.iter().position(|(path, _, _)| *path == cwd);
+            index.map(|index| pauses.remove(index))
+        };
+        if let Some((_, entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
 
     pub struct SettledRun {
         settled: oneshot::Receiver<String>,

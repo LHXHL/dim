@@ -1778,6 +1778,8 @@ impl Branch {
         if after >= through {
             return Ok(false);
         }
+        #[cfg(feature = "testing")]
+        super::testing::wait_operator_consumed(Path::new(&self.runtime.config.cwd)).await;
         let mut request = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: Some(TimelinePosition {
@@ -2201,28 +2203,29 @@ impl Branch {
             .runtime
             .run(&matching, &payload, &fields, &self.cancel)
             .await;
-        let blocks: Vec<InputBlock> = runs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, run)| {
-                let context = self.runtime.contribution_of(HookEvent::SessionStart, run)?;
-                Some(raw(
-                    element(
-                        "dim-hooks",
-                        &[("kind", "session-start")],
-                        &escaped(&[context]),
-                    ),
-                    Some(format!("{SESSION_START_KEY}{}", index + 1)),
-                ))
-            })
-            .collect();
-        if !blocks.is_empty() {
+        let build_blocks = || {
+            runs.iter()
+                .enumerate()
+                .filter_map(|(index, run)| {
+                    let context = self.runtime.contribution_of(HookEvent::SessionStart, run)?;
+                    Some(raw(
+                        element(
+                            "dim-hooks",
+                            &[("kind", "session-start")],
+                            &escaped(&[context]),
+                        ),
+                        Some(format!("{SESSION_START_KEY}{}", index + 1)),
+                    ))
+                })
+                .collect::<Vec<InputBlock>>()
+        };
+        if !build_blocks().is_empty() {
             self.write(
                 trigger,
                 InputMode::Append,
-                blocks,
                 Validity::Unstarted,
                 Vec::new(),
+                build_blocks,
             )
             .await?;
         }
@@ -2419,35 +2422,34 @@ impl Branch {
                 .await;
             collected.push((item.call_id, name, event, runs));
         }
-        let mut blocks = Vec::new();
-        for (call_id, name, event, runs) in collected {
-            let context: Vec<String> = runs
-                .iter()
-                .filter_map(|run| self.runtime.contribution_of(event, run))
-                .collect();
-            if context.is_empty() {
-                continue;
+        let build_blocks = || {
+            let mut blocks = Vec::new();
+            for (call_id, name, event, runs) in &collected {
+                let context: Vec<String> = runs
+                    .iter()
+                    .filter_map(|run| self.runtime.contribution_of(*event, run))
+                    .collect();
+                if context.is_empty() {
+                    continue;
+                }
+                blocks.push(raw(
+                    element(
+                        "dim-hooks",
+                        &[("kind", "post-tool"), ("call_id", call_id), ("tool", name)],
+                        &escaped(&context),
+                    ),
+                    None,
+                ));
             }
-            blocks.push(raw(
-                element(
-                    "dim-hooks",
-                    &[
-                        ("kind", "post-tool"),
-                        ("call_id", &call_id),
-                        ("tool", &name),
-                    ],
-                    &escaped(&context),
-                ),
-                None,
-            ));
-        }
-        if !blocks.is_empty() {
+            blocks
+        };
+        if !build_blocks().is_empty() {
             self.write(
                 trigger,
                 InputMode::Append,
-                blocks,
                 Validity::Branch,
                 Vec::new(),
+                build_blocks,
             )
             .await?;
         }
@@ -2488,11 +2490,7 @@ impl Branch {
                 tracing::warn!(source = %run.source, event = HookEvent::Stop.name(), "Stop block carried no reason; it writes no follow-up");
             }
         }
-        let mut parts: Vec<String> = outputs
-            .iter()
-            .filter_map(|out| out.block_reason().map(str::to_owned))
-            .collect();
-        if parts.is_empty() {
+        if !outputs.iter().any(|out| out.block_reason().is_some()) {
             if !outputs.iter().any(StopOutput::is_blocked)
                 && outputs.iter().any(|out| out.context.is_some())
             {
@@ -2500,14 +2498,25 @@ impl Branch {
             }
             return Ok(());
         }
-        parts.extend(outputs.iter().filter_map(|out| out.context.clone()));
-        let follow_up = element("dim-hooks", &[("kind", "follow-up")], &escaped(&parts));
+        let build_blocks = || {
+            let fresh: Vec<StopOutput> = runs.iter().map(stop_output).collect();
+            let mut parts: Vec<String> = fresh
+                .iter()
+                .filter_map(|out| out.block_reason().map(str::to_owned))
+                .collect();
+            if parts.is_empty() {
+                return Vec::new();
+            }
+            parts.extend(fresh.iter().filter_map(|out| out.context.clone()));
+            let follow_up = element("dim-hooks", &[("kind", "follow-up")], &escaped(&parts));
+            vec![raw(follow_up, None)]
+        };
         self.write(
             trigger,
             InputMode::Queue,
-            vec![raw(follow_up, None)],
             Validity::Branch,
             vec![format!("{FOLLOW_UP_TAG}{}", round + 1)],
+            build_blocks,
         )
         .await?;
         Ok(())
@@ -2749,14 +2758,17 @@ impl Branch {
         })
     }
 
-    async fn write(
+    async fn write<F>(
         &self,
         trigger: u64,
         mode: InputMode,
-        blocks: Vec<InputBlock>,
         validity: Validity,
         tags: Vec<String>,
-    ) -> dim_agent_runtime::Result<()> {
+        build_blocks: F,
+    ) -> dim_agent_runtime::Result<()>
+    where
+        F: Fn() -> Vec<InputBlock>,
+    {
         let mut checked = trigger;
         loop {
             let consumed = {
@@ -2779,6 +2791,11 @@ impl Branch {
             }
             if view.consumed > checked {
                 continue;
+            }
+            let blocks = build_blocks();
+            if blocks.is_empty() {
+                tracing::warn!("hook output dropped: all contributing callbacks retired");
+                return Ok(());
             }
             if let Err(error) = append_own(
                 &self.timeline,

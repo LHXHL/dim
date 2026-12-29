@@ -7276,6 +7276,108 @@ async fn callback_hooks_retire_stale_reply_when_plugin_reloads_during_slow_sibli
 }
 
 #[tokio::test]
+async fn callback_hooks_retire_stale_reply_when_unloaded_during_operator_consumed_check() {
+    let env = Env::with_tools(Extra::Marked, &["marker"]).await;
+    let mut pause =
+        dim_agent_capabilities::hooks::testing::pause_operator_consumed(&env.dir.join("work"));
+    let callback_entered = Arc::new(tokio::sync::Notify::new());
+    let callback_release = Arc::new(tokio::sync::Notify::new());
+    let entered_signal = callback_entered.clone();
+    let release_signal = callback_release.clone();
+    let retired_id = env.sources.add_callback(
+        "reloading-during-check",
+        CallbackHookEvent::PostToolUse,
+        Some("marker"),
+        Some(5_000),
+        OnFailure::Continue,
+        Arc::new(move |_event, _cancelled| {
+            let entered_signal = entered_signal.clone();
+            let release_signal = release_signal.clone();
+            Box::pin(async move {
+                entered_signal.notify_one();
+                release_signal.notified().await;
+                Ok(HookCallbackReply {
+                    additional_context: Some("stale-during-check".into()),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+    env.sources.add_callback(
+        "surviving-during-check",
+        CallbackHookEvent::PostToolUse,
+        Some("marker"),
+        Some(5_000),
+        OnFailure::Continue,
+        Arc::new(|_event, _cancelled| {
+            Box::pin(async {
+                Ok(HookCallbackReply {
+                    additional_context: Some("surviving-during-check".into()),
+                    ..HookCallbackReply::default()
+                })
+            })
+        }),
+    );
+
+    let session = env.session().await;
+    turn(&session, "tools:marker {}").await;
+
+    tokio::time::timeout(Duration::from_secs(5), callback_entered.notified())
+        .await
+        .expect("PostToolUse callback entered");
+
+    let root = session.line(ROOT_BRANCH_ID).unwrap();
+    let source_input = root
+        .timeline()
+        .append(
+            EventKind::InputMessage(InputMessageData {
+                blocks: vec![InputBlock::Raw {
+                    text: "<dim-scheduler kind=\"wake\">background-notice</dim-scheduler>".into(),
+                    key: None,
+                    retire: false,
+                }],
+                mode: Some(InputMode::Append),
+                ..InputMessageData::default()
+            })
+            .into(),
+        )
+        .unwrap();
+    root.reached(source_input.sequence).await.unwrap();
+    let consumed = root
+        .timeline()
+        .append(
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: source_input.id.clone(),
+            })
+            .into(),
+        )
+        .unwrap();
+    root.reached(consumed.sequence).await.unwrap();
+
+    callback_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), pause.entered())
+        .await
+        .expect("write entered operator_consumed check");
+
+    env.sources.remove_callback(retired_id);
+    pause.release();
+
+    let blocks = wait_blocks(&session, "post-tool", 1).await;
+    assert!(
+        blocks[0].contains("surviving-during-check"),
+        "expected surviving callback output: {}",
+        blocks[0]
+    );
+    assert!(
+        !blocks[0].contains("stale-during-check"),
+        "retired callback output leaked after operator_consumed check: {}",
+        blocks[0]
+    );
+
+    env.close().await;
+}
+
+#[tokio::test]
 async fn callback_hooks_stop_timeout_with_on_failure_block_queues_bounded_follow_up() {
     let env = Env::with_tools(Extra::Marked, &["marker"]).await;
     let calls = Arc::new(AtomicUsize::new(0));
