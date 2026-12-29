@@ -6036,10 +6036,10 @@ impl Gateway {
                             if self.protocol == ProtocolVersion::V2
                                 && self.initialized
                                 && self.rpc.ready()
-                                && matches!(
+                                && (matches!(
                                     request.method.as_str(),
                                     "session/resume" | "session/set_config_option"
-                                )
+                                ) || request.method == "_lody/session/goal" && self.goals())
                                 && let Some(id) =
                                     request.params.get("sessionId").and_then(Value::as_str)
                                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)

@@ -5673,3 +5673,148 @@ async fn v2_failed_goal_read_does_not_loop_without_new_events() {
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_fork_queues_immediate_direct_goal_control_during_catchup() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let mut server = ExtServer {
+        goal: Some(Ok(json!({
+            "branchId": "main",
+            "through": 4,
+            "goal": {
+                "objective": "Forked goal",
+                "status": {"kind": "active"},
+                "evaluator": false
+            }
+        }))),
+        ..Default::default()
+    };
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/goal": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+
+    h.request(2, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
+        .await;
+    let (forked, _) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.summaries" | "session.list" => {
+                c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+                true
+            }
+            "session.turn.get" => {
+                c.ok(
+                    &call,
+                    json!({"branchId": "main", "through": 4, "turn": null}),
+                );
+                true
+            }
+            "session.fork" => {
+                c.ok(&call, json!({"sessionId": "fork-goal"}));
+                true
+            }
+            "session.attach" => {
+                c.ok(
+                    &call,
+                    json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
+                );
+                true
+            }
+            "session.branches" => {
+                c.ok(&call, single_branch_directory(4));
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert_eq!(forked["result"]["sessionId"], "fork-goal", "{forked}");
+
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "fork-goal");
+
+    h.request(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId": "fork-goal", "action": "pause"}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    let (list, while_held) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.goal.pause",
+            "goal control must wait for post-fork catch-up: {call}"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    assert!(
+        !while_held.iter().any(|f| f["id"] == 3),
+        "goal control must stay queued during post-fork catch-up: {while_held:?}"
+    );
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
+    );
+    let paused_goal = json!({
+        "branchId": "main",
+        "through": 5,
+        "goal": {
+            "objective": "Forked goal",
+            "status": {"kind": "paused", "reason": "user"},
+            "evaluator": false
+        }
+    });
+    let mut paused = false;
+    let (reply, frames) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        match call["method"].as_str().unwrap_or_default() {
+            "session.branches" => {
+                c.ok(&call, single_branch_directory(4));
+                true
+            }
+            "session.history" => {
+                c.ok(&call, page(4, json!([])));
+                true
+            }
+            "session.goal.pause" => {
+                assert_eq!(call["params"]["sessionId"], "fork-goal");
+                paused = true;
+                c.ok(&call, json!({"sequence": 5}));
+                true
+            }
+            "session.goal.get" if paused => {
+                c.ok(&call, paused_goal.clone());
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    assert!(paused);
+    assert_eq!(
+        reply["result"]["goal"]["objective"], "Forked goal",
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["goal"]["status"], "paused", "{reply}");
+    server.goal = Some(Ok(paused_goal));
+    let saw_paused = frames.iter().any(|f| {
+        f["params"]["sessionId"] == "fork-goal"
+            && f["params"]["update"]["_meta"]["ai.lody/goal"]["status"] == "paused"
+    });
+    if !saw_paused {
+        drive_until_frame(&mut h, &mut c, &server, |f| {
+            f["params"]["sessionId"] == "fork-goal"
+                && f["params"]["update"]["_meta"]["ai.lody/goal"]["status"] == "paused"
+        })
+        .await;
+    }
+    h.finish().await;
+}
