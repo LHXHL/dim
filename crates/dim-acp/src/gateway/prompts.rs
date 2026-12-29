@@ -19,6 +19,7 @@ pub(super) struct State {
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
+    pub(super) after_fork: std::collections::VecDeque<(UntypedMessage, Responder)>,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
     pub(super) destination: Option<resume::Destination>,
@@ -598,7 +599,15 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn abandon(&mut self) -> Result<(), Error> {
+    pub(super) fn abandon(&mut self, post_fork_error: Error) -> Result<(), Error> {
+        while let Some((_, reply)) = self.after_fork.pop_front() {
+            let error = if reply.cancellation().is_cancelled() {
+                Error::request_cancelled()
+            } else {
+                post_fork_error.clone()
+            };
+            reply.respond_with_error(error)?;
+        }
         for local in self.commands.drain(..) {
             local.cancel();
         }
@@ -745,7 +754,7 @@ impl Session {
         });
     }
 
-    pub(super) fn closed_v2(&mut self) -> Result<Vec<v2::SessionUpdate>, Error> {
+    pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
         let mut updates = self.v2.tools.calls(true);
         let background = self.v2.tools.release();
         let announced = !background.is_empty();
@@ -760,7 +769,7 @@ impl Session {
             .as_ref()
             .map_or_else(|| self.active_v2(), |last| *last == CloseReport::Running);
         updates.extend(self.cancel_active_compactions("Cancelled: session closed"));
-        self.v2.abandon()?;
+        self.v2.abandon(v2::Error::session_not_found(id).into())?;
         self.projection.turn = None;
         self.v2.activity.pending_manual = None;
         updates.extend(if running {
@@ -1037,7 +1046,11 @@ impl Gateway {
                     return self.close_v2(id);
                 }
             }
-            if s.removal.is_some() || !v.stops.is_empty() {
+            if s.removal.is_some()
+                || !v.stops.is_empty()
+                || s.configuring
+                || !v.after_fork.is_empty()
+            {
                 return Ok(());
             }
             let Some(i) = v

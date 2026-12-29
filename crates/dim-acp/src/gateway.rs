@@ -2203,6 +2203,18 @@ impl Gateway {
                         }
                         session.removal = Some(Removal::Requested);
                         session.v2.close();
+                        for (queued, reply) in session.v2.after_fork.drain(..) {
+                            let error = if reply.cancellation().is_cancelled() {
+                                Error::request_cancelled()
+                            } else if method == "session.delete" {
+                                v2::Error::session_not_found(id.clone()).into()
+                            } else if queued.method == "session/resume" {
+                                Error::request_cancelled()
+                            } else {
+                                busy()
+                            };
+                            reply.respond_with_error(error)?;
+                        }
                         self.withdraw_interactions(&id);
                     }
                     if let Some(pending) = self.resumes.get(&id) {
@@ -3524,7 +3536,7 @@ impl Gateway {
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                         s.v2.close_timeout(&id)?;
                         if s.v2.switching.as_ref().is_some_and(resume::Switch::closed) {
-                            for update in s.closed_v2()? {
+                            for update in s.closed_v2(&id)? {
                                 self.update_v2(&id, update)?;
                             }
                             self.sessions.remove(&id);
@@ -3544,7 +3556,7 @@ impl Gateway {
                     if close.method == "session.close" && result.is_ok() {
                         self.release_interactions(&id);
                         if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id) {
-                            for update in s.closed_v2()? {
+                            for update in s.closed_v2(&id)? {
                                 self.update_v2(&id, update)?;
                             }
                         }
@@ -3603,7 +3615,8 @@ impl Gateway {
                 if self.protocol == ProtocolVersion::V2
                     && cursor.branch != session.projection.branch
                 {
-                    return reply.respond_with_error(busy());
+                    reply.respond_with_error(busy())?;
+                    return self.drive_prompts_v2(id);
                 }
                 let (mut config, through, error) = match result {
                     Ok(updated) => (updated.config, updated.model_through, None),
@@ -3612,7 +3625,11 @@ impl Gateway {
                             refreshed.filter(|r| r.branch == session.projection.branch)
                         else {
                             reply.respond_with_error(error)?;
-                            return self.commands(&id);
+                            self.commands(&id)?;
+                            if self.protocol == ProtocolVersion::V2 {
+                                self.drive_prompts_v2(id)?;
+                            }
+                            return Ok(());
                         };
                         (current.config, current.model_through, Some(error))
                     }
@@ -3659,6 +3676,9 @@ impl Gateway {
                     self.rate_limits_refresh(&id);
                 }
                 self.commands(&id)?;
+                if self.protocol == ProtocolVersion::V2 {
+                    self.drive_prompts_v2(id)?;
+                }
             }
             Work::Answer {
                 stop,
@@ -4223,7 +4243,7 @@ impl Gateway {
         match self.sessions.remove(&id) {
             Some(Slot::Ready(mut session)) => {
                 if self.protocol == ProtocolVersion::V2 {
-                    for update in session.closed_v2()? {
+                    for update in session.closed_v2(&id)? {
                         self.update_v2(&id, update)?;
                     }
                 }
@@ -4548,7 +4568,7 @@ impl Gateway {
         for (id, slot) in &mut self.sessions {
             match slot {
                 Slot::Ready(session) => {
-                    session.v2.abandon()?;
+                    session.v2.abandon(rpc::unavailable())?;
                     if let Some(command) = session.command.take() {
                         command.cancelled.cancel();
                         command.reply.respond_with_error(rpc::unavailable())?;
@@ -5495,7 +5515,30 @@ impl Gateway {
             loop {
                 tokio::select! {
                     message = incoming.recv() => match message {
-                        Some(Incoming::Request(request, reply)) => self.request(request, *reply)?,
+                        Some(Incoming::Request(request, reply)) => {
+                            if self.protocol == ProtocolVersion::V2
+                                && self.initialized
+                                && self.rpc.ready()
+                                && matches!(
+                                    request.method.as_str(),
+                                    "session/resume" | "session/set_config_option"
+                                )
+                                && let Some(id) =
+                                    request.params.get("sessionId").and_then(Value::as_str)
+                                && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+                                && s.removal.is_none()
+                                && (s
+                                    .v2
+                                    .switching
+                                    .as_ref()
+                                    .is_some_and(resume::Switch::post_fork)
+                                    || !s.v2.after_fork.is_empty())
+                            {
+                                s.v2.after_fork.push_back((request, *reply));
+                            } else {
+                                self.request(request, *reply)?;
+                            }
+                        }
                         Some(Incoming::Notification(notification)) => self.cancel(notification)?,
                         Some(Incoming::Work(generation, work)) => {
                             for _ in 0..native.len() {

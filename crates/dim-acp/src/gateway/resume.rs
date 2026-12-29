@@ -339,6 +339,9 @@ impl Switch {
     pub(super) fn reconnecting(&self) -> bool {
         self.reconnect.is_some()
     }
+    pub(super) fn post_fork(&self) -> bool {
+        self.quiet_config
+    }
 }
 
 impl prompts::State {
@@ -2011,7 +2014,26 @@ impl Gateway {
             self.commands(&id)?;
         }
         self.questions(&id);
+        self.drain_post_fork(&id)?;
         self.drive_prompts_v2(id)
+    }
+
+    fn drain_post_fork(&mut self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if s.v2.switching.is_some() || s.v2.after_fork.is_empty() {
+            return Ok(());
+        }
+        let queued = std::mem::take(&mut s.v2.after_fork);
+        for (request, reply) in queued {
+            if reply.cancellation().is_cancelled() {
+                reply.respond_with_error(Error::request_cancelled())?;
+                continue;
+            }
+            self.request(request, reply)?;
+        }
+        Ok(())
     }
 
     pub(super) fn resume_v2(

@@ -5508,8 +5508,7 @@ async fn open_quota_session() -> (Harness, Controls, String, Value) {
         .into_owned();
     let models = json!({"models":[
         {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
-        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
-        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}}
     ]});
     h.request(
         2,
@@ -6367,5 +6366,507 @@ async fn v2_fork_includes_archived_sources_in_summaries_lookup() {
     h.request(4, "session/list", json!({})).await;
     c.answer("session.summaries", json!([])).await;
     assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
+async fn fork_holding_catchup() -> (Harness, Controls, String, Value, Value, Value) {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+    ]});
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.fork", json!({"sessionId":"forked"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree.clone()).await;
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    let catchup_attach = c.call("session.attach").await;
+    assert_eq!(catchup_attach["params"]["sessionId"], "forked");
+    (h, c, cwd, models, tree, catchup_attach)
+}
+
+#[tokio::test]
+async fn v2_fork_queues_resume_and_config_until_catchup_settles() {
+    let (mut h, mut c, cwd, models, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(
+        h.frame().await["id"],
+        4,
+        "queued resume must not reply before catch-up settles"
+    );
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.history",
+        page(
+            5,
+            json!([message("prior", 1), terminal("prior", 2, "applied")]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree).await;
+
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "prior");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    let resumed = h.frame().await;
+    assert_eq!(resumed["id"], 3, "{resumed}");
+    assert!(resumed["result"].is_object(), "{resumed}");
+    h.finish().await;
+
+    let (mut h, mut c, _, models, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(
+        h.frame().await["id"],
+        4,
+        "queued config must not reply before catch-up settles"
+    );
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+
+    let configured = h.frame().await;
+    assert_eq!(configured["id"], 3, "{configured}");
+    let model = configured["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], "plain/beta");
+    update(&mut h, "config_option_update").await;
+    let commands = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&commands).contains(&"usage"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_queued_config_runs_before_queued_prompt() {
+    let (mut h, mut c, _, models, tree, catchup_attach) = fork_holding_catchup().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId":"forked","prompt":[{"type":"text","text":"after model"}]}),
+    )
+    .await;
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["sessionId"], "forked");
+    c.ok(&submit, inserted(&submit, input(&submit, "m1", 7)));
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"forked","branchId":"main","event":terminal("m1", 8, "applied")
+        }}))
+        .unwrap();
+
+    assert!(h.answer(3).await["result"].is_object());
+    assert_eq!(h.answer(4).await["result"]["messageId"], "m1");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_queued_requests_reply_on_cancel_and_close() {
+    let (mut h, mut c, cwd, _, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.cancel_request(3).await;
+    h.cancel_request(4).await;
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    let mut cancelled = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let frame = h.frame().await;
+        cancelled.insert(
+            frame["id"].as_u64().unwrap(),
+            frame["error"]["code"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(cancelled.get(&3), Some(&-32800));
+    assert_eq!(cancelled.get(&4), Some(&-32800));
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+
+    let (mut h, mut c, _, _, tree, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(4, "session/close", json!({"sessionId":"forked"}))
+        .await;
+    let rejected = h.answer(3).await;
+    assert_eq!(rejected["error"]["code"], -32001, "{rejected}");
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"forked","attachedClients":2}]),
+    )
+    .await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert!(h.answer(4).await["result"].is_object());
+    h.finish().await;
+
+    let (mut h, c, cwd, _, _, catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    c.reject(&catchup_attach, "session_closed");
+    let mut closed = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let frame = h.frame().await;
+        closed.insert(
+            frame["id"].as_u64().unwrap(),
+            frame["error"]["code"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(closed.get(&3), Some(&-32002));
+    assert_eq!(closed.get(&4), Some(&-32002));
+    h.finish().await;
+
+    let (mut h, mut c, _, models, tree, _catchup_attach) = fork_holding_catchup().await;
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    update(&mut h, "config_option_update").await;
+    let update_call = c.call("session.model.update").await;
+    assert_eq!(update_call["params"]["modelId"], "beta");
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models).await;
+    assert!(h.answer(3).await["result"].is_object());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_close_rejects_queued_resume_without_reattaching() {
+    let (mut h, mut c, cwd, _, tree, catchup_attach) = fork_holding_catchup().await;
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(4, "session/close", json!({"sessionId":"forked"}))
+        .await;
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer("session.branches", tree).await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"forked","attachedClients":2}]),
+    )
+    .await;
+    assert_eq!(c.next_method().await, "session.detach");
+
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let frame = h.frame().await;
+        if let Some(id) = frame["id"].as_u64() {
+            replies.insert(id, frame);
+        }
+    }
+    assert!(
+        replies[&3]["error"].is_object(),
+        "queued resume must fail on close: {:?}",
+        replies[&3]
+    );
+    assert!(
+        replies[&4]["result"].is_object(),
+        "close must succeed: {:?}",
+        replies[&4]
+    );
+
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_later_config_does_not_overtake_queued_config() {
+    let (mut h, mut c, cwd, _, tree, catchup_attach) = fork_holding_catchup().await;
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+    ]});
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"forked","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    h.request(
+        4,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+
+    c.ok(
+        &catchup_attach,
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    );
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(5, json!([]))).await;
+
+    let mut resume_attach = None;
+    let mut model_update = None;
+    while resume_attach.is_none() {
+        let call = c.native.recv().await.expect("daemon call");
+        match call["method"].as_str() {
+            Some("session.attach") => resume_attach = Some(call),
+            Some("session.model.update") => model_update = Some(call),
+            other => panic!("unexpected daemon call {other:?}: {call}"),
+        }
+    }
+    h.request(
+        5,
+        "session/set_config_option",
+        json!({"sessionId":"forked","configId":"model","type":"id","value":"plain/gamma"}),
+    )
+    .await;
+
+    let update_call = match model_update {
+        Some(call) => call,
+        None => c.call("session.model.update").await,
+    };
+    assert_eq!(
+        update_call["params"]["modelId"], "beta",
+        "later C overtook queued B: {update_call}"
+    );
+    let late = h.answer(5).await;
+    assert_eq!(late["error"]["code"], -32001, "{late}");
+
+    c.ok(
+        &update_call,
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    );
+    c.ok(
+        &resume_attach.unwrap(),
+        json!({"sequence":6,"model":{"providerId":"plain","modelId":"beta"}}),
+    );
+
+    let mut pending_replies = std::collections::HashMap::new();
+    let mut pending_config_get = false;
+    loop {
+        tokio::select! {
+            Some(call) = c.native.recv() => {
+                match call["method"].as_str() {
+                    Some("session.branches") => c.ok(&call, tree.clone()),
+                    Some("session.permission.get") => c.ok(&call, policy("workspace-write")),
+                    Some("provider.models.query") => c.ok(&call, models.clone()),
+                    Some("account.providers") => c.ok(&call, json!([{"providerId":"quota"}])),
+                    Some("session.history") => c.ok(&call, page(6, json!([]))),
+                    Some("session.model.get") => {
+                        pending_config_get = true;
+                        c.ok(&call, json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}));
+                    }
+                    other => panic!("unexpected call {other:?}: {call}"),
+                }
+            }
+            frame = h.frame() => {
+                if let Some(id) = frame["id"].as_u64() {
+                    pending_replies.insert(id, frame);
+                    if pending_replies.contains_key(&3) && pending_replies.contains_key(&4) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(pending_config_get);
+    let b_reply = &pending_replies[&4];
+    let b_model = b_reply["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(b_model["currentValue"], "plain/beta", "{b_reply}");
+    let r_reply = &pending_replies[&3];
+    let r_model = r_reply["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["configId"] == "model")
+        .unwrap();
+    assert_eq!(r_model["currentValue"], "plain/beta", "{r_reply}");
     h.finish().await;
 }
