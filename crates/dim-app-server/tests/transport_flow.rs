@@ -259,6 +259,9 @@ mod session_methods;
 #[path = "transport_flow/submit_checks.rs"]
 mod submit_checks;
 
+#[path = "transport_flow/stop_submission.rs"]
+mod stop_submission;
+
 #[path = "transport_flow/session_ids.rs"]
 mod session_ids;
 

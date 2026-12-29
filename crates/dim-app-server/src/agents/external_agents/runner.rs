@@ -12,7 +12,7 @@ use dim_agent_capabilities::agent_loop::external_agent::{
     ExternalHistoryRole, SessionCloseReply, SessionCloseRequest,
     TurnOutcome as ExternalTurnOutcome, TurnRunReply, TurnRunRequest, normalize_utf8_path,
 };
-use dim_agent_capabilities::agent_loop::{AgentLoop, external_agent_loop};
+use dim_agent_capabilities::agent_loop::{AgentLoop, StopSubmissionAction, external_agent_loop};
 use dim_agent_capabilities::environment::SessionEnvironments;
 use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::host_config::HostAdoption;
@@ -33,9 +33,10 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
-    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
-    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, TimelinePosition,
-    ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
+    InputAppliedData, InputConsumedData, InputDeletedData, InputMessageData, InputMode, Message,
+    MessageContent, MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role,
+    TimelinePosition, ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome,
+    TurnStartData, UserInput,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -81,6 +82,7 @@ impl Applied {
 
 struct RunningTurn {
     turn_id: String,
+    opener: Option<String>,
     cancel: CancellationToken,
     interrupted: Option<String>,
     ending: bool,
@@ -144,6 +146,57 @@ impl RunnerState {
         Ok(Some(sequence))
     }
 
+    fn stop_submission(
+        &self,
+        line: &dim_agent_runtime::Line,
+        input_id: &str,
+        reason: String,
+    ) -> dim_agent_runtime::Result<Option<StopSubmissionAction>> {
+        let mut slot = self.turn.lock().unwrap();
+        if let Some(turn) = slot.as_mut()
+            && turn.opener.as_deref() == Some(input_id)
+        {
+            if turn.ending || turn.interrupted.is_some() || turn.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(sequence) =
+                dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
+            else {
+                return Ok(None);
+            };
+            turn.interrupted = Some(reason);
+            return Ok(Some(StopSubmissionAction::Turn {
+                turn_id: turn.turn_id.clone(),
+                interrupt: sequence,
+            }));
+        }
+        if self.ending.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
+        let mut claimed = self.claimed.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let Some(index) = pending.iter().position(|input| {
+            input.mode != InputMode::Append
+                && input.sequence > interrupted_at
+                && !claimed.contains(&input.id)
+        }) else {
+            return Ok(None);
+        };
+        if pending[index].id != input_id {
+            return Ok(None);
+        }
+        let Some(sequence) = line.append_if_active(EventKind::InputDeleted(InputDeletedData {
+            input_id: input_id.to_owned(),
+        }))?
+        else {
+            return Ok(None);
+        };
+        claimed.insert(input_id.to_owned());
+        pending.remove(index);
+        Ok(Some(StopSubmissionAction::Deleted { sequence }))
+    }
+
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
         let phase = match slot {
             Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
@@ -159,17 +212,26 @@ impl RunnerState {
         }
     }
 
-    fn driven(&self) -> bool {
+    fn first_driving_input(&self) -> Option<String> {
         if self.ending.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
         let claimed = self.claimed.lock().unwrap();
-        self.pending.lock().unwrap().iter().any(|input| {
-            input.mode != InputMode::Append
-                && input.sequence > interrupted_at
-                && !claimed.contains(&input.id)
-        })
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|input| {
+                input.mode != InputMode::Append
+                    && input.sequence > interrupted_at
+                    && !claimed.contains(&input.id)
+            })
+            .map(|input| input.id.clone())
+    }
+
+    fn driven(&self) -> bool {
+        self.first_driving_input().is_some()
     }
 
     async fn rebuild(self: &Arc<Self>) -> dim_agent_runtime::Result<u64> {
@@ -470,9 +532,17 @@ impl RunnerState {
             return Ok(());
         }
         let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
-        let input_ids: Vec<String> = {
-            let mut pending = self.pending.lock().unwrap();
+        let (opener, input_ids): (Option<String>, Vec<String>) = {
             let mut claimed = self.claimed.lock().unwrap();
+            let mut pending = self.pending.lock().unwrap();
+            let opener = pending
+                .iter()
+                .find(|item| {
+                    item.mode != InputMode::Append
+                        && item.sequence > interrupted_at
+                        && !claimed.contains(&item.id)
+                })
+                .map(|item| item.id.clone());
             let selected: Vec<String> = pending
                 .iter()
                 .filter(|item| item.sequence > interrupted_at && !claimed.contains(&item.id))
@@ -482,7 +552,7 @@ impl RunnerState {
                 claimed.insert(id.clone());
             }
             pending.retain(|item| !selected.contains(&item.id));
-            selected
+            (opener, selected)
         };
         if input_ids.is_empty() {
             return Ok(());
@@ -512,6 +582,7 @@ impl RunnerState {
         let cancel = self.lifecycle.child_token();
         *slot = Some(RunningTurn {
             turn_id: turn_id.clone(),
+            opener,
             cancel: cancel.clone(),
             interrupted: None,
             ending: false,
@@ -1532,11 +1603,15 @@ impl DynPlugin for ExternalProxyBranchPlugin {
             });
 
             let runner = state.clone();
+            let submission_runner = state.clone();
             let loop_service = external_agent_loop(
                 state.loop_cell.clone(),
                 branch_lifecycle,
                 lifecycle,
                 move |id, reason| runner.stop_turn(id, reason),
+                move |line, input_id, reason| {
+                    submission_runner.stop_submission(line, input_id, reason)
+                },
             );
 
             let teardown = state.clone();

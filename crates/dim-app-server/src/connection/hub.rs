@@ -1,5 +1,8 @@
 use super::*;
 
+type SubmissionKey = (String, String);
+type SubmissionGateMap = HashMap<SubmissionKey, Weak<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
 pub(super) struct UiPresence {
     leaves: HashSet<String>,
@@ -23,6 +26,8 @@ pub(crate) struct ConnectionHub {
     staging: tokio::sync::OnceCell<Arc<UploadStaging>>,
     pub(crate) ui: Arc<crate::ui::host::UiHost>,
     ui_presence: Mutex<UiPresence>,
+    submission_gates: Mutex<SubmissionGateMap>,
+    cancelled_owners: Mutex<Vec<Weak<Connection>>>,
     #[cfg(feature = "testing")]
     follow_hold: Mutex<Option<Arc<crate::FollowHold>>>,
     #[cfg(feature = "testing")]
@@ -141,6 +146,8 @@ impl ConnectionHub {
             web: crate::web::entry::WebEntry::new(config.web_assets.clone()),
             ui,
             ui_presence: Mutex::new(UiPresence::default()),
+            submission_gates: Mutex::new(HashMap::new()),
+            cancelled_owners: Mutex::new(Vec::new()),
             connections: Mutex::new(HashMap::new()),
             admission: Mutex::new(ShutdownAdmission::Open),
             uploads: tokio::sync::Semaphore::new(4),
@@ -572,6 +579,75 @@ impl ConnectionHub {
                 && conn.offers(feature)
         })
     }
+    pub(super) fn submission_gate(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.submission_gates.lock().expect("submission gates");
+        gates.retain(|_, weak| weak.strong_count() > 0);
+        let key = (session_id.to_owned(), submission_id.to_owned());
+        if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(super) fn register_cancelled_owner(&self, connection: &Arc<Connection>) {
+        let mut owners = self
+            .cancelled_owners
+            .lock()
+            .expect("cancelled submission owners");
+        let weak = Arc::downgrade(connection);
+        owners.retain(|owner| owner.strong_count() > 0);
+        if !owners.iter().any(|owner| Weak::ptr_eq(owner, &weak)) {
+            owners.push(weak);
+        }
+    }
+
+    pub(super) fn prune_cancelled_owners(&self) {
+        self.cancelled_owners
+            .lock()
+            .expect("cancelled submission owners")
+            .retain(|owner| owner.strong_count() > 0);
+    }
+
+    fn live_cancelled_owners(&self) -> Vec<Arc<Connection>> {
+        let mut owners = self
+            .cancelled_owners
+            .lock()
+            .expect("cancelled submission owners");
+        let mut live = Vec::with_capacity(owners.len());
+        owners.retain(|weak| match weak.upgrade() {
+            Some(connection) => {
+                live.push(connection);
+                true
+            }
+            None => false,
+        });
+        live
+    }
+
+    pub(super) fn is_submission_cancelled(&self, session_id: &str, submission_id: &str) -> bool {
+        let owners = self.live_cancelled_owners();
+        if owners.is_empty() {
+            return false;
+        }
+        let key = (session_id.to_owned(), submission_id.to_owned());
+        owners
+            .iter()
+            .any(|owner| owner.has_cancelled_submission(&key))
+    }
+
+    pub(super) fn clear_session_cancellations(&self, session_id: &str) {
+        let owners = self.live_cancelled_owners();
+        for owner in &owners {
+            owner.clear_session_cancellations(session_id);
+        }
+    }
+
     pub(crate) async fn close(&self) {
         self.closing.cancel();
         self.tasks.close();

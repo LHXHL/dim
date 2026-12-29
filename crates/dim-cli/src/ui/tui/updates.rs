@@ -109,9 +109,10 @@ impl App {
                 }
                 self.submit_send_now(pending);
             }
-            Update::CopyToTerminal(text) => {
-                self.terminal_requests.push(TerminalRequest::Copy(text))
-            }
+            Update::CopyToTerminal(text) => self.terminal_requests.push(TerminalRequest::Copy {
+                text,
+                shortened: false,
+            }),
             Update::Exported { format, path } => self.notices.push(tf(
                 "Exported {format}: {path}",
                 &[

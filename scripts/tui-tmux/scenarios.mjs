@@ -2781,6 +2781,92 @@ const scenarios = [
     },
   },
   {
+    name: 'fullscreen_copy_steered_image',
+    area: 'input-queue',
+    title: 'Copying a steered input restores its original image and stored file on paste',
+    async run(tui) {
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+      const turns = [];
+      await tui.setup({
+        config: {tuiDefaultSendMode: 'queue'},
+        respond(request) {
+          if (!request.tools?.length) return {text: 'Title'};
+          turns.push(lastMessage(request).content);
+          return turns.length === 1
+            ? {text: 'Waiting. '.repeat(50), chunkSize: 8, chunkDelayMs: 100}
+            : {text: ANSWER};
+        },
+      });
+      const terminal = await tui.launch(['--fullscreen'], {
+        cols: 90, rows: 36, waitForComposer: true, env: {SSH_TTY: '/fixture/tty'},
+      });
+      terminal.send('Start a turn');
+      terminal.key('Enter');
+      await terminal.waitFor('working…');
+      const client = await rpc(path.join(tui.home, 'rust', 'daemon.sock'));
+      try {
+        const [{sessionId}] = (await client.call('session.summaries', {})).result;
+        const photo = path.join(tui.root, 'photo.png');
+        const notes = path.join(tui.root, 'notes.txt');
+        fs.writeFileSync(photo, Buffer.from(png, 'base64'));
+        fs.writeFileSync(notes, 'original notes');
+        const {result: image} = await client.call('attachment.import', {sessionId, path: photo, image: true});
+        const {result: file} = await client.call('attachment.import', {sessionId, path: notes, image: false});
+        const queued = await client.call('session.submit', {sessionId, mode: 'queue', user: {content: [
+          {type: 'text', text: 'Review this'},
+          {type: 'image', source: image.image},
+          {type: 'attachment', text: `[notes.txt](${file.path})`, name: 'notes.txt',
+            fileId: file.attachmentId, bytes: file.bytes},
+        ]}});
+        assert.ok(queued.result, JSON.stringify(queued.error));
+      } finally {
+        client.stream.destroy();
+      }
+      await terminal.waitFor('Queue (1)');
+      terminal.send('/queue');
+      terminal.key('Enter');
+      await terminal.waitFor('Held · awaiting application');
+      terminal.key('Enter');
+      await terminal.waitFor('No queued messages.');
+      terminal.key('Escape');
+      await terminal.waitFor(ANSWER);
+      await terminal.waitFor('Command Palette');
+      terminal.key('Escape');
+      terminal.key('Escape');
+      await terminal.waitFor('[Copy]');
+      const rows = terminal.capture({join: false}).split('\n');
+      const y = rows.findLastIndex(row => row.includes('[Copy]')) + 1;
+      assert(y > 0);
+      const x = rows[y - 1].indexOf('[Copy]') + 3;
+      const offset = terminal.raw().length;
+      terminal.bytes(Buffer.from(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`));
+      const copied = () => terminal.raw().slice(offset).match(/\]52;c;([A-Za-z0-9+/=]+)\x07/);
+      await waitUntil(copied, {describe: 'the steered message clipboard request'});
+      const text = Buffer.from(copied()[1], 'base64').toString();
+      assert.equal(text, 'Review this\n[Image #1]\n[notes.txt]');
+      const count = turns.length;
+      terminal.send('Again: ');
+      terminal.paste(text.replaceAll('\n', '\r'));
+      await terminal.waitFor('Again: Review this');
+      terminal.key('Enter');
+      await waitUntil(() => turns.length > count, {describe: 'the resubmitted input'});
+      assert.equal(turns.at(-1).find(part => part.type === 'image_url')?.image_url.url,
+        'data:image/png;base64,' + png);
+      const inspect = await rpc(path.join(tui.home, 'rust', 'daemon.sock'));
+      try {
+        const [{sessionId}] = (await inspect.call('session.summaries', {})).result;
+        const sources = await inspect.call('session.sources', {sessionId, branchId: 'main'});
+        assert.ok(sources.result, JSON.stringify(sources.error));
+        const files = sources.result.items.filter(item => item.name === 'notes.txt');
+        assert.equal(new Set(files.map(item => item.eventId)).size, 3, 'queued, steered and resubmitted');
+        assert.equal(new Set(files.map(item => item.fileId)).size, 1);
+      } finally {
+        inspect.stream.destroy();
+      }
+      await exitWith(terminal);
+    },
+  },
+  {
     name: 'queue_holds_steers_and_deletes',
     area: 'input-queue',
     title: 'Queued input is held during a run, deleted, and steered through the panel',

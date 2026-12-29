@@ -313,6 +313,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "/{name} はテキストのみです。{label} を削除してから送信してください"
         }
         "e edit · b branch · f fork" => "e 編集 · b ブランチ · f フォーク",
+        "[Copy]" => "[コピー]",
+        "[Copy with attachments]" => "[添付ファイル付きでコピー]",
         "e edit" => "e 編集",
         "Fork the session before “{message}”?" => {
             "「{message}」の前でセッションをフォークしますか？"
@@ -457,6 +459,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Not started" => "未開始",
         "Reason: {reason}" => "理由：{reason}",
         "Copied to clipboard" => "コピーしました",
+        "Copy shortened for privacy." => "プライバシー保護のため一部を省略してコピーしました。",
         "Opened link" => "リンクを開きました",
         "Link: {url}" => "リンク：{url}",
         "Not available" => "利用不可",
