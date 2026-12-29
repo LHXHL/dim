@@ -207,12 +207,15 @@ mod native_flow {
             assert!(
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
+            let id = "ea2630c7-a0b7-4ad7-8cea-d0b930f8236e";
             let mut plain = message::Message::new(
-                concat!(
-                    "[Image #1] [note](<blob:session-files/private-id/a b>)\n",
-                    "[Pasted text: /tmp/db.session-files/private-id/paste.txt (4 lines)]"
-                )
-                .into(),
+                format!(
+                    "[Image #1] [note](<blob:session-files/{id}/a b>)\n\
+                    [Pasted text: /tmp/db.session-files/{id}/paste.txt (4 lines)]\n\
+                    [Attached file: /tmp/db.session-files/{id}/notes.txt]\n\
+                    file:///original\n@blob:session-files/{id}/paste.txt\n\
+                    [setup](./.session-files/setup.md)"
+                ),
                 false,
             );
             plain.files.push(crate::media::attachments::SentFile {
@@ -230,7 +233,9 @@ mod native_flow {
                 item.stringForType(&NSString::from_str("public.utf8-plain-text"))
                     .unwrap()
                     .to_string(),
-                "[Image #1] [note]\n[Pasted text: paste.txt (4 lines)]"
+                "[Image #1] [note](<a b>)\n[Pasted text: paste.txt (4 lines)]\n\
+                 [Attached file: notes.txt]\nfile:///original\n@paste.txt\n\
+                 [setup](./.session-files/setup.md)"
             );
             let mut message =
                 message::Message::new("Compare [Image #1] with the note".into(), true);

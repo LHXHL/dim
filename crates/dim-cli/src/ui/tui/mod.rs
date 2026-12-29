@@ -1630,7 +1630,7 @@ impl Document for App {
                 let media = cfg!(target_os = "macos")
                     && cut.is_some()
                     && !self.shows_member()
-                    && (display.is_some() || text.contains("](") || text.contains("[Pasted text:"))
+                    && CopiedMessage::may_have_attachments(text, display.as_deref())
                     && !crate::media::clipboard::terminal::native_unreachable();
                 Some((display.as_deref().unwrap_or(text), media))
             }

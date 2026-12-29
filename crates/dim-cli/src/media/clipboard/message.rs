@@ -3,32 +3,30 @@ use dim_agent_types::{AgentEvent, EventKind, ReferencedAttachments, UserInput};
 use std::path::PathBuf;
 
 fn clipboard_text(mut text: String) -> String {
-    for (prefix, suffix) in [
-        ("[Pasted text: ", "paste.txt ("),
-        ("](<", ">)"),
-        ("](", ")"),
-    ] {
-        let mut start = 0;
-        while let Some(at) = text[start..].find(prefix) {
-            let from = start + at + prefix.len();
-            start = from;
-            let Some(end) = text[from..].find(suffix) else {
+    for marker in ["blob:session-files/", ".session-files/", ".session-files\\"] {
+        let mut cursor = 0;
+        while let Some(offset) = text[cursor..].find(marker) {
+            let at = cursor + offset;
+            cursor = at + marker.len();
+            let Some((id, _)) = text[cursor..].split_once(['/', '\\']) else {
                 break;
             };
-            let path = &text[from..from + end];
-            if path.contains('\n')
-                || !(path.starts_with("blob:session-files/")
-                    || path.contains(".session-files/")
-                    || path.contains(".session-files\\"))
-            {
+            if uuid::Uuid::parse_str(id).is_err() {
                 continue;
             }
-            if prefix == "[Pasted text: " {
-                text.replace_range(from..from + end, "");
-            } else {
-                start = from - prefix.len() + 1;
-                text.replace_range(start..from + end + suffix.len(), "");
+            let end = cursor + id.len() + 1;
+            let Some(start) = ["[Pasted text: ", "[Attached file: ", "\n@", "](<", "]("]
+                .iter()
+                .filter_map(|prefix| text[..at].rfind(prefix).map(|pos| pos + prefix.len()))
+                .max()
+            else {
+                continue;
+            };
+            if text[start..at].contains('\n') {
+                continue;
             }
+            text.replace_range(start..end, "");
+            cursor = start;
         }
     }
     text
@@ -49,6 +47,14 @@ pub(crate) struct Message {
 }
 
 impl Message {
+    pub fn may_have_attachments(text: &str, display: Option<&str>) -> bool {
+        display.is_some()
+            || text.contains("](")
+            || text.contains("[Pasted text:")
+            || text.contains("[Attached file:")
+            || text.contains("\n@")
+    }
+
     pub fn new(text: String, _media: bool) -> Self {
         Self {
             text: clipboard_text(text),
@@ -105,11 +111,13 @@ impl Message {
         let Some(input) = data.user else {
             return Ok(());
         };
-        let shown = crate::projection::user_display(&input.content)
-            .unwrap_or_else(|| crate::projection::user_text(&input.content));
+        let shown = crate::projection::user_lines(&input.content, |text, _| text.to_owned());
         if clipboard_text(shown) != self.text {
             return Ok(());
         }
+        self.text = clipboard_text(crate::projection::user_lines(&input.content, |_, name| {
+            format!("[{name}]")
+        }));
         self.submission_id = data.submission_id;
         self.input = Some(input);
         #[cfg(target_os = "macos")]

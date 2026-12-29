@@ -807,7 +807,7 @@ impl App {
         let mut message = CopiedMessage::new(text, media);
         if let (Some(target), Some(cut)) = (&self.target, cut)
             && !self.shows_member()
-            && (display.is_some() || original.contains("](") || original.contains("[Pasted text:"))
+            && CopiedMessage::may_have_attachments(original, display.as_deref())
         {
             let session = self.session_id.clone();
             let branch = branch.clone().unwrap_or_else(|| self.target_line());
