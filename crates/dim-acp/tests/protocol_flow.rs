@@ -188,6 +188,7 @@ async fn greeted(
             if daemon == Daemon::V2Extensions {
                 features.extend([
                     "settings.read",
+                    "session.fork",
                     "session.goal",
                     "session.rename",
                     "account.providers",

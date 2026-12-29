@@ -1323,6 +1323,7 @@ impl Gateway {
         let preparation = self.next_preparation;
         let rpc = self.rpc.clone();
         let goals = self.goals();
+        let v2 = self.protocol == ProtocolVersion::V2;
         let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
         let mcp = self.mcp.clone();
         let previous = match self.sessions.remove(&id) {
@@ -1352,7 +1353,8 @@ impl Gateway {
                     route_admission,
                 )
                 .await?;
-                let prepared = read_history(&rpc, &id, attached, directory, None, goals).await?;
+                let prepared =
+                    read_history(&rpc, &id, attached, directory, None, goals, v2).await?;
                 mcp.ensure(&id).await?;
                 Ok(prepared)
             }
@@ -3416,6 +3418,8 @@ impl Gateway {
                                 {
                                     session.goal.adopt(read);
                                 }
+                            } else {
+                                self.goal_settle(&id, None)?;
                             }
                             if title_revision > 0 {
                                 self.title(&id, title, title_revision, title_source).await?;
@@ -4927,7 +4931,8 @@ impl Gateway {
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
                     let prepared =
-                        read_history(&rpc, &id, attached, directory, Some(deadline), goals).await?;
+                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, false)
+                            .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -5296,10 +5301,16 @@ impl Gateway {
             let suggested_turn = match &notice.event.content {
                 EventContent::TurnStart(_) => {
                     session.v2.turn_inputs.clear();
+                    session.v2.turn_opening = true;
+                    None
+                }
+                EventContent::ModelStart(_) => {
+                    session.v2.turn_opening = false;
                     None
                 }
                 EventContent::InputConsumed(data) => {
-                    if session.v2.switching.is_none()
+                    if session.v2.turn_opening
+                        && session.v2.switching.is_none()
                         && !self.resumes.contains_key(&notice.session_id)
                         && session.config_delivery == resume::ConfigDelivery::Live
                     {
@@ -5308,6 +5319,7 @@ impl Gateway {
                     None
                 }
                 EventContent::TurnEnd(data) => {
+                    session.v2.turn_opening = false;
                     let owned = std::mem::take(&mut session.v2.turn_inputs)
                         .iter()
                         .any(|input| session.v2.submitted.contains(input));
@@ -5636,7 +5648,7 @@ impl Gateway {
         self.declarations.lody && self.rpc.supports("session.goal")
     }
 
-    fn goal_settle(&mut self, id: &str, read: Option<GoalRead>, fetch: bool) -> Result<(), Error> {
+    fn goal_settle(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
         let goals = self.goals();
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
@@ -5650,12 +5662,9 @@ impl Gateway {
         session.goal.floor = 0;
         if read.is_some() {
             session.goal.retry = false;
-        } else if fetch {
+        } else {
             session.goal.dirty = session.projection.through;
             session.goal.retry = true;
-        } else {
-            session.goal.read = None;
-            session.goal.retry = false;
         }
         self.goal_read_at(id, read, true)
     }
@@ -5676,8 +5685,7 @@ impl Gateway {
             return Ok(());
         };
         if session.recovery.is_some()
-            || (!settled
-                && self.protocol == ProtocolVersion::V2
+            || (self.protocol == ProtocolVersion::V2
                 && (session.v2.switching.is_some()
                     || self.resumes.contains_key(id)
                     || session.config_delivery != resume::ConfigDelivery::Live
@@ -6335,6 +6343,8 @@ async fn input_turn(
     }
 }
 
+const OPTIONAL_GOAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(super) async fn read_goal(
     rpc: &Rpc,
     id: &str,
@@ -6351,6 +6361,18 @@ pub(super) async fn read_goal(
         return Err(Error::new(-32001, "Invalid goal snapshot position"));
     }
     Ok(read)
+}
+
+pub(super) async fn read_goal_optional(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+) -> Option<GoalRead> {
+    tokio::time::timeout(OPTIONAL_GOAL_TIMEOUT, read_goal(rpc, id, branch, at))
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn attach_session(
@@ -6429,6 +6451,7 @@ async fn read_history(
     directory: Option<dim_client::wire::BranchDirectory>,
     ancestor_deadline: Option<tokio::time::Instant>,
     goals: bool,
+    v2: bool,
 ) -> Result<Prepared, Error> {
     let grantable = attached
         .origin
@@ -6698,7 +6721,11 @@ async fn read_history(
     let output = turn.output;
     let turn = turn.turn.filter(|t| !t.ended);
     let goal = if goals && config.methods.contains("session.goal.get") {
-        read_goal(rpc, id, &conversation, through).await.ok()
+        if v2 {
+            read_goal_optional(rpc, id, &conversation, through).await
+        } else {
+            read_goal(rpc, id, &conversation, through).await.ok()
+        }
     } else {
         None
     };
