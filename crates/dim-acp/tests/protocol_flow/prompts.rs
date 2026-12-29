@@ -4709,7 +4709,10 @@ async fn none_after_in_flight_binding_recovers_on_disconnect_and_repeat_cancel()
         c.ok(&again, accepted("main", item, state));
         if state == "queued" {
             let retry = c.stop_submission().await;
-            assert_eq!(retry["params"], json!({"sessionId":"session","submissionId":sid}));
+            assert_eq!(
+                retry["params"],
+                json!({"sessionId":"session","submissionId":sid})
+            );
             c.ok(&retry, withdrawn(10));
         }
         assert_eq!(h.answer(3).await["error"]["code"], -32800);
@@ -4746,6 +4749,44 @@ async fn none_after_in_flight_binding_recovers_on_disconnect_and_repeat_cancel()
     c.ok(&turn_stop, json!({"stopped":true,"sequence":12}));
     c.event("main", turn("active", 12, Some("cancelled")));
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn redirect_cancel_holds_keyed_resend_until_in_flight_stop_settles() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "redirect-key").await;
+    c.unseen().await;
+    let first = c.call("session.submit").await;
+    let sid = first["params"]["submissionId"].clone();
+    h.cancel_request(3).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","submissionId":sid})
+    );
+    c.reject(&first, "branch_not_default");
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[]}),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["error"]["code"], -32800);
+
+    h.prompt(4, "redirect-key").await;
+    h.barrier(&mut c, 5).await;
+
+    c.ok(&stop, refused());
+    c.unseen().await;
+    let stale = c.call("session.submit").await;
+    assert_eq!(stale["params"]["submissionId"], sid);
+    c.reject(&stale, "submission_cancelled");
+    c.unseen().await;
+    let fresh = c.call("session.submit").await;
+    assert_ne!(fresh["params"]["submissionId"], sid);
+    let event = input(&fresh, "resent", 9);
+    c.ok(&fresh, receipt("main", event, "released"));
+    assert_eq!(h.answer(4).await["result"]["messageId"], "resent");
     h.finish().await;
 }
 

@@ -1739,10 +1739,11 @@ async fn redirect_cancel_holds_keyed_resend_until_in_flight_stop_settles() {
 
     let again = f.send("redirect-key").await;
     f.peer.ok("session/list", json!({})).await;
-    assert!(
-        relay.calls.try_recv().is_err(),
-        "resend must wait until in-flight stop settles"
-    );
+    if let Ok(Some((frame, _))) =
+        tokio::time::timeout(Duration::from_millis(500), relay.calls.recv()).await
+    {
+        panic!("resend sent {frame} before in-flight stop settled");
+    }
 
     send_stop.send(()).unwrap();
     let stop_reply = relay.response_for(&stop["id"]).await;
@@ -1766,10 +1767,7 @@ async fn redirect_cancel_holds_keyed_resend_until_in_flight_stop_settles() {
 
     let (new, send_new) = relay.next("session.submit").await;
     assert_eq!(new["params"]["branchId"], child);
-    assert_ne!(
-        new["params"]["submissionId"],
-        old["params"]["submissionId"]
-    );
+    assert_ne!(new["params"]["submissionId"], old["params"]["submissionId"]);
     send_new.send(()).unwrap();
     let mid = f.peer.accepted(again).await;
     let call = f.call().await;
