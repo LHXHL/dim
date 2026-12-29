@@ -596,6 +596,7 @@ mod tests {
     fn transcription_data_names_text_segments_and_language() {
         let result = TranscriptionResult {
             text: "hello there".into(),
+            words: None,
             segments: vec![TranscriptionSegment {
                 text: "hello".into(),
                 start_second: 1.2345,
