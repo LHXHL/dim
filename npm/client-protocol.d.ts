@@ -194,6 +194,14 @@ export type ExecStopAllResult = {
   stoppedTaskIds: string[]
 }
 
+/** Structured `error.data` for `session.exec.stop` (`all: true`) when one or more tasks fail or remain unconfirmed. */
+export type ExecStopAllPartialErrorData = {
+  appError: string
+  stoppedTaskIds: string[]
+  runningTaskIds?: string[]
+  failedTaskIds?: string[]
+}
+
 /** Params for `session.branch_create`. */
 export type BranchCreateParams = {
   sessionId: string

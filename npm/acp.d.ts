@@ -187,16 +187,33 @@ export interface AcpUnsupportedControlErrorData {
   field: string;
 }
 
-/** Structured `error.data` payloads produced by `dimcode acp`. */
-export type AcpGatewayErrorData =
+/** Documented subset of structured `error.data` payloads produced by `dimcode acp`. */
+export type AcpKnownGatewayErrorData =
   | AcpFrameTooLargeErrorData
   | AcpNoAvailableModelErrorData
   | AcpNativeErrorData
   | AcpUnsupportedControlErrorData
-  | { code: "daemon_unavailable" }
+  | { code: "daemon_unavailable"; sessionId?: string }
   | { code: "session_busy" }
+  | { code: "session_closed" }
   | { code: "connection_closing" }
   | { code: "request_too_large" }
   | { code: "unsupported_content" }
+  | { code: "unsupported_additional_directories" }
+  | { code: "unsupported_history_version"; version: number }
+  | { code: "submission_unknown"; sessionId: string; submissionId: string }
   | { code: "turn_failed"; errorKind?: "rate_limit" }
-  | { code: "invalid_native_response"; method: string };
+  | { code: "turn_outcome_unavailable"; inputId: string; turnId: string }
+  | { code: "invalid_native_response"; method: string }
+  | { code: "invalid_native_notification"; detail: string }
+  | { code: "invalid_history_cursor"; detail?: string }
+  | { code: "input_turn_lookup_unavailable" }
+  | { code: "checked_attach_unavailable" }
+  | { code: "bounded_history_unavailable" }
+  | { code: "model_get_answered_another_line" }
+  | { code: "authentication_failed" };
+
+/** Open structured `error.data` envelope produced by `dimcode acp`. */
+export type AcpGatewayErrorData =
+  | AcpKnownGatewayErrorData
+  | { code: string & {}; [key: string]: unknown };

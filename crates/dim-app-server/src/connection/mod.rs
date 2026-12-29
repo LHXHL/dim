@@ -838,12 +838,11 @@ impl Connection {
             let request = match decode_checked(&frame, bound_writes) {
                 Ok(request) => request,
                 Err((id, mut error)) => {
-                    if self.entry == Entry::Bare
-                        && error.code == -32602
-                        && let Some(data) = &mut error.data
-                    {
-                        data.details.clear();
-                    }
+                    sanitize_decode_error(
+                        self.entry,
+                        self.submission_authorization.get().is_some(),
+                        &mut error,
+                    );
                     let _ = self.sender.send(
                         Outbound::Error {
                             jsonrpc: "2.0",
@@ -2455,9 +2454,14 @@ impl Connection {
                         {
                             Ok(exec) => exec,
                             Err(AgentError::UnknownBranch(_) | AgentError::BranchEnded(_)) => {
-                                return Ok(None);
+                                return BatchStopOutcome::Skipped;
                             }
-                            Err(error) => return Err(RpcError::from(error)),
+                            Err(error) => {
+                                return BatchStopOutcome::Failed {
+                                    task_id,
+                                    error: RpcError::from(error),
+                                };
+                            }
                         };
                         match exec.stop(task_id.clone()).await {
                             Ok(ended)
@@ -2466,19 +2470,19 @@ impl Connection {
                                     dim_agent_types::ExecStatus::Cancelled
                                 ) =>
                             {
-                                Ok(Some(task_id))
+                                BatchStopOutcome::Stopped(task_id)
                             }
-                            Ok(_) | Err(TaskError::Unknown) => Ok(None),
-                            Err(error) => Err(map_exec_stop_error(error)),
+                            Ok(_) | Err(TaskError::Unknown) => BatchStopOutcome::Skipped,
+                            Err(TaskError::Running) => BatchStopOutcome::Running(task_id),
+                            Err(error) => BatchStopOutcome::Failed {
+                                task_id,
+                                error: map_exec_stop_error(error),
+                            },
                         }
                     });
-                    let mut stopped_task_ids = Vec::new();
-                    for result in futures_util::future::join_all(stops).await {
-                        if let Some(task_id) = result? {
-                            stopped_task_ids.push(task_id);
-                        }
-                    }
-                    Reply::ExecStoppedAll(StopExecAllResult { stopped_task_ids })
+                    let result =
+                        finalize_batch_exec_stop(futures_util::future::join_all(stops).await)?;
+                    Reply::ExecStoppedAll(result)
                 } else {
                     let task_id = p.task_id.expect("validated single-task exec stop");
                     if task_id.is_empty() {
@@ -4170,5 +4174,177 @@ impl DynPlugin for ConnectionPlugin {
             ctx.provide_at(self.clients.clone(), Arc::new(hub_clients(hub)))?;
             Ok(Effect::Done)
         })
+    }
+}
+
+fn sanitize_decode_error(entry: Entry, bound: bool, error: &mut RpcError) {
+    let allow_param_details = entry == Entry::Local && !bound;
+    if !allow_param_details
+        && error.code == -32602
+        && let Some(data) = &mut error.data
+    {
+        data.details.clear();
+    }
+}
+
+enum BatchStopOutcome {
+    Stopped(String),
+    Skipped,
+    Running(String),
+    Failed { task_id: String, error: RpcError },
+}
+
+fn finalize_batch_exec_stop(
+    outcomes: Vec<BatchStopOutcome>,
+) -> Result<StopExecAllResult, RpcError> {
+    let mut stopped_task_ids = Vec::new();
+    let mut running_task_ids = Vec::new();
+    let mut failed_task_ids = Vec::new();
+    let mut first_error = None;
+    for outcome in outcomes {
+        match outcome {
+            BatchStopOutcome::Stopped(task_id) => stopped_task_ids.push(task_id),
+            BatchStopOutcome::Skipped => {}
+            BatchStopOutcome::Running(task_id) => running_task_ids.push(task_id),
+            BatchStopOutcome::Failed { task_id, error } => {
+                failed_task_ids.push(task_id);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if running_task_ids.is_empty() && first_error.is_none() {
+        return Ok(StopExecAllResult { stopped_task_ids });
+    }
+    let mut error = if !running_task_ids.is_empty() {
+        map_exec_stop_error(TaskError::Running)
+    } else {
+        first_error.expect("batch stop failure present")
+    };
+    if let Some(data) = &mut error.data {
+        data.details
+            .insert("stoppedTaskIds".into(), serde_json::json!(stopped_task_ids));
+        if !running_task_ids.is_empty() {
+            data.details
+                .insert("runningTaskIds".into(), serde_json::json!(running_task_ids));
+        }
+        if !failed_task_ids.is_empty() {
+            data.details
+                .insert("failedTaskIds".into(), serde_json::json!(failed_task_ids));
+        }
+    }
+    Err(error)
+}
+
+#[cfg(test)]
+mod batch_stop_and_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_decode_error_allows_details_only_for_unbound_local_clients() {
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.input_lookup",
+            "params": { "sessionId": "s1", "branchId": "main", "submissionId": 42 }
+        }))
+        .unwrap();
+
+        let (_, mut local_unbound) = decode_checked(&frame, None).unwrap_err();
+        sanitize_decode_error(Entry::Local, false, &mut local_unbound);
+        let local_details = &local_unbound.data.as_ref().unwrap().details;
+        assert_eq!(local_details["method"], "session.input_lookup");
+        assert_eq!(local_details["field"], "submissionId");
+        assert_eq!(local_details["reason"], "invalid_type");
+
+        for (entry, bound) in [
+            (Entry::Local, true),
+            (Entry::Web, false),
+            (Entry::Web, true),
+            (Entry::Bare, false),
+            (Entry::Bare, true),
+        ] {
+            let (_, mut err) = decode_checked(&frame, None).unwrap_err();
+            sanitize_decode_error(entry, bound, &mut err);
+            assert_eq!(err.code, -32602);
+            let data = err.data.as_ref().unwrap();
+            assert_eq!(data.app_error, "invalid_params");
+            assert!(
+                data.details.is_empty(),
+                "expected cleared details for ({entry:?}, bound={bound}), got {:?}",
+                data.details
+            );
+        }
+
+        let mut auth_error = RpcError::app(-32000, "permission_denied", "denied");
+        auth_error
+            .data
+            .as_mut()
+            .unwrap()
+            .details
+            .insert("scope".into(), serde_json::json!("submission"));
+        sanitize_decode_error(Entry::Web, false, &mut auth_error);
+        assert_eq!(
+            auth_error.data.as_ref().unwrap().details["scope"],
+            "submission"
+        );
+    }
+
+    #[test]
+    fn finalize_batch_exec_stop_preserves_confirmed_stops_on_partial_timeout_and_failure() {
+        let all_ok = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t1".into()),
+            BatchStopOutcome::Skipped,
+            BatchStopOutcome::Stopped("t2".into()),
+        ])
+        .unwrap();
+        assert_eq!(all_ok.stopped_task_ids, vec!["t1", "t2"]);
+
+        let partial_running = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t-local".into()),
+            BatchStopOutcome::Running("t-remote".into()),
+            BatchStopOutcome::Skipped,
+        ])
+        .unwrap_err();
+        assert_eq!(partial_running.code, -32000);
+        let data = serde_json::to_value(partial_running.data.unwrap()).unwrap();
+        assert_eq!(data["appError"], "exec_task_running");
+        assert_eq!(data["stoppedTaskIds"], serde_json::json!(["t-local"]));
+        assert_eq!(data["runningTaskIds"], serde_json::json!(["t-remote"]));
+        assert!(data.get("failedTaskIds").is_none());
+
+        let mixed = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t-local".into()),
+            BatchStopOutcome::Failed {
+                task_id: "t-offline".into(),
+                error: map_exec_stop_error(TaskError::EnvOffline {
+                    target: "ssh-1".into(),
+                }),
+            },
+            BatchStopOutcome::Running("t-remote".into()),
+        ])
+        .unwrap_err();
+        let data = serde_json::to_value(mixed.data.unwrap()).unwrap();
+        assert_eq!(data["appError"], "exec_task_running");
+        assert_eq!(data["stoppedTaskIds"], serde_json::json!(["t-local"]));
+        assert_eq!(data["runningTaskIds"], serde_json::json!(["t-remote"]));
+        assert_eq!(data["failedTaskIds"], serde_json::json!(["t-offline"]));
+
+        let failed_only = finalize_batch_exec_stop(vec![
+            BatchStopOutcome::Stopped("t-local".into()),
+            BatchStopOutcome::Failed {
+                task_id: "t-offline".into(),
+                error: map_exec_stop_error(TaskError::EnvOffline {
+                    target: "ssh-1".into(),
+                }),
+            },
+        ])
+        .unwrap_err();
+        let data = serde_json::to_value(failed_only.data.unwrap()).unwrap();
+        assert_eq!(data["appError"], "env_offline");
+        assert_eq!(data["stoppedTaskIds"], serde_json::json!(["t-local"]));
+        assert_eq!(data["failedTaskIds"], serde_json::json!(["t-offline"]));
+        assert!(data.get("runningTaskIds").is_none());
     }
 }

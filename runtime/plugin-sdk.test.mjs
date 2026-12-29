@@ -547,6 +547,12 @@ const _execStopAllBranch: import('dimcode/client-protocol').ExecStopParams = {
   branchId: 'main',
   all: true,
 };
+const _execStopAllPartialErr: import('dimcode/client-protocol').ExecStopAllPartialErrorData = {
+  appError: 'exec_task_running',
+  stoppedTaskIds: ['exec_01'],
+  runningTaskIds: ['exec_02'],
+};
+void _execStopAllPartialErr;
 const _execStopAllResult: import('dimcode/client-protocol').ExecStopAllResult = {
   stoppedTaskIds: ['exec_01', 'exec_02'],
 };
@@ -622,7 +628,19 @@ const _acpErrors: import('dimcode/acp').AcpGatewayErrorData[] = [
   { code: 'no_available_model', nativeAppError: 'provider_failed' },
   { code: 'native_error', nativeAppError: 'session_closed' },
   { code: 'unsupported_control', field: 'steer' },
+  { code: 'session_closed' },
+  { code: 'unsupported_history_version', version: 2 },
+  { code: 'submission_unknown', sessionId: 's1', submissionId: 'sub1' },
+  { code: 'turn_outcome_unavailable', inputId: 'in1', turnId: 'turn1' },
+  { code: 'daemon_unavailable', sessionId: 's1' },
+  { code: 'invalid_history_cursor', detail: 'bad token' },
+  { code: 'future_gateway_code', detail: 'open envelope' },
 ];
+const _acpKnownSubset: import('dimcode/acp').AcpKnownGatewayErrorData[] = [
+  { code: 'session_closed' },
+  { code: 'unsupported_history_version', version: 2 },
+];
+void _acpKnownSubset;
 const _acpBadCancellation: import('dimcode/acp').DimAcpMeta = {
   // @ts-expect-error nativeCancellation only accepts 'unconfirmed'.
   nativeCancellation: 'confirmed',
