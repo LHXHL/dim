@@ -392,3 +392,36 @@ fn send_error(error: dim_client::Error) -> Error {
         boundary(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_drops_tool_live_notices_before_enqueueing_while_v2_delivers_them() {
+        let notice = || Native::Notice {
+            method: "session.notice".into(),
+            params: json!({
+                "sessionId": "session",
+                "source": dim_agent_types::TOOL_LIVE_NOTICE_SOURCE,
+                "kind": dim_agent_types::TOOL_LIVE_NOTICE_KIND,
+                "data": {"branchId": "main", "revision": 1, "waiting": [], "batch": null},
+            }),
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        let v1 = Delivery::Active { tx, v2: false };
+        for _ in 0..4 {
+            assert!(v1.send(notice()));
+        }
+        assert!(rx.try_recv().is_err());
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let v2 = Delivery::Active { tx, v2: true };
+        assert!(v2.send(notice()));
+        assert!(!v2.send(notice()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Native::Notice { method, params }) if is_tool_live_notice(&method, &params)
+        ));
+    }
+}
