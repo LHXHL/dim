@@ -1031,7 +1031,7 @@ impl Gateway {
                             let current = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return Err(Error::request_cancelled()),
-                                read = super::read_goal(&rpc, &id, &branch, 0) => read?,
+                                read = super::read_goal_for(true, &rpc, &id, &branch, 0) => read?,
                             };
                             if current.goal.is_none() {
                                 return Err(Error::invalid_params());

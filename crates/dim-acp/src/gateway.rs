@@ -6510,7 +6510,7 @@ pub(super) async fn read_goal(
     Ok(read)
 }
 
-async fn read_goal_for(
+pub(super) async fn read_goal_for(
     v2: bool,
     rpc: &Rpc,
     id: &str,

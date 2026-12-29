@@ -5819,3 +5819,73 @@ async fn v2_fork_queues_immediate_direct_goal_control_during_catchup() {
     }
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_goal_resume_precheck_times_out_and_unblocks_queue() {
+    let (mut h, mut c, server) = open_declared_ext().await;
+    h.request(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "resume"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    let held = c.call("session.goal.get").await;
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "clear"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(4).await["result"]["messageId"].is_string());
+
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert!(h.reply(5).await["result"].is_object());
+
+    let clear = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            tokio::select! {
+                call = timeout_at(c.deadline, c.native.recv()) => {
+                    let call = call.unwrap().unwrap();
+                    if call["method"] == "session.goal.clear" {
+                        break call;
+                    }
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+                _ = h.frame() => {}
+            }
+        }
+    })
+    .await
+    .expect("resume precheck timeout must unblock queued goal clear");
+    assert_eq!(clear["params"]["sessionId"], "session");
+    c.ok(&clear, json!({"sequence": 1}));
+    c.answer(
+        "session.goal.get",
+        json!({"branchId": "main", "through": 1, "goal": null}),
+    )
+    .await;
+    let (idle, _) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "state_update"
+            && f["params"]["update"]["state"] == "idle"
+    })
+    .await;
+    assert_eq!(idle["params"]["update"]["stopReason"], "error", "{idle}");
+    assert_eq!(
+        idle["params"]["update"]["error"]["message"],
+        "Timed out reading session goal",
+        "{idle}"
+    );
+    drop(held);
+    h.finish().await;
+}
