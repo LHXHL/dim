@@ -4609,6 +4609,55 @@ async fn advance_close_clock(h: &mut Harness, c: &mut Controls, seconds: u64) {
 }
 
 #[tokio::test]
+async fn close_deadline_stops_the_original_key_before_a_late_refusal() {
+    for cancel in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        h.prompt(3, "blocked").await;
+        c.unseen().await;
+        let first = c.call("session.submit").await;
+        let sid = &first["params"]["submissionId"];
+        if cancel {
+            h.cancel().await;
+        }
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 5).await;
+        advance_close_clock(&mut h, &mut c, 31).await;
+        assert_eq!(
+            h.answer(3).await["error"]["data"]["code"],
+            "submission_unknown"
+        );
+        assert_eq!(h.answer(4).await["error"]["code"], -32001);
+        let stop = c.stop_submission().await;
+        assert_eq!(&stop["params"]["submissionId"], sid);
+        h.prompt(6, "blocked").await;
+        h.barrier(&mut c, 7).await;
+        c.ok(&stop, refused());
+        c.reject(&first, "submission_cancelled");
+        c.unseen().await;
+        let retry = c.call("session.submit").await;
+        assert_eq!(&retry["params"]["submissionId"], sid);
+        c.reject(&retry, "submission_cancelled");
+        assert_eq!(
+            h.answer(6).await["error"]["data"]["nativeAppError"],
+            "submission_cancelled"
+        );
+        h.unkeyed(8, "after").await;
+        let after = c.call("session.submit").await;
+        c.ok(
+            &after,
+            receipt("main", input(&after, "after", 9), "released"),
+        );
+        assert_eq!(h.answer(8).await["result"]["messageId"], "after");
+        h.request(9, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.close_alone().await;
+        assert_eq!(h.answer(9).await["result"], json!({}));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn close_deadline_does_not_erase_an_unanswered_stop_waiting_for_reconnect_lookup() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "delayed").await;

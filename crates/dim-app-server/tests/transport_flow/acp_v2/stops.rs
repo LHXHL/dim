@@ -1151,6 +1151,75 @@ async fn refusal_after_disconnect_blocks_only_the_live_connection() {
     f.finish().await;
 }
 
+#[tokio::test]
+async fn close_timeout_refuses_the_submit_still_in_checks() {
+    let gate = Arc::new(super::super::super::stop_submission::SubmitGate::default());
+    let mut f = Fixture::start_with(|builder| gate.install(builder)).await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let (mut entered, proceed) = gate.hold();
+    let req = f.send("blocked").await;
+    let (submit, send) = relay.next("session.submit").await;
+    let sid = &submit["params"]["submissionId"];
+    send.send(()).unwrap();
+    settled("submit check started", entered.recv())
+        .await
+        .unwrap();
+    gate.clear();
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_eq!(
+        f.peer.reply(req).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    assert_eq!(f.peer.reply(close).await["error"]["code"], -32001);
+    let (stop, send) = relay.next("session.stop").await;
+    assert_eq!(&stop["params"]["submissionId"], sid);
+    send.send(()).unwrap();
+    assert_eq!(
+        relay.response_for(&stop["id"]).await["result"]["outcome"],
+        "refused"
+    );
+    proceed.add_permits(1);
+    assert_eq!(
+        relay.response_for(&submit["id"]).await["error"]["data"]["appError"],
+        "submission_cancelled"
+    );
+    let retry = f.send("blocked").await;
+    let (same, send) = relay.next("session.submit").await;
+    assert_eq!(&same["params"]["submissionId"], sid);
+    send.send(()).unwrap();
+    assert_eq!(
+        f.peer.reply(retry).await["error"]["data"]["nativeAppError"],
+        "submission_cancelled"
+    );
+    assert!(f.inputs("main", 0).await.is_empty());
+    assert!(f.calls.try_recv().is_err());
+    let next = f.send("after").await;
+    relay.next("session.submit").await.1.send(()).unwrap();
+    let mid = f.peer.accepted(next).await;
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    assert_eq!(f.inputs("main", 1).await, [mid]);
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    relay.next("session.stop").await.1.send(()).unwrap();
+    assert!(f.peer.reply(close).await["result"].is_object());
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_in_flight_cancellations_deduplicate_after_unload() {
     let gate = Arc::new(super::super::super::stop_submission::SubmitGate::default());
