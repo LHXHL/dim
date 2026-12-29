@@ -1,5 +1,8 @@
 use super::*;
-use crate::{interaction::Approval, projection::tool_id};
+use crate::{
+    interaction::Approval,
+    projection::{compaction_id, tool_id},
+};
 use dim_agent_types::{
     ApprovalDecision, CompactionTrigger, ContentBlock, ContextCompactionResult, markup,
 };
@@ -20,6 +23,7 @@ pub(in crate::gateway) struct Activity {
     pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
     pub(super) compacting: HashMap<u64, Option<u64>>,
+    compaction_ended: HashSet<u64>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
     requires_action: bool,
@@ -60,6 +64,19 @@ impl Session {
 
 fn text(value: String) -> Block {
     Block::Text(v2::TextContent::new(value))
+}
+
+fn compaction_update(
+    branch: &str,
+    start: u64,
+    status: v2::CompactionStatus,
+    error: Option<String>,
+) -> Update {
+    let mut update = v2::CompactionUpdate::new(compaction_id(branch, start)).status(status);
+    if let Some(error) = error {
+        update = update.error(error);
+    }
+    Update::CompactionUpdate(update)
 }
 
 fn chunk(id: String, delta: String, thought: bool) -> Option<Update> {
@@ -578,9 +595,34 @@ impl Session {
                         .or(activity.pending_manual.take())
                         .unwrap_or(event.sequence)
                 });
-                activity.compacting.insert(event.sequence, manual);
+                let fresh = activity.compacting.insert(event.sequence, manual).is_none();
+                if fresh && !activity.compaction_ended.contains(&event.sequence) {
+                    updates.push(compaction_update(
+                        &projection.branch,
+                        event.sequence,
+                        v2::CompactionStatus::InProgress,
+                        None,
+                    ));
+                }
             }
             EventContent::Compaction(d) => {
+                let start = d.start.unwrap_or(event.sequence);
+                if activity.compaction_ended.insert(start) {
+                    let (status, error) = match &d.outcome {
+                        ContextCompactionResult::Completed { .. }
+                        | ContextCompactionResult::Skipped { .. } => {
+                            (v2::CompactionStatus::Completed, None)
+                        }
+                        ContextCompactionResult::Failed { error, .. } => {
+                            (v2::CompactionStatus::Failed, Some(error.clone()))
+                        }
+                        ContextCompactionResult::Cancelled { reason } => (
+                            v2::CompactionStatus::Cancelled,
+                            Some(format!("Cancelled: {reason}")),
+                        ),
+                    };
+                    updates.push(compaction_update(&projection.branch, start, status, error));
+                }
                 if !self.finish_compaction(d.start, d.command) {
                     return updates;
                 }
@@ -591,6 +633,15 @@ impl Session {
                 });
             }
             EventContent::CompactionSummary(d) => {
+                let start = d.start.unwrap_or(event.sequence);
+                if activity.compaction_ended.insert(start) {
+                    updates.push(compaction_update(
+                        &projection.branch,
+                        start,
+                        v2::CompactionStatus::Completed,
+                        None,
+                    ));
+                }
                 settled = self
                     .finish_compaction(d.start, None)
                     .then_some(Reason::EndTurn);

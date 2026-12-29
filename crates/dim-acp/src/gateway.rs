@@ -5089,8 +5089,20 @@ impl Gateway {
                 &self.interactions,
                 prompts::InteractionChange::Event(&notice.event.content),
             );
-            for update in state.into_iter().chain(updates) {
-                session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+            let updates_first = matches!(
+                &notice.event.content,
+                EventContent::CompactionStart(_)
+                    | EventContent::Compaction(_)
+                    | EventContent::CompactionSummary(_)
+            );
+            if updates_first {
+                for update in updates.into_iter().chain(state) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
+            } else {
+                for update in state.into_iter().chain(updates) {
+                    session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+                }
             }
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;

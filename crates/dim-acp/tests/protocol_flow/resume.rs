@@ -3818,6 +3818,10 @@ async fn replay_discards_a_deferred_compaction_stop_when_another_turn_starts() {
     assert!(collect_stops(&mut h, &mut c, 8).await.is_empty());
     c.ok(&read, page(9, json!([compacting(9)])));
     c.directory("main").await;
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
     update(&mut h, "replay_complete").await;
     h.state("running").await;
     assert!(h.answer(4).await["result"].is_object());
@@ -3849,6 +3853,10 @@ async fn replay_defers_cancellation_until_the_new_manual_compaction_starts() {
     h.barrier(&mut c, 8).await;
     c.ok(&read, page(9, json!([compacting(9)])));
     c.directory("main").await;
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
     update(&mut h, "replay_complete").await;
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     assert!(h.answer(4).await["result"].is_object());
@@ -3881,8 +3889,15 @@ async fn replay_tracks_manual_acceptance_across_the_history_cut() {
             c.event("main", ended.clone());
         }
         h.barrier(&mut c, 5).await;
+        let replayed_end = !live_end && !pending;
         c.ok(&read, history);
         c.directory("main").await;
+        if replayed_end {
+            assert_eq!(
+                update(&mut h, "compaction_update").await["status"],
+                "cancelled"
+            );
+        }
         update(&mut h, "replay_complete").await;
         h.state("running").await;
         assert!(h.answer(4).await["result"].is_object());
@@ -4212,6 +4227,14 @@ async fn replay_ends_selected_compaction(visible: bool) {
         page(12, json!([compact_command(10), compacting(11), end])),
     );
     c.directory("main").await;
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "completed"
+    );
     update(&mut h, "replay_complete").await;
     assert!(h.answer(6).await["result"].is_object());
     c.event("main", end);
@@ -4246,6 +4269,20 @@ async fn replay_keeps_a_new_cancel_only_if_it_does_not_skip_live_events() {
         }
         c.ok(&read, page(if skip { 12 } else { 10 }, json!(history)));
         c.directory("main").await;
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "in_progress"
+        );
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "completed"
+        );
+        if skip {
+            assert_eq!(
+                update(&mut h, "compaction_update").await["status"],
+                "in_progress"
+            );
+        }
         update(&mut h, "replay_complete").await;
         assert!(h.answer(4).await["result"].is_object());
         assert!(collect_stops(&mut h, &mut c, 7).await.is_empty());
@@ -4731,5 +4768,111 @@ async fn turn_completed_during_switch_discards_unbound_compaction_stop() {
     h.cancel().await;
     assert_eq!(collect_stops(&mut h, &mut c, 9).await, ["main"]);
     c.event("main", compacted(19, 17, "cancelled"));
+    h.finish().await;
+}
+
+fn compaction_history() -> Vec<Value> {
+    vec![
+        compacting(10),
+        compacted(11, 10, "completed"),
+        compacting(12),
+        compacted(13, 12, "failed"),
+        compacting(14),
+        json!({
+            "id": "skipped",
+            "sequence": 15,
+            "create_at": 1,
+            "type": "context",
+            "name": "compaction",
+            "data": {
+                "start": 14,
+                "through": 13,
+                "status": "skipped",
+                "reason": "below_threshold",
+                "diagnostics": {
+                    "reason": "manual",
+                    "trigger": "manual",
+                    "estimatedInputTokens": 100,
+                    "entriesReplaced": 0,
+                    "modelCallCount": 0,
+                    "durationMs": 5,
+                    "strategy": {"kind": "summary"}
+                }
+            }
+        }),
+        compacting(16),
+        compacted(17, 16, "cancelled"),
+    ]
+}
+
+#[tokio::test]
+async fn live_compaction_reports_completed_and_failed_before_idle() {
+    let (mut h, mut c) = open(false).await;
+    let events = compaction_history();
+    let expected = [
+        (r#"["compaction",10]"#, "completed", None, "end_turn"),
+        (
+            r#"["compaction",12]"#,
+            "failed",
+            Some("compaction failed"),
+            "error",
+        ),
+        (r#"["compaction",14]"#, "completed", None, "end_turn"),
+        (
+            r#"["compaction",16]"#,
+            "cancelled",
+            Some("Cancelled: stopped"),
+            "cancelled",
+        ),
+    ];
+    for (pair, (id, status, error, stop_reason)) in events.chunks_exact(2).zip(expected) {
+        c.event("main", pair[0].clone());
+        let start = update(&mut h, "compaction_update").await;
+        assert_eq!(start["compactionId"], id);
+        assert_eq!(start["status"], "in_progress");
+        assert!(start.get("error").is_none(), "{start}");
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        c.event("main", pair[1].clone());
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], id);
+        assert_eq!(end["status"], status);
+        assert_eq!(end.get("error").and_then(Value::as_str), error, "{end}");
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["stopReason"], stop_reason);
+    }
+    c.event("main", compacted(18, 10, "completed"));
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replayed_compaction_matches_live_updates() {
+    let (mut h, mut c) = initialized().await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(&first, page(17, Value::Array(compaction_history())));
+    c.directory("main").await;
+    for (id, status, error) in [
+        (r#"["compaction",10]"#, "completed", None),
+        (r#"["compaction",12]"#, "failed", Some("compaction failed")),
+        (r#"["compaction",14]"#, "completed", None),
+        (
+            r#"["compaction",16]"#,
+            "cancelled",
+            Some("Cancelled: stopped"),
+        ),
+    ] {
+        let start = update(&mut h, "compaction_update").await;
+        assert_eq!(start["compactionId"], id);
+        assert_eq!(start["status"], "in_progress");
+        assert!(start.get("error").is_none(), "{start}");
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], id);
+        assert_eq!(end["status"], status);
+        assert_eq!(end.get("error").and_then(Value::as_str), error, "{end}");
+    }
+    update(&mut h, "replay_complete").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    assert_eq!(h.frame().await["id"], 2);
     h.finish().await;
 }
