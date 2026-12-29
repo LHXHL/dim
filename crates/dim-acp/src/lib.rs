@@ -142,6 +142,17 @@ enum Protocols {
 }
 
 impl Protocols {
+    fn native_features(self) -> &'static [&'static str] {
+        #[cfg(feature = "testing")]
+        if matches!(self, Self::V1WithV2) {
+            return &[
+                dim_agent_types::USAGE_SOURCE_FEATURE,
+                dim_agent_types::TOOL_LIVE_FEATURE,
+            ];
+        }
+        &[dim_agent_types::USAGE_SOURCE_FEATURE]
+    }
+
     fn router(self, v1: Side) -> agent_client_protocol::AgentProtocolRouter {
         let router = Agent.protocol_router();
         #[cfg(feature = "testing")]
@@ -245,7 +256,7 @@ impl Side {
             .connect_with(client, async move |cx| {
                 let native = self
                     .rpc
-                    .subscribe()
+                    .subscribe(self.protocol)
                     .inspect_err(|error| self.outbox.fail(error))?;
                 gateway::Gateway::new(
                     self.rpc,
@@ -406,7 +417,12 @@ async fn serve(
             Ok(writer)
         }
     });
-    let (rpc, failed) = rpc::Rpc::start(client, &native_tasks, native_stop.clone());
+    let (rpc, failed) = rpc::Rpc::start(
+        client,
+        &native_tasks,
+        native_stop.clone(),
+        protocols.native_features(),
+    );
     let mcp = mcp::Bindings::start(rpc.clone(), &tasks, work_stop.clone());
     let connection = protocols
         .router(Side {
