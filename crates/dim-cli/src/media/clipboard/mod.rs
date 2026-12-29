@@ -276,6 +276,13 @@ mod native_flow {
                      file:///original\n@paste.txt"
                 )
             );
+            plain.input = Some(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: format!("[missing.txt](/tmp/db.session-files/{id}/missing.txt)"),
+                }],
+            });
+            assert!(plain.prepare_text());
+            assert_eq!(plain.text, "[missing.txt]");
             let mut message =
                 message::Message::new("Compare [Image #1] with the note".into(), true);
             message.files = plain.files;

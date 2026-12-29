@@ -1,4 +1,4 @@
-use dim_agent_types::{AgentEvent, EventKind, ReferencedAttachments, UserInput};
+use dim_agent_types::{AgentEvent, EventKind, InputAttachmentRef, UserInput};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
@@ -114,15 +114,28 @@ impl Message {
     }
 
     pub fn prepare_text(&mut self) -> bool {
-        let text = match &self.input {
+        let mut shortened = false;
+        let text = match &mut self.input {
             Some(input) => {
+                for block in &mut input.content {
+                    if let dim_agent_types::ContentBlock::Text { text } = block
+                        && text.starts_with('[')
+                        && !text.contains('\n')
+                        && let Some((label, path)) =
+                            text.strip_suffix(')').and_then(|s| s.split_once("]("))
+                        && stored_name(path.trim_matches(['<', '>'])).is_some()
+                    {
+                        text.truncate(label.len() + 1);
+                        shortened = true;
+                    }
+                }
                 crate::projection::user_lines(&input.content, |_, name| format!("[{name}]"))
             }
             None => std::mem::take(&mut self.text),
         };
         let original_len = text.len();
         self.text = redact_storage_labels(text, self.input.is_none());
-        self.text.len() < original_len
+        shortened || self.text.len() < original_len
     }
 
     pub async fn load(
@@ -139,28 +152,86 @@ impl Message {
             return Ok(());
         }
         let (mut before, mut through) = (None, None);
-        let (event, preceding) = loop {
+        let event = loop {
             let params = DisplayMode::Legacy.page_params(session, branch, before, through, 128);
             let page: HistoryWindow = client.typed("session.history", params).await?;
             before = page.next(before, through)?;
             through = Some(page.through);
-            let mut events = page.events.into_iter().rev();
-            if let Some(value) = events.find(|value| value["sequence"] == sequence) {
-                break (
-                    serde_json::from_value::<AgentEvent>(value)?,
-                    events.next().map(serde_json::from_value).transpose()?,
-                );
+            if let Some(value) = page
+                .events
+                .into_iter()
+                .find(|value| value["sequence"] == sequence)
+            {
+                break serde_json::from_value::<AgentEvent>(value)?;
             }
             if before.is_none_or(|first| first <= sequence) {
                 return Ok(());
             }
         };
-        let refs = ReferencedAttachments::preceding(&event, preceding.as_ref())?;
         let EventKind::InputMessage(mut data) = event.kind else {
             return Ok(());
         };
-        if let Some(refs) = refs {
-            data.restore_attachment_refs(refs.attachments)?;
+        if Self::may_have_attachments(&self.text, None) {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Sources<'a> {
+                session_id: &'a str,
+                branch_id: &'a str,
+                through: u64,
+                after: Option<String>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Page {
+                items: Vec<Source>,
+                next: Option<String>,
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Source {
+                event_id: String,
+                ordinal: usize,
+                file_id: String,
+                name: Option<String>,
+                media_type: Option<String>,
+                size: u64,
+            }
+            let mut after = None;
+            loop {
+                let page: Page = client
+                    .typed(
+                        "session.sources",
+                        serde_json::to_value(Sources {
+                            session_id: session,
+                            branch_id: branch,
+                            through: sequence,
+                            after,
+                        })?,
+                    )
+                    .await?;
+                let more = page
+                    .items
+                    .last()
+                    .is_some_and(|item| item.event_id == event.id);
+                let refs = page
+                    .items
+                    .into_iter()
+                    .take_while(|item| item.event_id == event.id)
+                    .filter_map(|item| {
+                        Some(InputAttachmentRef {
+                            block_index: item.ordinal,
+                            file_id: item.file_id,
+                            name: item.name?,
+                            media_type: item.media_type,
+                            bytes: item.size,
+                        })
+                    })
+                    .collect();
+                data.restore_attachment_refs(refs)?;
+                after = page.next;
+                if !more || after.is_none() {
+                    break;
+                }
+            }
         }
         let Some(input) = data.user else {
             return Ok(());
