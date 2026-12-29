@@ -45,6 +45,10 @@ fn branch_not_default() -> RpcError {
     )
 }
 
+fn submission_cancelled() -> RpcError {
+    RpcError::app(-32000, "submission_cancelled", "Submission was cancelled")
+}
+
 async fn submission_receipt(
     tree: &TimelineTree,
     branch_id: String,
@@ -428,6 +432,16 @@ impl Connection {
             (line, tree)
         };
         let publication = line.publication();
+        if let Some(id) = submission.as_deref()
+            && self.hub.is_submission_cancelled(&params.session_id, id)
+        {
+            if across.is_none()
+                && let Some(event) = line.context().lookup(id.to_owned()).await?
+            {
+                return Ok(self.submitted(event, Vec::new(), None));
+            }
+            return Err(submission_cancelled());
+        }
         let unavailable = || {
             RpcError::app(
                 -32000,
@@ -551,6 +565,29 @@ impl Connection {
             None
         };
         let writing = async {
+            let _submission_guard = match submission.as_deref() {
+                Some(id) => {
+                    let gate = self.hub.submission_gate(&params.session_id, id);
+                    let guard = gate.lock_owned().await;
+                    if self.hub.is_submission_cancelled(&params.session_id, id) {
+                        if across.is_none()
+                            && let Some(event) = self
+                                .line_ended_aware(&session, &branch)?
+                                .context()
+                                .lookup(id.to_owned())
+                                .await?
+                        {
+                            return Ok(dim_agent_runtime::InputWrite {
+                                event,
+                                written: false,
+                            });
+                        }
+                        return Err(submission_cancelled());
+                    }
+                    Some(guard)
+                }
+                None => None,
+            };
             let written = match prepared {
                 Some((through, connection)) => dim_agent_capabilities::agent_loop::submit_prepared(
                     &line, through, data, target, connection,

@@ -16,7 +16,7 @@ pub(crate) struct RpcService {
 
 impl Connection {
     async fn stop(
-        &self,
+        self: &Arc<Self>,
         rpc: &RpcService,
         params: Stop,
         delivery: Option<Arc<subscription::Delivery>>,
@@ -24,14 +24,27 @@ impl Connection {
         use dim_agent_capabilities::agent_loop::{AgentLoop, LoopOperationError};
 
         let session = self.session(rpc, &params.session_id)?;
+        let reason = params
+            .reason
+            .unwrap_or_else(|| "User interrupted the run.".into());
+        if let Some(submission_id) = params.submission_id {
+            return self
+                .stop_submission(
+                    rpc,
+                    &session,
+                    &params.session_id,
+                    params.branch_id,
+                    submission_id,
+                    reason,
+                    delivery,
+                )
+                .await;
+        }
         let branch = match params.branch_id {
             Some(branch) => branch,
             None => self.unnamed_branch(&session)?,
         };
         let line = self.line_ended_aware(&session, &branch)?;
-        let reason = params
-            .reason
-            .unwrap_or_else(|| "User interrupted the run.".into());
         let Some(turn_id) = params.turn_id else {
             let sequence = line.context().stop(reason).await.map_err(|error| {
                 tracing::error!(%error, session_id=%params.session_id, "Session stop failed");
@@ -60,7 +73,62 @@ impl Connection {
         };
         Ok(Reply::StopTurn(StopTurnResult {
             stopped: sequence.is_some(),
+            outcome: None,
             sequence,
+        }))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stop_submission carries the validated RPC request fields"
+    )]
+    async fn stop_submission(
+        self: &Arc<Self>,
+        _rpc: &RpcService,
+        session: &Session,
+        session_id: &str,
+        branch_id: Option<String>,
+        submission_id: String,
+        _reason: String,
+        _delivery: Option<Arc<subscription::Delivery>>,
+    ) -> Result<Reply, RpcError> {
+        let found = {
+            let gate = self.hub.submission_gate(session_id, &submission_id);
+            let _guard = gate.lock().await;
+            let found = match branch_id.as_deref() {
+                Some(branch) => {
+                    let line = self.line_ended_aware(session, branch)?;
+                    line.context()
+                        .lookup(submission_id.clone())
+                        .await?
+                        .is_some()
+                }
+                None => {
+                    let tree = crate::agents::session_tree::tree(session)?;
+                    dim_agent_capabilities::timeline_tree::read::submission(
+                        &tree,
+                        &submission_id,
+                        None,
+                    )
+                    .await?
+                    .is_some()
+                }
+            };
+            if !found {
+                self.record_cancelled_submission(session_id, &submission_id);
+                return Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: true,
+                    outcome: Some(StopSubmissionOutcome::Refused),
+                    sequence: None,
+                }));
+            }
+            found
+        };
+        let _ = found;
+        Ok(Reply::StopTurn(StopTurnResult {
+            stopped: false,
+            outcome: Some(StopSubmissionOutcome::None),
+            sequence: None,
         }))
     }
 }
@@ -797,17 +865,24 @@ impl RpcService {
                         RpcError::wire(-32000, "Session cleanup failed")
                     })
                     .map(|_| Reply::empty());
-                if result.is_ok()
-                    && let Some(registry) =
+                if result.is_ok() {
+                    connection
+                        .hub
+                        .clear_session_cancellations(&params.session_id);
+                    if let Some(registry) =
                         self.ctx.get::<crate::environment::ExecutionEnvironments>()
-                {
-                    registry.teardown_owned_by(&params.session_id).await;
+                    {
+                        registry.teardown_owned_by(&params.session_id).await;
+                    }
                 }
                 result
             }
             Call::Delete(params) if params.require_inactive => {
                 match self.index.delete_if_inactive(&params.session_id).await {
                     Ok(DeleteOutcome::Removed(deleted)) => {
+                        connection
+                            .hub
+                            .clear_session_cancellations(&params.session_id);
                         if let Some(registry) =
                             self.ctx.get::<crate::environment::ExecutionEnvironments>()
                         {
@@ -834,11 +909,15 @@ impl RpcService {
                         tracing::error!(%error, session_id=%params.session_id, "Session delete failed");
                         RpcError::from(error)
                     });
-                if result.is_ok()
-                    && let Some(registry) =
+                if result.is_ok() {
+                    connection
+                        .hub
+                        .clear_session_cancellations(&params.session_id);
+                    if let Some(registry) =
                         self.ctx.get::<crate::environment::ExecutionEnvironments>()
-                {
-                    registry.teardown_owned_by(&params.session_id).await;
+                    {
+                        registry.teardown_owned_by(&params.session_id).await;
+                    }
                 }
                 result
             }

@@ -1323,10 +1323,22 @@ pub struct Stop {
     pub reason: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub turn_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_uuid_string")]
+    pub submission_id: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopSubmissionOutcome {
+    Refused,
+    Withdrawn,
+    TurnStopped,
+    None,
 }
 #[derive(Debug, Serialize)]
 pub struct StopTurnResult {
     pub stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<StopSubmissionOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
 }
@@ -1630,7 +1642,15 @@ pub fn decode_checked(
             }
             "session.history.detail" => Call::HistoryDetail(params(raw_params)?),
             "session.keys" => Call::Keys(params(raw_params)?),
-            "session.stop" => Call::Stop(params(raw_params)?),
+            "session.stop" => {
+                let stop: Stop = params(raw_params)?;
+                if stop.turn_id.is_some() && stop.submission_id.is_some() {
+                    return Err(RpcError::invalid(
+                        "turnId and submissionId are mutually exclusive",
+                    ));
+                }
+                Call::Stop(stop)
+            }
             "session.idle" => Call::Idle(params(raw_params)?),
             "session.close" => Call::Close(params(raw_params)?),
             "session.delete" => Call::Delete(params(raw_params)?),

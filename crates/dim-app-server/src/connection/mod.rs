@@ -59,7 +59,7 @@ use rutis::{Ctx, Error};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -81,6 +81,7 @@ pub(crate) use upload_staging::UploadStaging;
 
 const MAX_REQUESTS: usize = 64;
 const CONTROL_RESERVE: usize = 8;
+const MAX_CANCELLED_SUBMISSIONS: usize = 1024;
 
 const SUMMARY_READ_ATTEMPTS: usize = 2;
 
@@ -493,6 +494,43 @@ impl Writer {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ConnectionCancelledSubmissions {
+    order: VecDeque<(String, String)>,
+    entries: HashSet<(String, String)>,
+}
+
+impl ConnectionCancelledSubmissions {
+    fn record(&mut self, key: (String, String)) -> Option<(String, String)> {
+        if !self.entries.insert(key.clone()) {
+            return None;
+        }
+        let evicted = if self.order.len() >= MAX_CANCELLED_SUBMISSIONS {
+            self.order.pop_front().inspect(|oldest| {
+                self.entries.remove(oldest);
+            })
+        } else {
+            None
+        };
+        self.order.push_back(key);
+        evicted
+    }
+
+    fn contains(&self, key: &(String, String)) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn remove_session(&mut self, session_id: &str) {
+        self.entries.retain(|(session, _)| session != session_id);
+        self.order.retain(|(session, _)| session != session_id);
+    }
+
+    fn take_all(&mut self) -> Vec<(String, String)> {
+        self.entries.clear();
+        self.order.drain(..).collect()
+    }
+}
+
 pub(crate) struct Connection {
     pub(crate) id: String,
     pub(crate) version: OnceLock<u32>,
@@ -509,9 +547,23 @@ pub(crate) struct Connection {
     shutdown_reply: Mutex<Option<(RequestId, Option<Arc<DrainControl>>)>>,
     ids: Mutex<HashMap<RequestId, Option<CancellationToken>>>,
     attachments: Mutex<HashMap<String, Attachment>>,
+    cancelled_submissions: Mutex<ConnectionCancelledSubmissions>,
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
     attention_watch: OnceLock<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let keys = self
+            .cancelled_submissions
+            .get_mut()
+            .expect("cancelled submissions")
+            .take_all();
+        if !keys.is_empty() {
+            self.hub.prune_cancelled_submissions(&keys);
+        }
+    }
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -706,6 +758,7 @@ impl Connection {
             hub,
             ids: Mutex::new(HashMap::new()),
             attachments: Mutex::new(HashMap::new()),
+            cancelled_submissions: Mutex::new(ConnectionCancelledSubmissions::default()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
             attention_watch: OnceLock::new(),
@@ -940,6 +993,7 @@ impl Connection {
                                                 "session.input.acrossBranches",
                                                 "session.stop",
                                                 "session.stop.turnId",
+                                                "session.stop.submissionId",
                                                 "session.keys",
                                                 "session.input_lookup",
                                                 "session.create",
@@ -1277,6 +1331,31 @@ impl Connection {
             .lock()
             .expect("attachments")
             .contains_key(id)
+    }
+    pub(super) fn record_cancelled_submission(
+        self: &Arc<Self>,
+        session_id: &str,
+        submission_id: &str,
+    ) {
+        let key = (session_id.to_owned(), submission_id.to_owned());
+        let evicted = self
+            .cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .record(key.clone());
+        self.hub.register_cancelled_submission(self, key, evicted);
+    }
+    pub(super) fn has_cancelled_submission(&self, key: &(String, String)) -> bool {
+        self.cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .contains(key)
+    }
+    pub(super) fn clear_session_cancellations(&self, session_id: &str) {
+        self.cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .remove_session(session_id);
     }
     async fn scoped_route_admission(
         &self,
@@ -1865,7 +1944,12 @@ impl Connection {
             }
             Call::HistoryDetail(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::Keys(p) => (Some(&p.session_id), Some(&p.branch_id)),
-            Call::Stop(p) => (Some(&p.session_id), Some(&p.branch_id)),
+            Call::Stop(p) => {
+                if p.submission_id.is_some() && self.protocol_version() < 3 {
+                    return Err(RpcError::invalid("submissionId requires protocol v3"));
+                }
+                (Some(&p.session_id), Some(&p.branch_id))
+            }
             Call::Idle(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::ApprovalRespond(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::PermissionGet(p) | Call::SessionSkills(p) => (Some(&p.session_id), None),

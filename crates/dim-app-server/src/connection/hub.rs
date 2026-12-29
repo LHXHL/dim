@@ -23,6 +23,8 @@ pub(crate) struct ConnectionHub {
     staging: tokio::sync::OnceCell<Arc<UploadStaging>>,
     pub(crate) ui: Arc<crate::ui::host::UiHost>,
     ui_presence: Mutex<UiPresence>,
+    submission_gates: Mutex<HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>>,
+    cancelled_submissions: Mutex<HashMap<(String, String), Vec<Weak<Connection>>>>,
     #[cfg(feature = "testing")]
     follow_hold: Mutex<Option<Arc<crate::FollowHold>>>,
     #[cfg(feature = "testing")]
@@ -141,6 +143,8 @@ impl ConnectionHub {
             web: crate::web::entry::WebEntry::new(config.web_assets.clone()),
             ui,
             ui_presence: Mutex::new(UiPresence::default()),
+            submission_gates: Mutex::new(HashMap::new()),
+            cancelled_submissions: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
             admission: Mutex::new(ShutdownAdmission::Open),
             uploads: tokio::sync::Semaphore::new(4),
@@ -572,6 +576,108 @@ impl ConnectionHub {
                 && conn.offers(feature)
         })
     }
+    pub(super) fn submission_gate(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.submission_gates.lock().expect("submission gates");
+        gates.retain(|_, weak| weak.strong_count() > 0);
+        let key = (session_id.to_owned(), submission_id.to_owned());
+        if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(super) fn register_cancelled_submission(
+        &self,
+        connection: &Arc<Connection>,
+        key: (String, String),
+        evicted: Option<(String, String)>,
+    ) {
+        let mut index = self
+            .cancelled_submissions
+            .lock()
+            .expect("cancelled submissions");
+        let weak = Arc::downgrade(connection);
+        if let Some(evicted) = evicted
+            && let Some(owners) = index.get_mut(&evicted)
+        {
+            owners.retain(|owner| owner.strong_count() > 0 && !Weak::ptr_eq(owner, &weak));
+            if owners.is_empty() {
+                index.remove(&evicted);
+            }
+        }
+        let owners = index.entry(key).or_default();
+        owners.retain(|owner| owner.strong_count() > 0);
+        if !owners.iter().any(|owner| Weak::ptr_eq(owner, &weak)) {
+            owners.push(weak);
+        }
+    }
+
+    pub(super) fn prune_cancelled_submissions(&self, keys: &[(String, String)]) {
+        let mut index = self
+            .cancelled_submissions
+            .lock()
+            .expect("cancelled submissions");
+        for key in keys {
+            if let Some(owners) = index.get_mut(key) {
+                owners.retain(|owner| owner.strong_count() > 0);
+                if owners.is_empty() {
+                    index.remove(key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_submission_cancelled(&self, session_id: &str, submission_id: &str) -> bool {
+        let key = (session_id.to_owned(), submission_id.to_owned());
+        let owners: Vec<Arc<Connection>> = {
+            let mut index = self
+                .cancelled_submissions
+                .lock()
+                .expect("cancelled submissions");
+            let Some(entries) = index.get_mut(&key) else {
+                return false;
+            };
+            let mut live = Vec::with_capacity(entries.len());
+            entries.retain(|weak| match weak.upgrade() {
+                Some(connection) => {
+                    live.push(connection);
+                    true
+                }
+                None => false,
+            });
+            if entries.is_empty() {
+                index.remove(&key);
+            }
+            live
+        };
+        owners
+            .iter()
+            .any(|owner| owner.has_cancelled_submission(&key))
+    }
+
+    pub(super) fn clear_session_cancellations(&self, session_id: &str) {
+        let connections: Vec<Arc<Connection>> = self
+            .connections
+            .lock()
+            .expect("connection index")
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for connection in &connections {
+            connection.clear_session_cancellations(session_id);
+        }
+        self.cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .retain(|(session, _), _| session != session_id);
+    }
+
     pub(crate) async fn close(&self) {
         self.closing.cancel();
         self.tasks.close();
