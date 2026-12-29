@@ -315,34 +315,10 @@ impl ToolLive {
     }
 
     fn seal(&self) {
-        let updates: Vec<LiveUpdate> = {
-            let mut live = self.state.lock().unwrap();
-            live.sealed = true;
-            let emitter = live.emitter.take();
-            let branches = std::mem::take(&mut live.branches);
-            let Some(emitter) = emitter else {
-                return;
-            };
-            branches
-                .into_keys()
-                .map(|branch_id| {
-                    let revision = next_live_revision();
-                    live.last_revision = Some(revision);
-                    LiveUpdate(Some((
-                        ToolLiveSnapshot {
-                            branch_id,
-                            revision,
-                            waiting: Vec::new(),
-                            batch: None,
-                        },
-                        emitter.clone(),
-                    )))
-                })
-                .collect()
-        };
-        for update in updates {
-            update.emit();
-        }
+        let mut live = self.state.lock().unwrap();
+        live.sealed = true;
+        live.branches.clear();
+        live.emitter = None;
     }
 
     fn change_deferred(
@@ -629,32 +605,9 @@ mod tests {
             assert!(pair[1].revision > pair[0].revision);
         }
 
-        live.start_batch(
-            "main",
-            "r2".into(),
-            "e2".into(),
-            vec![
-                LiveBatchEntry {
-                    call_id: "a".into(),
-                    segment: 0,
-                    is_ask_user: false,
-                },
-                LiveBatchEntry {
-                    call_id: "b".into(),
-                    segment: 0,
-                    is_ask_user: false,
-                },
-            ],
-        );
         live.seal();
-        let events = emitted.lock().unwrap().clone();
-        assert_eq!(events.len(), 9);
-        assert!(events[7].batch.is_some());
-        assert!(events[8].batch.is_none());
-        assert!(events[8].waiting.is_empty());
-        assert!(events[8].revision > events[7].revision);
         assert!(live.try_snapshot("main").is_none());
-        live.end_batch_call("main", "e2", 0);
-        assert_eq!(emitted.lock().unwrap().len(), 9);
+        live.end_batch_call("main", "e1", 0);
+        assert_eq!(emitted.lock().unwrap().len(), 7);
     }
 }

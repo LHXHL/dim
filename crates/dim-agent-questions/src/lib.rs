@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -358,23 +358,10 @@ impl Drop for Claim {
 }
 
 pub struct Questions {
-    ctx: Ctx,
     attention: AttentionSource,
-    live: Option<Key<ToolLive>>,
-    live_cache: OnceLock<Arc<ToolLive>>,
+    live: Option<Arc<ToolLive>>,
     config: Arc<SessionConfig>,
     waiters: Arc<Mutex<Waiters>>,
-}
-
-impl Questions {
-    fn tool_live(&self) -> Option<Arc<ToolLive>> {
-        if let Some(live) = self.live_cache.get() {
-            return Some(live.clone());
-        }
-        let live = self.live.as_ref().and_then(|key| self.ctx.get_at(key))?;
-        let _ = self.live_cache.set(live.clone());
-        Some(live)
-    }
 }
 
 impl dim_agent_runtime::PublicService for Questions {}
@@ -632,7 +619,7 @@ impl Questions {
         };
         Ok(InteractiveQuestionWaiter {
             attention: self.attention.clone(),
-            live: self.tool_live(),
+            live: self.live.clone(),
             waiters: self.waiters.clone(),
             key,
             id,
@@ -690,7 +677,7 @@ impl Questions {
             call.id.clone(),
         );
         let (sender, answer) = oneshot::channel();
-        let live = self.tool_live();
+        let live = self.live.clone();
         let immediately_published = publication
             .as_ref()
             .is_none_or(ToolCallPublication::is_published);
@@ -833,7 +820,8 @@ impl Questions {
             };
             let waiter = waiters.table.remove(&key).expect("checked entry");
             let update = self
-                .tool_live()
+                .live
+                .as_ref()
                 .map(|live| live.waiting_deferred(&key.0, &key.1, &key.2, false));
             ((waiter, answered), update)
         };
@@ -955,13 +943,17 @@ impl DynPlugin for QuestionsPlugin {
         "Questions"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
+        let mut deps = vec![
             self.identity.erase(),
             self.config.erase(),
             self.tools.erase(),
             self.methods.erase(),
             self.tree.erase(),
-        ]
+        ];
+        if let Some(live) = &self.live {
+            deps.push(live.erase());
+        }
+        deps
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -977,11 +969,14 @@ impl DynPlugin for QuestionsPlugin {
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
             let tree = ctx.require_at(&self.tree)?;
+            let live = self
+                .live
+                .as_ref()
+                .map(|key| ctx.require_at(key))
+                .transpose()?;
             let questions = Arc::new(Questions {
-                ctx: ctx.clone(),
                 attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
-                live: self.live.clone(),
-                live_cache: OnceLock::new(),
+                live,
                 config,
                 waiters: Arc::new(Mutex::default()),
             });
@@ -993,7 +988,8 @@ impl DynPlugin for QuestionsPlugin {
                     let drained: Vec<_> = waiters.table.drain().collect();
                     let keys: Vec<_> = drained.iter().map(|(key, _)| key.clone()).collect();
                     let updates = owner
-                        .tool_live()
+                        .live
+                        .as_ref()
                         .map(|live| live.clear_waiting_deferred(&keys))
                         .unwrap_or_default();
                     (drained, updates)

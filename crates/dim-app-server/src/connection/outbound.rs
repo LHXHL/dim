@@ -19,6 +19,25 @@ pub(crate) struct Frame {
     _slot: Option<OwnedSemaphorePermit>,
     _budget: Option<OwnedSemaphorePermit>,
 }
+impl Frame {
+    pub fn finish(self) {
+        let Self {
+            written,
+            after_write,
+            _slot,
+            _budget,
+            ..
+        } = self;
+        drop(_slot);
+        drop(_budget);
+        if let Some(ack) = written {
+            let _ = ack.send(());
+        }
+        if let Some(after_write) = after_write {
+            after_write();
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Admission {
     TooLarge,
@@ -209,6 +228,7 @@ impl Sender {
             })?;
         let mut bytes = LimitedBytes {
             bytes: Vec::new(),
+            max_frame_bytes: MAX_FRAME_BYTES.min(allowance.byte_capacity),
             budget: allowance.bytes.clone(),
             permit,
         };
@@ -243,15 +263,16 @@ impl Sender {
 
 struct LimitedBytes {
     bytes: Vec<u8>,
+    max_frame_bytes: usize,
     budget: Arc<Semaphore>,
     permit: OwnedSemaphorePermit,
 }
 impl std::io::Write for LimitedBytes {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_FRAME_BYTES - self.bytes.len() {
+        if bytes.len() > self.max_frame_bytes - self.bytes.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "outbound frame exceeds 16 MiB",
+                "outbound frame exceeds channel limit",
             ));
         }
         let permit = self
@@ -358,16 +379,52 @@ mod tests {
         let freed = sender.progress_freed();
         tokio::pin!(freed);
         freed.as_mut().enable();
-        let mut frame = queue.recv().await.expect("queued live frame");
-        if let Some(written) = frame.written.take() {
-            let _ = written.send(());
-        }
-        if let Some(after_write) = frame.after_write.take() {
-            after_write();
-        }
-        drop(frame);
+        let frame = queue.recv().await.expect("queued live frame");
+        frame.finish();
         freed.await;
         acks.remove(0).await.expect("write acknowledgement");
         assert!(sender.offer_tool_live(notice()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tool_live_oversized_frame_is_too_large_and_finish_releases_budget_before_notifying() {
+        let closed = CancellationToken::new();
+        let close = CloseRecorder::default();
+        let (sender, mut queue) = Sender::new(closed.clone(), close.clone());
+        let sender = Arc::new(sender);
+        let oversized = Outbound::message("x".repeat(MAX_PROGRESS_BYTES), serde_json::Map::new());
+        assert!(matches!(
+            sender.offer_tool_live(oversized),
+            Err(Admission::TooLarge)
+        ));
+        assert!(!closed.is_cancelled());
+        assert_eq!(close.take(), None);
+
+        let three_mib = Outbound::message("a".repeat(3 * 1024 * 1024), serde_json::Map::new());
+        let two_mib = || Outbound::message("b".repeat(2 * 1024 * 1024), serde_json::Map::new());
+        let ack = sender
+            .offer_tool_live(three_mib)
+            .expect("3 MiB fits in 4 MiB progress budget");
+        assert!(matches!(
+            sender.offer_tool_live(two_mib()),
+            Err(Admission::Full { .. })
+        ));
+        let freed = sender.progress_freed();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        let mut frame = queue.recv().await.expect("queued 3 MiB frame");
+        let original = frame.after_write.take().expect("progress after_write");
+        let sender_in_hook = sender.clone();
+        frame.after_write = Some(Box::new(move || {
+            assert!(
+                sender_in_hook.offer_tool_live(two_mib()).is_ok(),
+                "progress budget must be released before notifying waiters"
+            );
+            original();
+        }));
+        frame.finish();
+        freed.await;
+        ack.await.expect("write acknowledgement");
+        assert!(queue.recv().await.is_some());
     }
 }

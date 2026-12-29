@@ -39,7 +39,7 @@ use std::{
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -71,19 +71,7 @@ pub struct ToolExecutor {
     timeline: Arc<Timeline>,
     ctx: Ctx,
     environments: Key<SessionEnvironments>,
-    live: Option<Key<ToolLive>>,
-    live_cache: OnceLock<Arc<ToolLive>>,
-}
-
-impl ToolExecutor {
-    fn tool_live(&self) -> Option<Arc<ToolLive>> {
-        if let Some(live) = self.live_cache.get() {
-            return Some(live.clone());
-        }
-        let live = self.live.as_ref().and_then(|key| self.ctx.get_at(key))?;
-        let _ = self.live_cache.set(live.clone());
-        Some(live)
-    }
+    live: Option<Arc<ToolLive>>,
 }
 
 pub trait NestedGate: Send + Sync + 'static {
@@ -394,14 +382,18 @@ impl DynPlugin for ToolExecutorPlugin {
         "ToolExecutor"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
+        let mut deps = vec![
             self.lifecycle.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.binding.erase(),
             self.registry.erase(),
             self.approval.erase(),
-        ]
+        ];
+        if let Some(live) = &self.live {
+            deps.push(live.erase());
+        }
+        deps
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -411,6 +403,11 @@ impl DynPlugin for ToolExecutorPlugin {
             let registry = ctx.require_at(&self.registry)?;
             let approval = ctx.require_at(&self.approval)?;
             let branch = ctx.require_at(&self.lifecycle)?;
+            let live = self
+                .live
+                .as_ref()
+                .map(|key| ctx.require_at(key))
+                .transpose()?;
             let emit_progress = self.emit_progress;
             let service = Arc::new(ToolExecutor {
                 state: Mutex::new(ToolState::default()),
@@ -422,8 +419,7 @@ impl DynPlugin for ToolExecutorPlugin {
                 timeline: timeline.clone(),
                 ctx: ctx.clone(),
                 environments: self.environments.clone(),
-                live: self.live.clone(),
-                live_cache: OnceLock::new(),
+                live,
             });
             let closing = service.clone();
             let closing_branch = branch.identity().branch_id;
@@ -438,7 +434,7 @@ impl DynPlugin for ToolExecutorPlugin {
                 }
                 closing.tasks.close();
                 closing.tasks.wait().await;
-                if let Some(live) = closing.tool_live() {
+                if let Some(live) = &closing.live {
                     live.clear_batch(&closing_branch);
                 }
                 AgentError::aggregate(closing.errors.lock().unwrap().clone()).map_err(Into::into)
@@ -577,7 +573,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                 });
                                 let (turn, segment_of, mut waiters) = Turn::new(classes, count);
                                 let batch_branch_id = branch.identity().branch_id;
-                                let live = worker.tool_live();
+                                let live = worker.live.clone();
                                 let _live_batch = if count >= 2
                                     && let Some(live) = live.as_ref()
                                 {

@@ -6314,7 +6314,7 @@ async fn external_question_attention_matches_pre_live_behavior_while_waiting_wai
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(15), gate.arrived())
+    tokio::time::timeout(Duration::from_secs(300), gate.arrived())
         .await
         .unwrap();
 

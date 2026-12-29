@@ -1476,12 +1476,8 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
             }
         }
     };
-    let plain_result = tokio::time::timeout(Duration::from_secs(20), try_ping(plain))
-        .await
-        .unwrap();
-    let live_result = tokio::time::timeout(Duration::from_secs(20), try_ping(slow))
-        .await
-        .unwrap();
+    let plain_result = settled("plain client answered ping", try_ping(plain)).await;
+    let live_result = settled("slow live observer answered ping", try_ping(slow)).await;
     assert!(
         plain_result.is_ok(),
         "plain client failed: {:?}",
@@ -1538,9 +1534,11 @@ async fn interactive_question_survives_tool_binding_reload() {
         )
         .await
     });
-    let first = tokio::time::timeout(Duration::from_secs(10), next_live_notice(&mut client))
-        .await
-        .unwrap();
+    let first = settled(
+        "interactive question entered live waiting",
+        next_live_notice(&mut client),
+    )
+    .await;
     assert_eq!(first.waiting.len(), 1);
 
     let binding = session
@@ -1792,7 +1790,7 @@ fn delayed_approval_recheck_keeps_next_segment_pending_without_flashing_denied_c
             let (entered, ready) = tokio::sync::oneshot::channel();
             let worker = tokio::task::spawn_blocking(move || {
                 entered.send(()).unwrap();
-                held.recv_timeout(Duration::from_secs(8)).is_ok()
+                held.recv_timeout(FLOW_GUARD).is_ok()
             });
             ready.await.unwrap();
 
@@ -1882,4 +1880,258 @@ fn delayed_approval_recheck_keeps_next_segment_pending_without_flashing_denied_c
             server.shutdown();
             server.join().await.unwrap();
         });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_live_reload_settles_current_turn_and_tracks_next_turn_live() {
+    let store = Store::new();
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(Arc::new(TwoQuestionsModel)),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+    let mut plain = Client::new_version_without_features(&server, false, 4).await;
+    let mut live = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user", "branch"]));
+    params["interactive"] = json!(true);
+    let created = plain.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    for client in [&mut live, &mut plain] {
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId": sid}))
+                .await,
+        );
+    }
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let questions = session
+        .session_service::<dim_agent_questions::Questions>()
+        .unwrap();
+
+    assert_ok(
+        &plain
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "ask two"}),
+            )
+            .await,
+    );
+    settled("turn 1 tool-call published", step(&mut plain, "tool-call")).await;
+    settled("turn 1 questions registered", async {
+        while questions.pending_summary().count != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut before = next_live_notice(&mut live).await;
+    while before.waiting.len() < 2 || before.batch.is_none() {
+        before = next_live_notice_newer(&mut live, before.revision).await;
+    }
+
+    let tool_live_id = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|p| p.name == "ToolLive")
+        .unwrap()
+        .id;
+    server
+        .root()
+        .view(tool_live_id)
+        .unwrap()
+        .restart()
+        .await
+        .unwrap();
+    assert_ok(
+        &plain
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let after_restart = read_live(&mut live, &sid, "main").await;
+    assert!(after_restart.revision > before.revision);
+    assert!(after_restart.waiting.is_empty());
+    assert!(after_restart.batch.is_none());
+
+    let mut fresh = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    assert_ok(&fresh.rpc("session.attach", json!({"sessionId": sid})).await);
+
+    assert_ok(
+        &plain
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "ask two again"}),
+            )
+            .await,
+    );
+    let turn2_call = settled("turn 2 tool-call published", step(&mut plain, "tool-call")).await;
+    let request_id = turn2_call["event"]["data"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut turn2_live = next_live_notice_newer(&mut live, after_restart.revision).await;
+    while turn2_live.waiting.len() < 2 || turn2_live.batch.is_none() {
+        turn2_live = next_live_notice_newer(&mut live, turn2_live.revision).await;
+    }
+    let mut turn2_fresh = next_live_notice(&mut fresh).await;
+    while turn2_fresh.waiting.len() < 2 || turn2_fresh.batch.is_none() {
+        turn2_fresh = next_live_notice_newer(&mut fresh, turn2_fresh.revision).await;
+    }
+    assert_eq!(turn2_live.waiting.len(), 2);
+    assert!(turn2_live.batch.is_some());
+    assert_eq!(read_live(&mut live, &sid, "main").await, turn2_live);
+    assert_eq!(read_live(&mut fresh, &sid, "main").await, turn2_live);
+    assert_eq!(turn2_fresh, turn2_live);
+
+    for call in ["q1", "q2"] {
+        assert_ok(
+            &plain
+                .rpc(
+                    "session.question.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": request_id,
+                        "callId": call,
+                        "declined": true
+                    }),
+                )
+                .await,
+        );
+    }
+    assert_ok(
+        &plain
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let mut live_done = next_live_notice_newer(&mut live, turn2_live.revision).await;
+    while !live_done.waiting.is_empty() || live_done.batch.is_some() {
+        live_done = next_live_notice_newer(&mut live, live_done.revision).await;
+    }
+    let mut fresh_done = next_live_notice_newer(&mut fresh, turn2_fresh.revision).await;
+    while !fresh_done.waiting.is_empty() || fresh_done.batch.is_some() {
+        fresh_done = next_live_notice_newer(&mut fresh, fresh_done.revision).await;
+    }
+    assert_eq!(read_live(&mut live, &sid, "main").await, live_done);
+    assert_eq!(read_live(&mut fresh, &sid, "main").await, fresh_done);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_live_snapshot_is_skipped_without_stalling_subsequent_notices() {
+    let store = Store::new();
+    let server = launch_live(&store).await;
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user"]));
+    params["interactive"] = json!(true);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let questions = session
+        .session_service::<dim_agent_questions::Questions>()
+        .unwrap();
+    let register = |branch: &str, call: &str| {
+        dim_agent_questions::register_interactive_question(
+            &questions,
+            serde_json::from_value(json!({
+                "branchId": branch,
+                "requestId": "r",
+                "callId": call,
+                "questions": [{
+                    "question": "Proceed?",
+                    "options": [{"label": "Yes"}, {"label": "No"}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let small = register("main", "one");
+    small.notify_published();
+    let first = next_live_notice(&mut client).await;
+    assert_eq!(first.waiting.len(), 1);
+
+    let large = register("main", &"x".repeat(4 * 1024 * 1024));
+    large.notify_published();
+    let large_state = read_live(&mut client, &sid, "main").await;
+    assert_eq!(large_state.waiting.len(), 2);
+
+    let probe = register("probe", "after-large");
+    probe.notify_published();
+    let probe_notice = settled(
+        "oversized live snapshot is skipped without stalling subsequent notices",
+        async {
+            loop {
+                let snap = next_live_notice(&mut client).await;
+                if snap.branch_id == "probe" {
+                    break snap;
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(probe_notice.waiting.len(), 1);
+
+    drop(probe);
+    drop(large);
+    drop(small);
+    let cleared = read_live(&mut client, &sid, "main").await;
+    assert!(cleared.waiting.is_empty());
+    let delivered_cleared = settled(
+        "cleared snapshot after oversized snapshot is delivered without resubscribing",
+        async {
+            loop {
+                let snap = next_live_notice(&mut client).await;
+                if snap.branch_id == "main" && snap.revision >= cleared.revision {
+                    break snap;
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(delivered_cleared, cleared);
+
+    let another = register("main", "another");
+    another.notify_published();
+    let current = read_live(&mut client, &sid, "main").await;
+    assert_eq!(current.waiting.len(), 1);
+    let delivered_next = settled(
+        "new small snapshot after oversized snapshot is delivered without resubscribing",
+        async {
+            loop {
+                let snap = next_live_notice(&mut client).await;
+                if snap.branch_id == "main" && snap.revision >= current.revision {
+                    break snap;
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(delivered_next, current);
+
+    drop(another);
+    assert_ok(&client.rpc("daemon.ping", json!({})).await);
+    server.shutdown();
+    server.join().await.unwrap();
 }
