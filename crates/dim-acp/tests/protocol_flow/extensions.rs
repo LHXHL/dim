@@ -738,12 +738,14 @@ async fn v2_title_source_and_goal_clear_with_null_across_branch_switch_and_reloa
 
 #[tokio::test]
 async fn v2_replay_holds_title_goal_and_usage_until_replay_complete() {
-    let mut server = ExtServer::default();
-    server.goal = Some(Ok(json!({
-        "branchId": "main",
-        "through": 5,
-        "goal": {"objective": "Current goal", "status": {"kind": "active"}, "evaluator": false}
-    })));
+    let mut server = ExtServer {
+        goal: Some(Ok(json!({
+            "branchId": "main",
+            "through": 5,
+            "goal": {"objective": "Current goal", "status": {"kind": "active"}, "evaluator": false}
+        }))),
+        ..Default::default()
+    };
     let (mut h, mut c, _) = init_ext(
         Some(json!({"ai.lody/session_title": {"version": 1}})),
         false,
@@ -893,8 +895,10 @@ async fn v2_replay_holds_title_goal_and_usage_until_replay_complete() {
 
 #[tokio::test]
 async fn v2_undeclared_usage_updates_handle_concurrent_model_change_and_not_configured_clear() {
-    let mut server = ExtServer::default();
-    server.usage = None;
+    let server = ExtServer {
+        usage: None,
+        ..Default::default()
+    };
     let (mut h, mut c, init) = init_ext(None, false, &server).await;
     assert!(init["result"]["capabilities"].get("_meta").is_none());
 
@@ -1101,11 +1105,13 @@ async fn v2_cold_resume_usage_scope_seeds_at_cutoff() {
 
 #[tokio::test]
 async fn v2_rate_limits_query_and_refresh_on_turn_end_and_provider_change() {
-    let mut server = ExtServer::default();
-    server.providers = json!([
-        {"providerId":"p1","displayName":"Provider 1","supportsUsage":true},
-        {"providerId":"p2","displayName":"Provider 2","supportsUsage":true}
-    ]);
+    let mut server = ExtServer {
+        providers: json!([
+            {"providerId":"p1","displayName":"Provider 1","supportsUsage":true},
+            {"providerId":"p2","displayName":"Provider 2","supportsUsage":true}
+        ]),
+        ..Default::default()
+    };
     let (mut h, mut c, _) = init_ext(
         Some(json!({"ai.lody/rate_limits": {"version": 1}})),
         false,
@@ -1202,10 +1208,12 @@ async fn v2_elicitation_uses_top_level_meta_only_when_declared() {
 
 #[tokio::test]
 async fn v2_prompt_suggestions_require_owned_turn_and_clear_on_transitions() {
-    let mut server = ExtServer::default();
-    server.goal = Some(Ok(
-        json!({"branchId": "main", "through": 100, "goal": null}),
-    ));
+    let server = ExtServer {
+        goal: Some(Ok(
+            json!({"branchId": "main", "through": 100, "goal": null}),
+        )),
+        ..Default::default()
+    };
     let (mut h, mut c, _) = init_ext(
         Some(json!({"ai.lody/prompt_suggestions": {"version": 1}})),
         false,
