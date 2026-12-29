@@ -315,12 +315,12 @@ async fn native_content_and_tools_convert_in_order_to_agent_chunks() {
 async fn finish_releases_transport_before_usage_and_survives_late_cancel() {
     let usage = NativeUsage {
         input_tokens: InputTokenUsage {
-            total: Some(u32::MAX),
+            total: Some(u64::from(u32::MAX)),
             cache_read: Some(0),
             ..Default::default()
         },
         output_tokens: OutputTokenUsage {
-            total: Some(u32::MAX),
+            total: Some(u64::from(u32::MAX)),
             ..Default::default()
         },
         raw: Some(json!({"ignored":"raw usage"}).as_object().cloned().unwrap()),
@@ -394,7 +394,7 @@ async fn missing_usage_is_distinct_from_zero_and_length_remains_max_tokens() {
             Ok(ModelChunk::Usage(usage)) => Some(usage.total_tokens),
             _ => None,
         });
-        assert_eq!(actual_usage, total.map(f64::from));
+        assert_eq!(actual_usage, total.map(|count| count as f64));
         assert!(matches!(
             chunks.last(),
             Some(Ok(ModelChunk::MessageStop {

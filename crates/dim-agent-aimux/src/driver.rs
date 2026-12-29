@@ -1173,7 +1173,7 @@ impl ModelDriver for AimuxDriver {
                     (
                         question.id.clone(),
                         DecisionQuestion::Choice {
-                            instructions: DecisionInput::Text(question.instructions.clone()),
+                            instructions: Some(DecisionInput::Text(question.instructions.clone())),
                             criteria,
                         },
                     )
@@ -1244,12 +1244,12 @@ impl ModelDriver for AimuxDriver {
                 || result.usage.output_tokens.is_some()
                 || result.usage.total_tokens.is_some())
             .then(|| {
-                let prompt = f64::from(result.usage.input_tokens.unwrap_or(0));
-                let completion = f64::from(result.usage.output_tokens.unwrap_or(0));
+                let prompt = result.usage.input_tokens.unwrap_or(0) as f64;
+                let completion = result.usage.output_tokens.unwrap_or(0) as f64;
                 let total = result
                     .usage
                     .total_tokens
-                    .map(f64::from)
+                    .map(|count| count as f64)
                     .unwrap_or(prompt + completion);
                 dim_agent_types::Usage {
                     prompt_tokens: prompt,

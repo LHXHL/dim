@@ -653,11 +653,11 @@ fn reasoning_metadata(
 }
 
 fn usage_chunk(protocol: ModelProtocol, mut usage: NativeUsage) -> Option<Usage> {
-    let prompt = u64::from(usage.input_tokens.total?);
-    let mut completion = u64::from(usage.output_tokens.total?);
+    let prompt = usage.input_tokens.total?;
+    let mut completion = usage.output_tokens.total?;
     let raw = usage.raw.as_ref();
     let field = |key: &str| raw.and_then(|raw| raw.get(key));
-    let reported = |count: Option<u32>, field: Option<&Value>| {
+    let reported = |count: Option<u64>, field: Option<&Value>| {
         count.filter(|&n| n != 0 || field.is_some_and(Value::is_number))
     };
     match protocol {
@@ -699,19 +699,20 @@ fn usage_chunk(protocol: ModelProtocol, mut usage: NativeUsage) -> Option<Usage>
         }
         _ => {}
     }
-    if let Some(reasoning) = usage.output_tokens.reasoning.map(u64::from)
+    if let Some(reasoning) = usage.output_tokens.reasoning
         && reasoning > 0
         && let Some(total) = field("total_tokens").and_then(Value::as_u64)
-        && total == prompt + completion + reasoning
+        && let Some(inclusive) = completion.checked_add(reasoning)
+        && prompt.checked_add(inclusive) == Some(total)
     {
-        completion += reasoning;
+        completion = inclusive;
     }
     Some(Usage::from_token_counts(
         prompt as f64,
         completion as f64,
-        usage.input_tokens.cache_read.map(f64::from),
-        usage.input_tokens.cache_write.map(f64::from),
-        usage.output_tokens.reasoning.map(f64::from),
+        usage.input_tokens.cache_read.map(|count| count as f64),
+        usage.input_tokens.cache_write.map(|count| count as f64),
+        usage.output_tokens.reasoning.map(|count| count as f64),
     ))
 }
 
