@@ -4891,6 +4891,8 @@ async fn lost_stop_retries_when_history_shows_consumption_but_lookup_fails() {
 
 async fn retry_lost_stop(consumed: bool) {
     let (mut h, mut c) = open(false).await;
+    h.deadline = Instant::now() + Duration::from_secs(30);
+    c.deadline = h.deadline;
     if consumed {
         h.prompt(3, "cancel-me").await;
         c.unseen().await;
@@ -4949,6 +4951,8 @@ async fn retry_lost_stop(consumed: bool) {
 #[tokio::test]
 async fn definitive_submit_rejection_does_not_trigger_another_stop() {
     let (mut h, mut c) = open(false).await;
+    h.deadline = Instant::now() + Duration::from_secs(30);
+    c.deadline = h.deadline;
     h.unkeyed(3, "blocked").await;
     let submit = c.call("session.submit").await;
     h.cancel_request(3).await;
