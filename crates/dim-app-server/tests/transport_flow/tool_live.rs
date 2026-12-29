@@ -2032,3 +2032,102 @@ async fn tool_live_reload_settles_current_turn_and_tracks_next_turn_live() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_live_snapshot_is_skipped_without_stalling_subsequent_notices() {
+    let store = Store::new();
+    let server = launch_live(&store).await;
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut params = create(json!(["ask_user"]));
+    params["interactive"] = json!(true);
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let questions = session
+        .session_service::<dim_agent_questions::Questions>()
+        .unwrap();
+    let register = |branch: &str, call: &str| {
+        dim_agent_questions::register_interactive_question(
+            &questions,
+            serde_json::from_value(json!({
+                "branchId": branch,
+                "requestId": "r",
+                "callId": call,
+                "questions": [{
+                    "question": "Proceed?",
+                    "options": [{"label": "Yes"}, {"label": "No"}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let small = register("main", "one");
+    small.notify_published();
+    let first = next_live_notice(&mut client).await;
+    assert_eq!(first.waiting.len(), 1);
+
+    let large = register("main", &"x".repeat(4 * 1024 * 1024));
+    large.notify_published();
+    let large_state = read_live(&mut client, &sid, "main").await;
+    assert_eq!(large_state.waiting.len(), 2);
+
+    let probe = register("probe", "after-large");
+    probe.notify_published();
+    let probe_notice = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = next_live_notice(&mut client).await;
+            if snap.branch_id == "probe" {
+                break snap;
+            }
+        }
+    })
+    .await
+    .expect("oversized live snapshot must be skipped without stalling subsequent notices");
+    assert_eq!(probe_notice.waiting.len(), 1);
+
+    drop(probe);
+    drop(large);
+    drop(small);
+    let cleared = read_live(&mut client, &sid, "main").await;
+    assert!(cleared.waiting.is_empty());
+    let delivered_cleared = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = next_live_notice(&mut client).await;
+            if snap.branch_id == "main" && snap.revision >= cleared.revision {
+                break snap;
+            }
+        }
+    })
+    .await
+    .expect("cleared snapshot after oversized snapshot must be delivered without resubscribing");
+    assert_eq!(delivered_cleared, cleared);
+
+    let another = register("main", "another");
+    another.notify_published();
+    let current = read_live(&mut client, &sid, "main").await;
+    assert_eq!(current.waiting.len(), 1);
+    let delivered_next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = next_live_notice(&mut client).await;
+            if snap.branch_id == "main" && snap.revision >= current.revision {
+                break snap;
+            }
+        }
+    })
+    .await
+    .expect("new small snapshot after oversized snapshot must be delivered without resubscribing");
+    assert_eq!(delivered_next, current);
+
+    drop(another);
+    assert_ok(&client.rpc("daemon.ping", json!({})).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}

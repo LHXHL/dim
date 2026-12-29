@@ -1284,12 +1284,7 @@ impl Connection {
                     return None;
                 }
             }
-            if let Some(ack) = frame.written.take() {
-                let _ = ack.send(());
-            }
-            if let Some(after_write) = frame.after_write.take() {
-                after_write();
-            }
+            frame.finish();
         }
         Some(writer)
     }
