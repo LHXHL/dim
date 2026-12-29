@@ -106,7 +106,10 @@ async fn question_before_live_snapshot_waits_for_waiting_membership() {
         batch_event(10, "b1", "r1", json!([ask("q1", "First?")])),
     );
     let card = h.frame().await;
-    assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+    assert_eq!(
+        card["params"]["update"]["sessionUpdate"],
+        "tool_call_update"
+    );
     assert_eq!(card["params"]["update"]["status"], "pending");
     expect_no_frames(&mut h, &mut c, 10).await;
 
@@ -149,7 +152,10 @@ async fn live_snapshot_before_question_opens_once_question_arrives() {
     h.state("requires_action").await;
     for call in ["read", "q1"] {
         let card = h.frame().await;
-        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            card["params"]["update"]["sessionUpdate"],
+            "tool_call_update"
+        );
         assert_eq!(
             card["params"]["update"]["toolCallId"],
             json!(["main", "r1", call]).to_string()
@@ -274,7 +280,10 @@ async fn batch_result_and_turn_end_block_stale_snapshot_resurrection_and_leave_c
     assert_eq!(cancelled["params"]["requestId"], form["id"]);
     for call in ["read", "q1"] {
         let card = h.frame().await;
-        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            card["params"]["update"]["sessionUpdate"],
+            "tool_call_update"
+        );
         assert_eq!(
             card["params"]["update"]["toolCallId"],
             json!(["main", "r1", call]).to_string()
@@ -356,7 +365,10 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
     )
     .await;
     let live_read = c.call(TOOL_LIVE_FEATURE).await;
-    assert_eq!(live_read["params"], json!({"sessionId":"session","branchId":"main"}));
+    assert_eq!(
+        live_read["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
     send_live(
         &c,
         live_snapshot(
@@ -387,7 +399,10 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
 
     for _ in 0..3 {
         let card = h.frame().await;
-        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            card["params"]["update"]["sessionUpdate"],
+            "tool_call_update"
+        );
     }
     assert_eq!(
         h.frame().await["params"]["update"]["sessionUpdate"],
@@ -466,7 +481,10 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
     assert_eq!(h.state("idle").await["stopReason"], "error");
     for _ in 0..3 {
         let card = h.frame().await;
-        assert_eq!(card["params"]["update"]["sessionUpdate"], "tool_call_update");
+        assert_eq!(
+            card["params"]["update"]["sessionUpdate"],
+            "tool_call_update"
+        );
     }
     h.state("requires_action").await;
     let child_form = h.frame().await;
@@ -567,8 +585,11 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
             } else {
                 while let Some(frame) = read_frame(&mut read, deadline).await {
                     if frame["method"] == "session.list" {
-                        send(&mut write, json!({"jsonrpc":"2.0","id":frame["id"],"result":[]}))
-                            .await;
+                        send(
+                            &mut write,
+                            json!({"jsonrpc":"2.0","id":frame["id"],"result":[]}),
+                        )
+                        .await;
                     }
                 }
             }
@@ -616,13 +637,13 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
         _home: home,
     };
     let init = h
-        .initialize(
-            1,
-            json!({"protocolVersion":1,"clientCapabilities":{}}),
-        )
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
         .await;
     assert_eq!(init["result"]["protocolVersion"], 1);
-    let first_hello = timeout_at(deadline, hellos_rx.recv()).await.unwrap().unwrap();
+    let first_hello = timeout_at(deadline, hellos_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !first_hello["features"]
             .as_array()
@@ -631,7 +652,10 @@ async fn v1_only_never_declares_tool_live_and_dual_v1_drops_live_notices() {
     );
     h.request(2, "session/list", json!({})).await;
     assert_eq!(h.reply(2).await["error"]["code"], -32001);
-    let reconnect_hello = timeout_at(deadline, hellos_rx.recv()).await.unwrap().unwrap();
+    let reconnect_hello = timeout_at(deadline, hellos_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !reconnect_hello["features"]
             .as_array()

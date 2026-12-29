@@ -27,10 +27,7 @@ pub(crate) enum Native {
 
 enum Delivery {
     Waiting(oneshot::Sender<()>),
-    Active {
-        tx: mpsc::Sender<Native>,
-        v2: bool,
-    },
+    Active { tx: mpsc::Sender<Native>, v2: bool },
     Closed,
 }
 
@@ -138,7 +135,10 @@ impl Rpc {
             .is_ok_and(|state| matches!(state.delivery, Delivery::Waiting(_)))
     }
 
-    pub(crate) fn subscribe(&self, protocol: ProtocolVersion) -> Result<mpsc::Receiver<Native>, Error> {
+    pub(crate) fn subscribe(
+        &self,
+        protocol: ProtocolVersion,
+    ) -> Result<mpsc::Receiver<Native>, Error> {
         let mut state = self.state.write().map_err(|_| unavailable())?;
         if !matches!(state.delivery, Delivery::Waiting(_)) {
             return Err(unavailable());

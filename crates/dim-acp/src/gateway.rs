@@ -5483,11 +5483,10 @@ impl Gateway {
                 if interaction.session == id
                     && changed.iter().any(|branch| branch == &interaction.branch)
                     && let Some((request_id, call_id)) = &interaction.question
-                    && !session.v2.live.waiting_contains(
-                        &interaction.branch,
-                        request_id,
-                        call_id,
-                    )
+                    && !session
+                        .v2
+                        .live
+                        .waiting_contains(&interaction.branch, request_id, call_id)
                 {
                     interaction.token.cancel();
                     withdrawn.push((

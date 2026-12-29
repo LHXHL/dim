@@ -4,8 +4,8 @@ use dim_agent_capabilities::host::{
     ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream, ToolConcurrency,
 };
 use dim_agent_types::{
-    ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE,
-    ToolLivePhase, ToolLiveSnapshot, USAGE_SOURCE_FEATURE,
+    ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE, ToolLivePhase,
+    ToolLiveSnapshot, USAGE_SOURCE_FEATURE,
 };
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -420,14 +420,16 @@ async fn tool_and_question_batch_reports_requires_action_before_batch_result() {
     );
 
     peer.peer.updates.clear();
-    peer.respond(
-        &form,
-        json!({"action": "accept", "content": {"q0": "Yes"}}),
-    )
-    .await;
+    peer.respond(&form, json!({"action": "accept", "content": {"q0": "Yes"}}))
+        .await;
     let idle = peer.wait_state("idle").await;
     assert_eq!(idle["stopReason"], "end_turn");
-    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+    assert_eq!(
+        peer.states(),
+        ["running", "idle"],
+        "{:?}",
+        peer.peer.updates
+    );
     assert!(
         peer.peer.updates.iter().any(|u| {
             u["sessionUpdate"] == "tool_call_update"
@@ -470,7 +472,11 @@ async fn two_questions_two_clients_withdraws_only_answered_without_flashing() {
         json!(["ask_user"]),
     )
     .await;
-    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
 
     let mut peer = LivePeer::connect(&server).await;
     peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
@@ -544,7 +550,12 @@ async fn two_questions_two_clients_withdraws_only_answered_without_flashing() {
     .await;
     let idle = peer.wait_state("idle").await;
     assert_eq!(idle["stopReason"], "end_turn");
-    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+    assert_eq!(
+        peer.states(),
+        ["running", "idle"],
+        "{:?}",
+        peer.peer.updates
+    );
 
     peer.finish().await;
     server.shutdown();
@@ -582,7 +593,11 @@ async fn mid_batch_attach_fast_resume_and_reconnect_show_only_open_questions() {
         json!(["slow_read", "ask_user"]),
     )
     .await;
-    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
     assert_ok(
         &native
             .rpc(
@@ -899,7 +914,12 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
     .await;
     let idle = peer.wait_state("idle").await;
     assert_eq!(idle["stopReason"], "end_turn");
-    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+    assert_eq!(
+        peer.states(),
+        ["running", "idle"],
+        "{:?}",
+        peer.peer.updates
+    );
 
     peer.peer.updates.clear();
     peer.ok(
@@ -973,7 +993,12 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
     .await;
     let idle = peer.wait_state("idle").await;
     assert_eq!(idle["stopReason"], "end_turn");
-    assert_eq!(peer.states(), ["running", "idle"], "{:?}", peer.peer.updates);
+    assert_eq!(
+        peer.states(),
+        ["running", "idle"],
+        "{:?}",
+        peer.peer.updates
+    );
     assert!(
         peer.peer.updates.iter().any(|u| {
             u["sessionUpdate"] == "tool_call_update"
@@ -1070,7 +1095,11 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
         json!(["slow_read", "ask_user"]),
     )
     .await;
-    assert_ok(&native.rpc("session.attach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
 
     let (mut v1_only, only_features) = mount_v1(&server, false).await;
     let (mut v1_dual, dual_features) = mount_v1(&server, true).await;
@@ -1163,7 +1192,10 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
     );
     assert_ok(
         &native
-            .rpc("session.idle", json!({"sessionId": sid, "branchId": "main"}))
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
             .await,
     );
 

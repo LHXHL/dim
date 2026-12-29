@@ -1917,7 +1917,10 @@ impl Gateway {
         let current = s.projection.branch.clone();
         let after = s.projection.through;
         let questions = s.config.methods.contains("session.question.pending");
-        let tool_live = s.config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        let tool_live = s
+            .config
+            .methods
+            .contains(dim_agent_types::TOOL_LIVE_FEATURE);
         let turn_ids = s.turn_ids;
         let mcp = self.mcp.clone();
         self.spawn(async move {
@@ -1939,8 +1942,15 @@ impl Gateway {
                         let mut live = prompts::Live::default();
                         if tool_live {
                             let read_branch = (branch == current).then_some(branch.as_str());
-                            read_open_live(&rpc, &id, read_branch, tree.as_ref(), questions, &mut live)
-                                .await?;
+                            read_open_live(
+                                &rpc,
+                                &id,
+                                read_branch,
+                                tree.as_ref(),
+                                questions,
+                                &mut live,
+                            )
+                            .await?;
                         }
                         Ok(SyncResult::Attached(
                             Box::new(attached),
@@ -2360,7 +2370,10 @@ impl Gateway {
                         branch: branch.into(),
                         through: s.projection.through,
                         goal: s.config.methods.contains("session.goal.get"),
-                        tool_live: s.config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE),
+                        tool_live: s
+                            .config
+                            .methods
+                            .contains(dim_agent_types::TOOL_LIVE_FEATURE),
                         questions: s.config.methods.contains("session.question.pending"),
                     }),
                     s.v2.for_snapshot(args.replay_from.is_some().then_some(branch)),

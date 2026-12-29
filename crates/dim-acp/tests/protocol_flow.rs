@@ -123,9 +123,10 @@ async fn greeted(
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
     let mut features = FEATURES.to_vec();
-    let offered_tool_live = hello["params"]["features"]
-        .as_array()
-        .is_some_and(|list| list.iter().any(|item| item == dim_agent_types::TOOL_LIVE_FEATURE));
+    let offered_tool_live = hello["params"]["features"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|item| item == dim_agent_types::TOOL_LIVE_FEATURE)
+    });
     if offered_tool_live && daemon != Daemon::Missing(dim_agent_types::TOOL_LIVE_FEATURE) {
         features.push(dim_agent_types::TOOL_LIVE_FEATURE);
     }
