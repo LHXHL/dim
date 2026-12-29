@@ -2130,8 +2130,7 @@ impl Gateway {
         } else {
             match result {
                 Err(error) => {
-                    if switch.post_fork()
-                        && self.rpc.ready()
+                    if self.rpc.ready()
                         && error
                             .data
                             .as_ref()

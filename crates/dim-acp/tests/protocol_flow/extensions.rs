@@ -5889,3 +5889,139 @@ async fn v2_goal_resume_precheck_times_out_and_unblocks_queue() {
     drop(held);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_fork_queued_goal_control_fails_when_reconnected_attach_fails() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let server = ExtServer {
+        goal: Some(Ok(json!({
+            "branchId": "main",
+            "through": 4,
+            "goal": {
+                "objective": "Forked goal",
+                "status": {"kind": "active"},
+                "evaluator": false
+            }
+        }))),
+        ..Default::default()
+    };
+    let (mut h, mut c, _) = init_ext(
+        Some(json!({"ai.lody/goal": {"version": 1}})),
+        false,
+        &server,
+    )
+    .await;
+
+    h.request(2, "session/fork", json!({"sessionId": "src", "cwd": cwd}))
+        .await;
+    let mut attach_count = 0usize;
+    let mut held_attach = None;
+    let (forked, _) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| match call["method"]
+        .as_str()
+        .unwrap_or_default()
+    {
+        "session.summaries" | "session.list" => {
+            c.ok(&call, json!([{"sessionId": "src", "cwd": cwd}]));
+            true
+        }
+        "session.turn.get" => {
+            c.ok(
+                &call,
+                json!({"branchId": "main", "through": 4, "turn": null}),
+            );
+            true
+        }
+        "session.fork" => {
+            c.ok(&call, json!({"sessionId": "session"}));
+            true
+        }
+        "session.attach" => {
+            attach_count += 1;
+            if attach_count == 2 {
+                held_attach = Some(call);
+                return true;
+            }
+            c.ok(
+                &call,
+                json!({"sequence": 4, "model": {"providerId": "p1", "modelId": "shared"}}),
+            );
+            true
+        }
+        "session.branches" => {
+            c.ok(&call, single_branch_directory(4));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert_eq!(forked["result"]["sessionId"], "session", "{forked}");
+    let catchup_attach = match held_attach {
+        Some(call) => call,
+        None => c.call("session.attach").await,
+    };
+    assert_eq!(catchup_attach["params"]["sessionId"], "session");
+
+    h.request(
+        3,
+        "_lody/session/goal",
+        json!({"sessionId": "session", "action": "pause"}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    let (list, while_held) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        assert_ne!(call["method"], "session.goal.pause", "{call}");
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    assert!(
+        !while_held.iter().any(|f| f["id"] == 3),
+        "goal control must stay queued during post-fork catch-up: {while_held:?}"
+    );
+
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+
+    let mut attempts = 0usize;
+    let mut answered = None;
+    while attempts < 5 {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert_ne!(call["method"], "session.goal.pause", "{call}");
+                if call["method"] == "session.attach" {
+                    attempts += 1;
+                    c.frames
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": call["id"],
+                            "error": {
+                                "code": -32602,
+                                "message": "Invalid cwd",
+                                "data": {"appError": "invalid_params"}
+                            }
+                        }))
+                        .unwrap();
+                    if attempts == 2 {
+                        h.cancel_request(3).await;
+                    }
+                } else {
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame["id"] == 3 {
+                    answered = Some(frame);
+                    break;
+                }
+            }
+        }
+    }
+    let reply = answered.expect("queued post-fork goal control must fail when reconnect fails");
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    h.finish().await;
+}
