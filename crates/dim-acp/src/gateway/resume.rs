@@ -2498,7 +2498,11 @@ impl Gateway {
             && previous.projection.branch != snapshot.session.projection.branch
         {
             (requests, member_approvals) = self
-                .drain_held(&id, std::mem::take(&mut pending.held), None)
+                .drain_held(
+                    &id,
+                    std::mem::take(&mut pending.held),
+                    pending.replay.then_some(&mut markers_sent),
+                )
                 .await?;
         }
         let mut moved_idle = None;
