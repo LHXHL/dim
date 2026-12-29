@@ -1941,6 +1941,7 @@ impl Gateway {
                     self.load_image(id.clone(), input, read);
                 }
             }
+            self.commands(&id)?;
         }
         self.questions(&id);
         self.drive_prompts_v2(id)
@@ -2457,9 +2458,11 @@ impl Gateway {
             None if !s.v2.activity.reported => s.snapshot(None),
             state => state,
         };
+        let commands = crate::commands::v2_commands(&s.config);
+        s.v2.available_commands = commands.clone();
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
-            .available_commands(crate::commands::v2_commands(&s.config));
+            .available_commands(commands);
         if let Some(update) = state {
             self.update_v2(&id, update)?;
         }
@@ -2706,9 +2709,11 @@ impl Gateway {
                     scope.resume(tree, &session.projection.branch, session.projection.through);
                     session.usage_scope = Some(scope);
                 }
+                let commands = crate::commands::v2_commands(&session.config);
+                session.v2.available_commands = commands.clone();
                 let response = v2::ForkSessionResponse::new(id.clone())
                     .config_options(session.config.v2_options())
-                    .available_commands(crate::commands::v2_commands(&session.config));
+                    .available_commands(commands);
                 self.sessions.insert(id, Slot::Ready(session));
                 reply.respond(response)
             }

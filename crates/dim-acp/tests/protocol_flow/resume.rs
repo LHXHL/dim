@@ -5362,3 +5362,210 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
     assert_eq!(h.frame().await["id"], 4);
     h.finish().await;
 }
+
+fn command_names(update: &Value) -> Vec<&str> {
+    update["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cmd| cmd["name"].as_str().unwrap())
+        .collect()
+}
+
+fn configured_event(seq: u64, provider: &str, model: &str) -> Value {
+    json!({
+        "id": format!("cfg-{seq}"),
+        "sequence": seq,
+        "create_at": 1,
+        "type": "context",
+        "name": "configured",
+        "data": {
+            "provider_id": provider,
+            "model_id": model
+        }
+    })
+}
+
+async fn open_quota_session() -> (Harness, Controls, String, Value) {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let models = json!({"models":[
+        {"providerId":"quota","model":{"id":"alpha","name":"Alpha"}},
+        {"providerId":"plain","model":{"id":"beta","name":"Beta"}},
+        {"providerId":"plain","model":{"id":"gamma","name":"Gamma"}}
+    ]});
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd}),
+    )
+    .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("main").await;
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 2);
+    assert!(command_names(&reply["result"]).contains(&"usage"));
+    (h, c, cwd, models)
+}
+
+#[tokio::test]
+async fn v2_available_commands_update_tracks_quota_provider_and_skips_unchanged() {
+    let (mut h, mut c, _, models) = open_quota_session().await;
+
+    h.request(
+        3,
+        "session/set_config_option",
+        json!({"sessionId":"session","configId":"model","type":"id","value":"plain/beta"}),
+    )
+    .await;
+    c.answer(
+        "session.model.update",
+        json!({"outcome":"adopted","model":{"providerId":"plain","modelId":"beta"}}),
+    )
+    .await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":6,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}}),
+    )
+    .await;
+    c.answer("provider.models.query", models.clone()).await;
+    assert_eq!(h.frame().await["id"], 3);
+    update(&mut h, "config_option_update").await;
+    let dropped = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&dropped).contains(&"usage"));
+
+    c.event("main", configured_event(7, "plain", "gamma"));
+    update(&mut h, "config_option_update").await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+
+    c.event("main", configured_event(8, "quota", "alpha"));
+    update(&mut h, "config_option_update").await;
+    let restored = update(&mut h, "available_commands_update").await;
+    assert!(command_names(&restored).contains(&"usage"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_available_commands_update_defers_during_replay_switch_and_reconnect() {
+    let (mut h, mut c, cwd, models) = open_quota_session().await;
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"quota","modelId":"alpha"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    let history = c.call("session.history").await;
+    c.event("main", configured_event(6, "plain", "beta"));
+    c.event("main", configured_event(7, "plain", "gamma"));
+    c.ok(&history, page(5, json!([])));
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    update(&mut h, "config_option_update").await;
+    let after_replay = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&after_replay).contains(&"usage"));
+    assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+    assert_eq!(h.frame().await["id"], 3);
+
+    c.event("main", changed("child", 9));
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models.clone()).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":3,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(3, json!([]))).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("child").await;
+    update(&mut h, "config_option_update").await;
+    let after_switch = update(&mut h, "available_commands_update").await;
+    assert!(command_names(&after_switch).contains(&"usage"));
+
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer("session.attach", json!({"sequence":5})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[{"branchId":"child","state":"open","head":5}]}),
+    )
+    .await;
+    let catchup = c.call("session.history").await;
+    c.ok(
+        &catchup,
+        page(
+            5,
+            json!([
+                configured_event(4, "plain", "beta"),
+                configured_event(5, "plain", "gamma")
+            ]),
+        ),
+    );
+    update(&mut h, "session_info_update").await;
+    update(&mut h, "config_option_update").await;
+    update(&mut h, "config_option_update").await;
+    update(&mut h, "config_option_update").await;
+    let after_reconnect = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&after_reconnect).contains(&"usage"));
+    h.finish().await;
+}

@@ -1227,10 +1227,11 @@ impl Gateway {
                 return Ok(());
             }
             let options = session.config.v2_options();
-            return self.update_v2(
+            self.update_v2(
                 id,
                 v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(options)),
-            );
+            )?;
+            return self.commands(id);
         }
         let options = session.config.options();
         self.update(
@@ -3227,9 +3228,11 @@ impl Gateway {
                         }
                         session.projection.through = prepared.through;
                         let opened = (self.protocol == ProtocolVersion::V2).then(|| {
+                            let commands = crate::commands::v2_commands(&session.config);
+                            session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
-                                .available_commands(crate::commands::v2_commands(&session.config))
+                                .available_commands(commands)
                         });
                         let state = if opened.is_some() {
                             Default::default()
@@ -5320,23 +5323,38 @@ impl Gateway {
         }
     }
 
-    fn commands(&self, id: &str) -> Result<(), Error> {
-        if self.protocol == ProtocolVersion::V2 {
+    fn commands(&mut self, id: &str) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
+        };
+        if self.protocol == ProtocolVersion::V2 {
+            if session.config_delivery != resume::ConfigDelivery::Live
+                || session.v2.switching.is_some()
+            {
+                return Ok(());
+            }
+            let commands = crate::commands::v2_commands(&session.config);
+            if commands == session.v2.available_commands {
+                return Ok(());
+            }
+            session.v2.available_commands = commands.clone();
+            return self.update_v2(
+                id,
+                v2::SessionUpdate::AvailableCommandsUpdate(v2::AvailableCommandsUpdate::new(
+                    commands,
+                )),
+            );
         }
-        if let Some(Slot::Ready(session)) = self.sessions.get(id) {
-            self.outbox.notify(
-                &self.cx,
-                "session/update",
-                crate::projection::notification(
-                    id,
-                    acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
-                        crate::commands::available(&session.config),
-                    )),
-                ),
-            )?;
-        }
-        Ok(())
+        self.outbox.notify(
+            &self.cx,
+            "session/update",
+            crate::projection::notification(
+                id,
+                acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
+                    crate::commands::available(&session.config),
+                )),
+            ),
+        )
     }
 
     fn goals(&self) -> bool {

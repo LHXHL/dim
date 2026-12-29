@@ -16,6 +16,7 @@ use v2::ContentBlock as Block;
 pub(super) struct State {
     pub(super) activity: activity::Activity,
     pub(super) compaction_ended: HashSet<String>,
+    pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) switching: Option<resume::Switch>,
     pub(super) delivery: resume::Delivery,
