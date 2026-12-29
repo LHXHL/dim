@@ -3131,6 +3131,216 @@ async fn unload_session(server: &RunningServer, id: &str) {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopen_withdrawal_before_release() {
+    let store = super::deletion::Store::new();
+    replay_withdrawal_before_release(store.config(), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopen_withdrawal_before_release_stopped_before_consumption() {
+    let store = super::deletion::Store::new();
+    replay_withdrawal_before_release(store.config(), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_reopen_withdrawal_before_release() {
+    let store = super::deletion::Store::new();
+    for stopped in [false, true] {
+        replay_withdrawal_before_release(
+            ServerConfig {
+                session_postgres_url_file: Some(
+                    std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+                        .unwrap()
+                        .into(),
+                ),
+                ..store.config()
+            },
+            stopped,
+        )
+        .await;
+    }
+}
+
+async fn replay_withdrawal_before_release(config: ServerConfig, stopped: bool) {
+    use dim_agent_runtime::{Timeline, TimelineKey};
+    use dim_agent_types::{
+        InputAppliedData, InputConsumedData, InputMessageData, InputMode, InputWithdrawData,
+        InterruptScope, ROOT_BRANCH_ID, StopInterruptData, TurnEndData, TurnOutcome, TurnStartData,
+    };
+    use dim_app_server::storage::SessionStore;
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let id = super::deletion::session(&mut client).await;
+    super::deletion::turn(&mut client, &id, "first").await;
+    drop(client);
+    unload_session(&server, &id).await;
+    let timeline = Timeline::restore(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: id.clone(),
+            branch_id: ROOT_BRANCH_ID.into(),
+        },
+        vec![],
+        server.service::<SessionStore>().unwrap().timeline_store(),
+    )
+    .await
+    .unwrap();
+    let before = timeline.committed();
+    let input = timeline
+        .append(
+            EventKind::InputMessage(InputMessageData::text("held", Some(InputMode::Queue))).into(),
+        )
+        .unwrap();
+    for kind in [
+        EventKind::InputWithdraw(InputWithdrawData {
+            input_id: input.id.clone(),
+            reason: None,
+            steer: None,
+        }),
+        EventKind::InputApplied(InputAppliedData {
+            input_id: input.id.clone(),
+            mode: Some(InputMode::Queue),
+        }),
+        EventKind::TurnStart(TurnStartData {
+            turn_id: "released".into(),
+        }),
+        if stopped {
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: "stop".into(),
+                scope: InterruptScope::Turn,
+            })
+        } else {
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: input.id.clone(),
+            })
+        },
+        EventKind::TurnEnd(TurnEndData {
+            turn_id: "released".into(),
+            outcome: if stopped {
+                TurnOutcome::Cancelled {
+                    reason: "stop".into(),
+                }
+            } else {
+                TurnOutcome::Completed {
+                    reason: "done".into(),
+                }
+            },
+        }),
+    ] {
+        timeline.append(kind.into()).unwrap();
+    }
+    dim_agent_runtime::core::close_timeline(&timeline)
+        .await
+        .unwrap();
+    drop(timeline);
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    let params = json!({"sessionId": id});
+    let mut cases = vec![(id.clone(), 1, 3)];
+    if !stopped {
+        let offline = client.rpc("session.export", params.clone()).await;
+        assert_ok(&offline);
+        let imported = client
+            .rpc(
+                "session.import",
+                json!({
+                    "cwd": std::env::temp_dir(), "archive": offline["result"]["archive"]
+                }),
+            )
+            .await;
+        assert_ok(&imported);
+        let copy = imported["result"]["sessionId"].as_str().unwrap();
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId":copy}))
+                .await,
+        );
+        super::deletion::turn(&mut client, copy, "continue imported session").await;
+        cases.push((copy.to_owned(), 1, 3));
+    }
+    assert_ok(&client.rpc("session.attach", params.clone()).await);
+    let session = agent.get_session(&id).unwrap();
+    settled("restored idle", session.idle(ROOT_BRANCH_ID))
+        .await
+        .unwrap();
+    let events = branch_events(&session, ROOT_BRANCH_ID, ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == input.id))
+            .count(),
+        usize::from(!stopped)
+    );
+    super::deletion::turn(&mut client, &id, "continue").await;
+    let after = session.idle(ROOT_BRANCH_ID).await.unwrap();
+    drop((client, session));
+    unload_session(&server, &id).await;
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", params).await);
+    for (at, expected, turns) in [(before, 0, 1), (after, 1, 3)] {
+        let fork = client
+            .rpc("session.fork", json!({"sessionId":id,"at":at}))
+            .await;
+        assert_ok(&fork);
+        cases.push((
+            fork["result"]["sessionId"].as_str().unwrap().to_owned(),
+            expected,
+            turns,
+        ));
+    }
+    for (sid, expected, turns) in cases {
+        if sid != id {
+            assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+        }
+        let pending = client
+            .rpc(
+                "session.input.pending",
+                json!({"sessionId":sid,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await;
+        assert_eq!(pending["result"]["inputs"], json!([]), "{pending}");
+        let export = client.rpc("session.export", json!({"sessionId":sid})).await;
+        assert_ok(&export);
+        let events: Vec<dim_agent_types::AgentEvent> =
+            serde_json::from_value(export["result"]["archive"]["events"].clone()).unwrap();
+        assert_eq!(events.iter().filter(|e| e.id == input.id).count(), expected);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+                .count(),
+            turns
+        );
+        let controls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::InputWithdraw(d) if d.input_id == input.id => Some("withdraw"),
+                EventKind::InputApplied(d) if d.input_id == input.id => Some("applied"),
+                EventKind::InputConsumed(d) if d.input_id == input.id => Some("consumed"),
+                EventKind::InputDeleted(d) if d.input_id == input.id => Some("deleted"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            controls,
+            ["withdraw", "applied", "consumed"].repeat(expected)
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 async fn wait_committed_kind(line: &dim_agent_runtime::Line, from: u64, kind: &str) {
     settled(kind, async {
         loop {
