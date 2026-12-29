@@ -207,10 +207,29 @@ mod native_flow {
             assert!(
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
-            let mut message = message::Message::new(
-                "Compare [Image #1] with the note".into(),
-                vec![("note".into(), paths[1].clone())],
+            let mut plain = message::Message::new(
+                concat!(
+                    "[Image #1] [note](<blob:session-files/private-id/a b>)\n",
+                    "[Pasted text: /tmp/db.session-files/private-id/paste.txt (4 lines)]"
+                )
+                .into(),
+                false,
             );
+            plain.files.push(("note".into(), paths[1].clone()));
+            assert!(plain.write(&board));
+            let items = board.pasteboardItems().unwrap();
+            assert_eq!(items.len(), 1);
+            let item = items.objectAtIndex(0);
+            assert_eq!(item.types().len(), 1);
+            assert_eq!(
+                item.stringForType(&NSString::from_str("public.utf8-plain-text"))
+                    .unwrap()
+                    .to_string(),
+                "[Image #1] [note]\n[Pasted text: paste.txt (4 lines)]"
+            );
+            let mut message =
+                message::Message::new("Compare [Image #1] with the note".into(), true);
+            message.files.push(("note".into(), paths[1].clone()));
             message.images.push(("public.png", png.into_inner()));
             assert!(message.write(&board));
             let items = board.pasteboardItems().unwrap();

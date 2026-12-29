@@ -303,6 +303,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "e edit · b branch · f fork" => "e modifier · b branche · f fork",
         "[Copy]" => "[Copier]",
+        "[Copy with attachments]" => "[Copier avec pièces jointes]",
         "e edit" => "e modifier",
         "Fork the session before “{message}”?" => "Forker la session avant « {message} » ?",
         "Fork the session after the last turn?" => "Forker la session après le dernier tour ?",

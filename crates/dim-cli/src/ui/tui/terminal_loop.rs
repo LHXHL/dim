@@ -463,8 +463,8 @@ pub(super) fn run_terminal(
                         app.pick_overlay(row, &id);
                         dirty = true;
                     }
-                    MouseOutcome::CopyMessage { block, text } => {
-                        app.copy_user_message(block, text);
+                    MouseOutcome::CopyMessage { block, text, media } => {
+                        app.copy_user_message(block, text, media);
                         dirty = true;
                     }
                     MouseOutcome::Copy(text) => {

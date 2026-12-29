@@ -291,6 +291,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "e edit · b branch · f fork" => "e ubah · b cabang · f fork",
         "[Copy]" => "[Salin]",
+        "[Copy with attachments]" => "[Salin dengan lampiran]",
         "e edit" => "e ubah",
         "Fork the session before “{message}”?" => "Fork sesi sebelum “{message}”?",
         "Fork the session after the last turn?" => "Fork sesi setelah giliran terakhir?",

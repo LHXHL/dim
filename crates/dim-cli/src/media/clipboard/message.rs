@@ -1,8 +1,43 @@
 use dim_agent_types::{AgentEvent, EventKind, ReferencedAttachments, UserInput};
 use std::path::PathBuf;
 
+fn clipboard_text(mut text: String) -> String {
+    for (prefix, suffix) in [
+        ("[Pasted text: ", "paste.txt ("),
+        ("](<", ">)"),
+        ("](", ")"),
+    ] {
+        let mut start = 0;
+        while let Some(at) = text[start..].find(prefix) {
+            let from = start + at + prefix.len();
+            start = from;
+            let Some(end) = text[from..].find(suffix) else {
+                break;
+            };
+            let path = &text[from..from + end];
+            if path.contains('\n')
+                || !(path.starts_with("blob:session-files/")
+                    || path.contains(".session-files/")
+                    || path.contains(".session-files\\"))
+            {
+                continue;
+            }
+            if prefix == "[Pasted text: " {
+                text.replace_range(from..from + end, "");
+            } else {
+                start = from - prefix.len() + 1;
+                text.replace_range(start..from + end + suffix.len(), "");
+            }
+        }
+    }
+    text
+}
+
 pub(crate) struct Message {
     pub text: String,
+    pub submission_id: Option<String>,
+    #[cfg(target_os = "macos")]
+    media: bool,
     pub input: Option<UserInput>,
     pub files: Vec<(String, PathBuf)>,
     pub revision: Option<isize>,
@@ -13,11 +48,14 @@ pub(crate) struct Message {
 }
 
 impl Message {
-    pub fn new(text: String, files: Vec<(String, PathBuf)>) -> Self {
+    pub fn new(text: String, _media: bool) -> Self {
         Self {
-            text,
+            text: clipboard_text(text),
+            submission_id: None,
+            #[cfg(target_os = "macos")]
+            media: _media,
             input: None,
-            files,
+            files: Vec::new(),
             revision: revision(),
             #[cfg(target_os = "macos")]
             images: Vec::new(),
@@ -34,39 +72,29 @@ impl Message {
         branch: &str,
         sequence: u64,
     ) -> crate::Result<()> {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct History<'a> {
-            session_id: &'a str,
-            branch_id: &'a str,
-            after: u64,
-            through: u64,
-            limit: usize,
-        }
-        #[derive(serde::Deserialize)]
-        struct Page {
-            events: Vec<AgentEvent>,
-        }
+        use dim_client::{window::DisplayMode, wire::HistoryWindow};
         let mut client = dim_client::Client::connect(config).await?;
         if client.instance_id() != instance {
             return Ok(());
         }
-        let mut page: Page = client
-            .typed(
-                "session.history",
-                serde_json::to_value(History {
-                    session_id: session,
-                    branch_id: branch,
-                    after: sequence.saturating_sub(2),
-                    through: sequence,
-                    limit: 2,
-                })?,
-            )
-            .await?;
-        let Some(event) = page.events.pop().filter(|event| event.sequence == sequence) else {
-            return Ok(());
+        let (mut before, mut through) = (None, None);
+        let (event, preceding) = loop {
+            let params = DisplayMode::Legacy.page_params(session, branch, before, through, 128);
+            let page: HistoryWindow = client.typed("session.history", params).await?;
+            before = page.next(before, through)?;
+            through = Some(page.through);
+            let mut events = page.events.into_iter().rev();
+            if let Some(value) = events.find(|value| value["sequence"] == sequence) {
+                break (
+                    serde_json::from_value::<AgentEvent>(value)?,
+                    events.next().map(serde_json::from_value).transpose()?,
+                );
+            }
+            if before.is_none_or(|first| first <= sequence) {
+                return Ok(());
+            }
         };
-        let refs = ReferencedAttachments::preceding(&event, page.events.last())?;
+        let refs = ReferencedAttachments::preceding(&event, preceding.as_ref())?;
         let EventKind::InputMessage(mut data) = event.kind else {
             return Ok(());
         };
@@ -78,20 +106,13 @@ impl Message {
         };
         let shown = crate::projection::user_display(&input.content)
             .unwrap_or_else(|| crate::projection::user_text(&input.content));
-        if shown != self.text {
+        if clipboard_text(shown) != self.text {
             return Ok(());
         }
-        if self.files.is_empty()
-            && input
-                .content
-                .iter()
-                .all(|block| matches!(block, dim_agent_types::ContentBlock::Text { .. }))
-        {
-            return Ok(());
-        }
+        self.submission_id = data.submission_id;
         self.input = Some(input);
         #[cfg(target_os = "macos")]
-        if self.revision.is_some() {
+        if self.media && self.revision.is_some() {
             self.load_media(&mut client, session).await?;
         }
         Ok(())
@@ -206,6 +227,7 @@ impl Message {
         for path in self
             .files
             .iter()
+            .filter(|_| self.media)
             .map(|(_, path)| path)
             .chain(self.exports.iter().map(|(_, path)| path))
         {

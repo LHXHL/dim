@@ -2781,6 +2781,68 @@ const scenarios = [
     },
   },
   {
+    name: 'fullscreen_copy_steered_image',
+    area: 'input-queue',
+    title: 'Copying a steered input restores its original image on paste',
+    async run(tui) {
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+      const photo = path.join(tui.root, 'photo.png');
+      const turns = [];
+      await tui.setup({
+        config: {tuiDefaultSendMode: 'queue'},
+        respond(request) {
+          if (!request.tools?.length) return {text: 'Title'};
+          turns.push(lastMessage(request).content);
+          return turns.length === 1
+            ? {text: 'Waiting. '.repeat(50), chunkSize: 8, chunkDelayMs: 100}
+            : {text: ANSWER};
+        },
+      });
+      fs.writeFileSync(photo, Buffer.from(png, 'base64'));
+      const terminal = await tui.launch(['--fullscreen'], {
+        cols: 90, rows: 36, waitForComposer: true, env: {SSH_TTY: '/fixture/tty'},
+      });
+      terminal.send('Start a turn');
+      terminal.key('Enter');
+      await terminal.waitFor('working…');
+      terminal.send('Review this');
+      terminal.paste(photo);
+      await terminal.waitFor('[Image #1]');
+      terminal.key('Enter');
+      await terminal.waitFor('Queue (1)');
+      terminal.send('/queue');
+      terminal.key('Enter');
+      await terminal.waitFor('Held · awaiting application');
+      terminal.key('Enter');
+      await terminal.waitFor('No queued messages.');
+      terminal.key('Escape');
+      await terminal.waitFor(ANSWER);
+      await terminal.waitFor('Command Palette');
+      terminal.key('Escape');
+      terminal.key('Escape');
+      await terminal.waitFor('[Copy]');
+      const rows = terminal.capture({join: false}).split('\n');
+      const y = rows.findLastIndex(row => row.includes('[Copy]')) + 1;
+      assert(y > 0);
+      const x = rows[y - 1].indexOf('[Copy]') + 3;
+      const offset = terminal.raw().length;
+      terminal.bytes(Buffer.from(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`));
+      const copied = () => terminal.raw().slice(offset).match(/\]52;c;([A-Za-z0-9+/=]+)\x07/);
+      await waitUntil(copied, {describe: 'the steered message clipboard request'});
+      const text = Buffer.from(copied()[1], 'base64').toString();
+      assert.match(text, /^Review this\s*\[Image #1\]$/);
+      const count = turns.length;
+      terminal.send('Again: ');
+      terminal.paste(text.replaceAll('\n', '\r'));
+      await terminal.waitFor('Again: Review this');
+      terminal.key('Enter');
+      await waitUntil(() => turns.length > count, {describe: 'the resubmitted input'});
+      assert.equal(turns.at(-1).find(part => part.type === 'image_url')?.image_url.url,
+        'data:image/png;base64,' + png);
+      await exitWith(terminal);
+    },
+  },
+  {
     name: 'queue_holds_steers_and_deletes',
     area: 'input-queue',
     title: 'Queued input is held during a run, deleted, and steered through the panel',

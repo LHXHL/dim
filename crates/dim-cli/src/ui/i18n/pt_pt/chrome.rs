@@ -299,6 +299,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "e edit · b branch · f fork" => "e editar · b ramo · f fork",
         "[Copy]" => "[Copiar]",
+        "[Copy with attachments]" => "[Copiar com anexos]",
         "e edit" => "e editar",
         "Fork the session before “{message}”?" => "Fazer fork da sessão antes de “{message}”?",
         "Fork the session after the last turn?" => "Fazer fork da sessão após o último turno?",

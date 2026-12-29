@@ -655,7 +655,10 @@ impl App {
             (ComposerOutcome::Submit(text), ComposerTarget::Line(line_title)) => {
                 self.open_line(&text, line_title);
             }
-            (ComposerOutcome::SubmitDraft { text, parts }, ComposerTarget::Line(line_title)) => {
+            (
+                ComposerOutcome::SubmitDraft { text, parts, .. },
+                ComposerTarget::Line(line_title),
+            ) => {
                 if parts
                     .iter()
                     .any(|part| matches!(part, DraftPart::File { .. }))
@@ -683,7 +686,7 @@ impl App {
                 }
                 self.host.submit(text, mode, line, session);
             }
-            (ComposerOutcome::SubmitDraft { text, parts }, ComposerTarget::Message) => {
+            (ComposerOutcome::SubmitDraft { text, parts, files }, ComposerTarget::Message) => {
                 if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
                     self.preparing_draft = Some(PreparingDraft {
                         original: parts.clone(),
@@ -699,7 +702,12 @@ impl App {
                 if mode == SubmitMode::Queue && self.running() {
                     self.set_notice(t("Message queued"));
                 }
+                let submission_id = uuid::Uuid::new_v4().to_string();
+                if !files.is_empty() {
+                    self.sent_files.insert(submission_id.clone(), files);
+                }
                 self.host.send(Command::SubmitDraft {
+                    submission_id,
                     preparation: self
                         .preparing_draft
                         .as_ref()
@@ -783,7 +791,7 @@ impl App {
         }
     }
 
-    pub(super) fn copy_user_message(&mut self, index: usize, text: String) {
+    pub(super) fn copy_user_message(&mut self, index: usize, text: String, media: bool) {
         self.copying = None;
         self.copied = None;
         let Some(Block::User {
@@ -796,13 +804,7 @@ impl App {
         else {
             return;
         };
-        let files = self
-            .composer
-            .sent_files
-            .get(original.trim())
-            .cloned()
-            .unwrap_or_default();
-        let mut message = CopiedMessage::new(text, files);
+        let mut message = CopiedMessage::new(text, media);
         if let (Some(target), Some(cut)) = (&self.target, cut)
             && !self.shows_member()
             && (display.is_some() || original.contains("](") || original.contains("[Pasted text:"))
@@ -829,12 +831,15 @@ impl App {
         }
     }
 
-    pub(super) fn finish_copy(&mut self, message: CopiedMessage) {
+    pub(super) fn finish_copy(&mut self, mut message: CopiedMessage) {
         if message.revision != clipboard_revision() {
             return;
         }
-        #[cfg(target_os = "macos")]
-        let mut message = message;
+        if let Some(id) = &message.submission_id
+            && let Some(files) = self.sent_files.get(id)
+        {
+            message.files.clone_from(files);
+        }
         #[cfg(target_os = "macos")]
         if message.revision.is_some()
             && objc2::rc::autoreleasepool(|_| {

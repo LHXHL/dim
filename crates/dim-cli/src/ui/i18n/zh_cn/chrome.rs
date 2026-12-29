@@ -265,6 +265,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "e edit · b branch · f fork" => "e 编辑 · b 分支 · f 派生",
         "[Copy]" => "[复制]",
+        "[Copy with attachments]" => "[复制含附件]",
         "e edit" => "e 编辑",
         "Fork the session before “{message}”?" => "在“{message}”之前派生会话？",
         "Fork the session after the last turn?" => "在最近一个回合之后派生会话？",

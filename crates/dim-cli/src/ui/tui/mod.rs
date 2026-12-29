@@ -358,6 +358,7 @@ struct App {
     clipboard: Option<ClipboardRead>,
     copying: Option<tokio::sync::oneshot::Receiver<CopiedMessage>>,
     copied: Option<CopiedMessage>,
+    sent_files: HashMap<String, Vec<(String, PathBuf)>>,
     image_read: Option<ImageRead>,
     terminal_clipboard: bool,
     clipboard_reads: u64,
@@ -567,6 +568,7 @@ impl App {
             clipboard: None,
             copying: None,
             copied: None,
+            sent_files: HashMap::new(),
             image_read: None,
             terminal_clipboard: false,
             clipboard_reads: 0,
@@ -1620,9 +1622,18 @@ impl Document for App {
         }
     }
 
-    fn copy_message(&self, index: usize) -> Option<&str> {
+    fn copy_message(&self, index: usize) -> Option<(&str, bool)> {
         match &self.active_history()[index] {
-            Block::User { text, display, .. } => Some(display.as_deref().unwrap_or(text)),
+            Block::User {
+                text, display, cut, ..
+            } => {
+                let media = cfg!(target_os = "macos")
+                    && cut.is_some()
+                    && !self.shows_member()
+                    && (display.is_some() || text.contains("](") || text.contains("[Pasted text:"))
+                    && !crate::media::clipboard::terminal::native_unreachable();
+                Some((display.as_deref().unwrap_or(text), media))
+            }
             _ => None,
         }
     }

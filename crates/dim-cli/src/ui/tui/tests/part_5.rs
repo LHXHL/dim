@@ -1592,14 +1592,42 @@ fn fullscreen_copies_the_clicked_message_with_its_attachment_markers() {
                 row: row as u16,
             };
             full.mouse(mouse(MouseKind::Press), &drawn.app);
-            let MouseOutcome::CopyMessage { block, text } =
-                full.mouse(mouse(MouseKind::Release), &drawn.app)
+            let MouseOutcome::CopyMessage {
+                block,
+                text,
+                media: false,
+            } = full.mouse(mouse(MouseKind::Release), &drawn.app)
             else {
                 panic!("expected the clicked message");
             };
             let index = copied.len();
             assert_eq!(drawn.app.cut(block), Some((index * 3) as u64));
-            let mut message = CopiedMessage::new(text.clone(), Vec::new());
+            if cfg!(target_os = "macos") && !crate::media::clipboard::terminal::native_unreachable()
+            {
+                let column = line.find("[Copy with attachments]").unwrap() as u16;
+                full.mouse(
+                    MouseEvent {
+                        column,
+                        ..mouse(MouseKind::Press)
+                    },
+                    &drawn.app,
+                );
+                assert_eq!(
+                    full.mouse(
+                        MouseEvent {
+                            column,
+                            ..mouse(MouseKind::Release)
+                        },
+                        &drawn.app
+                    ),
+                    MouseOutcome::CopyMessage {
+                        block,
+                        text: text.clone(),
+                        media: true
+                    }
+                );
+            }
+            let mut message = CopiedMessage::new(text.clone(), false);
             let original: Vec<dim_agent_types::ContentBlock> =
                 serde_json::from_value(serde_json::json!(messages[index])).unwrap();
             message.input = Some(dim_agent_types::UserInput {

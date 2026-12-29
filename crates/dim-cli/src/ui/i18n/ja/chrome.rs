@@ -291,6 +291,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "e edit · b branch · f fork" => "e 編集 · b ブランチ · f フォーク",
         "[Copy]" => "[コピー]",
+        "[Copy with attachments]" => "[添付ファイル付きでコピー]",
         "e edit" => "e 編集",
         "Fork the session before “{message}”?" => {
             "「{message}」の前でセッションをフォークしますか？"
