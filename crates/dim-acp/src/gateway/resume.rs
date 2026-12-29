@@ -2595,16 +2595,21 @@ impl Gateway {
             let mut created_id = None;
             let result = async {
                 let cwd = canonical(&path).await?;
-                let listed: Vec<SessionInfo> = rpc
-                    .typed(
-                        if rpc.supports("session.summaries") {
-                            "session.summaries"
-                        } else {
-                            "session.list"
-                        },
-                        json!({}),
+                #[derive(Serialize)]
+                struct Summaries {
+                    archived: &'static str,
+                }
+                let (method, args) = if rpc.supports("session.summaries") {
+                    (
+                        "session.summaries",
+                        encode_native(Summaries {
+                            archived: "include",
+                        })?,
                     )
-                    .await?;
+                } else {
+                    ("session.list", json!({}))
+                };
+                let listed: Vec<SessionInfo> = rpc.typed(method, args).await?;
                 let Some(found) = listed.into_iter().find(|s| s.session_id == source) else {
                     return Err(v2::Error::session_not_found(source).into());
                 };

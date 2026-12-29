@@ -1956,3 +1956,54 @@ async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_accepts_archived_source_session_on_real_server() {
+    let home = temp_dir("acp-fork-archived-");
+    let cwd = home.path().canonicalize().unwrap();
+    let other_dir = temp_dir("acp-fork-archived-other-");
+    let other_cwd = other_dir.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let p = reasoning_provider(&mut native, BASE).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd": cwd, "model": {"provider": p, "modelId": "beta"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let archived = native
+        .rpc("session.archive", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&archived);
+    assert!(archived["result"]["archivedAt"].as_u64().is_some());
+
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let listed = peer.ok("session/list", json!({"cwd": cwd})).await;
+    assert_eq!(listed["sessions"], json!([]), "{listed}");
+
+    peer.error(
+        "session/fork",
+        json!({"sessionId": sid, "cwd": other_cwd}),
+        -32602,
+    )
+    .await;
+
+    let forked = peer
+        .ok("session/fork", json!({"sessionId": sid, "cwd": cwd}))
+        .await;
+    let fork_id = forked["sessionId"].as_str().unwrap();
+    assert_ne!(fork_id, sid);
+    assert_eq!(
+        option(&forked, "model")["currentValue"],
+        format!("{p}/beta"),
+        "{forked}"
+    );
+    peer.ok("session/list", json!({"cwd": cwd})).await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

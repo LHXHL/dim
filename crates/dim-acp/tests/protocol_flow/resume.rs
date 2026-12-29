@@ -6291,3 +6291,81 @@ async fn v2_fork_without_changes_emits_no_extra_updates_and_queues_prompt_during
     assert_eq!(accepted["result"]["messageId"], "m1");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_fork_includes_archived_sources_in_summaries_lookup() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let other = std::env::current_dir().unwrap();
+    let models = json!({"models":[
+        {"providerId":"plain","model":{"id":"alpha","name":"Alpha"}}
+    ]});
+    let tree =
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":5}]});
+
+    h.request(
+        2,
+        "session/fork",
+        json!({"sessionId":"archived-src","cwd":other}),
+    )
+    .await;
+    let lookup = c.call("session.summaries").await;
+    assert_eq!(lookup["params"], json!({"archived":"include"}), "{lookup}");
+    c.ok(&lookup, json!([{"sessionId":"archived-src","cwd":cwd}]));
+    assert_eq!(h.answer(2).await["error"]["code"], -32602);
+
+    h.request(
+        3,
+        "session/fork",
+        json!({"sessionId":"archived-src","cwd":cwd}),
+    )
+    .await;
+    let lookup = c.call("session.summaries").await;
+    assert_eq!(lookup["params"], json!({"archived":"include"}), "{lookup}");
+    c.ok(&lookup, json!([{"sessionId":"archived-src","cwd":cwd}]));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":5,"turn":null}),
+    )
+    .await;
+    let fork_call = c.call("session.fork").await;
+    assert_eq!(
+        fork_call["params"],
+        json!({"sessionId":"archived-src","at":5})
+    );
+    c.ok(&fork_call, json!({"sessionId":"forked-archived"}));
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"plain","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([])).await;
+    c.answer(
+        "session.model.get",
+        json!({"branchId":"main","through":5,"configuration":{"model":{"providerId":"plain","modelId":"alpha"}}}),
+    )
+    .await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("session.branches", tree.clone()).await;
+
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3, "{reply}");
+    assert_eq!(reply["result"]["sessionId"], "forked-archived");
+
+    c.answer(
+        "session.attach",
+        json!({"sequence":5,"model":{"providerId":"plain","modelId":"alpha"}}),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
