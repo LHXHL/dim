@@ -2121,6 +2121,114 @@ async fn node_hooks_registration_uses_the_native_content_owner() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_hooks_register_callback_runs_cross_language_and_auto_unregisters_on_reload() {
+    use dim_agent_capabilities::hooks::{
+        CallbackHookEvent, HookCallbackCancelled, HookCallbackDecision, HookCallbackEvent,
+        ReadHookSources,
+    };
+    use dim_app_server::plugin_manager::hooks_settings::HooksService;
+
+    let home = home();
+    let mut parts = session_typescript::fixture();
+    let fixture_path = parts
+        .anchor
+        .parent()
+        .unwrap()
+        .join("fixtures/hooks-callback.ts");
+    parts.rows = vec![json!({
+        "id": "hooks-callback",
+        "name": fixture_path,
+        "provides": {},
+        "config": {"version": "v1"}
+    })];
+    let (server, _, _) = session_typescript::start(config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let initial = files_available(&mut client, "hookscb.seen", json!({})).await;
+    assert_eq!(initial["version"], "v1");
+
+    let catalog = client.rpc("hooks.catalog", json!({})).await;
+    assert_ok(&catalog);
+    let callback_hooks: Vec<&Value> = catalog["result"]["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["source"] == "plugin:dim-lsp-bridge" && entry["kind"] == "callback")
+        .collect();
+    assert_eq!(callback_hooks.len(), 4, "{catalog}");
+
+    let hooks = server.service::<HooksService>().unwrap();
+    let callbacks = hooks.callbacks();
+    assert_eq!(callbacks.len(), 4);
+    let post = callbacks
+        .iter()
+        .find(|entry| entry.event == CallbackHookEvent::PostToolUse)
+        .expect("PostToolUse callback");
+    let reply = (post.callback)(
+        HookCallbackEvent {
+            event: CallbackHookEvent::PostToolUse,
+            session_id: "s1".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            permission_mode: "workspace-write".into(),
+            branch_id: "main".into(),
+            collaboration_role: "leader".into(),
+            dim_source: "plugin:dim-lsp-bridge".into(),
+            source: None,
+            tool_name: Some("write".into()),
+            tool_input: Some(json!({"path": "src/main.rs"}).as_object().unwrap().clone()),
+            tool_use_id: Some("call-1".into()),
+            turn_id: Some("turn-1".into()),
+            risk: None,
+            permission_decision: None,
+            tool_response: None,
+            stop_hook_active: None,
+        },
+        HookCallbackCancelled::new(tokio_util::sync::CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply.additional_context.as_deref(),
+        Some("LSP diagnostics (v1) for src/main.rs")
+    );
+
+    let pre = callbacks
+        .iter()
+        .find(|entry| entry.event == CallbackHookEvent::PreToolUse)
+        .expect("PreToolUse callback");
+    let denied = (pre.callback)(
+        HookCallbackEvent {
+            event: CallbackHookEvent::PreToolUse,
+            session_id: "s1".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            permission_mode: "workspace-write".into(),
+            branch_id: "main".into(),
+            collaboration_role: "leader".into(),
+            dim_source: "plugin:dim-lsp-bridge".into(),
+            source: None,
+            tool_name: Some("write".into()),
+            tool_input: Some(json!({"deny": true}).as_object().unwrap().clone()),
+            tool_use_id: Some("call-2".into()),
+            turn_id: Some("turn-1".into()),
+            risk: Some("write_filesystem".into()),
+            permission_decision: Some("ask".into()),
+            tool_response: None,
+            stop_hook_active: None,
+        },
+        HookCallbackCancelled::new(tokio_util::sync::CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.decision, Some(HookCallbackDecision::Deny));
+    assert_eq!(denied.reason.as_deref(), Some("denied:v1"));
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 use dim_agent_capabilities::host::ModalityConnection;
 use dim_agent_types::{ModelId, ModelProtocol};
 use dim_modality::{

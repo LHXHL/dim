@@ -1015,6 +1015,30 @@ void branch.sessionScope.call({ service: 'toolRegistry', method: 'register', arg
 void branch.sessionScope.call({ service: 'toolRegistry', method: 'adopt', args: [[], []] });
 // @ts-expect-error toolRegistry.run carries cancellation and is not routable.
 void branch.sessionScope.call({ service: 'toolRegistry', method: 'run', args: [{ adoption: 'a', call: { id: 'c', name: 'x', input: {} }, caller: { turnId: 't', requestId: 'r', branchId: 'main' } }] });
+declare const hooksService: import('dimcode/plugin').HooksService;
+await hooksService.registerCallback(
+  {
+    plugin: 'dim-lsp-bridge',
+    event: 'PostToolUse',
+    matcher: 'write|edit',
+    timeoutMs: 3000,
+    onFailure: 'continue',
+  },
+  async (event, cbCancelled) => {
+    const wait: Promise<void> = cbCancelled();
+    const pathValue = event.toolInput?.path;
+    void [wait, pathValue];
+    return { additionalContext: 'ok' };
+  },
+);
+await hooksService.registerCallback(
+  { plugin: 'guard', event: 'PreToolUse', onFailure: 'block' },
+  async () => ({ decision: 'deny', reason: 'nope' }),
+);
+// @ts-expect-error registerCallback only accepts PreToolUse, PostToolUse, SessionStart, or Stop.
+void hooksService.registerCallback({ plugin: 'bad', event: 'Notification' }, async () => ({}));
+// @ts-expect-error registerCallback replies cannot mutate ToolResult via updatedToolOutput.
+void hooksService.registerCallback({ plugin: 'bad', event: 'PostToolUse' }, async () => ({ updatedToolOutput: 'nope' }));
 void [checked, checkErrCode, checkRegErrCode, composedGuide, observedGuide, routedGuide, guideErrCode, guideObsErrCode, sourcesSnapshot, observedSources, routedSourcesView, sourcesObsErrCode, toolDecls, toolSources, toolMode, effectiveToolMode, routedDecls, routedMode, toolErrCode];
 `);
   const uiFixture = path.join(directory, 'ui.mts');

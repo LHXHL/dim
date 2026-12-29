@@ -1,4 +1,4 @@
-use super::document::HooksDocument;
+use super::document::{HookCallbackRegistration, HooksDocument};
 use crate::host::{CancelledFn, HostError, HostFuture, read_until_cancelled};
 use std::{
     fmt,
@@ -92,10 +92,31 @@ mod option_path {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookTruncationEvent {
+    pub source: HookSourceId,
+    pub event: String,
+    pub bytes: usize,
+    pub limit_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookTruncationSummary {
+    pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<HookTruncationEvent>,
+}
+
 pub trait ReadHookSources: Send + Sync + 'static {
     fn sources(&self, cwd: &Path, cancel: CancellationToken)
     -> HostFuture<'_, HookSourcesSnapshot>;
     fn home(&self) -> Option<PathBuf>;
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        Vec::new()
+    }
+    fn record_truncation(&self, _truncation: HookTruncationEvent) {}
 }
 
 pub struct HookSources {
@@ -137,6 +158,14 @@ impl HookSources {
 
 pub(crate) fn hook_sources_home(sources: &HookSources) -> Option<PathBuf> {
     sources.reader.home()
+}
+
+pub(crate) fn hook_source_callbacks(sources: &HookSources) -> Vec<HookCallbackRegistration> {
+    sources.reader.callbacks()
+}
+
+pub(crate) fn record_hook_truncation(sources: &HookSources, truncation: HookTruncationEvent) {
+    sources.reader.record_truncation(truncation);
 }
 
 pub(crate) async fn read_hook_sources(
