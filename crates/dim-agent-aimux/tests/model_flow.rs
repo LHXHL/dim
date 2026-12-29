@@ -871,10 +871,24 @@ async fn anthropic_output_limits_never_dispatch_an_unclosed_tool() {
             output_failure(&events).is_some_and(|error| error.contains("max_tokens")),
             "{events:?}"
         );
-        assert!(!events.iter().any(|event| matches!(
-            event.kind,
-            EventKind::ToolCall(_) | EventKind::ToolResult(_)
-        )));
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            EventKind::ModelOutputEnd(data) if matches!(&data.outcome,
+                ModelOutputOutcome::Failed { failure: Some(failure), .. }
+                    if failure.kind == ModelFailureKind::OutputLimit))));
+        for event in &events {
+            match &event.kind {
+                EventKind::ToolCall(_) => panic!("truncated call was dispatched"),
+                EventKind::ToolResult(data) => {
+                    assert!(data.call_event_id.is_none());
+                    assert!(
+                        data.results
+                            .iter()
+                            .all(|entry| entry.result.is_error == Some(true))
+                    );
+                }
+                _ => {}
+            }
+        }
         session.close().await.unwrap();
     }
     assert_eq!(server.endpoint.requests.lock().unwrap().len(), 2);
