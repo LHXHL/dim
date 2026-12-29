@@ -1149,7 +1149,7 @@ async fn snapshot(
         question_through: HashMap::new(),
         usage_pending: None,
         usage_again: false,
-        usage_sent: false,
+        client_has_usage: false,
         usage_scope: None,
         title_revision: None,
         subagents: Default::default(),
@@ -2539,6 +2539,7 @@ impl Gateway {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();
                     }
+                    session.client_has_usage = true;
                     session.usage_scope = self
                         .declarations
                         .usage

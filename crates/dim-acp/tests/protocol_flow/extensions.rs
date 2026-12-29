@@ -2788,3 +2788,173 @@ async fn v2_stale_usage_read_across_close_and_resume_does_not_revert_or_drop_ref
     assert_eq!(followup_update["params"]["update"]["used"], 700);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_cold_resume_clears_unconfigured_usage_and_null_goal_while_new_session_stays_silent() {
+    for replay in [false, true] {
+        let server = ExtServer {
+            usage: Some(Err("context_not_configured")),
+            goal: Some(Ok(json!({"branchId": "main", "through": 0, "goal": null}))),
+            ..Default::default()
+        };
+        let (mut h, mut c, _) = init_ext(
+            Some(json!({"ai.lody/goal": {"version": 1}})),
+            false,
+            &server,
+        )
+        .await;
+        let mut resume_params = json!({"sessionId": "session", "cwd": "/tmp"});
+        if replay {
+            resume_params["replayFrom"] = json!({"type": "start"});
+        }
+        h.request(2, "session/resume", resume_params).await;
+        let (resumed, before_reply) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+            match call["method"].as_str().unwrap_or_default() {
+                "session.attach" => {
+                    c.ok(&call, json!({"sequence": 0}));
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(0));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 0, "turn": null}),
+                    );
+                    true
+                }
+                "session.history" => {
+                    c.ok(&call, page(0, json!([])));
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+        assert!(resumed["result"].is_object(), "replay={replay}: {resumed}");
+        let goal_frames: Vec<_> = before_reply
+            .iter()
+            .filter(|f| {
+                f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                    && f["params"]["update"]["_meta"].get("ai.lody/goal") == Some(&Value::Null)
+            })
+            .collect();
+        assert_eq!(
+            goal_frames.len(),
+            1,
+            "cold resume (replay={replay}) must clear goal with null: {before_reply:?}"
+        );
+        assert!(goal_frames[0]["params"]["update"].get("title").is_none());
+
+        let (cleared, _) = tokio::time::timeout(
+            Duration::from_secs(30),
+            drive_until_frame(&mut h, &mut c, &server, |f| {
+                f["params"]["update"]["sessionUpdate"] == "usage_update"
+            }),
+        )
+        .await
+        .expect("cold resume must clear usage when context is unconfigured");
+        let update = &cleared["params"]["update"];
+        assert_eq!(update.get("used"), Some(&Value::Null), "{cleared}");
+        assert_eq!(update.get("size"), Some(&Value::Null), "{cleared}");
+
+        c.event("main", turn("t1", 1, Some("done")));
+        h.request(3, "session/list", json!({})).await;
+        let (list, after_second) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+            if call["method"] == "session.list" {
+                c.ok(&call, json!([]));
+                return true;
+            }
+            false
+        })
+        .await;
+        assert!(list["result"]["sessions"].is_array(), "{list}");
+        assert!(
+            !after_second
+                .iter()
+                .any(|f| f["params"]["update"]["sessionUpdate"] == "usage_update"),
+            "second unconfigured read (replay={replay}) must not repeat null usage: {after_second:?}"
+        );
+        h.finish().await;
+    }
+
+    let server = ExtServer {
+        usage: Some(Err("context_read_failed")),
+        ..Default::default()
+    };
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    let (resumed, _) =
+        drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+            match call["method"].as_str().unwrap_or_default() {
+                "session.attach" => {
+                    c.ok(&call, json!({"sequence": 0}));
+                    true
+                }
+                "session.branches" => {
+                    c.ok(&call, single_branch_directory(0));
+                    true
+                }
+                "session.turn.get" => {
+                    c.ok(
+                        &call,
+                        json!({"branchId": "main", "through": 0, "turn": null}),
+                    );
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+    assert!(resumed["result"].is_object(), "{resumed}");
+    h.request(3, "session/list", json!({})).await;
+    let (list, after_error) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    assert!(
+        !after_error
+            .iter()
+            .any(|f| f["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "non-unconfigured usage read error must not clear client reading: {after_error:?}"
+    );
+    h.finish().await;
+
+    let server = ExtServer {
+        usage: Some(Err("context_not_configured")),
+        ..Default::default()
+    };
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    let (opened, during_open) = open_new_ext(&mut h, &mut c, 2, &server).await;
+    assert!(opened["result"]["sessionId"].is_string(), "{opened}");
+    h.request(3, "session/list", json!({})).await;
+    let (list, after_open) = drive_until_reply(&mut h, &mut c, 3, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    assert!(
+        !during_open
+            .iter()
+            .chain(&after_open)
+            .any(|f| f["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "new session with unconfigured context must not emit null usage"
+    );
+    h.finish().await;
+}

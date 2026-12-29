@@ -658,7 +658,7 @@ struct Session {
     question_through: HashMap<String, u64>,
     usage_pending: Option<u64>,
     usage_again: bool,
-    usage_sent: bool,
+    client_has_usage: bool,
     usage_scope: Option<crate::lody::UsageScope>,
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
@@ -3141,7 +3141,7 @@ impl Gateway {
                             question_through: HashMap::new(),
                             usage_pending: None,
                             usage_again: false,
-                            usage_sent: false,
+                            client_has_usage: false,
                             usage_scope: self.declarations.usage.then(|| {
                                 loading
                                     .previous
@@ -5687,7 +5687,7 @@ impl Gateway {
             && !self.resumes.contains_key(id)
             && session.removal.is_none()
             && !self.closing.contains_key(id);
-        let sent = session.usage_sent;
+        let client_has_usage = session.client_has_usage;
         if current && settled {
             match result {
                 Ok(value) => {
@@ -5701,12 +5701,12 @@ impl Gateway {
                             ),
                         )?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
-                            session.usage_sent = true;
+                            session.client_has_usage = true;
                         }
                     }
                 }
                 Err(error) if context_not_configured(&error) => {
-                    if sent {
+                    if client_has_usage {
                         self.update_v2(
                             id,
                             v2::SessionUpdate::UsageUpdate(
@@ -5716,7 +5716,7 @@ impl Gateway {
                             ),
                         )?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
-                            session.usage_sent = false;
+                            session.client_has_usage = false;
                         }
                     }
                 }
