@@ -8,16 +8,20 @@ use super::sandbox_policy::{
 };
 pub(crate) use super::sandbox_policy::{normalize_path_key, strip_verbatim_prefix};
 use super::{
-    HostPlatform, ProcessSpec, ProcessSpecError, ProcessTree, PtyProcessTree, PtySize,
-    SandboxBackend, SandboxGrant, SandboxTemporary, SpawnStdin, TemporaryDirectory, env_var,
+    HostPlatform, ProcessSpec, ProcessSpecError, ProcessTree, SandboxBackend, SandboxGrant,
+    SandboxTemporary, SpawnStdin, TemporaryDirectory, env_var,
 };
+#[cfg(feature = "pty")]
+use super::{PtyProcessTree, PtySize};
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
-pub(crate) use write_restricted::process::{SandboxedConPty, SandboxedProcess};
+#[cfg(feature = "pty")]
+pub(crate) use write_restricted::process::SandboxedConPty;
+pub(crate) use write_restricted::process::SandboxedProcess;
 
 pub(crate) const WINDOWS_WRITE_RESTRICTED_REASON: &str = "Legacy Windows write-only sandbox is active; sensitive-read masking and kernel network-off require Windows 11 container isolation";
 
@@ -351,6 +355,7 @@ pub(crate) fn spawn_tree(
     }
 }
 
+#[cfg(feature = "pty")]
 pub(crate) fn spawn_pty(
     spec: ProcessSpec,
     launch: WindowsSandboxLaunch,

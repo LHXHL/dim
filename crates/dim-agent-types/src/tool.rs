@@ -379,6 +379,46 @@ pub struct ToolFileChangeDeclaration {
     pub post_execute_paths: Option<ToolFilePathSelector>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRisk {
+    ReadFilesystem,
+    WriteFilesystem,
+    ExecuteProcess,
+    Network,
+    Session,
+}
+
+impl ToolRisk {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadFilesystem => "read_filesystem",
+            Self::WriteFilesystem => "write_filesystem",
+            Self::ExecuteProcess => "execute_process",
+            Self::Network => "network",
+            Self::Session => "session",
+        }
+    }
+}
+
+impl std::fmt::Display for ToolRisk {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl From<ToolRisk> for PermissionRisk {
+    fn from(risk: ToolRisk) -> Self {
+        match risk {
+            ToolRisk::ReadFilesystem => Self::ReadFilesystem,
+            ToolRisk::WriteFilesystem => Self::WriteFilesystem,
+            ToolRisk::ExecuteProcess => Self::ExecuteProcess,
+            ToolRisk::Network => Self::Network,
+            ToolRisk::Session => Self::Session,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolDefinition {
@@ -404,6 +444,24 @@ pub struct ToolDefinition {
         deserialize_with = "crate::optional_non_null"
     )]
     pub file_changes: Option<ToolFileChangeDeclaration>,
+}
+
+impl ToolDefinition {
+    pub fn with_risk(mut self, risk: ToolRisk) -> Self {
+        self.risk = Some(risk.as_str().to_owned());
+        self
+    }
+
+    pub fn parsed_risk(&self) -> Option<ToolRisk> {
+        match self.risk.as_deref() {
+            Some("read_filesystem") => Some(ToolRisk::ReadFilesystem),
+            Some("write_filesystem") => Some(ToolRisk::WriteFilesystem),
+            Some("execute_process") => Some(ToolRisk::ExecuteProcess),
+            Some("network") => Some(ToolRisk::Network),
+            Some("session") => Some(ToolRisk::Session),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -584,5 +642,61 @@ impl ToolEffect {
             }
             other => other.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_risk_serializes_and_aligns_with_permission_risk() {
+        let cases = [
+            (
+                ToolRisk::ReadFilesystem,
+                "read_filesystem",
+                PermissionRisk::ReadFilesystem,
+            ),
+            (
+                ToolRisk::WriteFilesystem,
+                "write_filesystem",
+                PermissionRisk::WriteFilesystem,
+            ),
+            (
+                ToolRisk::ExecuteProcess,
+                "execute_process",
+                PermissionRisk::ExecuteProcess,
+            ),
+            (ToolRisk::Network, "network", PermissionRisk::Network),
+            (ToolRisk::Session, "session", PermissionRisk::Session),
+        ];
+        for (risk, expected, permission) in cases {
+            assert_eq!(risk.as_str(), expected);
+            assert_eq!(risk.to_string(), expected);
+            assert_eq!(PermissionRisk::from(risk), permission);
+            assert_eq!(PermissionRisk::of(Some(risk.as_str())), permission);
+            let encoded = serde_json::to_value(risk).unwrap();
+            assert_eq!(encoded, serde_json::Value::String(expected.into()));
+            assert_eq!(serde_json::from_value::<ToolRisk>(encoded).unwrap(), risk);
+
+            let definition = ToolDefinition {
+                name: "sample".into(),
+                description: "Sample tool".into(),
+                input_schema: serde_json::from_value(serde_json::json!({"type": "object"}))
+                    .unwrap(),
+                source: ToolSource::Builtin,
+                risk: None,
+                metadata: None,
+                file_changes: None,
+            }
+            .with_risk(risk);
+            assert_eq!(definition.risk.as_deref(), Some(expected));
+            assert_eq!(definition.parsed_risk(), Some(risk));
+            let wire = serde_json::to_value(&definition).unwrap();
+            assert_eq!(wire["risk"], serde_json::Value::String(expected.into()));
+            let decoded: ToolDefinition = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded, definition);
+        }
+        assert!(serde_json::from_value::<ToolRisk>(serde_json::json!("read-only")).is_err());
     }
 }

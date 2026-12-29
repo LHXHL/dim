@@ -1095,13 +1095,11 @@ impl AgentBuilder {
             },
         )
     }
-    #[cfg(feature = "testing")]
     pub(crate) fn with_own_registry(&self) -> Self {
         let mut builder = self.clone();
         builder.assembly.parts = Arc::default();
         builder
     }
-    #[cfg(feature = "testing")]
     pub(crate) fn opening_timeout(&self) -> Duration {
         self.assembly.startup_timeout
     }

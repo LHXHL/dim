@@ -6,12 +6,13 @@ pub struct PtySize {
     pub rows: u16,
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "pty", windows))]
 pub(super) enum WindowsPty {
     Native(windows_sandbox::mxc::NativeConPty),
     Sandboxed(windows_sandbox::SandboxedConPty),
 }
 
+#[cfg(feature = "pty")]
 pub struct PtyProcessTree {
     #[cfg(unix)]
     pub(super) child: Box<dyn portable_pty::Child + Send>,
@@ -31,6 +32,7 @@ pub struct PtyProcessTree {
     pub(super) temporary: Option<SandboxTemporary>,
 }
 
+#[cfg(feature = "pty")]
 impl PtyProcessTree {
     #[cfg(windows)]
     pub(crate) fn from_windows_sandboxed(
@@ -246,7 +248,7 @@ impl PtyProcessTree {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "pty", unix))]
 impl Drop for PtyProcessTree {
     fn drop(&mut self) {
         if !self.terminated && !self.released() {
@@ -255,12 +257,41 @@ impl Drop for PtyProcessTree {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(all(feature = "pty", windows))]
 impl Drop for PtyProcessTree {
     fn drop(&mut self) {
         if self.released() {
             self.job.keep_processes();
         }
+    }
+}
+
+#[cfg(not(feature = "pty"))]
+pub struct PtyProcessTree;
+
+#[cfg(not(feature = "pty"))]
+impl PtyProcessTree {
+    pub fn write(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY support requires the `pty` feature",
+        ))
+    }
+    pub fn resize(&self, _: PtySize) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY support requires the `pty` feature",
+        ))
+    }
+    #[cfg(test)]
+    pub(crate) fn job_pid(&self, _: u32) -> io::Result<u32> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY support requires the `pty` feature",
+        ))
+    }
+    pub(crate) fn kill_foreground_group(&self) -> Option<u32> {
+        None
     }
 }
 
