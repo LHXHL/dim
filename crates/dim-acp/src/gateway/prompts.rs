@@ -685,6 +685,12 @@ impl State {
                 progress_through: r.progress_through,
                 stop: SubmissionStop::Idle,
             }));
+        state
+            .submitted
+            .extend(self.submissions.iter().filter_map(|r| {
+                let id = r.phase.input()?;
+                self.submitted.get(id).cloned()
+            }));
         state.awaiting_receipt.extend(
             self.awaiting_receipt
                 .iter()
@@ -771,22 +777,25 @@ impl State {
         });
     }
 
+    fn replace_input(&mut self, previous: &str, next: &str) {
+        if self.submitted.remove(previous) {
+            self.submitted.insert(next.to_owned());
+        }
+        for receipt in self.awaiting_receipt.values_mut() {
+            if receipt.input.as_deref() == Some(previous) {
+                receipt.input = Some(next.to_owned());
+            }
+        }
+    }
+
     pub(super) fn observe_submission(&mut self, branch: &str, event: &Event) {
         if matches!(event.content, EventContent::TurnEnd(_)) {
             self.retire_consumed(branch, event.sequence);
         }
         if let EventContent::InputDeleted(d) = &event.content {
             self.stop_progress(branch, event.sequence, Some(&d.input_id));
-            let submitted = self.submitted.remove(&d.input_id);
             if let Some(next) = &d.replaced_by {
-                if submitted {
-                    self.submitted.insert(next.clone());
-                }
-                for receipt in self.awaiting_receipt.values_mut() {
-                    if receipt.input.as_ref() == Some(&d.input_id) {
-                        receipt.input = Some(next.clone());
-                    }
-                }
+                self.replace_input(&d.input_id, next);
                 for r in &mut self.submissions {
                     if r.branch == branch
                         && let Phase::Queued(id, _) = &r.phase
@@ -796,6 +805,7 @@ impl State {
                     }
                 }
             } else {
+                self.submitted.remove(&d.input_id);
                 for r in &mut self.submissions {
                     if r.branch == branch && r.phase.input() == Some(&d.input_id) {
                         r.finish();
@@ -1975,6 +1985,18 @@ impl Gateway {
                     }
                     return self.drive_v2(id);
                 };
+                if let Ok(Delivery::Found(r) | Delivery::Submitted(r)) = &result
+                    && let Some(next) = &r.replaced_by
+                {
+                    v.replace_input(&r.event.id, next);
+                    if let Some(input) = &v.pending[i].input
+                        && input.id != r.event.id
+                        && input.id != *next
+                    {
+                        let previous = input.id.clone();
+                        v.replace_input(&previous, next);
+                    }
+                }
                 let p = &mut v.pending[i];
                 let token = p.token;
                 p.sent = p.written();

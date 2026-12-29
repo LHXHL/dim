@@ -209,32 +209,145 @@ async fn closing_during_cancel_keeps_both_promotions_out_of_the_next_turn() {
     relay.forward.await.unwrap();
 }
 
-async fn cancel_after_returning_to_compaction(reconnect: bool) {
+async fn idle_child(f: &Fixture, other: &mut Client) -> String {
+    let session = f.session();
+    let branch = other
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId":f.id,"parentBranchId":"main",
+                "at":session.sequence("main").unwrap(),"prompt":"child"
+            }),
+        )
+        .await;
+    assert_ok(&branch);
+    let id = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("child idle", session.idle(&id)).await.unwrap();
+    settled("parent idle", session.idle("main")).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn shared_close_stops_a_prompt_promoted_offline_after_switching_back() {
+    close_after_promotion(true, false).await;
+}
+
+#[tokio::test]
+async fn shared_close_stops_a_prompt_promoted_online_after_switching_back() {
+    close_after_promotion(false, false).await;
+}
+
+#[tokio::test]
+async fn shared_close_stops_the_turn_opened_by_a_prompt_promoted_offline() {
+    close_after_promotion(true, true).await;
+}
+
+async fn close_after_promotion(offline: bool, open_turn: bool) {
     let (mut f, mut relay, mut other, gate) = before_compaction().await;
     let session = f.session();
+    let child = idle_child(&f, &mut other).await;
+    begin_compaction(&mut f, &gate).await;
+    let from = session.sequence("main").unwrap();
+    let text = "cancelled-prompt-offline";
+    let (req, sid, mid) = queue(&mut f, &mut relay, text).await;
+    f.peer.ok("session/list", json!({})).await;
+    if offline {
+        relay.forward.abort();
+    }
+    let promoted = promote(&mut other, &f.id, &mid, text).await;
+    if !offline {
+        assert_eq!(f.peer.accepted(req).await, promoted);
+        relay.forward.abort();
+    }
+    assert!(relay.forward.await.unwrap_err().is_cancelled());
+    assert_ok(
+        &other
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":f.id,"branchId":child}),
+            )
+            .await,
+    );
+    relay = OrderedRelay::listen(&f, relay._dir, relay.listener);
+    settled("attached on child", async {
+        while let Some(frame) = relay.responses.recv().await {
+            if frame["result"]["branchId"] == child && frame["result"]["through"].is_number() {
+                return;
+            }
+        }
+        panic!("missing snapshot on child");
+    })
+    .await;
+    if offline {
+        assert_eq!(f.peer.accepted(req).await, promoted);
+    }
+    f.peer.updates.clear();
+    let barrier = f.send("/usage help").await;
+    f.peer.accepted(barrier).await;
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "user_message")
+        .await;
+    f.peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    f.peer.updates.clear();
+    assert_ok(
+        &other
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":f.id,"branchId":"main"}),
+            )
+            .await,
+    );
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    f.peer
+        .wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    if open_turn {
+        f.model.1.store(true, Ordering::SeqCst);
+        gate.proceed.notify_one();
+        let mut call = f.call().await;
+        let turn = session.state("main").unwrap().turn_id.unwrap();
+        let close = f
+            .peer
+            .send("session/close", json!({"sessionId":f.id}))
+            .await;
+        let (stop, send) = relay.next("session.stop").await;
+        assert_eq!(stop["params"]["turnId"], turn);
+        send.send(()).unwrap();
+        assert_ok(&relay.response_for(&stop["id"]).await);
+        settled("opening turn stopped", call.closed()).await;
+        assert!(f.peer.reply(close).await["result"].is_object());
+    } else {
+        let close = f
+            .peer
+            .send("session/close", json!({"sessionId":f.id}))
+            .await;
+        let stop = relay.next("session.stop").await;
+        answer_stop(&mut relay, stop, &sid, "turnStopped").await;
+        assert!(f.peer.reply(close).await["result"].is_object());
+        gate.proceed.notify_one();
+        settled("compaction finished", session.idle("main"))
+            .await
+            .unwrap();
+        check_other_turn(&mut f, &mut other, from, false, &[promoted]).await;
+    }
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+async fn cancel_after_returning_to_compaction(reconnect: bool) {
+    let (mut f, mut relay, mut other, gate) = before_compaction().await;
     let child = if reconnect {
         None
     } else {
-        let branch = other
-            .rpc(
-                "session.branch_create",
-                json!({
-                    "sessionId":f.id,"parentBranchId":"main",
-                    "at":session.sequence("main").unwrap(),"prompt":"child"
-                }),
-            )
-            .await;
-        assert_ok(&branch);
-        let id = branch["result"]["branch"]["branchId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        settled("child idle", session.idle(&id)).await.unwrap();
-        settled("parent idle", session.idle("main")).await.unwrap();
-        Some(id)
+        Some(idle_child(&f, &mut other).await)
     };
     begin_compaction(&mut f, &gate).await;
-    let from = session.sequence("main").unwrap();
+    let from = f.session().sequence("main").unwrap();
     let (sid, promoted) =
         queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt").await;
     if let Some(child) = child {
