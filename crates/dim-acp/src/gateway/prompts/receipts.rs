@@ -71,69 +71,77 @@ pub(super) async fn lookup_after_reload(rpc: &Rpc, id: &str, sid: &str) -> Resul
     }
 }
 
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-enum StopOutcome {
-    Refused,
-    Withdrawn,
-    TurnStopped,
-    None,
+pub(super) fn stop_timed_out() -> Error {
+    Error::new(-32001, "Session stop timed out")
 }
 
-#[derive(Deserialize)]
-struct StopReply {
-    stopped: bool,
-    outcome: StopOutcome,
-}
-
-pub(super) async fn stop_result(rpc: &Rpc, args: Value) -> Result<bool, Error> {
-    let reply: StopReply = rpc.typed("session.stop", args).await?;
-    Ok(reply.stopped
-        && matches!(
-            reply.outcome,
-            StopOutcome::Refused | StopOutcome::Withdrawn | StopOutcome::TurnStopped
-        ))
-}
-
-pub(super) async fn stop_submission(rpc: &Rpc, id: &str, sid: &str) -> Result<Delivery, Error> {
-    let args = encode_native(StopRequest {
-        session_id: id,
-        branch_id: None,
-        turn_id: None,
-        submission_id: Some(sid),
-    })?;
-    let mut unchecked = false;
-    for retry in [false, true] {
-        let error = match stop_result(rpc, args.clone()).await {
-            Ok(true) => return Ok(Delivery::Removed),
-            Ok(false) => None,
-            Err(error) if !degradable(&error) => return Err(error),
-            Err(error) if retry => return Ok(Delivery::FailedWithdrawal(error, unchecked)),
-            Err(error) => Some(error),
-        };
-        match lookup(rpc, id, sid).await {
-            Ok(Delivery::Found(r)) if r.state != Some(Disposition::Queued) => {
-                return Ok(Delivery::Found(r));
-            }
-            Err(read) if !degradable(&read) => return Err(read),
-            Ok(Delivery::Found(_)) if error.is_none() => {
-                return Ok(Delivery::FailedWithdrawal(
-                    submission_unknown(id, sid),
-                    false,
-                ));
-            }
-            Ok(Delivery::Found(_)) => unchecked = false,
-            Err(read) if error.is_none() => return Ok(Delivery::FailedWithdrawal(read, true)),
-            _ if error.is_none() => {
-                return Ok(Delivery::FailedWithdrawal(
-                    submission_unknown(id, sid),
-                    true,
-                ));
-            }
-            _ => unchecked = true,
-        }
+pub(super) async fn stop_submission(
+    rpc: &Rpc,
+    id: &str,
+    sid: &str,
+    pending_done: Option<CancellationToken>,
+) -> Result<Delivery, Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        session_id: &'a str,
+        submission_id: &'a str,
     }
-    unreachable!()
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum Outcome {
+        Refused,
+        Withdrawn,
+        TurnStopped,
+        None,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        stopped: bool,
+        outcome: Outcome,
+    }
+    let args = encode_native(Stop {
+        session_id: id,
+        submission_id: sid,
+    })?;
+    let call = async {
+        let mut unchecked = false;
+        for retry in [false, true] {
+            let result = rpc.typed::<Reply>("session.stop", args.clone()).await;
+            let live = pending_done
+                .as_ref()
+                .is_some_and(|done| !done.is_cancelled());
+            let error = match result {
+                Ok(r) if r.stopped && !matches!(r.outcome, Outcome::None) => {
+                    return Ok(Delivery::Removed);
+                }
+                Ok(_) if !live => return Ok(Delivery::Missing),
+                Ok(_) => None,
+                Err(error) if !degradable(&error) || !live => return Err(error),
+                Err(error) if retry => return Ok(Delivery::FailedWithdrawal(error, unchecked)),
+                Err(error) => Some(error),
+            };
+            match lookup(rpc, id, sid).await {
+                Ok(Delivery::Found(r)) if r.state != Some(Disposition::Queued) => {
+                    return Ok(Delivery::Found(r));
+                }
+                Err(read) if !degradable(&read) => return Err(read),
+                Ok(Delivery::Found(_)) => unchecked = false,
+                Err(read) if error.is_none() => return Ok(Delivery::FailedWithdrawal(read, true)),
+                _ => unchecked = true,
+            }
+            if error.is_none() {
+                return Ok(Delivery::FailedWithdrawal(
+                    submission_unknown(id, sid),
+                    unchecked,
+                ));
+            }
+        }
+        unreachable!()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .unwrap_or_else(|_| Err(stop_timed_out()))
 }
 
 pub(super) async fn submit(

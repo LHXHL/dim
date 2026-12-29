@@ -345,7 +345,6 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
-        self.v2.opening = None;
         self.v2.activity.tools.clear();
         self.v2.activity.requires_action = false;
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
@@ -391,7 +390,7 @@ impl Session {
 
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
         self.images.leave_branch();
-        self.v2.opening = None;
+        self.v2.leave_branch();
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
@@ -564,7 +563,6 @@ impl Session {
                 }
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
-                self.v2.opening = None;
                 self.v2
                     .discard_compaction_stop(&projection.branch, |_| true);
             }

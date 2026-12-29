@@ -4955,7 +4955,7 @@ impl Gateway {
             && (notice.branch_id != session.projection.branch
                 || notice.event.sequence <= session.projection.through)
         {
-            session.v2.event(&notice, false)?;
+            session.v2.event(&notice)?;
             let mut images = Vec::new();
             for update in session.tool_updates(
                 &notice.event,
@@ -5094,9 +5094,7 @@ impl Gateway {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
             }
             session.delivered_through(notice.event.sequence);
-            session
-                .v2
-                .event(&notice, session.projection.turn.is_none())?;
+            session.v2.event(&notice)?;
             self.questions(&notice.session_id);
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);
