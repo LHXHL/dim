@@ -4975,6 +4975,49 @@ async fn returning_to_still_compacting_branch_does_not_reannounce_cancelled_comp
 }
 
 #[tokio::test]
+async fn branch_switch_preserves_buffered_compaction_outcomes() {
+    for (outcome, status, error, stop_reason) in [
+        ("completed", "completed", None, "end_turn"),
+        ("failed", "failed", Some("compaction failed"), "error"),
+        (
+            "cancelled",
+            "cancelled",
+            Some("Cancelled: stopped"),
+            "cancelled",
+        ),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        let start = update(&mut h, "compaction_update").await;
+        assert_eq!(start["compactionId"], r#"["compaction",10]"#);
+        assert_eq!(start["status"], "in_progress");
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+
+        c.event("main", changed("child", 11));
+        let turn_read = c.call("session.turn.get").await;
+        c.event("main", compacted(12, 10, outcome));
+        c.ok(
+            &turn_read,
+            json!({"branchId":"child","through":5,"turn":null}),
+        );
+        c.answer("session.history", page(5, json!([]))).await;
+        c.directory("child").await;
+
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], r#"["compaction",10]"#);
+        assert_eq!(end["status"], status, "{end}");
+        assert_eq!(end.get("error").and_then(Value::as_str), error, "{end}");
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle", "{idle}");
+        assert_eq!(idle["stopReason"], stop_reason, "{idle}");
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn closing_session_cancels_open_compaction_before_idle() {
     let (mut h, c) = open(false).await;
     c.event("main", compacting(10));

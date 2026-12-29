@@ -1898,6 +1898,33 @@ impl Gateway {
                                     && notice_event(method, params)["sequence"].as_u64()
                                         .is_some_and(|seq| seq <= session.projection.through))
                     });
+                    let held_compactions: Vec<_> = if moved || refresh {
+                        switch
+                            .held
+                            .output
+                            .iter()
+                            .filter_map(|item| {
+                                let Output::Notice(method, params) = item else {
+                                    return None;
+                                };
+                                if !matches!(method.as_str(), "session.event" | "session.display") {
+                                    return None;
+                                }
+                                let notice = decode_event(method, params).ok()?;
+                                (notice.branch_id == s.projection.branch
+                                    && (moved
+                                        || notice.event.sequence <= session.projection.through)
+                                    && matches!(
+                                        notice.event.content,
+                                        EventContent::Compaction(_)
+                                            | EventContent::CompactionSummary(_)
+                                    ))
+                                .then_some(notice.event)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let before = s.snapshot(None);
                     for update in s.v2.tools.release() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
@@ -1906,15 +1933,20 @@ impl Gateway {
                         let configured = s.config.v2_options() != session.config.v2_options();
                         let reopening = s.v2.close_report.take().is_some();
 
+                        let mut old = Vec::new();
+                        let mut images = Vec::new();
+                        for event in &held_compactions {
+                            old.extend(s.activity_v2(event, &mut images));
+                        }
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                         updates
                             .extend(session.active_compactions(None, Some(&s.v2.compaction_ended)));
-                        let old = if moved {
+                        old.extend(if moved {
                             s.switch_v2()
                         } else {
                             s.refresh_compactions(&session.v2.activity, &mut updates)
-                        };
+                        });
                         let old_settled = old.iter().any(|u| matches!(u, Update::StateUpdate(_)));
                         s.adopt(*session, questions);
                         if snapshot_is_current {
