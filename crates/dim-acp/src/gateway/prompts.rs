@@ -2,7 +2,8 @@ mod activity;
 mod receipts;
 pub(super) mod tools;
 use super::*;
-pub(super) use activity::{ImageRead, InteractionChange, Live};
+pub(crate) use activity::Live;
+pub(super) use activity::{ImageRead, InteractionChange};
 use receipts::{Disposition, Receipt, lookup, submit, withdraw};
 use sha2::{Digest, Sha256};
 use std::sync::{

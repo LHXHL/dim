@@ -10,7 +10,7 @@ use dim_agent_types::{
 use v2::{SessionUpdate as Update, StopReason as Reason};
 
 #[derive(Default)]
-pub(in crate::gateway) struct Live {
+pub(crate) struct Live {
     snapshots: HashMap<String, ToolLiveSnapshot>,
 }
 

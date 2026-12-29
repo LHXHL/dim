@@ -2263,6 +2263,7 @@ impl Gateway {
         {
             provider_moved = finished.provider_moved;
             branch_moved = finished.moved;
+            let reload_images = finished.reconnecting() || finished.refresh;
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -2275,7 +2276,7 @@ impl Gateway {
             {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
-            if finished.reconnecting() || finished.refresh {
+            if reload_images {
                 for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
                     self.load_image(id.clone(), input, read);
                 }
@@ -2566,7 +2567,6 @@ impl Gateway {
         };
         pending.stop.cancel();
         pending.reply.respond_with_error(self.missing(id.into()))?;
-        self.apply_live_set(id, held.live);
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             s.removal = Some(Removal::Closed);
             self.withdraw_interactions(id);
