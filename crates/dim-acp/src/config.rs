@@ -371,6 +371,15 @@ impl Config {
             })
     }
 
+    pub(crate) fn v2_declared_efforts(&self) -> impl Iterator<Item = (String, &[String])> {
+        self.models.iter().filter_map(|model| {
+            model
+                .efforts
+                .as_deref()
+                .map(|efforts| (v2_value(&model.provider, &model.id), efforts))
+        })
+    }
+
     fn selected(&self) -> Option<&Model> {
         let model = self.model.as_ref()?;
         let provider = catalog_provider(model);

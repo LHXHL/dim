@@ -4496,7 +4496,7 @@ async fn metered_session(new: bool) -> (Harness, Controls) {
         )
         .await;
     assert_eq!(
-        init["result"]["capabilities"]["_meta"]["lody"]["usage"]["version"],
+        init["result"]["capabilities"]["_meta"]["ai.lody/usage"]["version"],
         1
     );
     if new {
@@ -4536,7 +4536,7 @@ async fn usage_scope(h: &mut Harness, count: u64) -> String {
         json!({"inputTokens":6*count,
         "outputTokens":2*count,"cacheReadInputTokens":count})
     );
-    params["_meta"]["lody"]["usageScopeId"]
+    params["_meta"]["ai.lody/usage_scope_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -5361,6 +5361,14 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
     let catchup_history = c.call("session.history").await;
     assert_eq!(catchup_history["params"]["after"], 6);
     c.ok(&catchup_history, page(6, json!([])));
+
+    let title = h.frame().await;
+    assert_eq!(title["method"], "session/update", "{title}");
+    assert_eq!(title["params"]["sessionId"], "forked");
+    assert_eq!(
+        title["params"]["update"],
+        json!({"sessionUpdate":"session_info_update","title":"Copied title","_meta":{"ai.lody/title_source":null}})
+    );
 
     c.frames
         .send(json!({"jsonrpc":"2.0","method":"session.event","params":{

@@ -122,6 +122,7 @@ embedded-web = []
 
 [dev-dependencies]
 dim-acp = { workspace = true, features = ["testing"] }
+dim-goal.workspace = true
 dim-session-title.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 dim-app-server = { path = ".", features = ["testing"] }

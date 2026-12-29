@@ -435,6 +435,9 @@ async fn resume_can_cancel_a_shared_compaction_during_model_resolution() {
     let id = opened["sessionId"].as_str().unwrap();
     owner.ok("session/prompt", prompt(id, "hello")).await;
     owner.ended(1).await;
+    owner
+        .wait_update(|u| u["sessionUpdate"] == "usage_update")
+        .await;
     gate.hold_resolution.store(true, Ordering::SeqCst);
     owner.ok("session/prompt", prompt(id, "/compact")).await;
     settled("resolving the compaction model", gate.ready.notified()).await;
