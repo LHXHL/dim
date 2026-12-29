@@ -123,19 +123,15 @@ pub(super) async fn stop_submission(
                 Err(error) => Some(error),
             };
             match lookup(rpc, id, sid).await {
-                Ok(Delivery::Found(r)) if r.state != Some(Disposition::Queued) => {
+                Ok(Delivery::Found(r))
+                    if error.is_none() || r.state != Some(Disposition::Queued) =>
+                {
                     return Ok(Delivery::Found(r));
                 }
                 Err(read) if !degradable(&read) => return Err(read),
                 Ok(Delivery::Found(_)) => unchecked = false,
-                Err(read) if error.is_none() => return Ok(Delivery::FailedWithdrawal(read, true)),
+                _ if error.is_none() => return Ok(Delivery::Missing),
                 _ => unchecked = true,
-            }
-            if error.is_none() {
-                return Ok(Delivery::FailedWithdrawal(
-                    submission_unknown(id, sid),
-                    unchecked,
-                ));
             }
         }
         unreachable!()

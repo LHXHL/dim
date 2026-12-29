@@ -616,7 +616,11 @@ impl State {
             p.stage = if let Some(input) = &mut p.input {
                 p.withdraw_failed = None;
                 input.unchecked = true;
-                Stage::Held
+                if p.cancelled && p.sent && matches!(p.stage, Stage::Reading(_)) {
+                    Stage::Queued
+                } else {
+                    Stage::Held
+                }
             } else {
                 Stage::Queued
             };
@@ -843,7 +847,8 @@ impl State {
                     && p.sid(&notice.session_id) == *sid
             })
         {
-            let p = &self.pending[i];
+            let p = &mut self.pending[i];
+            p.sent = true;
             self.awaiting_receipt.insert(
                 p.token,
                 Outstanding {
@@ -900,8 +905,10 @@ impl State {
             if r.phase.input() != Some(&id) {
                 r.phase = Phase::Queued(id.clone(), 0);
             }
-            if matches!(r.stop, SubmissionStop::Unconfirmed { .. }) {
-                r.stop = SubmissionStop::Idle;
+            if self.pending[i].input.is_none()
+                && matches!(r.stop, SubmissionStop::Unconfirmed { .. })
+            {
+                r.stop = SubmissionStop::Wanted;
             }
         }
         let p = &mut self.pending[i];
@@ -1885,9 +1892,7 @@ impl Gateway {
                             v.submissions.remove(row);
                             Ok(Delivery::Removed(None))
                         }
-                        Ok(Delivery::Missing | Delivery::Found(_)) if released
-                            || matches!(r.phase, Phase::Unbound) && live
-                            || found == Some(&Disposition::Released) => {
+                        Ok(Delivery::Missing | Delivery::Found(_)) if released || live => {
                             let progressed = matches!(
                                 r.stop,
                                 SubmissionStop::InFlight { progress: true, .. }
@@ -1898,18 +1903,13 @@ impl Gateway {
                                 SubmissionStop::Unconfirmed { retry_on_close: false }
                             };
                             if matches!(result, Ok(Delivery::Missing)) {
+                                if let Some(i) = stopped_pending && !progressed {
+                                    v.pending[i].input.as_mut().unwrap().unchecked = true;
+                                    self.retry_read(id.clone(), i);
+                                }
                                 return self.drive_v2(id);
                             }
                             result
-                        }
-                        Ok(Delivery::Missing) => {
-                            let error = submission_unknown(&id, &r.sid);
-                            if stopped_pending.is_some() {
-                                r.stop = SubmissionStop::Idle;
-                            } else {
-                                v.submissions.remove(row);
-                            }
-                            Ok(Delivery::FailedWithdrawal(error, true))
                         }
                         other => {
                             if released || live {
