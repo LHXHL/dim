@@ -23,7 +23,7 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    async fn connect(server: &RunningServer) -> Self {
+    pub(super) async fn connect(server: &RunningServer) -> Self {
         Self::connect_as(server, None).await
     }
 
@@ -85,7 +85,7 @@ impl Peer {
         }
     }
 
-    async fn initialize(&mut self) -> Value {
+    pub(super) async fn initialize(&mut self) -> Value {
         let init = self
             .ok(
                 "initialize",
@@ -142,7 +142,7 @@ impl Peer {
         }
     }
 
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn ok(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         let frame = self.reply(id).await;
         assert!(frame["result"].is_object(), "{method}: {frame}");
@@ -156,7 +156,7 @@ impl Peer {
         frame["error"]["data"].clone()
     }
 
-    async fn wait_update(&mut self, matches: impl Fn(&Value) -> bool) {
+    pub(super) async fn wait_update(&mut self, matches: impl Fn(&Value) -> bool) {
         while !self.updates.iter().any(&matches) {
             let frame = self.read().await;
             self.update(frame);
