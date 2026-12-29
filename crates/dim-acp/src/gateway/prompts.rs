@@ -496,6 +496,7 @@ impl State {
             local.cancel();
         }
         self.close_error = None;
+        self.recheck_on_close = false;
         self.seen.clear();
         self.submissions.retain_mut(|r| match r.stop {
             SubmissionStop::Idle if r.released => false,

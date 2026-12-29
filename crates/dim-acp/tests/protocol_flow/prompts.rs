@@ -3450,6 +3450,33 @@ async fn release_before_start(h: &mut Harness, c: &mut Controls) -> String {
 }
 
 #[tokio::test]
+async fn interrupted_close_restores_stop_retries_on_branch_progress() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.cancel().await;
+    let first = c.stop_submission().await;
+    assert_eq!(first["params"]["submissionId"], sid);
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(
+        h.answer(4).await["error"]["data"]["code"],
+        "daemon_unavailable"
+    );
+    c.attach("main").await;
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], first["params"]);
+    c.ok(&retry, stop_none());
+    h.barrier(&mut c, 6).await;
+    c.event("main", terminal("before", 11, "deleted"));
+    let unblocked = c.stop_submission().await;
+    assert_eq!(unblocked["params"], first["params"]);
+    c.ok(&unblocked, turn_stopped(12));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn unconfirmed_stop_retries_on_old_branch_progress_only() {
     let (mut h, mut c) = open(false).await;
     let sid = release_before_start(&mut h, &mut c).await;
