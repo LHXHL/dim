@@ -1065,6 +1065,61 @@ pub(super) async fn execute(
             ));
         }
     }
+    execute_plan(tx, plan, scope, query, page).await
+}
+
+pub(super) async fn execute_at_head(
+    db: &PostgresStorage,
+    key: &dim_agent_runtime::TimelineKey,
+    query: &QuerySpec,
+    page: Option<&QueryPage>,
+) -> Result<QueryResult> {
+    query.validate(page)?;
+    if page.is_some_and(|page| page.after.is_some()) {
+        return Err(AgentError::InvalidInput(
+            "continued queries require the original through".into(),
+        ));
+    }
+    let mut client = db.client().await?;
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .start()
+        .await
+        .map_err(db_error)?;
+    let head: i64 = tx
+        .query_one(
+            "SELECT sequence FROM timeline_branches WHERE session_id=$1 AND branch_id=$2",
+            &[&key.session_id, &key.branch_id],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    let head = u64::try_from(head)
+        .map_err(|_| AgentError::Storage("negative branch head sequence".into()))?;
+    let scope = TimelineReadScope {
+        key: key.clone(),
+        through: head,
+        segments: vec![dim_agent_runtime::TimelineReadSegment {
+            branch_id: key.branch_id.clone(),
+            from: 1,
+            through: head,
+            stored_through: head,
+            tail: Vec::new(),
+        }],
+    };
+    let plan = Plan::build(&scope, query, page)?;
+    execute_plan(tx, plan, &scope, query, page).await
+}
+
+async fn execute_plan(
+    tx: deadpool_postgres::Transaction<'_>,
+    plan: Plan,
+    scope: &TimelineReadScope,
+    query: &QuerySpec,
+    page: Option<&QueryPage>,
+) -> Result<QueryResult> {
     match plan.mode {
         PlanMode::Exists { sql } => {
             for segment in &scope.segments {

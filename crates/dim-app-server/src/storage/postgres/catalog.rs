@@ -550,6 +550,7 @@ impl PostgresStorage {
             crate::protocol::ArchivedFilter::Include => "",
             crate::protocol::ArchivedFilter::Only => " AND s.archived_at_ms IS NOT NULL",
         };
+        let hosts = (!hosts.is_empty()).then_some(hosts);
         let sql = format!(
             "SELECT c.session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
             COALESCE(m.revision,0), m.title, m.title_source, c.preview, c.updated_at_ms, \
@@ -557,7 +558,7 @@ impl PostgresStorage {
             FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" \
             JOIN session_owners o ON o.session_id=s.session_id JOIN timeline_branches b ON b.session_id=s.session_id \
             LEFT JOIN session_metadata m ON m.session_id=s.session_id WHERE b.branch_id='main' \
-            AND {DECODABLE} AND o.protocol_version<=$1 AND o.agent_id=ANY($2) \
+            AND {DECODABLE} AND o.protocol_version<=$1 AND ($2::text[] IS NULL OR o.agent_id=ANY($2)) \
             AND (c.session_id<>ALL($3) OR ($4 AND s.origin='acp')) \
             AND (NOT $5 OR c.preview IS NOT NULL OR ($4 AND s.origin='acp')) \
             AND ($6 OR s.origin<>'internal') AND ($7 OR s.origin<>'acp') AND ($8 OR s.origin<>'automation'){archived_clause} \

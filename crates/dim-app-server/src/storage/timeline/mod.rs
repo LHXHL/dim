@@ -1341,6 +1341,70 @@ impl SqliteTimelineStore {
     }
 }
 
+impl SqliteTimelineStore {
+    pub(in crate::storage) async fn query_at_head(
+        &self,
+        key: &TimelineKey,
+        query: &dim_agent_runtime::QuerySpec,
+        page: Option<&dim_agent_runtime::QueryPage>,
+    ) -> Result<dim_agent_runtime::QueryResult> {
+        query.validate(page)?;
+        if page.is_some_and(|page| page.after.is_some()) {
+            return Err(AgentError::InvalidInput(
+                "continued queries require the original through".into(),
+            ));
+        }
+        let key = key.clone();
+        let query = query.clone();
+        let page = page.cloned();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let operation = cancel.clone();
+        #[cfg(feature = "testing")]
+        let statistics = self.query_statistics.clone();
+        let mut reader = self.reader(RequestBodies::Rebuild);
+        let (result, reader) = self
+            .db
+            .run_read_cancellable(cancel, move |connection| {
+                struct ReadSnapshot<'a>(&'a mut Connection);
+                impl Drop for ReadSnapshot<'_> {
+                    fn drop(&mut self) {
+                        let _ = self.0.execute_batch("ROLLBACK");
+                    }
+                }
+                connection.execute_batch("BEGIN DEFERRED").map_err(error)?;
+                let snapshot = ReadSnapshot(connection);
+                let head = rows::head(snapshot.0, &key)?;
+                let scope = dim_agent_runtime::TimelineReadScope {
+                    segments: vec![dim_agent_runtime::TimelineReadSegment {
+                        branch_id: key.branch_id.clone(),
+                        from: 1,
+                        through: head,
+                        stored_through: head,
+                        tail: Vec::new(),
+                    }],
+                    key,
+                    through: head,
+                };
+                let result = super::query::execute(
+                    snapshot.0,
+                    &scope,
+                    &query,
+                    page.as_ref(),
+                    &mut reader,
+                    &operation,
+                    #[cfg(feature = "testing")]
+                    &statistics,
+                );
+                drop(snapshot);
+                Ok((result, reader))
+            })
+            .await?;
+        self.finish(reader);
+        result
+    }
+}
+
 impl TimelineStore for SqliteTimelineStore {
     fn query<'a>(
         &'a self,

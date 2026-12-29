@@ -898,6 +898,17 @@ fn flat_event(
     Ok((record, payload))
 }
 
+impl PostgresTimelineStore {
+    pub(in crate::storage) async fn query_at_head(
+        &self,
+        key: &TimelineKey,
+        query: &QuerySpec,
+        page: Option<&QueryPage>,
+    ) -> Result<QueryResult> {
+        super::query::execute_at_head(&self.db, key, query, page).await
+    }
+}
+
 impl TimelineStore for PostgresTimelineStore {
     fn query<'a>(
         &'a self,

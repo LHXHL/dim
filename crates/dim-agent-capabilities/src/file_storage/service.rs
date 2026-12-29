@@ -188,10 +188,63 @@ pub struct AddRoot {
     pub path: String,
 }
 
+pub const WORKSPACE_ROOT: usize = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamedRoot {
+    Workspace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RootId {
+    Index(usize),
+    Named(NamedRoot),
+}
+
+impl RootId {
+    pub const WORKSPACE: Self = Self::Index(WORKSPACE_ROOT);
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Index(index) => index,
+            Self::Named(NamedRoot::Workspace) => WORKSPACE_ROOT,
+        }
+    }
+}
+
+impl From<usize> for RootId {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
+}
+
+impl From<NamedRoot> for RootId {
+    fn from(named: NamedRoot) -> Self {
+        Self::Named(named)
+    }
+}
+
+fn deserialize_root_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    RootId::deserialize(deserializer).map(RootId::index)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RootRef {
+    #[serde(deserialize_with = "deserialize_root_id")]
     pub root: usize,
+}
+
+impl RootRef {
+    pub const fn workspace() -> Self {
+        Self {
+            root: WORKSPACE_ROOT,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

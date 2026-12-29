@@ -22,9 +22,9 @@ use crate::workspace_tools::files::WorkspaceFs;
 use crate::workspace_tools::mentions::MentionIndex;
 pub use service::{
     AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,
-    Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget,
-    RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest,
-    Written,
+    Listing, Name, NamedRoot, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest,
+    RemoveTarget, RootId, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated,
+    WHOLE_LIMIT, WORKSPACE_ROOT, WriteRequest, Written,
 };
 pub use workspace::{
     DirectoryIdentity, MAX_STAGED_SESSION_FILE_BYTES, MentionCandidate, MentionsReply,

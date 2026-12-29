@@ -128,11 +128,39 @@ export interface GoalRead {
   goal: GoalView | null;
 }
 
-/** Native C5 bridge events retain number | bigint sequences. */
-export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
-  sequence: number | bigint;
-  data: Record<string, unknown>;
-};
+/** Named workspace root index (wire-compatible with numeric `0` and named `'workspace'`). */
+export type WORKSPACE_ROOT = 0;
+export type NamedRoot = 'workspace';
+export type FileStorageRoot = number | bigint | NamedRoot;
+export type RootRef = { root: FileStorageRoot };
+
+export type {
+  BranchEventEnvelope,
+  CoreBranchEvent,
+  BuiltinExtensionBranchEvent,
+  KnownBranchEvent,
+  ReservedEventDomain,
+  CustomBranchEvent,
+  ModelCallData,
+  ModelUsageData,
+  ModelStartData,
+  ModelOutputEndData,
+  ToolCallData,
+  ToolResultData,
+  TurnStartData,
+  TurnEndData,
+  BranchCreateData,
+  InputMessageData,
+  RootPathReply,
+  StoreQueryScope,
+  KeyedQueryScope,
+  BranchQueryScope,
+  CatalogRequest,
+  TimelineQueryRequest,
+} from './branch-services.js';
+
+/** Native C5 bridge events retain number | bigint sequences and narrow by `(type, name)`. */
+export type BranchEvent<Extra = never> = import('./branch-services.js').KnownBranchEvent | Extra;
 /** The services Dim's Rust types serve to other languages, by name:
  * `ctx.use<Services['name']>('name')`. */
 export type {
@@ -306,8 +334,8 @@ export interface SessionConfig {
  * dispatched branch event (envelope and data unchanged); the other kinds
  * belong to their owners and a row that only observes events skips them.
  */
-export type SessionBroadcast =
-  | { kind: 'event'; branchId: string; event: AgentEvent }
+export type SessionBroadcast<Extra = never> =
+  | { kind: 'event'; branchId: string; event: BranchEvent<Extra> }
   | { kind: 'notice'; notice: { source: string; kind: string; data: JsonValue } }
   | { kind: 'fence'; recipient: string; token: number }
   | { kind: 'closed' };
@@ -564,7 +592,7 @@ export interface ScopedContext<S, Extra extends Record<string, unknown> = Record
   use<K extends keyof (S & Extra)>(name: K): (S & Extra)[K];
   get<K extends keyof (S & Extra)>(name: K): (S & Extra)[K] | undefined;
   provide(name: string, value: unknown): () => unknown;
-  on(event: `session/${string}`, listener: (event: SessionBroadcast) => void | Promise<void>): () => void;
+  on<Extra = never>(event: `session/${string}`, listener: (event: SessionBroadcast<Extra>) => void | Promise<void>): () => void;
   on(event: string, listener: (...args: any[]) => unknown): () => void;
   emit(event: string, ...args: unknown[]): void;
   effect(cleanup: () => unknown): void;

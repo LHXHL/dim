@@ -77,7 +77,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, ToolSourcesView, ToolSourcesState, ToolSourcesObserveErrorThrown, ToolErrorThrown, ToolMode, Declarations, GuideEntries, GuideEntryErrorThrown, GuideObserveErrorThrown, SubmitChecks, SubmitCheckAnswer, SubmitCheckErrorThrown, SubmitCheckRegistrationErrorThrown, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, ProcessServices, SessionServices, BranchServices, ProcessContext, SessionContext, BranchContext, ProcessPluginSpec, SessionPluginSpec, BranchPluginSpec, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
-import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope } from 'dimcode/plugin';
+import type { ModalityTasks, ModalityTargets, DimAccount, GoalLine, GoalRead, WorkflowRuns, SessionScope, KnownBranchEvent, ReservedEventDomain, CustomBranchEvent, PluginFileErrorThrown, FileStorage, FileStorageRoot, NamedRoot, WORKSPACE_ROOT, RootRef, RootPathReply } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
 import type { AccountErrorThrown } from 'dimcode/branch-services.js';
@@ -434,8 +434,18 @@ void store.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: null 
 const storageReport: Promise<{ databaseBytes: number | bigint; walBytes: number | bigint; reclaimableBytes: number | bigint }> = store.storageReport({});
 void storageReport;
 const listed = await store.catalog({ request: { cwd: '/work' }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
+const listedDefault = await store.catalog({}, () => new Promise<void>(() => {}));
+const coldFlatQuery = await store.query({
+  scope: { sessionId: at.sessionId, branchId: 'main' },
+  query: { select: { kind: 'events' }, order_by: [] },
+  page: { limit: 50 },
+});
+const coldKeyedQuery = await store.query({
+  scope: { key: { sessionId: at.sessionId, branchId: 'main' } },
+  query: { select: { kind: 'count' } },
+});
 const rows: [string, string][] = listed.sessions.map(row => [row.sessionId, row.cwd]);
-void rows;
+void [rows, listedDefault, coldFlatQuery, coldKeyedQuery];
 void store.catalog({ request: { cwd: ['/work', '/other'], limit: 10 }, agent: 'agent', version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
 // @ts-expect-error catalog's optional fields are omitted, not null.
 void store.catalog({ request: { limit: null }, agent: null, version: 3, hosts: [], closed: [] }, () => new Promise<void>(() => {}));
@@ -710,8 +720,92 @@ void [forgedServerMetadata, forgedOriginalMetadata];
 // @ts-expect-error C4 does not implement a handoff reply.
 const handoff: Awaited<ReturnType<SessionMethodHandler>> = { kind: 'handedOff' };
 const record: SessionBroadcast = { kind: 'event', branchId: at.branchId, event: {
-  id: 'event', sequence: 1, create_at: 1, type: 'input', name: 'applied', data: {} } };
+  id: 'event', sequence: 1, create_at: 1, type: 'input', name: 'applied', data: { input_id: 'in-1' } } };
 void record;
+const onCoreEvent = (event: BranchEvent) => {
+  if (event.type === 'model' && event.name === 'usage') {
+    const cached: number = event.data.usage.cacheReadTokens ?? 0;
+    // @ts-expect-error TS2551: cache_read_tokens is camelCase cacheReadTokens on ProviderUsage.
+    const badUsageField = event.data.usage.cache_read_tokens;
+    // @ts-expect-error cache_read_tokens does not exist on ModelUsageData.
+    const badFlatField = event.data.cache_read_tokens;
+    void [cached, badUsageField, badFlatField];
+  }
+  if (event.type === 'model' && event.name === 'call') {
+    const modelId: string = event.data.request.modelId;
+    void modelId;
+  }
+  if (event.type === 'step' && event.name === 'model-start') {
+    const requestId: string = event.data.request_id;
+    void requestId;
+  }
+  if (event.type === 'step' && event.name === 'model-output-end' && event.data.status === 'completed') {
+    const finish: 'end_turn' | 'tool_use' | 'stop_sequence' = event.data.finish_reason;
+    void finish;
+  }
+  if (event.type === 'step' && event.name === 'tool-call') {
+    const firstTool: string | undefined = event.data.calls[0]?.name;
+    void firstTool;
+  }
+  if (event.type === 'step' && event.name === 'tool-result') {
+    const firstCallId: string | undefined = event.data.results[0]?.call_id;
+    void firstCallId;
+  }
+  if (event.type === 'turn' && event.name === 'end' && event.data.status === 'failed') {
+    const turnError: string = event.data.error;
+    void turnError;
+  }
+  if (event.type === 'branch' && event.name === 'create') {
+    const branchName: string = event.data.branch;
+    void branchName;
+  }
+  if (event.type === 'attachments' && event.name === 'referenced') {
+    const inputId: string = event.data.inputId;
+    void inputId;
+  }
+  if (event.type === 'goal' && event.name === 'state') {
+    const operation: string = event.data.operation;
+    void operation;
+  }
+  if (event.type === 'auto-review' && event.name === 'decision') {
+    const toolName: string = event.data.toolName;
+    void toolName;
+  }
+};
+type MyPhaseEvent = CustomBranchEvent<'phase', 'changed', { phase: 'plan' | 'act' }>;
+type BadReservedEvent = CustomBranchEvent<'model', 'custom', { ok: boolean }>;
+const reservedDomainCheck: ReservedEventDomain = 'model';
+const knownCheck: KnownBranchEvent = {
+  id: 'e1', sequence: 1, create_at: 1, type: 'turn', name: 'start', data: { turn_id: 't1' },
+};
+const validCustomEvent: MyPhaseEvent = {
+  id: 'e2', sequence: 2, create_at: 2, type: 'phase', name: 'changed', data: { phase: 'plan' },
+};
+// @ts-expect-error reserved domain 'model' collapses CustomBranchEvent to never.
+const invalidReservedEvent: BadReservedEvent = {
+  id: 'e3', sequence: 3, create_at: 3, type: 'model', name: 'custom', data: { ok: true },
+};
+const onPhaseEvent = (event: BranchEvent<MyPhaseEvent>) => {
+  if (event.type === 'phase' && event.name === 'changed') {
+    const phase: 'plan' | 'act' = event.data.phase;
+    void phase;
+  }
+};
+declare const pluginFileErr: PluginFileErrorThrown;
+const pluginFileErrCode: 'closed' | 'cancelled' | 'invalid_path' | 'invalid_data' | 'raw_file_not_versioned_text' | 'versioned_text_not_raw' | 'rejected' | 'unsynced' | 'io' = pluginFileErr.code;
+declare const fileStorage: FileStorage;
+const workspaceRootIndex: WORKSPACE_ROOT = 0;
+const workspaceRootName: NamedRoot = 'workspace';
+const rootByConst: FileStorageRoot = workspaceRootIndex;
+const rootByName: FileStorageRoot = workspaceRootName;
+const rootRefByConst: RootRef = { root: rootByConst };
+const rootRefByName: RootRef = { root: rootByName };
+const rootReplyByConst: Promise<RootPathReply> = fileStorage.rootPath(rootRefByConst);
+const rootReplyByName: Promise<RootPathReply> = fileStorage.rootPath(rootRefByName);
+const rootReplyByZero: Promise<RootPathReply> = fileStorage.rootPath({ root: 0 });
+// @ts-expect-error unknown named fileStorage root is rejected.
+void fileStorage.rootPath({ root: 'unknown' });
+void [onCoreEvent, reservedDomainCheck, knownCheck, validCustomEvent, invalidReservedEvent, onPhaseEvent, pluginFileErrCode, rootReplyByConst, rootReplyByName, rootReplyByZero];
 const failure: MethodReply = { code: 'invalid_params', message: 'Invalid' };
 void failure;
 // @ts-expect-error Rpc chooses the wire code; a method returns its application code.
@@ -1029,4 +1123,54 @@ void [inputOmitted, inputTrue, inputFalse, inputNull, metadataOmitted, metadataT
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
     fixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
+
+test('packed BranchEvent union rejects misspelled usage fields with TS2551 and blocks reserved CustomBranchEvent domains', (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dim branch event sdk '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const npmCli = path.join(path.dirname(process.execPath), process.platform === 'win32'
+    ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
+  const packed = spawnSync(process.execPath, [npmCli, 'pack', path.join(root, 'npm'),
+    '--pack-destination', directory, '--offline', '--ignore-scripts', '--json'], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const archive = path.join(directory, JSON.parse(packed.stdout)[0].filename);
+  const packageRoot = path.join(directory, 'node_modules/dimcode');
+  mkdirSync(packageRoot, { recursive: true });
+  const extracted = spawnSync('tar', ['-xzf', archive, '--strip-components=1', '-C', packageRoot], { encoding: 'utf8' });
+  assert.equal(extracted.status, 0, extracted.stderr);
+  cpSync(path.join(root, 'runtime/node_modules/@arcships/rutis'),
+    path.join(directory, 'node_modules/@arcships/rutis'), { recursive: true });
+
+  const negativeFixture = path.join(directory, 'branch-events-negative.mts');
+  writeFileSync(negativeFixture, `
+import type { BranchEvent, CustomBranchEvent } from 'dimcode/plugin';
+
+function onCoreEvent(event: BranchEvent) {
+  if (event.type === 'model' && event.name === 'usage') {
+    const cached: number = event.data.usage.cacheReadTokens ?? 0;
+    const bad = event.data.usage.cache_read_tokens;
+    return [cached, bad];
+  }
+  return null;
+}
+
+type BadReservedEvent = CustomBranchEvent<'model', 'custom', { ok: boolean }>;
+const badReserved: BadReservedEvent = {
+  id: 'e1',
+  sequence: 1,
+  create_at: 1,
+  type: 'model',
+  name: 'custom',
+  data: { ok: true },
+};
+void [onCoreEvent, badReserved];
+`);
+  const compiler = path.join(root, 'runtime/node_modules/typescript/bin/tsc');
+  const checked = spawnSync(process.execPath, [compiler,
+    '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
+    negativeFixture], { encoding: 'utf8' });
+  const diagnostics = checked.stdout + checked.stderr;
+  assert.notEqual(checked.status, 0, 'expected TypeScript compile failure for misspelled usage field and reserved domain');
+  assert.match(diagnostics, /TS2551:.*cache_read_tokens.*cacheReadTokens/, diagnostics);
+  assert.match(diagnostics, /not assignable to type 'never'/, diagnostics);
 });

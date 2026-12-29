@@ -418,3 +418,145 @@ async fn token_transactions_cancel_cleanly_and_do_not_leak_tasks() {
     );
     root.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixing_versioned_text_and_raw_bytes_returns_distinct_errors_without_clobbering() {
+    let directory = Directory::new();
+    let (files, _storage) = mount(&directory.0).await;
+    files
+        .create_directory(NameRequest { name: "mix".into() })
+        .await
+        .unwrap();
+
+    let raw_payload = br#"{"count":42}"#;
+    let chunks = Arc::new(std::sync::Mutex::new(vec![raw_payload.to_vec()]));
+    files
+        .write(
+            &Ctx::root().unwrap(),
+            NameRequest {
+                name: "mix/state.json".into(),
+            },
+            move || {
+                let next = chunks.lock().unwrap().pop();
+                Box::pin(
+                    async move { Ok(next.map(dim_agent_capabilities::file_storage::Bytes::new)) },
+                )
+            },
+        )
+        .await
+        .unwrap();
+
+    let raw_err = files
+        .with_lock(
+            &Ctx::root().unwrap(),
+            WithLock {
+                name: "mix/state.json".into(),
+            },
+            |_| Box::pin(async { Ok(Some(change(Some("never"), Value::Null))) }),
+        )
+        .await
+        .unwrap_err();
+    match &raw_err {
+        PluginFileError::RawFileNotVersionedText(message) => {
+            assert_eq!(
+                message,
+                "\"mix/state.json\" stores raw bytes written by pluginFiles.write; read with pluginFiles.readBytes or use a separate filename for pluginFiles.withLock"
+            );
+        }
+        other => panic!("expected RawFileNotVersionedText, got {other:?}"),
+    }
+    let raw_wire = serde_json::to_value(&raw_err).unwrap();
+    assert_eq!(raw_wire["code"], "raw_file_not_versioned_text");
+    assert_eq!(
+        std::fs::read(directory.0.join("mix/state.json")).unwrap(),
+        raw_payload
+    );
+
+    files
+        .with_lock(
+            &Ctx::root().unwrap(),
+            WithLock {
+                name: "mix/versioned.json".into(),
+            },
+            |_| Box::pin(async { Ok(Some(change(Some("versioned payload"), Value::Null))) }),
+        )
+        .await
+        .unwrap();
+    let expected_envelope = br#"{"version":1,"text":"versioned payload"}"#;
+
+    let read_bytes_err = files
+        .read_bytes(NameRequest {
+            name: "mix/versioned.json".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(read_bytes_err, PluginFileError::VersionedTextNotRaw(_)),
+        "expected VersionedTextNotRaw from read_bytes, got {read_bytes_err:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&read_bytes_err).unwrap()["code"],
+        "versioned_text_not_raw"
+    );
+
+    let read_page_err = files
+        .read(Read {
+            name: "mix/versioned.json".into(),
+            offset: 0,
+            length: 64,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(read_page_err, PluginFileError::VersionedTextNotRaw(_)),
+        "expected VersionedTextNotRaw from read at offset 0, got {read_page_err:?}"
+    );
+
+    let read_offset_err = files
+        .read(Read {
+            name: "mix/versioned.json".into(),
+            offset: 4,
+            length: 8,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(read_offset_err, PluginFileError::VersionedTextNotRaw(_)),
+        "expected VersionedTextNotRaw from read at non-zero offset, got {read_offset_err:?}"
+    );
+
+    let replace_err = files
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "mix/versioned.json".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(b"overwrite"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(replace_err, PluginFileError::VersionedTextNotRaw(_)),
+        "expected VersionedTextNotRaw from replace_bytes, got {replace_err:?}"
+    );
+
+    let write_err = files
+        .write(
+            &Ctx::root().unwrap(),
+            NameRequest {
+                name: "mix/versioned.json".into(),
+            },
+            || Box::pin(async { Ok(None) }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(write_err, PluginFileError::VersionedTextNotRaw(_)),
+        "expected VersionedTextNotRaw from write, got {write_err:?}"
+    );
+
+    assert_eq!(
+        std::fs::read(directory.0.join("mix/versioned.json")).unwrap(),
+        expected_envelope
+    );
+}

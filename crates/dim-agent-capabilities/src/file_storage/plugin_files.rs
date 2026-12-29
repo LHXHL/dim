@@ -93,6 +93,10 @@ pub enum PluginFileError {
     InvalidPath,
     #[error("the stored file cannot be used by this operation; it is left unchanged")]
     InvalidData,
+    #[error("{0}")]
+    RawFileNotVersionedText(String),
+    #[error("{0}")]
+    VersionedTextNotRaw(String),
     #[error("{message}")]
     Rejected { reason: String, message: String },
     #[error("the file changed, but its durability could not be confirmed: {0}")]
@@ -132,6 +136,12 @@ fn file_error(error: FileError) -> PluginFileError {
         FileError::TooLarge { .. } => PluginFileError::InvalidData,
         FileError::Rejected { reason, .. } if reason == "invalid_data" => {
             PluginFileError::InvalidData
+        }
+        FileError::Rejected { reason, message } if reason == "raw_file_not_versioned_text" => {
+            PluginFileError::RawFileNotVersionedText(message)
+        }
+        FileError::Rejected { reason, message } if reason == "versioned_text_not_raw" => {
+            PluginFileError::VersionedTextNotRaw(message)
         }
         FileError::Rejected { reason, message } => PluginFileError::Rejected { reason, message },
         FileError::Unsynced { message } => PluginFileError::Unsynced(message),
@@ -177,14 +187,86 @@ fn encode_text(text: String) -> Vec<u8> {
     .expect("text records contain only serializable fields")
 }
 
-fn decode_text(bytes: &[u8]) -> Result<String, PluginFileError> {
+fn raw_file_not_versioned_text_message(name: &str) -> String {
+    format!(
+        "\"{name}\" stores raw bytes written by pluginFiles.write; read with pluginFiles.readBytes or use a separate filename for pluginFiles.withLock"
+    )
+}
+
+fn versioned_text_not_raw_message(name: &str) -> String {
+    format!(
+        "\"{name}\" stores versioned text written by pluginFiles.withLock; read or update with pluginFiles.withLock or use a separate filename for raw bytes"
+    )
+}
+
+fn is_versioned_text_envelope(bytes: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<StoredFile>(bytes),
+        Ok(StoredFile {
+            version: FORMAT_VERSION,
+            ..
+        })
+    )
+}
+
+fn decode_text(name: &str, bytes: &[u8]) -> Result<String, PluginFileError> {
     match serde_json::from_slice::<StoredFile>(bytes) {
         Ok(StoredFile {
             version: FORMAT_VERSION,
             text,
         }) => Ok(text),
-        _ => Err(PluginFileError::InvalidData),
+        Ok(StoredFile { .. }) => Err(PluginFileError::InvalidData),
+        Err(_) => Err(PluginFileError::RawFileNotVersionedText(
+            raw_file_not_versioned_text_message(name),
+        )),
     }
+}
+
+async fn ensure_not_versioned_text(
+    storage: &FileStorage,
+    path: &str,
+    name: &str,
+) -> Result<(), PluginFileError> {
+    let peek = storage
+        .read(ReadRequest {
+            path: path.to_owned(),
+            offset: Some(0),
+            length: Some(64),
+        })
+        .await
+        .map_err(file_error)?;
+    let Some(prefix) = peek.data else {
+        return Ok(());
+    };
+    if peek.size > super::WHOLE_LIMIT {
+        return Ok(());
+    }
+    let bytes = prefix.decode().map_err(file_error)?;
+    if !bytes.starts_with(b"{") {
+        return Ok(());
+    }
+    let full = if peek.eof {
+        bytes
+    } else {
+        let whole = storage
+            .read(ReadRequest {
+                path: path.to_owned(),
+                offset: None,
+                length: None,
+            })
+            .await
+            .map_err(file_error)?;
+        match whole.data {
+            Some(data) => data.decode().map_err(file_error)?,
+            None => return Ok(()),
+        }
+    };
+    if is_versioned_text_envelope(&full) {
+        return Err(PluginFileError::VersionedTextNotRaw(
+            versioned_text_not_raw_message(name),
+        ));
+    }
+    Ok(())
 }
 
 struct Files {
@@ -266,7 +348,8 @@ impl PluginFiles {
             + Send
             + 'static,
     {
-        let path = plugin_files.path(&request.name).await?;
+        let name = request.name;
+        let path = plugin_files.path(&name).await?;
         let cancel = cancel.clone();
         plugin_files
             .run(move |files| async move {
@@ -280,6 +363,7 @@ impl PluginFiles {
                     move |current| {
                         let change = change.lock().unwrap().take().expect("one withLock change");
                         let slot = slot.clone();
+                        let name = name.clone();
                         Box::pin(async move {
                             let text = match current {
                                 None => None,
@@ -287,12 +371,20 @@ impl PluginFiles {
                                     let bytes = data.decode().map_err(|error| {
                                         FileError::rejected("invalid_data", error.to_string())
                                     })?;
-                                    Some(decode_text(&bytes).map_err(|_| {
-                                        FileError::rejected(
-                                            "invalid_data",
-                                            "not a version 1 text record",
-                                        )
-                                    })?)
+                                    Some(decode_text(&name, &bytes).map_err(
+                                        |error| match error {
+                                            PluginFileError::RawFileNotVersionedText(message) => {
+                                                FileError::rejected(
+                                                    "raw_file_not_versioned_text",
+                                                    message,
+                                                )
+                                            }
+                                            _ => FileError::rejected(
+                                                "invalid_data",
+                                                "not a version 1 text record",
+                                            ),
+                                        },
+                                    )?)
                                 }
                             };
                             let Some(mut next) = change(text).await.map_err(to_file_error)? else {
@@ -325,7 +417,8 @@ impl PluginFiles {
         cancel: &CancellationToken,
         request: WriteRequestBytes,
     ) -> Result<(), PluginFileError> {
-        let path = plugin_files.path(&request.name).await?;
+        let name = request.name;
+        let path = plugin_files.path(&name).await?;
         let bytes = request
             .bytes
             .decode()
@@ -336,6 +429,7 @@ impl PluginFiles {
         let cancel = cancel.clone();
         plugin_files
             .run(move |files| async move {
+                ensure_not_versioned_text(&files.storage, &path, &name).await?;
                 let bytes = Arc::new(Mutex::new(Some(bytes)));
                 FileStorage::write_with_cancel(
                     &files.storage,
@@ -365,10 +459,12 @@ impl PluginFiles {
     where
         F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, PluginFileError>> + Send + 'static,
     {
-        let path = plugin_files.path(&request.name).await?;
+        let name = request.name;
+        let path = plugin_files.path(&name).await?;
         let cancel = cancel.clone();
         plugin_files
             .run(move |files| async move {
+                ensure_not_versioned_text(&files.storage, &path, &name).await?;
                 let source = source;
                 FileStorage::write_with_cancel(
                     &files.storage,
@@ -442,17 +538,30 @@ impl PluginFiles {
         if request.length == 0 || request.length > PAGE_BYTES {
             return Err(PluginFileError::InvalidData);
         }
-        let path = self.path(&request.name).await?;
+        let name = request.name;
+        let path = self.path(&name).await?;
         self.run(move |files| async move {
             let reply = files
                 .storage
                 .read(ReadRequest {
-                    path,
+                    path: path.clone(),
                     offset: Some(request.offset),
                     length: Some(request.length),
                 })
                 .await
                 .map_err(file_error)?;
+            if let Some(ref data) = reply.data {
+                if request.offset == 0 && reply.eof {
+                    let bytes = data.decode().map_err(file_error)?;
+                    if is_versioned_text_envelope(&bytes) {
+                        return Err(PluginFileError::VersionedTextNotRaw(
+                            versioned_text_not_raw_message(&name),
+                        ));
+                    }
+                } else {
+                    ensure_not_versioned_text(&files.storage, &path, &name).await?;
+                }
+            }
             Ok(ReadReply {
                 data: reply.data,
                 size: reply.size,
@@ -463,7 +572,8 @@ impl PluginFiles {
     }
 
     pub async fn read_bytes(&self, request: NameRequest) -> Result<Option<Bytes>, PluginFileError> {
-        let path = self.path(&request.name).await?;
+        let name = request.name;
+        let path = self.path(&name).await?;
         self.run(move |files| async move {
             let reply = files
                 .storage
@@ -474,6 +584,14 @@ impl PluginFiles {
                 })
                 .await
                 .map_err(file_error)?;
+            if let Some(ref data) = reply.data {
+                let bytes = data.decode().map_err(file_error)?;
+                if is_versioned_text_envelope(&bytes) {
+                    return Err(PluginFileError::VersionedTextNotRaw(
+                        versioned_text_not_raw_message(&name),
+                    ));
+                }
+            }
             Ok(reply.data)
         })
         .await
