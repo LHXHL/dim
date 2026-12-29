@@ -1189,6 +1189,87 @@ async fn v1_rebinds_an_expired_route_even_for_the_same_model_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_resume_rebinds_an_expired_route_on_real_server() {
+    let home = temp_dir("dim-acp-v2-rebind-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut native, BASE).await;
+    let route = json!({"providerId":provider,"connection":{
+        "apiFormat":"openai-compatible","baseUrl":ROUTE
+    }});
+    assert_ok(&native.rpc("provider.routes.set", route).await);
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":cwd,"model":{"provider":provider,"modelId":"alpha"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let opened = &created["result"];
+    let before = adopted_model(&mut native, opened).await;
+    assert_eq!(before["catalogProviderId"], provider);
+    assert_ne!(before["model"]["providerId"], provider);
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let session_id = opened["sessionId"].as_str().unwrap();
+
+    let unrecovered = peer
+        .error(
+            "session/resume",
+            json!({"sessionId":session_id,"cwd":cwd}),
+            -32001,
+        )
+        .await;
+    assert_eq!(unrecovered["nativeAppError"], "provider_route_unavailable");
+
+    let bad_model = peer
+        .error(
+            "session/resume",
+            json!({
+                "sessionId":session_id,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":format!("{provider}/missing")}]
+            }),
+            -32001,
+        )
+        .await;
+    assert_eq!(bad_model["nativeAppError"], "provider_route_unavailable");
+
+    let target = format!("{provider}/alpha");
+    let resumed = peer
+        .ok(
+            "session/resume",
+            json!({
+                "sessionId":session_id,
+                "cwd":cwd,
+                "configOptions":[{"configId":"model","type":"id","value":target}]
+            }),
+        )
+        .await;
+    assert_eq!(option(&resumed, "model")["currentValue"], target);
+    let after = adopted_model(&mut native, opened).await;
+    assert_eq!(
+        after["model"],
+        json!({"providerId":provider,"modelId":"alpha"})
+    );
+    assert!(after.get("catalogProviderId").is_none());
+    peer.ok("session/close", json!({"sessionId":session_id}))
+        .await;
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn previewed_model_ignores_an_unrelated_project_login() {
     let home = temp_dir("dim-acp-login-");
     let cwd = home.path().canonicalize().unwrap();

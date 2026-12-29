@@ -1393,6 +1393,8 @@ async fn live_and_offline_switches_adopt_old_compaction_and_background_before_ca
         assert_eq!(idle["stopReason"], "error");
         let tool = update(&mut h, "tool_call_update").await;
         assert_eq!(tool["status"], "in_progress");
+        let adopted = update(&mut h, "compaction_update").await;
+        assert_eq!(adopted["status"], "in_progress");
         let running = update(&mut h, "state_update").await;
         assert_eq!(running["state"], "running");
         assert_eq!(running["background"][0]["toolCallId"], tool["toolCallId"]);
@@ -4828,7 +4830,7 @@ async fn live_compaction_reports_completed_and_failed_before_idle() {
             "cancelled",
         ),
     ];
-    for (pair, (id, status, error, stop_reason)) in events.chunks_exact(2).zip(expected) {
+    for (pair, (id, status, error, stop_reason)) in events.as_chunks::<2>().0.iter().zip(expected) {
         c.event("main", pair[0].clone());
         let start = update(&mut h, "compaction_update").await;
         assert_eq!(start["compactionId"], id);
