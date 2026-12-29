@@ -316,7 +316,6 @@ pub(super) struct Switch {
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
-    provider_moved: bool,
     moved: bool,
 }
 
@@ -986,9 +985,7 @@ async fn prepare(
     let configuring = !args.config_options.is_empty();
     if live && !configuring {
         let goal = if goals && active_goal {
-            super::read_goal(rpc, id, branch, delivered.unwrap_or(0))
-                .await
-                .ok()
+            super::read_goal_optional(rpc, id, branch, delivered.unwrap_or(0)).await
         } else {
             None
         };
@@ -1019,9 +1016,7 @@ async fn prepare(
     if live {
         let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
         let goal = if goals && config.methods.contains("session.goal.get") {
-            super::read_goal(rpc, id, branch, cut.max(delivered.unwrap_or(0)))
-                .await
-                .ok()
+            super::read_goal_optional(rpc, id, branch, cut.max(delivered.unwrap_or(0))).await
         } else {
             None
         };
@@ -1085,9 +1080,7 @@ async fn prepare(
         && attached.parent_session_id.is_none();
     snapshot.session.agent_id = attached.agent_id.clone();
     let goal = if goals && snapshot.session.config.methods.contains("session.goal.get") {
-        super::read_goal(rpc, id, branch, snapshot.session.projection.through)
-            .await
-            .ok()
+        super::read_goal_optional(rpc, id, branch, snapshot.session.projection.through).await
     } else {
         None
     };
@@ -1963,13 +1956,6 @@ impl Gateway {
                     }
                     if moved || refresh {
                         let configured = s.config.v2_options() != session.config.v2_options();
-                        let provider_moved = super::provider_changed(
-                            s.config.model.as_ref().map(|m| m.provider_id.as_str()),
-                            &session.config,
-                        );
-                        if provider_moved {
-                            s.v2.switching.as_mut().unwrap().provider_moved = true;
-                        }
                         if moved {
                             s.v2.switching.as_mut().unwrap().moved = true;
                         }
@@ -2022,12 +2008,10 @@ impl Gateway {
             }
             self.dispatch_notice(method, params).await?;
         }
-        let mut provider_moved = false;
         let mut branch_moved = false;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
-            provider_moved = finished.provider_moved;
             branch_moved = finished.moved;
             if s.removal.is_none() {
                 s.v2.destination = None;
@@ -2046,11 +2030,9 @@ impl Gateway {
         if branch_moved {
             self.clear_suggestion(&id)?;
         }
-        self.goal_settle(&id, None, true)?;
+        self.goal_settle(&id, None)?;
         self.usage(&id);
-        if provider_moved {
-            self.rate_limits_refresh(&id);
-        }
+        self.rate_limits_refresh(&id);
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
@@ -2359,8 +2341,9 @@ impl Gateway {
             self.begin_switch(id.into(), branch);
         }
         self.interaction_state(id)?;
-        self.goal_read(id, None)?;
+        self.goal_settle(id, None)?;
         self.usage(id);
+        self.rate_limits_refresh(id);
         self.questions(id);
         self.drive_prompts_v2(id.into())
     }
@@ -2490,17 +2473,12 @@ impl Gateway {
         }
         let mut moved_idle = None;
         let mut resets = Vec::new();
-        let mut provider_moved = false;
         let updates = match state {
             ResumeState::Live(config) => {
                 let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                     return pending.reply.respond_with_error(self.missing(id));
                 };
                 if let Some((config, cut)) = config {
-                    provider_moved = super::provider_changed(
-                        s.config.model.as_ref().map(|m| m.provider_id.as_str()),
-                        &config,
-                    );
                     s.config = *config;
                     s.model_through = cut;
                     s.v2.activity.config_through = cut;
@@ -2517,14 +2495,6 @@ impl Gateway {
                 ..
             }) => {
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
-                    provider_moved = super::provider_changed(
-                        previous
-                            .config
-                            .model
-                            .as_ref()
-                            .map(|m| m.provider_id.as_str()),
-                        &session.config,
-                    );
                     if previous.projection.branch != session.projection.branch {
                         moved_idle = previous.switch_v2();
                     } else if pending.replay {
@@ -2600,13 +2570,14 @@ impl Gateway {
             self.title(&id, title.title, title.revision, title.source)
                 .await?;
         }
-        self.goal_settle(&id, goal, false)?;
+        if let Some(read) = goal {
+            self.goal_settle(&id, Some(read))?;
+        }
         self.clear_suggestion(&id)?;
         pending.reply.respond(response)?;
+        self.goal_settle(&id, None)?;
         self.usage(&id);
-        if provider_moved {
-            self.rate_limits_refresh(&id);
-        }
+        self.rate_limits_refresh(&id);
         for request in requests {
             self.spawn(request);
         }
