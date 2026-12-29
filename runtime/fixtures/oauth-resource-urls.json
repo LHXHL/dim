@@ -1,0 +1,19 @@
+{
+  "valid": [
+    "https://example.com/resource",
+    "HTTPS://EXAMPLE.COM/oauth/resource",
+    "HtTp://example.com:8080/mcp",
+    "https://[::1]/mcp",
+    "http://127.0.0.1:8787/resource?scope=read#frag"
+  ],
+  "invalid": [
+    "",
+    "/relative/resource",
+    "ftp://example.com/resource",
+    "http://",
+    "http://[::1",
+    "https://bad host/resource",
+    "https://example.com:99999/resource",
+    "javascript:alert(1)"
+  ]
+}

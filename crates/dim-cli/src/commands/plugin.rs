@@ -2428,14 +2428,7 @@ fn validate_string_map(value: Option<&Value>, label: &str) -> std::result::Resul
 }
 
 fn is_absolute_http_url(raw: &str) -> bool {
-    let rest = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"));
-    let Some(rest) = rest else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty() && !host.chars().any(char::is_whitespace)
+    url::Url::parse(raw).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
 fn validate_mcp_timeout(obj: &Map<String, Value>) -> std::result::Result<(), String> {
@@ -3787,6 +3780,88 @@ mod tests {
             options.default,
             "dimcode plugin install './my dual pack' --format compat"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_compat_mcp_oauth_resource_url_matches_shared_fixtures() {
+        #[derive(serde::Deserialize)]
+        struct OAuthUrlFixtures {
+            valid: Vec<String>,
+            invalid: Vec<String>,
+        }
+
+        let fixtures: OAuthUrlFixtures = serde_json::from_str(include_str!(
+            "../../../../runtime/fixtures/oauth-resource-urls.json"
+        ))
+        .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("dim-cli-oauth-resource-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+
+        let mut servers = serde_json::Map::new();
+        for (index, url) in fixtures.valid.iter().enumerate() {
+            servers.insert(
+                format!("valid-{index}"),
+                json!({
+                    "command": "node",
+                    "args": ["server.js"],
+                    "oauth_resource": url
+                }),
+            );
+        }
+        for (index, url) in fixtures.invalid.iter().enumerate() {
+            servers.insert(
+                format!("invalid-{index}"),
+                json!({
+                    "command": "node",
+                    "args": ["server.js"],
+                    "oauth_resource": url
+                }),
+            );
+        }
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            json!({
+                "name": "oauth-check",
+                "version": "1.0.0",
+                "mcpServers": servers
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = inspect_local_dir(&dir, None, Some("compat")).unwrap();
+        let mcp = report.components.mcp.as_ref().expect("mcp component");
+        for (index, url) in fixtures.valid.iter().enumerate() {
+            let id = format!("valid-{index}");
+            assert!(
+                mcp.servers
+                    .iter()
+                    .any(|server| server.name == id && server.command.as_deref() == Some("node")),
+                "expected valid oauth_resource {url:?} to keep stdio server {id}: {:?}",
+                report.warnings
+            );
+        }
+        for (index, url) in fixtures.invalid.iter().enumerate() {
+            let id = format!("invalid-{index}");
+            assert!(
+                !mcp.servers.iter().any(|server| server.name == id),
+                "expected invalid oauth_resource {url:?} to omit server {id}"
+            );
+            assert!(
+                report.warnings.iter().any(|warning| {
+                    warning.message.contains(&id)
+                        && warning
+                            .message
+                            .contains("oauth_resource must be an absolute http(s) URL")
+                }),
+                "expected warning for invalid oauth_resource {url:?}: {:?}",
+                report.warnings
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

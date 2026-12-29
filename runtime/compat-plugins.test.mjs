@@ -809,3 +809,41 @@ test('inline mcpServers object map in .claude-plugin/plugin.json translates and 
     assert.ok(inspected.value.warnings.some(w => w.includes('broken')))
   })
 })
+
+test('translateMcpServers oauth_resource validation matches shared fixtures', async () => {
+  const fixtures = JSON.parse(
+    await fs.readFile(new URL('./fixtures/oauth-resource-urls.json', import.meta.url), 'utf8'),
+  )
+  await withTempDir(async home => {
+    const servers = {}
+    fixtures.valid.forEach((url, index) => {
+      servers[`valid-${index}`] = { command: 'node', args: ['server.js'], oauth_resource: url }
+    })
+    fixtures.invalid.forEach((url, index) => {
+      servers[`invalid-${index}`] = { command: 'node', args: ['server.js'], oauth_resource: url }
+    })
+
+    const translated = await translateMcpServers(servers, home, path.join(home, 'data'))
+    assert.ok(translated.document)
+    fixtures.valid.forEach((url, index) => {
+      const id = `valid-${index}`
+      assert.equal(
+        translated.document.mcpServers[id]?.command,
+        'node',
+        `expected valid oauth_resource ${url} to keep ${id}`,
+      )
+    })
+    fixtures.invalid.forEach((url, index) => {
+      const id = `invalid-${index}`
+      assert.equal(
+        translated.document.mcpServers[id],
+        undefined,
+        `expected invalid oauth_resource ${url} to omit ${id}`,
+      )
+      assert.ok(
+        translated.warnings.some(w => w.includes(id) && w.includes('oauth_resource must be an absolute http(s) URL')),
+        `expected oauth_resource warning for ${id} (${url}): ${JSON.stringify(translated.warnings)}`,
+      )
+    })
+  })
+})
