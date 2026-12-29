@@ -9,6 +9,7 @@ use dim_agent_capabilities::{
     timeline_tree::TimelineTree,
     tool_registry::{
         ToolCallPublication, ToolClaim, ToolContribution, ToolHandler, ToolRegistry, definition,
+        live::ToolLive,
     },
 };
 use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig, SessionScope};
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -249,7 +250,6 @@ struct Waiter {
     id: u64,
     started_at: u64,
     publication: Option<ToolCallPublication>,
-    published: bool,
     questions: Arc<[Question]>,
     sender: oneshot::Sender<Answered>,
 }
@@ -278,7 +278,7 @@ impl Waiters {
 
 struct Claim {
     attention: AttentionSource,
-    tools: std::sync::Weak<ToolRegistry>,
+    live: Option<Arc<ToolLive>>,
     publication_task: Option<tokio::task::JoinHandle<()>>,
     key: (String, String, String),
     id: u64,
@@ -308,9 +308,8 @@ impl ToolClaim for Claim {
                     let removed = {
                         let mut waiters = self.waiters.lock().unwrap();
                         waiters.remove_matching(&self.key, self.id).map(|_| {
-                            self.tools.upgrade().map(|tools| {
-                                ToolRegistry::live_waiting_deferred(
-                                    &tools,
+                            self.live.as_ref().map(|live| {
+                                live.waiting_deferred(
                                     &self.key.0,
                                     &self.key.1,
                                     &self.key.2,
@@ -344,15 +343,9 @@ impl Drop for Claim {
         let removed = {
             let mut waiters = self.waiters.lock().unwrap();
             waiters.remove_matching(&self.key, self.id).map(|_| {
-                self.tools.upgrade().map(|tools| {
-                    ToolRegistry::live_waiting_deferred(
-                        &tools,
-                        &self.key.0,
-                        &self.key.1,
-                        &self.key.2,
-                        false,
-                    )
-                })
+                self.live
+                    .as_ref()
+                    .map(|live| live.waiting_deferred(&self.key.0, &self.key.1, &self.key.2, false))
             })
         };
         if let Some(update) = removed {
@@ -365,10 +358,23 @@ impl Drop for Claim {
 }
 
 pub struct Questions {
+    ctx: Ctx,
     attention: AttentionSource,
-    tools: std::sync::Weak<ToolRegistry>,
+    live: Option<Key<ToolLive>>,
+    live_cache: OnceLock<Arc<ToolLive>>,
     config: Arc<SessionConfig>,
     waiters: Arc<Mutex<Waiters>>,
+}
+
+impl Questions {
+    fn tool_live(&self) -> Option<Arc<ToolLive>> {
+        if let Some(live) = self.live_cache.get() {
+            return Some(live.clone());
+        }
+        let live = self.live.as_ref().and_then(|key| self.ctx.get_at(key))?;
+        let _ = self.live_cache.set(live.clone());
+        Some(live)
+    }
 }
 
 impl dim_agent_runtime::PublicService for Questions {}
@@ -448,7 +454,7 @@ impl Questions {
 
 pub struct InteractiveQuestionWaiter {
     attention: AttentionSource,
-    tools: std::sync::Weak<ToolRegistry>,
+    live: Option<Arc<ToolLive>>,
     waiters: Arc<Mutex<Waiters>>,
     key: (String, String, String),
     id: u64,
@@ -459,27 +465,18 @@ pub struct InteractiveQuestionWaiter {
 impl InteractiveQuestionWaiter {
     pub fn notify_published(&self) {
         let update = {
-            let mut waiters = self.waiters.lock().unwrap();
-            if waiters.closed {
+            let waiters = self.waiters.lock().unwrap();
+            if waiters.closed
+                || !waiters
+                    .table
+                    .get(&self.key)
+                    .is_some_and(|waiter| waiter.id == self.id)
+            {
                 return;
             }
-            let Some(waiter) = waiters
-                .table
-                .get_mut(&self.key)
-                .filter(|waiter| waiter.id == self.id)
-            else {
-                return;
-            };
-            waiter.published = true;
-            self.tools.upgrade().map(|tools| {
-                ToolRegistry::live_waiting_deferred(
-                    &tools,
-                    &self.key.0,
-                    &self.key.1,
-                    &self.key.2,
-                    true,
-                )
-            })
+            self.live
+                .as_ref()
+                .map(|live| live.waiting_deferred(&self.key.0, &self.key.1, &self.key.2, true))
         };
         if let Some(update) = update {
             update.emit();
@@ -499,9 +496,8 @@ impl InteractiveQuestionWaiter {
                 let removed = {
                     let mut waiters = self.waiters.lock().unwrap();
                     waiters.remove_matching(&self.key, self.id).map(|_| {
-                        self.tools.upgrade().map(|tools| {
-                            ToolRegistry::live_waiting_deferred(
-                                &tools,
+                        self.live.as_ref().map(|live| {
+                            live.waiting_deferred(
                                 &self.key.0,
                                 &self.key.1,
                                 &self.key.2,
@@ -562,15 +558,9 @@ impl Drop for InteractiveQuestionWaiter {
         let removed = {
             let mut waiters = self.waiters.lock().unwrap();
             waiters.remove_matching(&self.key, self.id).map(|_| {
-                self.tools.upgrade().map(|tools| {
-                    ToolRegistry::live_waiting_deferred(
-                        &tools,
-                        &self.key.0,
-                        &self.key.1,
-                        &self.key.2,
-                        false,
-                    )
-                })
+                self.live
+                    .as_ref()
+                    .map(|live| live.waiting_deferred(&self.key.0, &self.key.1, &self.key.2, false))
             })
         };
         if let Some(update) = removed {
@@ -634,7 +624,6 @@ impl Questions {
                     id,
                     started_at: dim_agent_runtime::core::unix_millis(),
                     publication: None,
-                    published: false,
                     questions: questions.clone(),
                     sender,
                 },
@@ -643,7 +632,7 @@ impl Questions {
         };
         Ok(InteractiveQuestionWaiter {
             attention: self.attention.clone(),
-            tools: self.tools.clone(),
+            live: self.tool_live(),
             waiters: self.waiters.clone(),
             key,
             id,
@@ -673,11 +662,10 @@ impl Waiters {
         self.table
             .iter()
             .filter(|(_, waiter)| {
-                waiter.published
-                    || waiter
-                        .publication
-                        .as_ref()
-                        .is_some_and(ToolCallPublication::is_published)
+                waiter
+                    .publication
+                    .as_ref()
+                    .is_none_or(ToolCallPublication::is_published)
             })
             .map(|((branch, _, _), waiter)| (branch.as_str(), waiter.started_at))
     }
@@ -702,6 +690,7 @@ impl Questions {
             call.id.clone(),
         );
         let (sender, answer) = oneshot::channel();
+        let live = self.tool_live();
         let immediately_published = publication
             .as_ref()
             .is_none_or(ToolCallPublication::is_published);
@@ -723,16 +712,14 @@ impl Questions {
                     id,
                     started_at: dim_agent_runtime::core::unix_millis(),
                     publication: publication.clone(),
-                    published: immediately_published,
                     questions: questions.clone(),
                     sender,
                 },
             );
             let update = immediately_published
                 .then(|| {
-                    self.tools.upgrade().map(|tools| {
-                        ToolRegistry::live_waiting_deferred(&tools, &key.0, &key.1, &key.2, true)
-                    })
+                    live.as_ref()
+                        .map(|live| live.waiting_deferred(&key.0, &key.1, &key.2, true))
                 })
                 .flatten();
             (id, update)
@@ -740,27 +727,23 @@ impl Questions {
         let publication_task = match publication {
             Some(batch) if !immediately_published => {
                 let attention = self.attention.clone();
-                let tools = self.tools.clone();
+                let live = live.clone();
                 let waiters = self.waiters.clone();
                 let key = key.clone();
                 Some(tokio::spawn(async move {
                     if batch.published().await {
                         let update = {
-                            let mut waiters = waiters.lock().unwrap();
-                            if waiters.closed {
+                            let waiters = waiters.lock().unwrap();
+                            if waiters.closed
+                                || !waiters
+                                    .table
+                                    .get(&key)
+                                    .is_some_and(|waiter| waiter.id == id)
+                            {
                                 return;
                             }
-                            let Some(waiter) =
-                                waiters.table.get_mut(&key).filter(|waiter| waiter.id == id)
-                            else {
-                                return;
-                            };
-                            waiter.published = true;
-                            tools.upgrade().map(|tools| {
-                                ToolRegistry::live_waiting_deferred(
-                                    &tools, &key.0, &key.1, &key.2, true,
-                                )
-                            })
+                            live.as_ref()
+                                .map(|live| live.waiting_deferred(&key.0, &key.1, &key.2, true))
                         };
                         if let Some(update) = update {
                             update.emit();
@@ -779,7 +762,7 @@ impl Questions {
         };
         Ok(Claim {
             attention: self.attention.clone(),
-            tools: self.tools.clone(),
+            live,
             publication_task,
             key,
             id,
@@ -849,9 +832,9 @@ impl Questions {
                 },
             };
             let waiter = waiters.table.remove(&key).expect("checked entry");
-            let update = self.tools.upgrade().map(|tools| {
-                ToolRegistry::live_waiting_deferred(&tools, &key.0, &key.1, &key.2, false)
-            });
+            let update = self
+                .tool_live()
+                .map(|live| live.waiting_deferred(&key.0, &key.1, &key.2, false));
             ((waiter, answered), update)
         };
         if let Some(update) = update {
@@ -949,6 +932,7 @@ pub struct QuestionsPlugin {
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     tree: Key<TimelineTree>,
+    live: Option<Key<ToolLive>>,
 }
 impl QuestionsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -959,6 +943,10 @@ impl QuestionsPlugin {
             tools: names.key()?,
             methods: names.key()?,
             tree: names.key()?,
+            live: names
+                .registered::<ToolLive>()
+                .then(|| names.key::<ToolLive>())
+                .transpose()?,
         })
     }
 }
@@ -990,28 +978,31 @@ impl DynPlugin for QuestionsPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let tree = ctx.require_at(&self.tree)?;
             let questions = Arc::new(Questions {
+                ctx: ctx.clone(),
                 attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
-                tools: Arc::downgrade(&tools),
+                live: self.live.clone(),
+                live_cache: OnceLock::new(),
                 config,
                 waiters: Arc::new(Mutex::default()),
             });
             let owner = questions.clone();
             ctx.effect(move || async move {
-                let (changed, updates) = {
+                let (drained, updates) = {
                     let mut waiters = owner.waiters.lock().unwrap();
                     waiters.closed = true;
-                    let keys: Vec<_> = waiters.table.drain().map(|(key, _)| key).collect();
-                    let changed = !keys.is_empty();
+                    let drained: Vec<_> = waiters.table.drain().collect();
+                    let keys: Vec<_> = drained.iter().map(|(key, _)| key.clone()).collect();
                     let updates = owner
-                        .tools
-                        .upgrade()
-                        .map(|tools| ToolRegistry::clear_live_waiting_deferred(&tools, &keys))
+                        .tool_live()
+                        .map(|live| live.clear_waiting_deferred(&keys))
                         .unwrap_or_default();
-                    (changed, updates)
+                    (drained, updates)
                 };
                 for update in updates {
                     update.emit();
                 }
+                let changed = !drained.is_empty();
+                drop(drained);
                 if changed {
                     owner.attention.changed();
                 }

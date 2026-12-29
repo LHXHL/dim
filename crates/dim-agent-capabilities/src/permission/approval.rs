@@ -7,8 +7,7 @@ use crate::{
         AdmitDecisionRequest, AdmittedTarget, Decision, DecisionError, GrantEligibility,
         Permission, PermissionState, target_changed_reason,
     },
-    tool_registry::mcp_names::LegacyAlias,
-    tool_registry::{McpBindingOwner, ToolRegistry},
+    tool_registry::{McpBindingOwner, live::ToolLive, mcp_names::LegacyAlias},
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
@@ -258,7 +257,7 @@ pub struct Approval {
     metas: Arc<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
-    tools: Option<std::sync::Weak<ToolRegistry>>,
+    live: Option<Key<ToolLive>>,
     inner: Mutex<Inner>,
 }
 
@@ -269,15 +268,9 @@ impl Approval {
             call_id,
             ..
         } = source
-            && let Some(tools) = self.tools.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(live) = self.live.as_ref().and_then(|key| self.ctx.get_at(key))
         {
-            ToolRegistry::live_batch_approval(
-                &tools,
-                &self.branch_id,
-                request_id,
-                call_id,
-                waiting,
-            );
+            live.batch_approval(&self.branch_id, request_id, call_id, waiting);
         }
     }
 }
@@ -1620,7 +1613,7 @@ pub struct ApprovalPlugin {
     metas: Key<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantStore>>,
     platform: Option<Key<HostPlatform>>,
-    tools: Option<Key<ToolRegistry>>,
+    live: Option<Key<ToolLive>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -1640,9 +1633,9 @@ impl ApprovalPlugin {
                 .registered::<HostPlatform>()
                 .then(|| names.key::<HostPlatform>())
                 .transpose()?,
-            tools: names
-                .registered::<ToolRegistry>()
-                .then(|| names.key::<ToolRegistry>())
+            live: names
+                .registered::<ToolLive>()
+                .then(|| names.key::<ToolLive>())
                 .transpose()?,
         })
     }
@@ -1652,17 +1645,13 @@ impl DynPlugin for ApprovalPlugin {
         "Approval"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        let mut deps = vec![
+        vec![
             self.identity.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.permission.erase(),
             self.policy.erase(),
-        ];
-        if let Some(tools) = &self.tools {
-            deps.push(tools.erase());
-        }
-        deps
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -1670,11 +1659,6 @@ impl DynPlugin for ApprovalPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
-            let tools = self
-                .tools
-                .as_ref()
-                .map(|key| ctx.require_at(key).map(|service| Arc::downgrade(&service)))
-                .transpose()?;
             let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
             let identity = ctx.require_at(&self.identity)?.identity();
             let service = Arc::new(Approval {
@@ -1689,7 +1673,7 @@ impl DynPlugin for ApprovalPlugin {
                 metas,
                 grants: self.grants.clone(),
                 platform: self.platform.clone(),
-                tools,
+                live: self.live.clone(),
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();

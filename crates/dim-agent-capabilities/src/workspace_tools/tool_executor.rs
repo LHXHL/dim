@@ -11,8 +11,10 @@ use crate::{
         approval::{AdmitError, AdmitRequest, Approval},
     },
     tool_registry::{
-        AdoptionId, LiveBatchEntry, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication,
-        ToolError, ToolRegistry, mcp_names::LegacyAlias,
+        AdoptionId, ReleaseClaims, ResolveWrite, RunCall, ToolCallPublication, ToolError,
+        ToolRegistry,
+        live::{LiveBatchEntry, ToolLive},
+        mcp_names::LegacyAlias,
     },
     workspace_tools::files::{
         env_not_allowed_result, env_not_started_result, env_offline_result,
@@ -37,7 +39,7 @@ use std::{
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -69,6 +71,19 @@ pub struct ToolExecutor {
     timeline: Arc<Timeline>,
     ctx: Ctx,
     environments: Key<SessionEnvironments>,
+    live: Option<Key<ToolLive>>,
+    live_cache: OnceLock<Arc<ToolLive>>,
+}
+
+impl ToolExecutor {
+    fn tool_live(&self) -> Option<Arc<ToolLive>> {
+        if let Some(live) = self.live_cache.get() {
+            return Some(live.clone());
+        }
+        let live = self.live.as_ref().and_then(|key| self.ctx.get_at(key))?;
+        let _ = self.live_cache.set(live.clone());
+        Some(live)
+    }
 }
 
 pub trait NestedGate: Send + Sync + 'static {
@@ -310,6 +325,7 @@ pub struct ToolExecutorPlugin {
     approval: Key<Approval>,
     lifecycle: Key<BranchLifecycle>,
     environments: Key<SessionEnvironments>,
+    live: Option<Key<ToolLive>>,
 }
 impl ToolExecutorPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -323,6 +339,10 @@ impl ToolExecutorPlugin {
             approval: names.key()?,
             lifecycle: names.key()?,
             environments: names.key()?,
+            live: names
+                .registered::<ToolLive>()
+                .then(|| names.key::<ToolLive>())
+                .transpose()?,
         })
     }
 }
@@ -359,6 +379,8 @@ impl DynPlugin for ToolExecutorPlugin {
                 timeline: timeline.clone(),
                 ctx: ctx.clone(),
                 environments: self.environments.clone(),
+                live: self.live.clone(),
+                live_cache: OnceLock::new(),
             });
             let closing = service.clone();
             let closing_branch = branch.identity().branch_id;
@@ -373,7 +395,9 @@ impl DynPlugin for ToolExecutorPlugin {
                 }
                 closing.tasks.close();
                 closing.tasks.wait().await;
-                ToolRegistry::clear_live_batch(&closing.registry, &closing_branch);
+                if let Some(live) = closing.tool_live() {
+                    live.clear_batch(&closing_branch);
+                }
                 AgentError::aggregate(closing.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
             let owner = service.clone();
@@ -510,7 +534,10 @@ impl DynPlugin for ToolExecutorPlugin {
                                 });
                                 let (turn, segment_of, mut waiters) = Turn::new(classes, count);
                                 let batch_branch_id = branch.identity().branch_id;
-                                let _live_batch = if count >= 2 {
+                                let live = worker.tool_live();
+                                let _live_batch = if count >= 2
+                                    && let Some(live) = live.as_ref()
+                                {
                                     let entries = batch
                                         .calls
                                         .iter()
@@ -521,15 +548,14 @@ impl DynPlugin for ToolExecutorPlugin {
                                             is_ask_user: call.name == "ask_user",
                                         })
                                         .collect();
-                                    ToolRegistry::start_live_batch(
-                                        &registry,
+                                    live.start_batch(
                                         &batch_branch_id,
                                         batch.request_id.clone(),
                                         call_event_id.clone(),
                                         entries,
                                     );
                                     Some(BatchLiveGuard {
-                                        registry: registry.clone(),
+                                        live: live.clone(),
                                         branch_id: batch_branch_id,
                                         call_event_id: call_event_id.clone(),
                                     })
@@ -540,6 +566,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                     |(index, call)| {
                                     let binding = binding.clone();
                                     let registry = registry.clone();
+                                    let live = live.clone();
                                     let approval = approval.clone();
                                     let timeline = timeline.clone();
                                     let executor_ctx = worker.ctx.clone();
@@ -563,12 +590,16 @@ impl DynPlugin for ToolExecutorPlugin {
                                         let _settled = Settled {
                                             turn,
                                             segment,
-                                            live: (count >= 2).then(|| BatchCallLive {
-                                                registry: registry.clone(),
-                                                branch_id: context.branch_id.clone(),
-                                                call_event_id: event_id.clone(),
-                                                index,
-                                            }),
+                                            live: (count >= 2)
+                                                .then(|| {
+                                                    live.map(|live| BatchCallLive {
+                                                        live,
+                                                        branch_id: context.branch_id.clone(),
+                                                        call_event_id: event_id.clone(),
+                                                        index,
+                                                    })
+                                                })
+                                                .flatten(),
                                         };
                                         let mut claim_guard = ClaimGuard::new(
                                             &registry,
@@ -1304,19 +1335,19 @@ impl Turn {
 }
 
 struct BatchLiveGuard {
-    registry: Arc<ToolRegistry>,
+    live: Arc<ToolLive>,
     branch_id: String,
     call_event_id: String,
 }
 
 impl Drop for BatchLiveGuard {
     fn drop(&mut self) {
-        ToolRegistry::finish_live_batch(&self.registry, &self.branch_id, &self.call_event_id);
+        self.live.finish_batch(&self.branch_id, &self.call_event_id);
     }
 }
 
 struct BatchCallLive {
-    registry: Arc<ToolRegistry>,
+    live: Arc<ToolLive>,
     branch_id: String,
     call_event_id: String,
     index: usize,
@@ -1330,12 +1361,8 @@ struct Settled {
 impl Drop for Settled {
     fn drop(&mut self) {
         if let Some(live) = &self.live {
-            ToolRegistry::end_live_batch_call(
-                &live.registry,
-                &live.branch_id,
-                &live.call_event_id,
-                live.index,
-            );
+            live.live
+                .end_batch_call(&live.branch_id, &live.call_event_id, live.index);
         }
         let left = self.turn.remaining[self.segment].fetch_sub(1, Ordering::SeqCst) - 1;
         if left != 0 {
