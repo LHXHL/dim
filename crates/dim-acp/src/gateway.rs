@@ -1268,6 +1268,13 @@ impl Gateway {
         self.outbox.notify(&self.cx, method, params)
     }
 
+    fn is_child_session(&self, id: &str) -> bool {
+        prompts::subagents::is_child_id(id)
+            || self.sessions.values().any(
+                |slot| matches!(slot, Slot::Ready(session) if session.v2.subagents.owns_child(id)),
+            )
+    }
+
     fn update_v2(&self, id: &str, update: v2::SessionUpdate) -> Result<(), Error> {
         self.outbox.notify(
             &self.cx,
@@ -1540,10 +1547,25 @@ impl Gateway {
         let rpc = self.rpc.clone();
         let controls = if v2 {
             match request.method.as_str() {
-                "session/resume" => return self.resume_v2(read!(v2::ResumeSessionRequest), reply),
-                "session/prompt" => return self.prompt_v2(read!(v2::PromptRequest), reply),
+                "session/resume" => {
+                    let args = read!(v2::ResumeSessionRequest);
+                    if self.is_child_session(args.session_id.0.as_ref()) {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
+                    return self.resume_v2(args, reply);
+                }
+                "session/prompt" => {
+                    let args = read!(v2::PromptRequest);
+                    if self.is_child_session(args.session_id.0.as_ref()) {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
+                    return self.prompt_v2(args, reply);
+                }
                 "session/set_title" if rpc.supports("session.rename") => {
                     let args = read!(v2::SetSessionTitleRequest);
+                    if self.is_child_session(args.session_id.0.as_ref()) {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
                     self.spawn(async move {
                         let id = args.session_id;
                         let result = rpc
@@ -1570,6 +1592,13 @@ impl Gateway {
                 }
                 "session/options" if self.options_supported() => {
                     let args = read!(v2::SessionOptionsRequest);
+                    if args
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|id| self.is_child_session(id.0.as_ref()))
+                    {
+                        return reply.respond_with_error(Error::invalid_params());
+                    }
                     let path = args.cwd.into_inner();
                     if !path.is_absolute() {
                         return reply.respond_with_error(Error::invalid_params());
@@ -2286,6 +2315,9 @@ impl Gateway {
                 if !self.rpc.supports(method) {
                     return reply.respond_with_error(Error::method_not_found());
                 }
+                if v2 && self.is_child_session(&id) {
+                    return reply.respond_with_error(Error::invalid_params());
+                }
                 if v2 {
                     if let Some(pending) = self.closing.get_mut(&id) {
                         if pending.method != method {
@@ -2377,6 +2409,9 @@ impl Gateway {
                         value.to_string(),
                     )
                 };
+                if v2 && self.is_child_session(&id) {
+                    return reply.respond_with_error(Error::invalid_params());
+                }
                 if !v2
                     && key == "model"
                     && !self.sessions.contains_key(&id)
@@ -2525,16 +2560,20 @@ impl Gateway {
                         };
                         let mut sessions: Vec<SessionInfo> = if v2 {
                             #[derive(Deserialize)]
+                            #[serde(rename_all = "camelCase")]
                             struct Row {
                                 #[serde(flatten)]
                                 session: SessionInfo,
                                 closed: Option<bool>,
+                                parent_session_id: Option<String>,
                             }
                             rpc.typed::<Vec<Row>>(method, args)
                                 .await?
                                 .into_iter()
                                 .filter(|r| {
                                     r.closed != Some(true)
+                                        && r.parent_session_id.is_none()
+                                        && !prompts::subagents::is_child_id(&r.session.session_id)
                                         && Path::new(&r.session.cwd).is_absolute()
                                 })
                                 .map(|r| r.session)
@@ -4456,6 +4495,12 @@ impl Gateway {
                 for update in session.tool_updates(&notice.event, view, &mut images) {
                     session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
                 }
+                if !recovering {
+                    for sent in session.tracked_subagent_updates(&notice.session_id, &notice.event)
+                    {
+                        session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
+                    }
+                }
                 for (input, read) in images {
                     self.load_image(notice.session_id.clone(), input, read);
                 }
@@ -4756,10 +4801,13 @@ impl Gateway {
             if let Some((_, reply)) = session.pending_remove.take() {
                 reply.respond_with_error(rpc::unavailable())?;
             }
-            if self.protocol == ProtocolVersion::V2
-                && let Some(update) = session.disconnected_v2()
-            {
-                self.update_v2(&id, update)?;
+            if self.protocol == ProtocolVersion::V2 {
+                for sent in session.v2.subagents.disconnected() {
+                    session.send_subagent(&self.cx, &self.outbox, &id, sent)?;
+                }
+                if let Some(update) = session.disconnected_v2() {
+                    self.update_v2(&id, update)?;
+                }
             }
             session.stopping = false;
             if self.protocol == ProtocolVersion::V2
@@ -5079,6 +5127,11 @@ impl Gateway {
                 &mut images,
             ) {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+            }
+            if notice.branch_id != session.projection.branch {
+                for sent in session.tracked_subagent_updates(&notice.session_id, &notice.event) {
+                    session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
+                }
             }
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);

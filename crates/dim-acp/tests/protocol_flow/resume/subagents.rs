@@ -600,3 +600,579 @@ async fn external_resolution_cancel_and_close_withdraw_child_permissions() {
     assert_eq!(h.frame().await["id"], 7);
     h.finish().await;
 }
+
+fn pending_delegation(
+    event_id: &str,
+    seq: u64,
+    title: Option<&str>,
+    member: Option<&str>,
+) -> Value {
+    let mut request = json!({
+        "turn_id": "turn",
+        "request_id": "request",
+        "call_id": event_id,
+        "target": {"kind": "agent", "agent_id": "helper"},
+        "prompt": "work"
+    });
+    if let Some(title) = title {
+        request["title"] = json!(title);
+    }
+    let delivery = member.map(|session_id| {
+        json!({
+            "status": "ok",
+            "agent_id": "helper",
+            "session_id": session_id
+        })
+    });
+    json!({
+        "eventId": event_id,
+        "sequence": seq,
+        "startedAt": 1000,
+        "request": request,
+        "delivery": delivery
+    })
+}
+
+async fn initialized_subagents() -> (Harness, Controls) {
+    initialized_with(Daemon::Subagents).await
+}
+
+#[tokio::test]
+async fn replay_announces_children_sends_per_child_markers_and_matches_live_state() {
+    let (mut h, mut c) = initialized_subagents().await;
+    let c1 = child_session_id("m1");
+    let c2 = child_session_id("m2");
+    let c3 = child_session_id("m3");
+
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(
+        &first,
+        page(
+            17,
+            json!([
+                collab_request("req-1", 10, Some("First")),
+                collab_delivered_ok(11, "req-1", "m1"),
+                collab_result(12, "req-1", "m1", json!({"status": "completed"})),
+                collab_request("req-2", 13, Some("Second")),
+                collab_delivered_ok(14, "req-2", "m2"),
+                collab_result(
+                    15,
+                    "req-2",
+                    "m2",
+                    json!({"status": "failed", "reason": "oops"})
+                ),
+                collab_request("req-3", 16, Some("InFlight")),
+                collab_delivered_ok(17, "req-3", "m3")
+            ]),
+        ),
+    );
+    let pending = c.call("session.collaboration.pending").await;
+    assert_eq!(pending["params"]["through"], 17);
+    c.ok(
+        &pending,
+        json!({
+            "branchId": "main",
+            "through": 17,
+            "requests": [pending_delegation("req-3", 16, Some("InFlight"), Some("m3"))]
+        }),
+    );
+    c.directory("main").await;
+
+    let mut before_root_marker = Vec::new();
+    loop {
+        let f = h.frame().await;
+        assert_eq!(f["method"], "session/update", "{f}");
+        let u = &f["params"]["update"];
+        if f["params"]["sessionId"] == "session" && u["sessionUpdate"] == "replay_complete" {
+            break;
+        }
+        assert_ne!(
+            u["sessionUpdate"], "state_update",
+            "no state_update in replay: {f}"
+        );
+        assert!(
+            u.get("state").is_none(),
+            "historical announcement omits state: {f}"
+        );
+        assert!(
+            u.get("capabilities").is_none(),
+            "children advertise no capabilities: {f}"
+        );
+        before_root_marker.push((
+            f["params"]["sessionId"].as_str().unwrap().to_owned(),
+            u.clone(),
+        ));
+    }
+    assert_eq!(
+        before_root_marker,
+        vec![
+            (
+                "session".to_owned(),
+                json!({"sessionUpdate": "subagent_update", "sessionId": c1, "title": "First"})
+            ),
+            (
+                "session".to_owned(),
+                json!({"sessionUpdate": "subagent_update", "sessionId": c2, "title": "Second"})
+            ),
+            (
+                "session".to_owned(),
+                json!({"sessionUpdate": "subagent_update", "sessionId": c3, "title": "InFlight"})
+            ),
+        ]
+    );
+
+    assert_eq!(
+        session_update(&mut h, &c1, "replay_complete").await,
+        json!({"sessionUpdate": "replay_complete"})
+    );
+    assert_eq!(
+        session_update(&mut h, &c2, "replay_complete").await,
+        json!({"sessionUpdate": "replay_complete"})
+    );
+    assert_eq!(
+        session_update(&mut h, &c3, "replay_complete").await,
+        json!({"sessionUpdate": "replay_complete"})
+    );
+
+    assert_eq!(
+        session_update(&mut h, &c1, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": c1,
+            "state": {"state": "idle", "stopReason": "end_turn"}
+        })
+    );
+
+    let c2_state = session_update(&mut h, &c2, "state_update").await;
+    assert_eq!(c2_state["state"], "idle");
+    assert_eq!(c2_state["stopReason"], "error");
+    assert_eq!(c2_state["error"]["message"], "oops");
+    let c2_mirror = session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(c2_mirror["sessionId"], c2);
+    assert_eq!(c2_mirror["state"]["stopReason"], "error");
+
+    assert_eq!(
+        session_update(&mut h, &c3, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "unknown"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": c3,
+            "state": {"state": "unknown"}
+        })
+    );
+
+    let root_state = session_update(&mut h, "session", "state_update").await;
+    assert_eq!(root_state["state"], "idle");
+    assert_eq!(
+        root_state["background"],
+        json!([{"type": "subagent", "sessionId": c3}])
+    );
+    assert_eq!(h.frame().await["id"], 2);
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence": 17})).await;
+    c.directory("main").await;
+    for (child, title) in [(&c1, "First"), (&c2, "Second"), (&c3, "InFlight")] {
+        assert_eq!(
+            session_update(&mut h, "session", "subagent_update").await,
+            json!({"sessionUpdate": "subagent_update", "sessionId": child, "title": title})
+        );
+    }
+    session_update(&mut h, &c1, "state_update").await;
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, &c2, "state_update").await;
+    session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(
+        session_update(&mut h, &c3, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "unknown"})
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([{"type": "subagent", "sessionId": c3}])
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resume_without_replay_restores_pending_delegations_as_unknown_without_markers() {
+    let (mut h, mut c) = initialized_subagents().await;
+    let c_live = child_session_id("m-live");
+    let c_later = child_session_id("m-later");
+
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId": "session", "cwd": "/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence": 10})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId": "main", "through": 10, "turn": null}),
+    )
+    .await;
+    c.answer("session.history", page(10, json!([]))).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({
+            "branchId": "main",
+            "through": 10,
+            "requests": [
+                pending_delegation("req-live", 8, Some("Active"), Some("m-live")),
+                pending_delegation("req-undelivered", 9, Some("Queued"), None)
+            ]
+        }),
+    )
+    .await;
+    c.directory("main").await;
+
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({"sessionUpdate": "subagent_update", "sessionId": c_live, "title": "Active"})
+    );
+    assert_eq!(
+        session_update(&mut h, &c_live, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "unknown"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": c_live,
+            "state": {"state": "unknown"}
+        })
+    );
+    let root = session_update(&mut h, "session", "state_update").await;
+    assert_eq!(
+        root["background"],
+        json!([{"type": "subagent", "sessionId": c_live}])
+    );
+    assert_eq!(h.frame().await["id"], 2);
+
+    c.event(
+        "main",
+        collab_delivered_ok(11, "req-undelivered", "m-later"),
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({"sessionUpdate": "subagent_update", "sessionId": c_later, "title": "Queued"})
+    );
+    assert_eq!(
+        session_update(&mut h, &c_later, "state_update").await["state"],
+        "running"
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([
+            {"type": "subagent", "sessionId": c_later},
+            {"type": "subagent", "sessionId": c_live}
+        ])
+    );
+
+    c.event(
+        "main",
+        collab_result(12, "req-live", "m-live", json!({"status": "completed"})),
+    );
+    assert_eq!(
+        session_update(&mut h, &c_live, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([{"type": "subagent", "sessionId": c_later}])
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn live_child_announced_during_replay_gets_marker_before_response() {
+    let (mut h, mut c) = open(false).await;
+    let c_live = child_session_id("m-during");
+
+    let first = begin(&mut h, &mut c, 3).await;
+    c.event("main", collab_request("req-live", 9, Some("Late")));
+    c.event("main", collab_delivered_ok(10, "req-live", "m-during"));
+    c.ok(&first, page(8, json!([])));
+    c.directory("main").await;
+
+    assert_eq!(
+        session_update(&mut h, "session", "replay_complete").await,
+        json!({"sessionUpdate": "replay_complete"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({"sessionUpdate": "subagent_update", "sessionId": c_live, "title": "Late"})
+    );
+    assert_eq!(
+        session_update(&mut h, &c_live, "replay_complete").await,
+        json!({"sessionUpdate": "replay_complete"})
+    );
+    assert_eq!(
+        session_update(&mut h, &c_live, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "running"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": c_live,
+            "state": {"state": "running"}
+        })
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([{"type": "subagent", "sessionId": c_live}])
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_marks_running_subagent_unknown_until_a_real_result_arrives() {
+    let (mut h, mut c) = open(false).await;
+    let child = child_session_id("m-disc");
+
+    c.event("main", collab_request("req-1", 9, Some("Runner")));
+    c.event("main", collab_delivered_ok(10, "req-1", "m-disc"));
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, &child, "state_update").await;
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, "session", "state_update").await;
+
+    c.frames.send(json!("restarted")).unwrap();
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "unknown"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": child,
+            "state": {"state": "unknown"}
+        })
+    );
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence": 11})).await;
+    c.directory("main").await;
+    session_update(&mut h, "session", "session_info_update").await;
+    c.answer(
+        "session.history",
+        page(
+            11,
+            json!([collab_result(
+                11,
+                "req-1",
+                "m-disc",
+                json!({"status": "cancelled", "reason": "server restarted"})
+            )]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": child,
+            "state": {"state": "idle", "stopReason": "cancelled"}
+        })
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([])
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn client_operations_on_child_sessions_are_rejected_and_children_stay_out_of_list() {
+    let (mut h, mut c) = initialized_subagents().await;
+    h.request(2, "session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+        .await;
+    c.answer("session.create", json!({"sessionId": "session"}))
+        .await;
+    c.answer(
+        "session.attach",
+        json!({"sequence": 8, "origin": "acp", "model": {"providerId": "test", "modelId": "model"}}),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "main", "through": 8, "requests": []}),
+    )
+    .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId": "main", "through": 8, "turn": null}),
+    )
+    .await;
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+
+    let child = child_session_id("member-1");
+    c.event("main", collab_request("req-1", 9, Some("Locked")));
+    c.event("main", collab_delivered_ok(10, "req-1", "member-1"));
+    let announce = session_update(&mut h, "session", "subagent_update").await;
+    assert!(announce.get("capabilities").is_none(), "{announce}");
+    session_update(&mut h, &child, "state_update").await;
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, "session", "state_update").await;
+
+    send(
+        &mut h.writer,
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": child}}),
+    )
+    .await;
+
+    let requests = [
+        (
+            10,
+            "session/prompt",
+            json!({"sessionId": child, "prompt": [{"type": "text", "text": "hi"}]}),
+        ),
+        (
+            11,
+            "session/resume",
+            json!({"sessionId": child, "cwd": "/tmp"}),
+        ),
+        (12, "session/close", json!({"sessionId": child})),
+        (13, "session/delete", json!({"sessionId": child})),
+        (
+            14,
+            "session/set_config_option",
+            json!({"sessionId": child, "configId": "model", "value": "test/model"}),
+        ),
+        (
+            15,
+            "session/set_title",
+            json!({"sessionId": child, "title": "Nope"}),
+        ),
+        (
+            16,
+            "session/options",
+            json!({"sessionId": child, "cwd": "/tmp"}),
+        ),
+    ];
+    for (id, method, params) in requests {
+        h.request(id, method, params).await;
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], id, "{method}: {reply}");
+        assert_eq!(reply["error"]["code"], -32602, "{method}: {reply}");
+    }
+
+    h.request(17, "session/list", json!({})).await;
+    c.answer(
+        "session.list",
+        json!([
+            {"sessionId": "session", "cwd": "/tmp"},
+            {"sessionId": "member-1", "cwd": "/tmp", "parentSessionId": "session"},
+            {"sessionId": child, "cwd": "/tmp"}
+        ]),
+    )
+    .await;
+    let listed = h.frame().await;
+    assert_eq!(listed["id"], 17);
+    assert_eq!(
+        listed["result"]["sessions"],
+        json!([{"sessionId": "session", "cwd": "/tmp"}])
+    );
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn failed_active_replay_releases_held_subagent_updates_after_the_error() {
+    let (mut h, mut c) = open(false).await;
+    let child = child_session_id("m-held");
+
+    let first = begin(&mut h, &mut c, 3).await;
+    c.event("main", collab_request("req-held", 9, Some("Held")));
+    c.event("main", collab_delivered_ok(10, "req-held", "m-held"));
+    c.reject(&first, "failed");
+
+    let error = h.frame().await;
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["error"]["code"], -32001);
+
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({"sessionUpdate": "subagent_update", "sessionId": child, "title": "Held"})
+    );
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "running"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": child,
+            "state": {"state": "running"}
+        })
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([{"type": "subagent", "sessionId": child}])
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn tracked_subagent_settles_after_switching_default_branch() {
+    let (mut h, mut c) = open(false).await;
+    let child = child_session_id("m-branch");
+
+    c.event("main", collab_request("req-1", 9, Some("BranchWorker")));
+    c.event("main", collab_delivered_ok(10, "req-1", "m-branch"));
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, &child, "state_update").await;
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, "session", "state_update").await;
+
+    c.event("main", changed("other", 11));
+    c.switched("other").await;
+
+    c.event(
+        "main",
+        collab_result(12, "req-1", "m-branch", json!({"status": "completed"})),
+    );
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await,
+        json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": child,
+            "state": {"state": "idle", "stopReason": "end_turn"}
+        })
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "state_update").await["background"],
+        json!([])
+    );
+    h.finish().await;
+}

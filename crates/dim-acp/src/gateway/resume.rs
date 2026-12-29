@@ -135,6 +135,19 @@ impl Pending {
         for update in state.into_iter().chain(updates) {
             self.update(update, Some(seq))?;
         }
+        if matches!(
+            notice.event.content,
+            EventContent::CollaborationRequest(_)
+                | EventContent::CollaborationDelivered(_)
+                | EventContent::CollaborationResult(_)
+        ) && (current || matches!(notice.event.content, EventContent::CollaborationResult(_)))
+        {
+            self.held.bytes += size(params)?;
+            self.held
+                .output
+                .push_back(Output::SubagentEvent(current, Box::new(notice.event)));
+            return Ok(true);
+        }
         if !current {
             return Ok(true);
         }
@@ -169,6 +182,7 @@ enum Output {
     Notice(String, Value),
     Image(CancellationToken, Encoded),
     Content(Box<Event>),
+    SubagentEvent(bool, Box<Event>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Update(Box<Update>),
@@ -460,6 +474,7 @@ pub(crate) struct Snapshot {
     session: Box<Session>,
     updates: Vec<Update>,
     questions: Vec<PendingQuestions>,
+    replayed_children: HashSet<String>,
     default: Option<String>,
 }
 
@@ -588,6 +603,21 @@ impl<'a> Read<'a> {
         }
     }
 
+    async fn delegations(
+        &mut self,
+        rpc: &Rpc,
+    ) -> Result<Vec<dim_agent_types::PendingDelegation>, Error> {
+        let mut requests = Vec::new();
+        loop {
+            let page: PendingDelegations =
+                step(rpc.typed("session.collaboration.pending", encode_native(&*self)?)).await?;
+            requests.extend(page.requests);
+            if !self.advance(page.branch_id, page.through, page.next)? {
+                return Ok(requests);
+            }
+        }
+    }
+
     async fn pending(
         &mut self,
         rpc: &Rpc,
@@ -613,6 +643,10 @@ impl<'a> Read<'a> {
         }
         if s.config.methods.contains("session.question.pending") {
             self.questions(rpc, &mut questions).await?;
+        }
+        if s.config.methods.contains("session.collaboration.pending") {
+            let delegations = self.delegations(rpc).await?;
+            s.v2.subagents.sync_pending(self.session_id, &delegations);
         }
         let updates = if let Some(tasks) = tasks {
             if !replaying && s.config.methods.contains("session.tool.get") {
@@ -1106,13 +1140,13 @@ async fn snapshot(
     });
     let mut read = Read::new(id, branch);
     let replaying = replay.is_some();
-    let states = if let Some(replay) = replay {
-        let states = replay.history(rpc, id, &mut session).await?;
+    let (states, replayed_children) = if let Some(replay) = replay {
+        let result = replay.history(rpc, id, &mut session).await?;
         read.through = Some(session.projection.through);
-        states
+        result
     } else {
         read.current(rpc, &mut session).await?;
-        Vec::new()
+        (Vec::new(), HashSet::new())
     };
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
@@ -1131,6 +1165,7 @@ async fn snapshot(
         session,
         updates,
         questions,
+        replayed_children,
         default: verified.default_branch_id,
     })
 }
@@ -1410,7 +1445,7 @@ impl Replay {
         rpc: &Rpc,
         id: &str,
         s: &mut Session,
-    ) -> Result<Vec<(u64, Update)>, Error> {
+    ) -> Result<(Vec<(u64, Update)>, HashSet<String>), Error> {
         let Self {
             publisher,
             chain,
@@ -1418,6 +1453,7 @@ impl Replay {
             delivered,
         } = self;
         let mut states = Vec::new();
+        let mut replayed_children = HashSet::new();
         let mut bytes = 0;
         let mut queue = ReplayQueue::default();
         for index in 0..=chain.current() {
@@ -1454,6 +1490,10 @@ impl Replay {
                     step(s.hydrate_v2(rpc, id, &event)).await?;
                     let mut images = Vec::new();
                     let mut updates = s.project_v2(&event, &mut images);
+                    let mut announced = Vec::new();
+                    s.v2.subagents
+                        .replay_event(id, &event, &mut updates, &mut announced);
+                    replayed_children.extend(announced);
                     for update in updates
                         .iter()
                         .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
@@ -1512,12 +1552,13 @@ impl Replay {
             if ancestor {
                 s.v2.activity = Default::default();
                 s.v2.tools = Default::default();
+                s.v2.subagents.leave_ancestor();
             }
         }
         if !publisher.outbox.replay_fits(HELD_BYTES) {
             step(publisher.outbox.drained()).await?;
         }
-        Ok(states)
+        Ok((states, replayed_children))
     }
 }
 
@@ -1921,6 +1962,9 @@ impl Gateway {
                         let old = if moved { s.switch_v2() } else { None };
                         s.v2.tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        let subagent_sent =
+                            s.v2.subagents
+                                .adopt_switch(std::mem::take(&mut session.v2.subagents), moved);
                         s.adopt(*session, questions);
                         if snapshot_is_current {
                             s.interaction_update(
@@ -1931,11 +1975,18 @@ impl Gateway {
                         }
                         let current = s.snapshot(None);
                         let current = if old.is_some() {
-                            (s.active_v2() || !updates.is_empty()).then_some(current)
+                            (s.active_v2() || !updates.is_empty() || !subagent_sent.is_empty())
+                                .then_some(current)
                         } else {
                             (reopening || before != current).then_some(current)
                         };
-                        for update in old.into_iter().chain(updates).chain(current.flatten()) {
+                        for update in old.into_iter().chain(updates) {
+                            s.send_update(&self.cx, &self.outbox, &id, update)?;
+                        }
+                        for sent in subagent_sent {
+                            s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
+                        }
+                        if let Some(update) = current.flatten() {
                             s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         if configured {
@@ -2131,7 +2182,7 @@ impl Gateway {
     }
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
-        let (requests, member_approvals) = self.drain_held(id, held).await?;
+        let (requests, member_approvals) = self.drain_held(id, held, None).await?;
         for request in requests {
             self.spawn(request);
         }
@@ -2145,6 +2196,7 @@ impl Gateway {
         &mut self,
         id: &str,
         held: Held,
+        mut replay_markers: Option<&mut HashSet<String>>,
     ) -> Result<
         (
             Vec<impl Future<Output = Work> + use<>>,
@@ -2191,6 +2243,7 @@ impl Gateway {
                             v2::StateUpdate::Running(r) => &mut r.background,
                             v2::StateUpdate::Idle(r) => &mut r.background,
                             v2::StateUpdate::RequiresAction(r) => &mut r.background,
+                            v2::StateUpdate::Unknown(r) => &mut r.background,
                             _ => unreachable!(),
                         };
                         if let Some(list) = list {
@@ -2207,6 +2260,34 @@ impl Gateway {
                         s.v2.activity.reported = true;
                     }
                     s.send_update(&self.cx, &self.outbox, id, *update)?;
+                }
+                Output::SubagentEvent(current, event) => {
+                    if current && event.sequence <= s.projection.through {
+                        continue;
+                    }
+                    let sent = if current {
+                        s.subagent_updates(id, &event)
+                    } else {
+                        s.tracked_subagent_updates(id, &event)
+                    };
+                    for item in sent {
+                        if let Some(markers) = replay_markers.as_deref_mut()
+                            && let prompts::subagents::Sent::Parent(update) = &item
+                            && let Update::SubagentUpdate(sub) = update
+                            && markers.insert(sub.session_id.to_string())
+                        {
+                            let child = sub.session_id.to_string();
+                            s.send_subagent(&self.cx, &self.outbox, id, item)?;
+                            s.send_child_update(
+                                &self.cx,
+                                &self.outbox,
+                                &child,
+                                Update::ReplayComplete(v2::ReplayComplete::new()),
+                            )?;
+                            continue;
+                        }
+                        s.send_subagent(&self.cx, &self.outbox, id, item)?;
+                    }
                 }
                 Output::Content(event) => {
                     if event.sequence <= s.projection.through {
@@ -2405,6 +2486,8 @@ impl Gateway {
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
         let Ready { state, attached } = *ready;
+        let mut replayed_children = HashSet::new();
+        let mut markers_sent = HashSet::new();
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
@@ -2415,7 +2498,7 @@ impl Gateway {
             && previous.projection.branch != snapshot.session.projection.branch
         {
             (requests, member_approvals) = self
-                .drain_held(&id, std::mem::take(&mut pending.held))
+                .drain_held(&id, std::mem::take(&mut pending.held), None)
                 .await?;
         }
         let mut moved_idle = None;
@@ -2438,10 +2521,13 @@ impl Gateway {
                 mut session,
                 mut updates,
                 questions,
+                replayed_children: children,
                 ..
             }) => {
+                replayed_children = children;
                 if let Some(Slot::Ready(previous)) = self.sessions.get_mut(&id) {
-                    if previous.projection.branch != session.projection.branch {
+                    let same_branch = previous.projection.branch == session.projection.branch;
+                    if !same_branch {
                         moved_idle = previous.switch_v2();
                     } else if pending.replay {
                         if previous.received_through() >= session.projection.through {
@@ -2467,6 +2553,10 @@ impl Gateway {
                             .tools
                             .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
                     }
+                    previous
+                        .v2
+                        .subagents
+                        .adopt(std::mem::take(&mut session.v2.subagents), same_branch);
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
@@ -2483,8 +2573,16 @@ impl Gateway {
             for update in resets.into_iter().chain(moved_idle).chain(updates) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
+            let subagent_sync =
+                s.v2.subagents
+                    .resync(&replayed_children, pending.replay, &mut markers_sent);
+            for sent in subagent_sync {
+                s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
+            }
         }
-        let (more_requests, more_member_approvals) = self.drain_held(&id, pending.held).await?;
+        let replay_markers = pending.replay.then_some(&mut markers_sent);
+        let (more_requests, more_member_approvals) =
+            self.drain_held(&id, pending.held, replay_markers).await?;
         requests.extend(more_requests);
         member_approvals.extend(more_member_approvals);
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {

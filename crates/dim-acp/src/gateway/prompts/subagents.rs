@@ -11,6 +11,39 @@ pub(in crate::gateway) fn child_id(root: &str, member: &str) -> String {
     json!(["subagent", root, member]).to_string()
 }
 
+pub(in crate::gateway) fn is_child_id(id: &str) -> bool {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(id) else {
+        return false;
+    };
+    items.len() == 3
+        && items[0].as_str() == Some("subagent")
+        && items[1].is_string()
+        && items[2].is_string()
+}
+
+fn unknown_state() -> StateUpdate {
+    StateUpdate::Unknown(v2::UnknownStateUpdate::new())
+}
+
+fn outcome_state(outcome: &dim_agent_types::CollaborationOutcome) -> StateUpdate {
+    match outcome {
+        dim_agent_types::CollaborationOutcome::Completed => {
+            StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(v2::StopReason::EndTurn))
+        }
+        dim_agent_types::CollaborationOutcome::Failed { reason } => {
+            let error = v2::Error::new(-32603, reason.clone());
+            StateUpdate::Idle(
+                v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Error(
+                    v2::ErrorStopReason::new().error(error),
+                )),
+            )
+        }
+        dim_agent_types::CollaborationOutcome::Cancelled { .. } => {
+            StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Cancelled))
+        }
+    }
+}
+
 struct Member {
     session: String,
     title: Option<String>,
@@ -27,14 +60,25 @@ pub(in crate::gateway) struct Subagents {
 }
 
 impl Subagents {
+    pub(in crate::gateway) fn owns_child(&self, id: &str) -> bool {
+        self.members
+            .values()
+            .any(|member| member.announced && member.session == id)
+    }
+
     pub(in crate::gateway) fn background(&self) -> Vec<BackgroundWork> {
         self.members
             .values()
             .filter(|member| {
-                matches!(
-                    member.state,
-                    Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
-                )
+                member.announced
+                    && matches!(
+                        member.state,
+                        Some(
+                            StateUpdate::Running(_)
+                                | StateUpdate::RequiresAction(_)
+                                | StateUpdate::Unknown(_)
+                        )
+                    )
             })
             .map(|member| BackgroundWork::Subagent(BackgroundSubagent::new(member.session.clone())))
             .collect()
@@ -108,20 +152,7 @@ impl Subagents {
                 {
                     return;
                 }
-                let state = match &data.outcome {
-                    dim_agent_types::CollaborationOutcome::Completed => StateUpdate::Idle(
-                        v2::IdleStateUpdate::new().stop_reason(v2::StopReason::EndTurn),
-                    ),
-                    dim_agent_types::CollaborationOutcome::Failed { reason } => {
-                        let error = v2::Error::new(-32603, reason.clone());
-                        StateUpdate::Idle(v2::IdleStateUpdate::new().stop_reason(
-                            v2::StopReason::Error(v2::ErrorStopReason::new().error(error)),
-                        ))
-                    }
-                    dim_agent_types::CollaborationOutcome::Cancelled { .. } => StateUpdate::Idle(
-                        v2::IdleStateUpdate::new().stop_reason(v2::StopReason::Cancelled),
-                    ),
-                };
+                let state = outcome_state(&data.outcome);
                 if let Some(member) = self.members.get_mut(&session_id) {
                     member.current = None;
                 }
@@ -129,6 +160,238 @@ impl Subagents {
             }
             _ => {}
         }
+    }
+
+    pub(in crate::gateway) fn tracked_event(
+        &mut self,
+        root: &str,
+        event: &Event,
+        sent: &mut Vec<Sent>,
+    ) {
+        if let EventContent::CollaborationResult(data) = &event.content
+            && self.ops.contains_key(&data.request_event_id)
+        {
+            self.event(root, event, sent);
+        }
+    }
+
+    pub(in crate::gateway) fn replay_event(
+        &mut self,
+        root: &str,
+        event: &Event,
+        updates: &mut Vec<Update>,
+        announced: &mut Vec<String>,
+    ) {
+        match &event.content {
+            EventContent::CollaborationRequest(data) => {
+                self.pending.insert(event.id.clone(), data.title.clone());
+            }
+            EventContent::CollaborationDelivered(data) => match &data.delivery {
+                dim_agent_types::CollaborationDelivery::Ok { session_id, .. } => {
+                    let Some(title) = self.pending.remove(&data.op_event_id) else {
+                        return;
+                    };
+                    let title_update = self.register(root, session_id, &data.op_event_id, title);
+                    self.replay_announce(session_id, title_update, updates, announced);
+                    if let Some(member) = self.members.get_mut(session_id) {
+                        member.state = Some(unknown_state());
+                    }
+                }
+                dim_agent_types::CollaborationDelivery::Error { .. } => {
+                    self.pending.remove(&data.op_event_id);
+                }
+            },
+            EventContent::CollaborationResult(data) => {
+                let session_id = if let Some(member_id) = self.ops.get(&data.request_event_id) {
+                    member_id.clone()
+                } else if let Some(title) = self.pending.remove(&data.request_event_id) {
+                    let title_update =
+                        self.register(root, &data.session_id, &data.request_event_id, title);
+                    self.replay_announce(&data.session_id, title_update, updates, announced);
+                    data.session_id.clone()
+                } else {
+                    return;
+                };
+                if let Some(member) = self.members.get_mut(&session_id)
+                    && member.current.as_deref() == Some(&data.request_event_id)
+                {
+                    member.current = None;
+                    member.state = Some(outcome_state(&data.outcome));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::gateway) fn leave_ancestor(&mut self) {
+        for member in self.members.values_mut() {
+            if member.current.is_some() {
+                member.current = None;
+                member.state = None;
+            }
+        }
+        self.pending.clear();
+    }
+
+    pub(in crate::gateway) fn sync_pending(
+        &mut self,
+        root: &str,
+        delegations: &[dim_agent_types::PendingDelegation],
+    ) {
+        for delegation in delegations {
+            match &delegation.delivery {
+                Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) => {
+                    self.register(
+                        root,
+                        session_id,
+                        &delegation.event_id,
+                        delegation.request.title.clone(),
+                    );
+                    if let Some(member) = self.members.get_mut(session_id) {
+                        member.state = Some(unknown_state());
+                    }
+                }
+                None => {
+                    self.pending
+                        .entry(delegation.event_id.clone())
+                        .or_insert_with(|| delegation.request.title.clone());
+                }
+                Some(dim_agent_types::CollaborationDelivery::Error { .. }) => {}
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn adopt(&mut self, mut snapshot: Self, same_branch: bool) {
+        if same_branch {
+            for (member_id, next) in &mut snapshot.members {
+                if let Some(previous) = self.members.get(member_id)
+                    && next.current.is_some()
+                    && previous.current == next.current
+                    && matches!(
+                        previous.state,
+                        Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
+                    )
+                {
+                    next.state = previous.state.clone();
+                }
+            }
+        }
+        *self = snapshot;
+    }
+
+    pub(in crate::gateway) fn adopt_switch(&mut self, snapshot: Self, moved: bool) -> Vec<Sent> {
+        let mut sent = Vec::new();
+        if !moved {
+            self.adopt(snapshot, true);
+            return sent;
+        }
+        for (op, title) in snapshot.pending {
+            self.pending.entry(op).or_insert(title);
+        }
+        for (op, member_id) in snapshot.ops {
+            self.ops.entry(op).or_insert(member_id);
+        }
+        for (member_id, next) in snapshot.members {
+            if let Some(existing) = self.members.get_mut(&member_id) {
+                if existing.current.is_none() && next.current.is_some() {
+                    existing.current = next.current;
+                    if let Some(title) = next.title
+                        && existing.title.as_deref() != Some(title.as_str())
+                    {
+                        existing.title = Some(title);
+                    }
+                    if let Some(state) = next.state {
+                        let title = existing.title.clone();
+                        self.report(&member_id, state, title, &mut sent);
+                    }
+                }
+            } else {
+                let state = next.state.clone();
+                self.members.insert(
+                    member_id.clone(),
+                    Member {
+                        announced: false,
+                        state: None,
+                        ..next
+                    },
+                );
+                self.announce_if_needed(&member_id, &mut sent);
+                if let Some(state) = state {
+                    self.report(&member_id, state, None, &mut sent);
+                }
+            }
+        }
+        sent
+    }
+
+    pub(in crate::gateway) fn resync(
+        &mut self,
+        replayed: &HashSet<String>,
+        send_markers: bool,
+        markers_sent: &mut HashSet<String>,
+    ) -> Vec<Sent> {
+        let mut sent = Vec::new();
+        for member in self.members.values_mut() {
+            if !replayed.contains(&member.session) {
+                let mut announce = v2::SubagentUpdate::new(member.session.clone());
+                if let Some(title) = &member.title {
+                    announce = announce.title(title.clone());
+                }
+                sent.push(Sent::Parent(Update::SubagentUpdate(announce)));
+            }
+            member.announced = true;
+            if send_markers && markers_sent.insert(member.session.clone()) {
+                sent.push(Sent::Child(
+                    member.session.clone(),
+                    Update::ReplayComplete(v2::ReplayComplete::new()),
+                ));
+            }
+        }
+        if send_markers {
+            for child in replayed {
+                if markers_sent.insert(child.clone()) {
+                    sent.push(Sent::Child(
+                        child.clone(),
+                        Update::ReplayComplete(v2::ReplayComplete::new()),
+                    ));
+                }
+            }
+        }
+        for member in self.members.values() {
+            if let Some(state) = &member.state {
+                sent.push(Sent::Child(
+                    member.session.clone(),
+                    Update::StateUpdate(state.clone()),
+                ));
+                sent.push(Sent::Parent(Update::SubagentUpdate(
+                    v2::SubagentUpdate::new(member.session.clone()).state(state.clone()),
+                )));
+            }
+        }
+        sent
+    }
+
+    pub(in crate::gateway) fn disconnected(&mut self) -> Vec<Sent> {
+        let mut sent = Vec::new();
+        for member in self.members.values_mut() {
+            if member.announced
+                && matches!(
+                    member.state,
+                    Some(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
+                )
+            {
+                let state = unknown_state();
+                member.state = Some(state.clone());
+                sent.push(Sent::Child(
+                    member.session.clone(),
+                    Update::StateUpdate(state.clone()),
+                ));
+                sent.push(Sent::Parent(Update::SubagentUpdate(
+                    v2::SubagentUpdate::new(member.session.clone()).state(state),
+                )));
+            }
+        }
+        sent
     }
 
     fn register(
@@ -176,6 +439,31 @@ impl Subagents {
         }
         member.announced = true;
         sent.push(Sent::Parent(Update::SubagentUpdate(announce)));
+    }
+
+    fn replay_announce(
+        &mut self,
+        session_id: &str,
+        title_update: Option<String>,
+        updates: &mut Vec<Update>,
+        announced: &mut Vec<String>,
+    ) {
+        let Some(member) = self.members.get_mut(session_id) else {
+            return;
+        };
+        if !member.announced {
+            let mut announce = v2::SubagentUpdate::new(member.session.clone());
+            if let Some(title) = &member.title {
+                announce = announce.title(title.clone());
+            }
+            member.announced = true;
+            announced.push(member.session.clone());
+            updates.push(Update::SubagentUpdate(announce));
+        } else if let Some(title) = title_update {
+            updates.push(Update::SubagentUpdate(
+                v2::SubagentUpdate::new(member.session.clone()).title(title),
+            ));
+        }
     }
 
     fn report(
