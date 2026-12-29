@@ -93,7 +93,7 @@ impl Op {
     }
 
     fn strictly_older(&self, other: &Self) -> bool {
-        let settled = self.ended && !other.ended;
+        let superseded = (self.ended || self.stale) && !other.ended && !other.stale;
         if self.branch == other.branch {
             return match (
                 self.result.or(self.delivery),
@@ -103,7 +103,7 @@ impl Op {
                 _ => self
                     .request
                     .zip(other.request)
-                    .map_or(settled, |(a, b)| a.0 < b.0),
+                    .map_or(superseded, |(a, b)| a.0 < b.0),
             };
         }
         match (self.interval(), other.interval()) {
@@ -111,9 +111,10 @@ impl Op {
             (Some((start, _)), None) => other.request.is_some_and(|(_, at)| start < at),
             (None, Some((start, _))) => {
                 self.request.is_none_or(|(_, at)| at <= start)
-                    && (settled || self.stale && !other.ended)
+                    && (self.ended || self.stale)
+                    && !other.ended
             }
-            (None, None) => settled || self.stale && !other.stale && !other.ended,
+            (None, None) => superseded,
         }
     }
 }
@@ -367,9 +368,9 @@ impl Subagents {
                 let Some(op) = self.ops.get_mut(&data.op_event_id) else {
                     return;
                 };
+                op.live |= op.delivery.is_none() && !op.ended && matches!(sink, Sink::Live(_));
                 op.delivery = op.delivery.or(position);
                 op.member = Some(session_id.clone());
-                op.live |= !op.ended && matches!(sink, Sink::Live(_));
                 &data.op_event_id
             }
             EventContent::CollaborationResult(data) => {
@@ -412,11 +413,11 @@ impl Subagents {
             let op = self.op(branch, &delegation.event_id);
             op.request = Some((delegation.sequence, delegation.started_at));
             op.title = delegation.request.title.clone();
+            op.pending = true;
             if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
                 &delegation.delivery
             {
                 op.member = Some(session_id.clone());
-                op.pending = true;
             }
             self.register(root, &delegation.event_id, &mut Sink::Snapshot);
         }

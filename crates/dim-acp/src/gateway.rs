@@ -5317,14 +5317,10 @@ impl Gateway {
             ) {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
             }
-            if notice.branch_id != session.projection.branch {
-                for sent in session.subagent_updates(
-                    &notice.session_id,
-                    Some(&notice.branch_id),
-                    &notice.event,
-                ) {
-                    session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
-                }
+            for sent in
+                session.subagent_updates(&notice.session_id, Some(&notice.branch_id), &notice.event)
+            {
+                session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
             }
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);
