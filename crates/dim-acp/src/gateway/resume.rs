@@ -2883,7 +2883,7 @@ impl Gateway {
                         return Err(error);
                     }
                     let goal = if goals && config.methods.contains("session.goal.get") {
-                        step(super::read_goal(&rpc, &id, &branch, cut)).await.ok()
+                        super::read_goal_optional(&rpc, &id, &branch, cut).await
                     } else {
                         None
                     };
@@ -3002,6 +3002,8 @@ impl Gateway {
                     } else if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                         session.goal.adopt(read);
                     }
+                } else {
+                    self.goal_settle(&id, None)?;
                 }
                 if title_revision > 0 {
                     self.title(&id, title, title_revision, title_source).await?;
