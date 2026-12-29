@@ -101,9 +101,11 @@ async fn chat_adds_reasoning_only_when_the_reported_total_counts_it_separately()
 
 #[tokio::test]
 async fn xai_responses_counts_reasoning_once() {
-    for (input, output, cached, reasoning, total) in
-        [(131, 624, 128, 246, 755), (32, 119, 8, 110, 261), (32, 9, 8, 110, 151)]
-    {
+    for (input, output, cached, reasoning, total) in [
+        (131, 624, 128, 246, 755),
+        (32, 119, 8, 110, 261),
+        (32, 9, 8, 110, 151),
+    ] {
         let payload = responses(json!({
             "input_tokens":input, "input_tokens_details":{"cached_tokens":cached},
             "output_tokens":output, "output_tokens_details":{"reasoning_tokens":reasoning},
