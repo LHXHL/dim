@@ -182,7 +182,66 @@ fn size(value: &impl Serialize) -> Result<usize, Error> {
         .map_err(|_| Error::internal_error())
 }
 
+#[derive(Clone)]
+struct HeldTitle {
+    title: Option<String>,
+    revision: u64,
+    source: Option<String>,
+}
+
+impl HeldTitle {
+    fn from_notice(params: &Value) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            title: Option<String>,
+            title_revision: u64,
+            title_source: Option<String>,
+        }
+        let data: Data = serde_json::from_value(params.get("data")?.clone()).ok()?;
+        Some(Self {
+            title: data.title,
+            revision: data.title_revision,
+            source: data.title_source,
+        })
+    }
+
+    fn update(slot: &mut Option<Self>, next: Self) {
+        if next.revision > 0 && slot.as_ref().is_none_or(|old| next.revision > old.revision) {
+            *slot = Some(next);
+        }
+    }
+}
+
+fn is_title_notice(method: &str, params: &Value) -> bool {
+    method == "session.notice" && params["source"] == "SessionStore" && params["kind"] == "title"
+}
+
 impl Held {
+    fn take_title(&mut self) -> Option<HeldTitle> {
+        let mut latest = None;
+        let mut i = 0;
+        while i < self.output.len() {
+            let is_title = matches!(
+                &self.output[i],
+                Output::Notice(method, params) if is_title_notice(method, params)
+            );
+            if is_title {
+                if let Some(Output::Notice(_, params)) = self.output.remove(i) {
+                    if let Ok(bytes) = size(&params) {
+                        self.bytes = self.bytes.saturating_sub(bytes);
+                    }
+                    if let Some(title) = HeldTitle::from_notice(&params) {
+                        HeldTitle::update(&mut latest, title);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        latest
+    }
+
     pub(super) fn settle(&mut self, params: &Value) -> Result<(), Error> {
         while let Some(i) = self.output.iter().position(|item| {
             matches!(item,
@@ -203,6 +262,27 @@ impl Held {
 
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
         let bytes = size(params)?;
+        if is_title_notice(method, params)
+            && let Some(pos) = self
+                .output
+                .iter()
+                .position(|item| matches!(item, Output::Notice(m, p) if is_title_notice(m, p)))
+        {
+            let next_rev = params["data"]["titleRevision"].as_u64().unwrap_or(0);
+            if let Output::Notice(_, prev) = &mut self.output[pos] {
+                let prev_rev = prev["data"]["titleRevision"].as_u64().unwrap_or(0);
+                if next_rev <= prev_rev {
+                    return Ok(true);
+                }
+                let total = self.bytes + bytes - size(prev)?;
+                if total > HELD_BYTES {
+                    return Ok(false);
+                }
+                *prev = params.clone();
+                self.bytes = total;
+                return Ok(true);
+            }
+        }
         if method == "session.model.progress"
             && let Some(Output::Notice(last, prev)) = self.output.back_mut()
             && last == method
@@ -236,6 +316,7 @@ pub(super) struct Switch {
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
+    moved: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +475,7 @@ impl prompts::State {
 pub(crate) struct Ready {
     state: ResumeState,
     attached: Attached,
+    goal: Option<dim_agent_types::GoalRead>,
 }
 
 enum ResumeState {
@@ -432,6 +514,9 @@ fn default_changed(method: &str, params: &Value) -> bool {
 
 impl Session {
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
+        if self.projection.branch != session.projection.branch {
+            self.goal.dirty = 0;
+        }
         if self.projection.branch != session.projection.branch
             || self.received_through() < session.projection.through
         {
@@ -439,6 +524,9 @@ impl Session {
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
         self.v2.activity = session.v2.activity;
+        self.v2.reset_turn();
+        self.usage_pending = None;
+        self.usage_again = false;
         self.v2.default_through = self.v2.default_through.max(session.v2.default_through);
         self.projection = session.projection;
         self.config = session.config;
@@ -884,22 +972,29 @@ async fn prepare(
     id: &str,
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
-    active: Option<(String, u64)>,
+    active: Option<(String, u64, bool)>,
     receipts: prompts::State,
+    goals: bool,
 ) -> Result<Box<Ready>, Error> {
     let cwd = canonical(&args.cwd.into_inner()).await?;
     let attached = step(attach_session(rpc, id, Some(cwd.clone()), None)).await?;
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
-    let delivered = active
-        .filter(|(name, _)| name == branch)
-        .map(|(_, seq)| seq);
+    let active_match = active.filter(|(name, _, _)| name == branch);
+    let delivered = active_match.as_ref().map(|(_, seq, _)| *seq);
+    let active_goal = active_match.is_some_and(|(_, _, goal)| goal);
     let live = replay.is_none() && delivered.is_some();
     let configuring = !args.config_options.is_empty();
     if live && !configuring {
+        let goal = if goals && active_goal {
+            super::read_goal_optional(rpc, id, branch, delivered.unwrap_or(0)).await
+        } else {
+            None
+        };
         return Ok(Box::new(Ready {
             state: ResumeState::Live(None),
             attached,
+            goal,
         }));
     }
     let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
@@ -922,9 +1017,15 @@ async fn prepare(
     }
     if live {
         let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
+        let goal = if goals && config.methods.contains("session.goal.get") {
+            super::read_goal_optional(rpc, id, branch, cut.max(delivered.unwrap_or(0))).await
+        } else {
+            None
+        };
         return Ok(Box::new(Ready {
             state: ResumeState::Live(Some((Box::new(config), cut))),
             attached,
+            goal,
         }));
     }
     let replay = if let Some(replay) = replay {
@@ -980,9 +1081,15 @@ async fn prepare(
     snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
         && attached.parent_session_id.is_none();
     snapshot.session.agent_id = attached.agent_id.clone();
+    let goal = if goals && snapshot.session.config.methods.contains("session.goal.get") {
+        super::read_goal_optional(rpc, id, branch, snapshot.session.projection.through).await
+    } else {
+        None
+    };
     Ok(Box::new(Ready {
         state: ResumeState::Snapshot(snapshot),
         attached,
+        goal,
     }))
 }
 
@@ -1040,7 +1147,9 @@ async fn snapshot(
         model_through: 0,
         questions: Default::default(),
         question_through: HashMap::new(),
-        usage_pending: false,
+        usage_pending: None,
+        usage_again: false,
+        client_has_usage: false,
         usage_scope: None,
         title_revision: None,
         subagents: Default::default(),
@@ -1849,6 +1958,9 @@ impl Gateway {
                     }
                     if moved || refresh {
                         let configured = s.config.v2_options() != session.config.v2_options();
+                        if moved {
+                            s.v2.switching.as_mut().unwrap().moved = true;
+                        }
                         let reopening = s.v2.close_report.take().is_some();
 
                         let old = if moved { s.switch_v2() } else { None };
@@ -1898,9 +2010,11 @@ impl Gateway {
             }
             self.dispatch_notice(method, params).await?;
         }
+        let mut branch_moved = false;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
+            branch_moved = finished.moved;
             if s.removal.is_none() {
                 s.v2.destination = None;
             }
@@ -1915,6 +2029,16 @@ impl Gateway {
                 }
             }
         }
+        if branch_moved {
+            self.clear_suggestion(&id)?;
+        }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            s.usage_pending = None;
+            s.usage_again = false;
+        }
+        self.goal_settle(&id, None)?;
+        self.usage(&id);
+        self.rate_limits_refresh(&id);
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
@@ -1991,12 +2115,17 @@ impl Gateway {
             },
         );
         let rpc = self.rpc.clone();
+        let goals = self.goals();
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
                 s.config_delivery = ConfigDelivery::Held;
                 let branch = s.projection.branch.as_str();
                 (
-                    Some((branch.into(), s.projection.through)),
+                    Some((
+                        branch.into(),
+                        s.projection.through,
+                        s.config.methods.contains("session.goal.get"),
+                    )),
                     s.v2.for_snapshot(args.replay_from.is_some().then_some(branch)),
                 )
             }
@@ -2012,7 +2141,7 @@ impl Gateway {
                 _=stop.cancelled()=>Err(rpc::unavailable()),
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
-                    let ready=prepare(&rpc,&id,args,replay,active,receipts).await?;
+                    let ready=prepare(&rpc,&id,args,replay,active,receipts,goals).await?;
                     step(staged.ensure(&id)).await?;
                     Ok(ready)
                 }=>result,
@@ -2217,7 +2346,14 @@ impl Gateway {
             let branch = next.branch.clone();
             self.begin_switch(id.into(), branch);
         }
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            s.usage_pending = None;
+            s.usage_again = false;
+        }
         self.interaction_state(id)?;
+        self.goal_settle(id, None)?;
+        self.usage(id);
+        self.rate_limits_refresh(id);
         self.questions(id);
         self.drive_prompts_v2(id.into())
     }
@@ -2319,7 +2455,20 @@ impl Gateway {
         };
         let retired = self.mcp.replace(&id, staged);
         self.tasks.spawn(retired);
-        let Ready { state, attached } = *ready;
+        let Ready {
+            state,
+            attached,
+            goal,
+        } = *ready;
+        let mut latest_title = pending.held.take_title();
+        HeldTitle::update(
+            &mut latest_title,
+            HeldTitle {
+                title: attached.title,
+                revision: attached.title_revision,
+                source: attached.title_source,
+            },
+        );
         if pending.replay {
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
@@ -2345,6 +2494,9 @@ impl Gateway {
                     s.v2.activity.config_through = cut;
                 }
                 s.v2.activity.reported = false;
+                s.v2.reset_turn();
+                s.usage_pending = None;
+                s.usage_again = false;
                 s.title_revision = None;
                 s.v2.tools.calls(false)
             }
@@ -2387,8 +2539,14 @@ impl Gateway {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();
                     }
-                    session.usage_scope =
-                        self.declarations.usage.then(crate::lody::UsageScope::new);
+                    session.client_has_usage = true;
+                    session.usage_scope = self
+                        .declarations
+                        .usage
+                        .then(|| crate::lody::UsageScope::new(true));
+                    if let Some(scope) = &mut session.usage_scope {
+                        scope.resume(None, &session.projection.branch, session.projection.through);
+                    }
                     session.merge_questions(questions);
                     session.config_delivery = ConfigDelivery::Held;
                     self.sessions.insert(id.clone(), Slot::Ready(session));
@@ -2412,20 +2570,27 @@ impl Gateway {
         };
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
-            .available_commands(crate::commands::v2_commands(&s.config));
+            .available_commands(crate::commands::v2_commands(&s.config))
+            .meta(crate::lody::model_capabilities_v2(
+                &s.config,
+                s.agent_id.as_deref(),
+                self.declarations.model_capabilities,
+            ));
         if let Some(update) = state {
             self.update_v2(&id, update)?;
         }
-        if attached.title_revision > 0 {
-            self.title(
-                &id,
-                attached.title,
-                attached.title_revision,
-                attached.title_source,
-            )
-            .await?;
+        if let Some(title) = latest_title {
+            self.title(&id, title.title, title.revision, title.source)
+                .await?;
         }
+        if let Some(read) = goal {
+            self.goal_settle(&id, Some(read))?;
+        }
+        self.clear_suggestion(&id)?;
         pending.reply.respond(response)?;
+        self.goal_settle(&id, None)?;
+        self.usage(&id);
+        self.rate_limits_refresh(&id);
         for request in requests {
             self.spawn(request);
         }

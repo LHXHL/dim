@@ -10,8 +10,8 @@ use crate::{
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
-    Client, ConnectionTo, Error, UntypedMessage, schema::ProtocolVersion, v1::schema as acp,
-    v2::schema as v2,
+    Client, ConnectionTo, Error, UntypedMessage, schema::MaybeUndefined, schema::ProtocolVersion,
+    v1::schema as acp, v2::schema as v2,
 };
 use dim_agent_types::{
     GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PreferenceUpdate,
@@ -159,6 +159,8 @@ pub(crate) enum Work {
     },
     Usage {
         id: String,
+        branch: String,
+        token: u64,
         result: Result<Value, Error>,
     },
     Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
@@ -654,7 +656,9 @@ struct Session {
     model_through: u64,
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
-    usage_pending: bool,
+    usage_pending: Option<u64>,
+    usage_again: bool,
+    client_has_usage: bool,
     usage_scope: Option<crate::lody::UsageScope>,
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
@@ -818,6 +822,33 @@ fn stored_file_unreadable(error: &Error) -> bool {
     })
 }
 
+fn context_not_configured(error: &Error) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["nativeAppError"] == "context_not_configured")
+}
+
+fn usage_totals(value: Value) -> Result<Option<(u64, u64)>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Usage {
+        estimated_input_tokens: f64,
+        context_window: f64,
+    }
+    let usage: Usage = decode_native(value)?;
+    Ok((usage.estimated_input_tokens.is_finite()
+        && usage.estimated_input_tokens >= 0.0
+        && usage.context_window.is_finite()
+        && usage.context_window > 0.0)
+        .then(|| {
+            (
+                usage.estimated_input_tokens.ceil() as u64,
+                usage.context_window.floor() as u64,
+            )
+        }))
+}
+
 async fn canonical(path: &Path) -> Result<String, Error> {
     tokio::fs::canonicalize(path)
         .await
@@ -872,7 +903,7 @@ impl Gateway {
         .all(|method| self.rpc.supports(method))
     }
 
-    fn initialize_v2(&self) -> v2::InitializeResponse {
+    fn initialize_v2(&self, session_title: bool) -> v2::InitializeResponse {
         let rpc = &self.rpc;
         let mcp = self.mcp.supported().then(|| {
             v2::McpCapabilities::new()
@@ -908,11 +939,11 @@ impl Gateway {
         )
         .capabilities(
             v2::AgentCapabilities::new()
-                .meta(
-                    self.declarations
-                        .usage
-                        .then(|| crate::protocol::lody(json!({"usage":{"version":1}}))),
-                )
+                .meta(crate::lody::capabilities_v2(
+                    &self.declarations,
+                    session_title,
+                    self.rate_limits_supported(),
+                ))
                 .session(session)
                 .providers(crate::providers::supported(rpc).then(v2::ProvidersCapabilities::new)),
         )
@@ -1277,6 +1308,7 @@ impl Gateway {
         let preparation = self.next_preparation;
         let rpc = self.rpc.clone();
         let goals = self.goals();
+        let v2 = self.protocol == ProtocolVersion::V2;
         let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
         let mcp = self.mcp.clone();
         let previous = match self.sessions.remove(&id) {
@@ -1306,7 +1338,8 @@ impl Gateway {
                     route_admission,
                 )
                 .await?;
-                let prepared = read_history(&rpc, &id, attached, directory, None, goals).await?;
+                let prepared =
+                    read_history(&rpc, &id, attached, directory, None, goals, v2).await?;
                 mcp.ensure(&id).await?;
                 Ok(prepared)
             }
@@ -1335,8 +1368,8 @@ impl Gateway {
         if request.method == "initialize" {
             let terminal = if v2 {
                 let init = read!(v2::InitializeRequest);
-                self.declarations.usage =
-                    crate::lody::Declarations::read(init.capabilities.meta.as_ref()).usage;
+                self.declarations =
+                    crate::lody::Declarations::read_v2(init.capabilities.meta.as_ref());
                 if ![
                     "session.create",
                     "session.history",
@@ -1400,7 +1433,7 @@ impl Gateway {
             self.initializing = true;
             let rpc = self.rpc.clone();
             let login = self.login.clone();
-            let declared = self.declarations.lody;
+            let declared = self.declarations.session_title;
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
@@ -1454,11 +1487,20 @@ impl Gateway {
                     if !path.is_absolute() {
                         return reply.respond_with_error(Error::invalid_params());
                     }
+                    let declared = self.declarations.model_capabilities;
                     let active = if let Some(id) = args.session_id {
                         let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
                             return reply.respond_with_error(self.missing(id.to_string()));
                         };
-                        Some((session.cwd.clone(), session.config.v2_options()))
+                        Some((
+                            session.cwd.clone(),
+                            session.config.v2_options(),
+                            crate::lody::model_capabilities_v2(
+                                &session.config,
+                                session.agent_id.as_deref(),
+                                declared,
+                            ),
+                        ))
                     } else {
                         None
                     };
@@ -1468,11 +1510,11 @@ impl Gateway {
                     self.spawn(async move {
                         let result = async {
                             let cwd = canonical(&path).await?;
-                            let options = if let Some((expected, options)) = active {
+                            let (options, meta) = if let Some((expected, options, meta)) = active {
                                 if cwd != expected {
                                     return Err(Error::invalid_params());
                                 }
-                                options
+                                (options, meta)
                             } else {
                                 let _guard = admission.read().await;
                                 let (config, _) = Config::preview(
@@ -1483,9 +1525,18 @@ impl Gateway {
                                     Vec::new(),
                                 )
                                 .await?;
-                                config.v2_options()
+                                let meta = crate::lody::model_capabilities_v2(
+                                    &config,
+                                    agent.as_deref(),
+                                    declared,
+                                );
+                                (config.v2_options(), meta)
                             };
-                            encode_native(v2::SessionOptionsResponse::new().config_options(options))
+                            encode_native(
+                                v2::SessionOptionsResponse::new()
+                                    .config_options(options)
+                                    .meta(meta),
+                            )
                         }
                         .await;
                         Work::Response { reply, result }
@@ -1494,6 +1545,11 @@ impl Gateway {
                 }
                 "session/delete" if !rpc.supports("session.delete") => {
                     return reply.respond_with_error(Error::method_not_found());
+                }
+                "_lody/rate_limits/get"
+                    if self.declarations.rate_limits && self.rate_limits_supported() =>
+                {
+                    crate::lody::Controls::default()
                 }
                 "auth/login" | "auth/logout" if !self.auth_methods.is_empty() => {
                     crate::lody::Controls::default()
@@ -1831,7 +1887,7 @@ impl Gateway {
                             let response = session.config.response();
                             let meta = self
                                 .declarations
-                                .lody
+                                .model_capabilities
                                 .then(|| {
                                     crate::lody::model_capabilities(
                                         &session.config,
@@ -2852,6 +2908,11 @@ impl Gateway {
                 let Some(at) = state.reading.take() else {
                     return Ok(());
                 };
+                if self.protocol == ProtocolVersion::V2
+                    && (session.v2.switching.is_some() || self.resumes.contains_key(&id))
+                {
+                    return Ok(());
+                }
                 if let Err(error) = &result
                     && (state.stale() || state.retry)
                 {
@@ -2897,7 +2958,7 @@ impl Gateway {
                         self.auth_methods = methods;
                         self.initialized = true;
                         if self.protocol == ProtocolVersion::V2 {
-                            return reply.respond(self.initialize_v2());
+                            return reply.respond(self.initialize_v2(session_title));
                         }
                         reply.respond(
                             acp::InitializeResponse::new(self.protocol)
@@ -3078,13 +3139,19 @@ impl Gateway {
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
-                            usage_pending: false,
+                            usage_pending: None,
+                            usage_again: false,
+                            client_has_usage: false,
                             usage_scope: self.declarations.usage.then(|| {
                                 loading
                                     .previous
                                     .as_mut()
                                     .and_then(|s| s.usage_scope.take())
-                                    .unwrap_or_else(crate::lody::UsageScope::new)
+                                    .unwrap_or_else(|| {
+                                        crate::lody::UsageScope::new(
+                                            self.protocol == ProtocolVersion::V2,
+                                        )
+                                    })
                             }),
                             title_revision: None,
                             stopping: false,
@@ -3198,9 +3265,15 @@ impl Gateway {
                         }
                         session.projection.through = prepared.through;
                         let opened = (self.protocol == ProtocolVersion::V2).then(|| {
+                            let meta = crate::lody::model_capabilities_v2(
+                                &session.config,
+                                session.agent_id.as_deref(),
+                                self.declarations.model_capabilities,
+                            );
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
                                 .available_commands(crate::commands::v2_commands(&session.config))
+                                .meta(meta)
                         });
                         let state = if opened.is_some() {
                             Default::default()
@@ -3209,7 +3282,7 @@ impl Gateway {
                         };
                         let lody = self
                             .declarations
-                            .lody
+                            .model_capabilities
                             .then(|| {
                                 crate::lody::model_capabilities(
                                     &session.config,
@@ -3223,16 +3296,26 @@ impl Gateway {
                             self.rate_limits_refresh(&id);
                         }
                         self.commands(&id)?;
-                        self.goal_read(&id, prepared.goal)?;
-                        if prepared.title_revision > 0 {
-                            self.title(
-                                &id,
+                        let v2_initial = if opened.is_some() {
+                            Some((
+                                prepared.goal,
                                 prepared.title,
                                 prepared.title_revision,
                                 prepared.title_source,
-                            )
-                            .await?;
-                        }
+                            ))
+                        } else {
+                            self.goal_read(&id, prepared.goal)?;
+                            if prepared.title_revision > 0 {
+                                self.title(
+                                    &id,
+                                    prepared.title,
+                                    prepared.title_revision,
+                                    prepared.title_source,
+                                )
+                                .await?;
+                            }
+                            None
+                        };
                         let mut meta = if before.is_some() || !complete {
                             history(chain_through, before, complete, false)
                         } else {
@@ -3274,6 +3357,22 @@ impl Gateway {
                                         .config_options(state.config_options.clone())
                                         .meta(meta.clone()),
                                 )?,
+                            }
+                        }
+                        if let Some((goal, title, title_revision, title_source)) = v2_initial {
+                            if let Some(read) = goal {
+                                if read.goal.is_some() {
+                                    self.goal_read(&id, Some(read))?;
+                                } else if let Some(Slot::Ready(session)) =
+                                    self.sessions.get_mut(&id)
+                                {
+                                    session.goal.adopt(read);
+                                }
+                            } else {
+                                self.goal_settle(&id, None)?;
+                            }
+                            if title_revision > 0 {
+                                self.title(&id, title, title_revision, title_source).await?;
                             }
                         }
                         for (method, params) in loading.buffered {
@@ -3599,7 +3698,18 @@ impl Gateway {
                     None if error.is_none() && cursor.model_through == session.model_through => {}
                     _ => config.model.clone_from(&session.config.model),
                 }
+                let before_model = session
+                    .config
+                    .model
+                    .as_ref()
+                    .map(|model| (model.provider_id.clone(), model.model_id.clone()));
                 let provider_moved = replace_config(session, config);
+                let model_moved = session
+                    .config
+                    .model
+                    .as_ref()
+                    .map(|model| (&model.provider_id, &model.model_id))
+                    != before_model.as_ref().map(|(provider, id)| (provider, id));
                 let current_mode = session.config.preset.filter(|_| mode && error.is_none());
                 if let Some(error) = error {
                     reply.respond_with_error(error)?;
@@ -3623,6 +3733,9 @@ impl Gateway {
                         )),
                     )
                     .await?;
+                }
+                if self.protocol == ProtocolVersion::V2 && model_moved {
+                    self.usage(&id);
                 }
                 if provider_moved {
                     self.rate_limits_refresh(&id);
@@ -3724,34 +3837,27 @@ impl Gateway {
                         acp::StopReason::EndTurn
                     }))?;
             }
-            Work::Usage { id, result } => {
+            Work::Usage {
+                id,
+                branch,
+                token,
+                result,
+            } => {
+                if self.protocol == ProtocolVersion::V2 {
+                    return self.usage_v2(&id, &branch, token, result).await;
+                }
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                    session.usage_pending = false;
+                    session.usage_pending = None;
                 }
                 if let Ok(value) = result
                     && self.sessions.contains_key(&id)
+                    && let Some((used, size)) = usage_totals(value)?
                 {
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct Usage {
-                        estimated_input_tokens: f64,
-                        context_window: f64,
-                    }
-                    let usage: Usage = decode_native(value)?;
-                    if usage.estimated_input_tokens.is_finite()
-                        && usage.estimated_input_tokens >= 0.0
-                        && usage.context_window.is_finite()
-                        && usage.context_window > 0.0
-                    {
-                        self.update(
-                            &id,
-                            acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
-                                usage.estimated_input_tokens.ceil() as u64,
-                                usage.context_window.floor() as u64,
-                            )),
-                        )
-                        .await?;
-                    }
+                    self.update(
+                        &id,
+                        acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(used, size)),
+                    )
+                    .await?;
                 }
             }
             Work::RateLimits { reply, result } => match reply {
@@ -4560,7 +4666,7 @@ impl Gateway {
         revision: u64,
         source: Option<String>,
     ) -> Result<(), Error> {
-        let source = if self.declarations.lody {
+        let source = if self.declarations.session_title {
             crate::lody::title_source(source.as_deref())
         } else {
             None
@@ -4570,10 +4676,11 @@ impl Gateway {
         {
             session.title_revision = Some(revision);
             if self.protocol == ProtocolVersion::V2 {
-                return self.update_v2(
-                    id,
-                    v2::SessionUpdate::SessionInfoUpdate(v2::SessionInfoUpdate::new().title(title)),
-                );
+                let mut update = v2::SessionInfoUpdate::new().title(title);
+                if self.declarations.session_title {
+                    update = update.meta(crate::lody::title_source_meta(source));
+                }
+                return self.update_v2(id, v2::SessionUpdate::SessionInfoUpdate(update));
             }
             let mut update = acp::SessionInfoUpdate::new().title(title);
             if let Some(source) = source {
@@ -4657,7 +4764,11 @@ impl Gateway {
                 command.cancelled.cancel();
                 command.reply.respond_with_error(rpc::unavailable())?;
             }
-            session.usage_pending = false;
+            session.usage_pending = None;
+            session.usage_again = false;
+            if self.protocol == ProtocolVersion::V2 {
+                session.goal.reading = None;
+            }
             if let Some(turn) = session.suggestion.clear() {
                 self.outbox.suggestion(&self.cx, &id, &turn, None)?;
             }
@@ -4767,7 +4878,8 @@ impl Gateway {
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
                     let prepared =
-                        read_history(&rpc, &id, attached, directory, Some(deadline), goals).await?;
+                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, false)
+                            .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -4939,7 +5051,17 @@ impl Gateway {
                 return Ok(());
             }
             session.v2.activity.config_through = sequence;
-            if matches!(notice.event.content, EventContent::Configuration(_)) {
+            let configured = matches!(notice.event.content, EventContent::Configuration(_));
+            let provider = configured
+                .then(|| {
+                    session
+                        .config
+                        .model
+                        .as_ref()
+                        .map(|model| model.provider_id.clone())
+                })
+                .flatten();
+            if configured {
                 if sequence <= session.model_through {
                     return Ok(());
                 }
@@ -4948,7 +5070,16 @@ impl Gateway {
                 session.policy_revision += 1;
             }
             session.config.event(&notice.event);
-            return self.update_configured(&notice.session_id).await;
+            let provider_moved =
+                configured && provider_changed(provider.as_deref(), &session.config);
+            self.update_configured(&notice.session_id).await?;
+            if configured {
+                self.usage(&notice.session_id);
+            }
+            if provider_moved {
+                self.rate_limits_refresh(&notice.session_id);
+            }
+            return Ok(());
         }
         if self.protocol == ProtocolVersion::V2
             && (notice.branch_id != session.projection.branch
@@ -5094,9 +5225,51 @@ impl Gateway {
             }
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;
+            let suggested_turn = match &notice.event.content {
+                EventContent::TurnStart(_) => {
+                    session.v2.turn_inputs.clear();
+                    session.v2.turn_opening = true;
+                    None
+                }
+                EventContent::ModelStart(_) => {
+                    session.v2.turn_opening = false;
+                    None
+                }
+                EventContent::InputConsumed(data) => {
+                    if session.v2.turn_opening
+                        && session.v2.switching.is_none()
+                        && !self.resumes.contains_key(&notice.session_id)
+                        && session.config_delivery == resume::ConfigDelivery::Live
+                    {
+                        session.v2.turn_inputs.push(data.input_id.clone());
+                    }
+                    None
+                }
+                EventContent::TurnEnd(data) => {
+                    session.v2.turn_opening = false;
+                    let owned = std::mem::take(&mut session.v2.turn_inputs)
+                        .iter()
+                        .any(|input| session.v2.submitted.contains(input));
+                    (owned
+                        && matches!(
+                            &data.outcome,
+                            TurnOutcome::Completed { reason } if reason != "output_limit"
+                        ))
+                    .then(|| data.turn_id.clone())
+                }
+                _ => None,
+            };
             self.questions(&notice.session_id);
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);
+            }
+            self.goal_read(&notice.session_id, None)?;
+            if matches!(&notice.event.content, EventContent::TurnEnd(_)) {
+                self.usage(&notice.session_id);
+                self.rate_limits_refresh(&notice.session_id);
+            }
+            if let Some(turn) = suggested_turn {
+                self.suggest(&notice.session_id, turn, self.rpc.generation())?;
             }
             return self.drive_prompts_v2(notice.session_id);
         }
@@ -5299,15 +5472,53 @@ impl Gateway {
     }
 
     fn goals(&self) -> bool {
-        self.declarations.lody && self.rpc.supports("session.goal")
+        self.declarations.goal && self.rpc.supports("session.goal")
     }
 
-    fn goal_read(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
+    fn goal_settle(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
         let goals = self.goals();
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
-        if session.recovery.is_some() {
+        if !goals || !session.config.methods.contains("session.goal.get") {
+            return Ok(());
+        }
+        self.next_preparation += 1;
+        session.goal.owner = self.next_preparation;
+        session.goal.reading = None;
+        session.goal.floor = 0;
+        if read.is_some() {
+            session.goal.retry = false;
+        } else {
+            session.goal.dirty = session.projection.through;
+            session.goal.retry = true;
+        }
+        self.goal_read_at(id, read, true)
+    }
+
+    fn goal_read(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
+        self.goal_read_at(id, read, false)
+    }
+
+    fn goal_read_at(
+        &mut self,
+        id: &str,
+        read: Option<GoalRead>,
+        settle: bool,
+    ) -> Result<(), Error> {
+        let goals = self.goals();
+        let settled = settle && self.protocol == ProtocolVersion::V2;
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if session.recovery.is_some()
+            || (self.protocol == ProtocolVersion::V2
+                && (session.v2.switching.is_some()
+                    || self.resumes.contains_key(id)
+                    || session.config_delivery != resume::ConfigDelivery::Live
+                    || session.removal.is_some()
+                    || self.closing.contains_key(id)))
+        {
             return Ok(());
         }
         if !goals || !session.config.methods.contains("session.goal.get") {
@@ -5316,12 +5527,18 @@ impl Gateway {
             }
             return Ok(());
         }
-        if let Some(read) = read
-            && session.goal.adopt(read)
-        {
-            let update = crate::lody::goal_update(session.goal.read.as_ref().unwrap());
-            let message = crate::projection::notification(id, update);
-            self.outbox.notify(&self.cx, "session/update", message)?;
+        if let Some(read) = read {
+            let changed = session.goal.adopt(read);
+            if changed || settled {
+                if self.protocol == ProtocolVersion::V2 {
+                    let update = crate::lody::goal_update_v2(session.goal.read.as_ref());
+                    session.send_update(&self.cx, &self.outbox, id, update)?;
+                } else if changed {
+                    let update = crate::lody::goal_update(session.goal.read.as_ref().unwrap());
+                    let message = crate::projection::notification(id, update);
+                    self.outbox.notify(&self.cx, "session/update", message)?;
+                }
+            }
         }
         if let Some(prompt) = &session.prompt
             && let Some(run) = &prompt.goal
@@ -5361,12 +5578,21 @@ impl Gateway {
     }
 
     fn rate_limits_eligible(&self, id: &str) -> bool {
-        if !self.declarations.lody || !self.rate_limits_supported() {
+        if !self.declarations.rate_limits || !self.rate_limits_supported() {
             return false;
         }
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return false;
         };
+        if self.protocol == ProtocolVersion::V2
+            && (session.v2.switching.is_some()
+                || self.resumes.contains_key(id)
+                || session.config_delivery != resume::ConfigDelivery::Live
+                || session.removal.is_some()
+                || self.closing.contains_key(id))
+        {
+            return false;
+        }
         let Some(model) = session.config.model.as_ref() else {
             return false;
         };
@@ -5398,18 +5624,33 @@ impl Gateway {
     }
 
     fn usage(&mut self, id: &str) {
-        if self.protocol == ProtocolVersion::V2 {
-            return;
-        }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return;
         };
-        if session.usage_pending || !session.config.methods.contains("session.context.usage") {
+        if !session.config.methods.contains("session.context.usage") {
             return;
         }
-        session.usage_pending = true;
+        if self.protocol == ProtocolVersion::V2
+            && (session.v2.switching.is_some()
+                || self.resumes.contains_key(id)
+                || session.config_delivery != resume::ConfigDelivery::Live
+                || session.removal.is_some()
+                || self.closing.contains_key(id))
+        {
+            return;
+        }
+        if session.usage_pending.is_some() {
+            if self.protocol == ProtocolVersion::V2 {
+                session.usage_again = true;
+            }
+            return;
+        }
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        session.usage_pending = Some(token);
         let conversation = session.projection.branch.clone();
         let id = id.to_owned();
+        let branch = conversation.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
             Work::Usage {
@@ -5420,8 +5661,72 @@ impl Gateway {
                     )
                     .await,
                 id,
+                branch,
+                token,
             }
         });
+    }
+
+    async fn usage_v2(
+        &mut self,
+        id: &str,
+        branch: &str,
+        token: u64,
+        result: Result<Value, Error>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if session.usage_pending != Some(token) {
+            return Ok(());
+        }
+        session.usage_pending = None;
+        let again = std::mem::take(&mut session.usage_again);
+        let current = session.projection.branch == branch;
+        let settled = session.v2.switching.is_none()
+            && !self.resumes.contains_key(id)
+            && session.removal.is_none()
+            && !self.closing.contains_key(id);
+        let client_has_usage = session.client_has_usage;
+        if current && settled {
+            match result {
+                Ok(value) => {
+                    if let Some((used, size)) = usage_totals(value)? {
+                        self.update_v2(
+                            id,
+                            v2::SessionUpdate::UsageUpdate(
+                                v2::UsageUpdate::new()
+                                    .used(MaybeUndefined::Value(used))
+                                    .size(MaybeUndefined::Value(size)),
+                            ),
+                        )?;
+                        if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
+                            session.client_has_usage = true;
+                        }
+                    }
+                }
+                Err(error) if context_not_configured(&error) => {
+                    if client_has_usage {
+                        self.update_v2(
+                            id,
+                            v2::SessionUpdate::UsageUpdate(
+                                v2::UsageUpdate::new()
+                                    .used(MaybeUndefined::Null)
+                                    .size(MaybeUndefined::Null),
+                            ),
+                        )?;
+                        if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
+                            session.client_has_usage = false;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if again {
+            self.usage(id);
+        }
+        Ok(())
     }
 
     pub(crate) async fn run(
@@ -5872,7 +6177,14 @@ async fn input_turn(
     }
 }
 
-async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRead, Error> {
+const OPTIONAL_GOAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub(super) async fn read_goal(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+) -> Result<GoalRead, Error> {
     let query = GoalQuery {
         session_id: id,
         branch_id: branch,
@@ -5883,6 +6195,18 @@ async fn read_goal(rpc: &Rpc, id: &str, branch: &str, at: u64) -> Result<GoalRea
         return Err(Error::new(-32001, "Invalid goal snapshot position"));
     }
     Ok(read)
+}
+
+pub(super) async fn read_goal_optional(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+) -> Option<GoalRead> {
+    tokio::time::timeout(OPTIONAL_GOAL_TIMEOUT, read_goal(rpc, id, branch, at))
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn attach_session(
@@ -5961,6 +6285,7 @@ async fn read_history(
     directory: Option<dim_client::wire::BranchDirectory>,
     ancestor_deadline: Option<tokio::time::Instant>,
     goals: bool,
+    v2: bool,
 ) -> Result<Prepared, Error> {
     let grantable = attached
         .origin
@@ -6230,7 +6555,11 @@ async fn read_history(
     let output = turn.output;
     let turn = turn.turn.filter(|t| !t.ended);
     let goal = if goals && config.methods.contains("session.goal.get") {
-        read_goal(rpc, id, &conversation, through).await.ok()
+        if v2 {
+            read_goal_optional(rpc, id, &conversation, through).await
+        } else {
+            read_goal(rpc, id, &conversation, through).await.ok()
+        }
     } else {
         None
     };

@@ -2,7 +2,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::projection::tool_id;
 use crate::rpc::Rpc;
-use agent_client_protocol::{Error, v1::schema as acp};
+use agent_client_protocol::{Error, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
@@ -14,7 +14,10 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Declarations {
-    pub(crate) lody: bool,
+    pub(crate) session_title: bool,
+    pub(crate) model_capabilities: bool,
+    pub(crate) rate_limits: bool,
+    pub(crate) goal: bool,
     pub(crate) usage: bool,
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
@@ -31,9 +34,13 @@ impl Declarations {
                 .and_then(Value::as_object)
                 .and_then(|capability| capability.get("version"))
         };
+        let declared = lody.is_some();
         Self {
-            lody: lody.is_some(),
-            usage: lody.is_some() && version("usage").is_none_or(|v| v == 1),
+            session_title: declared,
+            model_capabilities: declared,
+            rate_limits: declared,
+            goal: declared,
+            usage: declared && version("usage").is_none_or(|v| v == 1),
             subagents: version("subagentEvents") == Some(&json!(1)),
             elicitation: version("elicitation") == Some(&json!(1))
                 || meta
@@ -43,6 +50,50 @@ impl Declarations {
                     == Some(&json!(1)),
             history: version("sessionHistory") == Some(&json!(2)),
             suggestions: version(crate::protocol::PROMPT_SUGGESTIONS) == Some(&json!(1)),
+        }
+    }
+
+    pub(crate) fn read_v2(meta: Option<&v2::Meta>) -> Self {
+        let key = |name: &str| format!("{}{name}", crate::protocol::LODY_PREFIX);
+        let legacy = meta
+            .and_then(|meta| meta.get(crate::protocol::LODY))
+            .and_then(Value::as_object);
+        let valid = |value: &Value| {
+            value
+                .as_object()
+                .and_then(|capability| capability.get("version"))
+                == Some(&json!(1))
+        };
+        let feature = |top: &str, name: &str, default_in_legacy: bool| {
+            if let Some(value) = meta.and_then(|meta| meta.get(&key(top))) {
+                return valid(value);
+            }
+            let Some(lody) = legacy else {
+                return false;
+            };
+            match lody.get(name) {
+                Some(value) => valid(value),
+                None => default_in_legacy,
+            }
+        };
+        Self {
+            session_title: feature(crate::protocol::SESSION_TITLE, "sessionTitle", true),
+            model_capabilities: feature(
+                crate::protocol::MODEL_CAPABILITIES,
+                "modelCapabilities",
+                true,
+            ),
+            rate_limits: feature(crate::protocol::RATE_LIMITS, "rateLimits", true),
+            goal: feature(crate::protocol::GOAL, "goal", true),
+            usage: feature(crate::protocol::USAGE_V2, "usage", true),
+            subagents: false,
+            elicitation: feature(crate::protocol::ELICITATION_NAME, "elicitation", false),
+            history: false,
+            suggestions: feature(
+                crate::protocol::PROMPT_SUGGESTIONS_V2,
+                crate::protocol::PROMPT_SUGGESTIONS,
+                false,
+            ),
         }
     }
 }
@@ -293,7 +344,7 @@ fn epoch_seconds(value: &str) -> Option<u64> {
 #[serde(rename_all = "camelCase")]
 struct ModelCapabilities<'a> {
     version: u32,
-    models: BTreeMap<&'a str, ModelEfforts<'a>>,
+    models: BTreeMap<String, ModelEfforts<'a>>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,7 +358,7 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     }
     let models: BTreeMap<_, _> = config
         .declared_efforts()
-        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .map(|(id, effort_values)| (id.to_owned(), ModelEfforts { effort_values }))
         .collect();
     if models.is_empty() {
         return None;
@@ -315,6 +366,50 @@ pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option
     Some(json!({
         "modelCapabilities": ModelCapabilities { version: 1, models }
     }))
+}
+
+pub(crate) fn model_capabilities_v2(
+    config: &Config,
+    agent: Option<&str>,
+    declared: bool,
+) -> Option<acp::Meta> {
+    if !declared || agent.is_some_and(|agent| agent.starts_with("external:")) {
+        return None;
+    }
+    let models: BTreeMap<_, _> = config
+        .v2_declared_efforts()
+        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .collect();
+    (!models.is_empty()).then(|| {
+        crate::protocol::named([(
+            crate::protocol::MODEL_CAPABILITIES,
+            json!(ModelCapabilities { version: 1, models }),
+        )])
+    })
+}
+
+pub(crate) fn capabilities_v2(
+    declarations: &Declarations,
+    session_title: bool,
+    rate_limits: bool,
+) -> Option<acp::Meta> {
+    let mut entries = Vec::new();
+    if declarations.session_title && session_title {
+        entries.push((crate::protocol::SESSION_TITLE, json!({"version":1})));
+    }
+    if declarations.usage {
+        entries.push((crate::protocol::USAGE_V2, json!({"version":1})));
+    }
+    if declarations.rate_limits && rate_limits {
+        entries.push((
+            crate::protocol::RATE_LIMITS,
+            json!({"version":1,"query":true}),
+        ));
+    }
+    if declarations.suggestions {
+        entries.push((crate::protocol::PROMPT_SUGGESTIONS_V2, json!({"version":1})));
+    }
+    (!entries.is_empty()).then(|| crate::protocol::named(entries))
 }
 
 pub(crate) fn capabilities(
@@ -352,11 +447,14 @@ pub(crate) fn capabilities(
     value
 }
 
-pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>) -> acp::Meta {
+pub(crate) fn elicitation_meta(custom_answer_for: Option<&str>, v2: bool) -> acp::Meta {
     let elicitation = match custom_answer_for {
         Some(question) => json!({"version":1,"customAnswerFor":question}),
         None => json!({"version":1}),
     };
+    if v2 {
+        return acp::Meta::from_iter([(crate::protocol::ELICITATION.to_owned(), elicitation)]);
+    }
     crate::protocol::lody(json!({"elicitation": elicitation}))
 }
 
@@ -366,6 +464,13 @@ pub(crate) fn title_source(source: Option<&str>) -> Option<&'static str> {
         "manual" => Some("explicit"),
         _ => None,
     }
+}
+
+pub(crate) fn title_source_meta(source: Option<&str>) -> acp::Meta {
+    crate::protocol::named([(
+        crate::protocol::TITLE_SOURCE,
+        source.map_or(Value::Null, |source| json!(source)),
+    )])
 }
 
 const SESSION_TITLE_SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -547,7 +652,7 @@ impl Subagents {
     }
 }
 
-pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+fn goal_snapshot(read: &dim_agent_types::GoalRead) -> Value {
     use dim_agent_types::GoalViewStatus::*;
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -571,12 +676,24 @@ pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
             last_reason,
         }
     });
-    json!({(crate::protocol::GOAL):snapshot})
+    json!(snapshot)
+}
+
+pub(crate) fn goal(read: &dim_agent_types::GoalRead) -> Value {
+    json!({(crate::protocol::GOAL): goal_snapshot(read)})
 }
 
 pub(crate) fn goal_update(read: &dim_agent_types::GoalRead) -> acp::SessionUpdate {
     acp::SessionUpdate::SessionInfoUpdate(
         acp::SessionInfoUpdate::new().meta(crate::protocol::lody(goal(read))),
+    )
+}
+
+pub(crate) fn goal_update_v2(read: Option<&dim_agent_types::GoalRead>) -> v2::SessionUpdate {
+    let snapshot = read.map_or(Value::Null, goal_snapshot);
+    v2::SessionUpdate::SessionInfoUpdate(
+        v2::SessionInfoUpdate::new()
+            .meta(crate::protocol::named([(crate::protocol::GOAL, snapshot)])),
     )
 }
 
@@ -718,8 +835,15 @@ struct UsageUpdate<'a> {
 }
 
 #[derive(Serialize)]
-struct UsageMeta<'a> {
-    lody: UsageScopeMeta<'a>,
+#[serde(untagged)]
+enum UsageMeta<'a> {
+    V1 {
+        lody: UsageScopeMeta<'a>,
+    },
+    V2 {
+        #[serde(rename = "ai.lody/usage_scope_id")]
+        usage_scope_id: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -742,14 +866,16 @@ struct BranchUsage {
 }
 
 pub(crate) struct UsageScope {
+    v2: bool,
     id: String,
     branches: HashMap<String, BranchUsage>,
     totals: BTreeMap<String, ModelUsage>,
 }
 
 impl UsageScope {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(v2: bool) -> Self {
         Self {
+            v2,
             id: uuid::Uuid::new_v4().to_string(),
             branches: HashMap::new(),
             totals: BTreeMap::new(),
@@ -830,10 +956,16 @@ impl UsageScope {
                     usage,
                     model_usage: &BTreeMap::from([(key, usage)]),
                 },
-                meta: UsageMeta {
-                    lody: UsageScopeMeta {
+                meta: if self.v2 {
+                    UsageMeta::V2 {
                         usage_scope_id: &self.id,
-                    },
+                    }
+                } else {
+                    UsageMeta::V1 {
+                        lody: UsageScopeMeta {
+                            usage_scope_id: &self.id,
+                        },
+                    }
                 },
             })
             .expect("usage contains only finite numbers and string keys"),

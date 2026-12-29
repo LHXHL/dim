@@ -1733,7 +1733,7 @@ fn running_content(
     }
     lines.push(format!("Output: {output_path}"));
     lines.push(
-        "Stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId."
+        "Await completion with wait({\"taskId\":\"<Task ID>\"}) or stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId."
             .to_owned(),
     );
     lines.push(String::new());
