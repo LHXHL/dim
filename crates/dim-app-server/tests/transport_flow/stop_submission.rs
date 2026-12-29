@@ -434,3 +434,740 @@ async fn stop_queued_submission_withdraws_and_follows_queue_edits() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_while_submit_in_checks_and_disconnect_refuses_commit() {
+    let gate = Arc::new(SubmitGate::default());
+    let (server, agent) = launch_with_gate(gate.clone()).await;
+    let mut observer = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = observer
+        .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&session_id).unwrap();
+    let before = session.sequence("main").unwrap();
+
+    let (mut entered, release) = gate.hold();
+    let sub_in_flight = uuid::Uuid::new_v4().to_string();
+    let req_id = stopper
+        .send(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_in_flight,
+                "text": "cancelled during check",
+            }),
+        )
+        .await;
+    settled("submit entered check gate", entered.recv())
+        .await
+        .unwrap();
+    gate.clear();
+
+    let stopped = settled(
+        "stop returns without waiting for check gate",
+        stopper.rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_in_flight}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        stopped["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{stopped}"
+    );
+    release.add_permits(1);
+    let reply = stopper.response(req_id).await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "submission_cancelled",
+        "{reply}"
+    );
+    assert_eq!(session.sequence("main").unwrap(), before);
+
+    let sub_cross = uuid::Uuid::new_v4().to_string();
+    let stopped_cross = stopper
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_cross}),
+        )
+        .await;
+    assert_eq!(
+        stopped_cross["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{stopped_cross}"
+    );
+    let refused_other = observer
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_cross,
+                "text": "from another connection",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused_other["error"]["data"]["appError"], "submission_cancelled",
+        "{refused_other}"
+    );
+    assert_eq!(session.sequence("main").unwrap(), before);
+
+    let (mut entered, release) = gate.hold();
+    let sub_disconnect = uuid::Uuid::new_v4().to_string();
+    let _req_id = stopper
+        .send(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_disconnect,
+                "text": "stopped then disconnected",
+            }),
+        )
+        .await;
+    settled("second submit entered check gate", entered.recv())
+        .await
+        .unwrap();
+    gate.clear();
+
+    let stopped_before_drop = stopper
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_disconnect}),
+        )
+        .await;
+    assert_eq!(
+        stopped_before_drop["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{stopped_before_drop}"
+    );
+
+    drop(stopper);
+    wait_connections(&mut observer, 1).await;
+    release.add_permits(1);
+
+    let accepted_after_close = settled("other connection accepted once stopper drops", async {
+        loop {
+            let reply = observer
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": session_id,
+                        "branchId": "main",
+                        "submissionId": sub_cross,
+                        "text": "accepted after stopper closed",
+                    }),
+                )
+                .await;
+            if reply.get("result").is_some() {
+                return reply;
+            }
+            assert_eq!(
+                reply["error"]["data"]["appError"], "submission_cancelled",
+                "{reply}"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_ok(&accepted_after_close);
+    session.idle("main").await.unwrap();
+
+    let lookup_dropped = observer
+        .rpc(
+            "session.input_lookup",
+            json!({
+                "sessionId": session_id,
+                "submissionId": sub_disconnect,
+                "acrossBranches": true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        lookup_dropped["result"],
+        json!({"status": "unknown"}),
+        "{lookup_dropped}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_refused_persists_across_session_unload_and_reopen() {
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let submission_id = uuid::Uuid::new_v4().to_string();
+
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": submission_id}),
+        )
+        .await;
+    assert_eq!(
+        stopped["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{stopped}"
+    );
+    server.unload_idle_sessions().await;
+    assert!(agent.get_session(&session_id).is_none());
+
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert_ok(&attached);
+    let settled_before = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&settled_before);
+    let before = settled_before["result"]["sequence"].as_u64().unwrap();
+
+    let refused = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": submission_id,
+                "text": "must still be refused after reopen",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "submission_cancelled",
+        "{refused}"
+    );
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": session_id, "branchId": "main", "after": 0, "limit": 64}),
+        )
+        .await;
+    assert_ok(&history);
+    assert_eq!(history["result"]["through"].as_u64().unwrap(), before);
+    let lookup = client
+        .rpc(
+            "session.input_lookup",
+            json!({
+                "sessionId": session_id,
+                "submissionId": submission_id,
+                "acrossBranches": true,
+            }),
+        )
+        .await;
+    assert_eq!(lookup["result"], json!({"status": "unknown"}), "{lookup}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_running_turn_steer_ended_and_cross_branch_lookup() {
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["branch", "hold"],
+                "permissionPolicy": {"allowedTools": ["branch", "hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&session_id).unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await,
+    );
+
+    let sub_turn1 = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": sub_turn1,
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("turn 1 holding tool", tools.started()).await;
+
+    let sub_steer = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": sub_steer,
+                    "mode": "steer",
+                    "text": "steer into turn 1",
+                }),
+            )
+            .await,
+    );
+
+    let sub_promoted = uuid::Uuid::new_v4().to_string();
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_promoted,
+                "mode": "queue",
+                "text": "queued then promoted",
+            }),
+        )
+        .await;
+    assert_ok(&queued);
+    let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let promoted = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "inputId": queued_id,
+                "steer": {"content": [{"type": "text", "text": "promoted steer"}]},
+            }),
+        )
+        .await;
+    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+
+    let before_none = session.sequence("main").unwrap();
+    for foreign in [&sub_steer, &sub_promoted] {
+        let reply = client
+            .rpc(
+                "session.stop",
+                json!({"sessionId": session_id, "submissionId": foreign}),
+            )
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({"stopped": false, "outcome": "none"}),
+            "{reply}"
+        );
+    }
+    assert_eq!(session.sequence("main").unwrap(), before_none);
+    assert!(session.state("main").unwrap().running);
+
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_turn1}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    let settled_seq = stopped["result"]["sequence"].as_u64().unwrap();
+    assert!(!session.state("main").unwrap().running);
+
+    let repeat = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_turn1}),
+        )
+        .await;
+    assert_eq!(
+        repeat["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat}"
+    );
+    assert_eq!(session.sequence("main").unwrap(), settled_seq);
+
+    let created_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": session_id,
+                "parentBranchId": "main",
+                "at": settled_seq,
+                "prompt": "child work",
+            }),
+        )
+        .await;
+    assert_ok(&created_branch);
+    let child = created_branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+
+    let sub_child = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": child,
+                    "submissionId": sub_child,
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("child turn holding tool", tools.started()).await;
+
+    let wrong_branch = client
+        .rpc(
+            "session.stop",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_child,
+            }),
+        )
+        .await;
+    assert_eq!(
+        wrong_branch["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{wrong_branch}"
+    );
+    assert!(session.state(&child).unwrap().running);
+
+    let stopped_child = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_child}),
+        )
+        .await;
+    assert_eq!(stopped_child["result"]["stopped"], true, "{stopped_child}");
+    assert_eq!(
+        stopped_child["result"]["outcome"], "turnStopped",
+        "{stopped_child}"
+    );
+    assert!(!session.state(&child).unwrap().running);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": session_id, "branchId": child}),
+            )
+            .await,
+    );
+    let on_ended = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_child}),
+        )
+        .await;
+    assert_eq!(
+        on_ended["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{on_ended}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_released_submission_waiting_on_manual_compaction() {
+    use super::branch_context::{CompactionGate, launch_context};
+
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let gate = Arc::new(CompactionGate {
+        tools: Some(tools.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&session_id).unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await,
+    );
+
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": session_id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+
+    let compact_req = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction running", gate.ready.notified()).await;
+
+    let sub_released = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": sub_released,
+                    "mode": "steer",
+                    "text": "released during compaction",
+                }),
+            )
+            .await,
+    );
+
+    let sub_next = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": sub_next,
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+
+    let stopped = settled(
+        "stop released submission without waiting for compaction",
+        client.rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_released}),
+        ),
+    )
+    .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+
+    let repeat_before_finish = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_released}),
+        )
+        .await;
+    assert_eq!(
+        repeat_before_finish["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat_before_finish}"
+    );
+
+    gate.proceed.notify_one();
+    let compact_reply = client.response(compact_req).await;
+    assert_ok(&compact_reply);
+    assert_eq!(
+        compact_reply["result"]["status"], "completed",
+        "{compact_reply}"
+    );
+
+    settled("queued next message opens its own turn", tools.started()).await;
+
+    let stop_old_during_next = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_released}),
+        )
+        .await;
+    assert_eq!(
+        stop_old_during_next["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{stop_old_during_next}"
+    );
+    assert!(session.state("main").unwrap().running);
+
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let turns_after = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(
+        turns_after,
+        turns_before + 1,
+        "only the queued follow-up should open a turn"
+    );
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::ContextCompaction(data)
+            if matches!(data.outcome, dim_agent_types::ContextCompactionResult::Completed { .. })
+    )));
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_validation_legacy_compatibility_and_fifo_cap() {
+    let (server, _agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut v3 = Client::new_version(&server, false, 3).await;
+    let mut v2 = Client::new_version(&server, false, 2).await;
+    let created = v2
+        .rpc("session.create", json!({"cwd": std::env::temp_dir()}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let valid_uuid = uuid::Uuid::new_v4().to_string();
+
+    for invalid in [
+        json!({
+            "sessionId": session_id,
+            "turnId": "turn-1",
+            "submissionId": valid_uuid,
+        }),
+        json!({"sessionId": session_id, "submissionId": "not-a-uuid"}),
+        json!({"sessionId": session_id, "submissionId": ""}),
+        json!({"sessionId": session_id, "submissionId": null}),
+    ] {
+        let reply = v3.rpc("session.stop", invalid.clone()).await;
+        assert_eq!(reply["error"]["code"], -32602, "{invalid}: {reply}");
+    }
+
+    let v2_rejected = v2
+        .rpc(
+            "session.stop",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": valid_uuid,
+            }),
+        )
+        .await;
+    assert_eq!(v2_rejected["error"]["code"], -32602, "{v2_rejected}");
+
+    let bare_stop = v3
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&bare_stop);
+    assert!(bare_stop["result"]["sequence"].as_u64().is_some());
+    assert!(bare_stop["result"].get("stopped").is_none(), "{bare_stop}");
+    assert!(bare_stop["result"].get("outcome").is_none(), "{bare_stop}");
+
+    let turn_stop = v3
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "branchId": "main", "turnId": "missing"}),
+        )
+        .await;
+    assert_eq!(
+        turn_stop["result"],
+        json!({"stopped": false}),
+        "{turn_stop}"
+    );
+
+    let mut ids = Vec::with_capacity(1025);
+    for _ in 0..1025 {
+        let id = uuid::Uuid::new_v4().to_string();
+        let reply = v3
+            .rpc(
+                "session.stop",
+                json!({"sessionId": session_id, "submissionId": id}),
+            )
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({"stopped": true, "outcome": "refused"}),
+            "{reply}"
+        );
+        ids.push(id);
+    }
+
+    for retained in [&ids[1], &ids[1024]] {
+        let refused = v3
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "submissionId": retained,
+                    "text": "still cancelled",
+                }),
+            )
+            .await;
+        assert_eq!(
+            refused["error"]["data"]["appError"], "submission_cancelled",
+            "{refused}"
+        );
+    }
+
+    let evicted = v3
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": ids[0],
+                "text": "oldest evicted",
+            }),
+        )
+        .await;
+    assert_ok(&evicted);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

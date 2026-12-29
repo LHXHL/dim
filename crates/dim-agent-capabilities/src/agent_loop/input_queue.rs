@@ -476,7 +476,10 @@ pub async fn withdraw_if_held(
                 input_id = next;
                 continue;
             }
-            return Ok(ConditionalWithdrawal::NotHeld { input_id, through });
+            return Ok(ConditionalWithdrawal::NotHeld {
+                input_id,
+                through: queue.timeline.committed(),
+            });
         }
         let command = InputWithdrawData {
             input_id: input_id.clone(),

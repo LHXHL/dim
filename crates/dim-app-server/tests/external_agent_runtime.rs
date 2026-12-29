@@ -2350,6 +2350,230 @@ async fn named_stop_rechecks_the_external_turn_before_writing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_stop_by_submission_id_covers_all_outcomes_and_turn_race() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let mut stopper = RpcClient::connect_local(&server).await;
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+
+    let sub_refused = uuid::Uuid::new_v4().to_string();
+    let refused_stop = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_refused}),
+        )
+        .await;
+    assert_eq!(
+        refused_stop["result"],
+        json!({"stopped": true, "outcome": "refused"}),
+        "{refused_stop}"
+    );
+    let refused_submit = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": ROOT_BRANCH_ID,
+                "submissionId": sub_refused,
+                "mode": "queue",
+                "text": "never run",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused_submit["error"]["data"]["appError"], "submission_cancelled",
+        "{refused_submit}"
+    );
+
+    let sub1 = uuid::Uuid::new_v4().to_string();
+    let first = turn_started.notified();
+    tokio::pin!(first);
+    first.as_mut().enable();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "submissionId": sub1,
+                    "mode": "queue",
+                    "text": "first external turn",
+                }),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .unwrap();
+
+    let sub_queued = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "submissionId": sub_queued,
+                    "mode": "queue",
+                    "text": "queued external",
+                }),
+            )
+            .await,
+    );
+    let withdrawn = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_queued}),
+        )
+        .await;
+    assert_eq!(withdrawn["result"]["stopped"], true, "{withdrawn}");
+    assert_eq!(withdrawn["result"]["outcome"], "withdrawn", "{withdrawn}");
+    assert!(withdrawn["result"]["sequence"].as_u64().is_some());
+
+    let sub_steer = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "submissionId": sub_steer,
+                    "mode": "steer",
+                    "text": "steer during turn 1",
+                }),
+            )
+            .await,
+    );
+    let steer_none = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_steer}),
+        )
+        .await;
+    assert_eq!(
+        steer_none["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{steer_none}"
+    );
+
+    let stopped_turn1 = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub1}),
+        )
+        .await;
+    assert_eq!(stopped_turn1["result"]["stopped"], true, "{stopped_turn1}");
+    assert_eq!(
+        stopped_turn1["result"]["outcome"], "turnStopped",
+        "{stopped_turn1}"
+    );
+    assert!(stopped_turn1["result"]["sequence"].as_u64().is_some());
+
+    let sub2 = uuid::Uuid::new_v4().to_string();
+    let second = turn_started.notified();
+    tokio::pin!(second);
+    second.as_mut().enable();
+    let submitted2 = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": ROOT_BRANCH_ID,
+                "submissionId": sub2,
+                "mode": "queue",
+                "text": "second external turn",
+            }),
+        )
+        .await;
+    assert_ok(&submitted2);
+    let input_id2 = submitted2["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::timeout(Duration::from_secs(30), second)
+        .await
+        .unwrap();
+
+    let (held, resume) = dim_agent_capabilities::agent_loop::testing::hold_external_stop(input_id2);
+    let target = json!({"sessionId": id, "submissionId": sub2});
+    let pending_stop = tokio::spawn(async move { stopper.rpc("session.stop", target).await });
+    tokio::time::timeout(Duration::from_secs(30), held)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sub3 = uuid::Uuid::new_v4().to_string();
+    let third = turn_started.notified();
+    tokio::pin!(third);
+    third.as_mut().enable();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "submissionId": sub3,
+                    "mode": "queue",
+                    "text": "third external turn",
+                }),
+            )
+            .await,
+    );
+    release_turn.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), third)
+        .await
+        .unwrap();
+
+    resume.send(()).unwrap();
+    let stale_reply = pending_stop.await.unwrap();
+    assert_eq!(
+        stale_reply["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{stale_reply}"
+    );
+
+    release_turn.notify_one();
+    let branch = json!({"sessionId": id, "branchId": ROOT_BRANCH_ID});
+    assert_ok(&client.rpc("session.idle", branch.clone()).await);
+
+    let history = client.rpc("session.history", branch).await;
+    let events = history["result"]["events"].as_array().unwrap();
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "turn" && e["name"] == "end")
+        .map(|e| e["data"]["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        ["cancelled", "completed", "completed"],
+        "{events:?}"
+    );
+    let interrupts = events.iter().filter(|e| e["type"] == "stop").count();
+    assert_eq!(interrupts, 1, "only turn 1 should record a stop/interrupt");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn named_stop_wins_over_an_external_completion_before_dispatch() {
     complete_before_stop_dispatch(true).await;
 }

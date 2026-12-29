@@ -157,7 +157,7 @@ impl Connection {
             Err(error) => return Err(error),
         };
         let tree = crate::agents::session_tree::tree(session)?;
-        let withdrawal = match withdraw_if_held(&line, &tree, &input_id, reason).await {
+        let withdrawal = match withdraw_if_held(&line, &tree, &input_id, reason.clone()).await {
             Ok(withdrawal) => withdrawal,
             Err(AgentError::BranchEnded(_)) => {
                 return Ok(Reply::StopTurn(StopTurnResult {
@@ -168,21 +168,83 @@ impl Connection {
             }
             Err(error) => return Err(RpcError::from(error)),
         };
-        match withdrawal {
+        let (input_id, through) = match withdrawal {
             ConditionalWithdrawal::Deleted { sequence } => {
                 self.barrier(sequence, delivery, &rpc.unloading).await?;
-                Ok(Reply::StopTurn(StopTurnResult {
+                return Ok(Reply::StopTurn(StopTurnResult {
                     stopped: true,
                     outcome: Some(StopSubmissionOutcome::Withdrawn),
                     sequence: Some(sequence),
-                }))
+                }));
             }
-            ConditionalWithdrawal::NotHeld { .. } => Ok(Reply::StopTurn(StopTurnResult {
-                stopped: false,
-                outcome: Some(StopSubmissionOutcome::None),
-                sequence: None,
-            })),
+            ConditionalWithdrawal::NotHeld { input_id, through } => (input_id, through),
+        };
+        if let Err(error) = line.reached(through).await {
+            let error = AgentError::from(error);
+            if matches!(error, AgentError::BranchEnded(_)) {
+                return Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: false,
+                    outcome: Some(StopSubmissionOutcome::None),
+                    sequence: None,
+                }));
+            }
+            return Err(RpcError::from(error));
         }
+        let interrupt_reason = reason.unwrap_or_else(|| "User interrupted the run.".into());
+        let stopped = match dim_agent_capabilities::agent_loop::stop_submission_turn(
+            &line,
+            &input_id,
+            interrupt_reason,
+        ) {
+            Ok(stopped) => stopped,
+            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. })
+                if ended_head(session, &branch).unwrap_or(None).is_some() =>
+            {
+                return Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: false,
+                    outcome: Some(StopSubmissionOutcome::None),
+                    sequence: None,
+                }));
+            }
+            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Closed { .. }) => {
+                return Err(RpcError::closed());
+            }
+            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Reloading { .. }) => {
+                return Err(RpcError::reloading());
+            }
+            Err(dim_agent_capabilities::agent_loop::LoopOperationError::Commit { message }) => {
+                tracing::error!(error = %message, %session_id, "Submission turn stop failed");
+                return Err(RpcError::wire(-32603, "Session operation failed"));
+            }
+        };
+        let sequence = match stopped {
+            Some(dim_agent_capabilities::agent_loop::StopSubmissionTarget::Turn {
+                turn_id,
+                interrupt,
+            }) => {
+                let sequence = line.wait_turn_stopped(&turn_id, interrupt).await?;
+                self.barrier(sequence, delivery, &rpc.unloading).await?;
+                Some(sequence)
+            }
+            Some(dim_agent_capabilities::agent_loop::StopSubmissionTarget::Pending {
+                interrupt,
+            }) => {
+                line.reached(interrupt).await.map_err(AgentError::from)?;
+                line.context().wait_published(interrupt).await?;
+                self.barrier(interrupt, delivery, &rpc.unloading).await?;
+                Some(interrupt)
+            }
+            None => None,
+        };
+        Ok(Reply::StopTurn(StopTurnResult {
+            stopped: sequence.is_some(),
+            outcome: Some(if sequence.is_some() {
+                StopSubmissionOutcome::TurnStopped
+            } else {
+                StopSubmissionOutcome::None
+            }),
+            sequence,
+        }))
     }
 }
 
@@ -918,15 +980,11 @@ impl RpcService {
                         RpcError::wire(-32000, "Session cleanup failed")
                     })
                     .map(|_| Reply::empty());
-                if result.is_ok() {
-                    connection
-                        .hub
-                        .clear_session_cancellations(&params.session_id);
-                    if let Some(registry) =
+                if result.is_ok()
+                    && let Some(registry) =
                         self.ctx.get::<crate::environment::ExecutionEnvironments>()
-                    {
-                        registry.teardown_owned_by(&params.session_id).await;
-                    }
+                {
+                    registry.teardown_owned_by(&params.session_id).await;
                 }
                 result
             }
