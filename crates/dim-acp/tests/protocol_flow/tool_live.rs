@@ -56,8 +56,8 @@ fn send_live(c: &Controls, snapshot: Value) {
         .unwrap();
 }
 
-async fn start_live_session() -> (Harness, Controls) {
-    let (mut h, mut c) = start_with(Daemon::ToolLive, true, 64 * 1024, String::new()).await;
+async fn start_live_session(daemon: Daemon) -> (Harness, Controls) {
+    let (mut h, mut c) = start_with(daemon, true, 64 * 1024, String::new()).await;
     let init = h
         .initialize(
             1,
@@ -66,6 +66,11 @@ async fn start_live_session() -> (Harness, Controls) {
         )
         .await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+    create_live_session(&mut h, &mut c).await;
+    (h, c)
+}
+
+async fn create_live_session(h: &mut Harness, c: &mut Controls) {
     h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
         .await;
     c.answer("session.create", json!({"sessionId":"session"}))
@@ -87,11 +92,10 @@ async fn start_live_session() -> (Harness, Controls) {
         json!({"branchId":"main","through":8,"turn":null}),
     )
     .await;
-    (h, c)
 }
 
 async fn open_live() -> (Harness, Controls) {
-    let (mut h, mut c) = start_live_session().await;
+    let (mut h, mut c) = start_live_session(Daemon::ToolLive).await;
     c.answer(TOOL_LIVE_FEATURE, live_snapshot("main", 0, &[], None))
         .await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
@@ -106,8 +110,43 @@ async fn expect_no_frames(h: &mut Harness, c: &mut Controls, id: u64) {
 }
 
 #[tokio::test]
+async fn rejected_detach_keeps_live_questions_available() {
+    let (mut h, mut c) = start_live_session(Daemon::ToolLiveHoldDetach).await;
+    c.answer(TOOL_LIVE_FEATURE, live_snapshot("main", 0, &[], None))
+        .await;
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    c.clients(2).await;
+    let detach = c.call("session.detach").await;
+    c.reject(&detach, "connection_busy");
+    assert_eq!(h.answer(3).await["error"]["code"], -32001);
+    open_waiting_question(&mut h, &mut c).await;
+    expect_no_frames(&mut h, &mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_shutdown_detaches_after_session_closed() {
+    let (mut h, mut c) = start(Daemon::ToolLive).await;
+    let init = h
+        .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    create_live_session(&mut h, &mut c).await;
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+    expect_no_frames(&mut h, &mut c, 5).await;
+    h.finish().await;
+    assert_eq!(c.methods.try_recv().as_deref(), Ok("session.detach"));
+}
+
+#[tokio::test]
 async fn loading_coalesces_live_snapshots_without_losing_turn_or_question() {
-    let (mut h, mut c) = start_live_session().await;
+    let (mut h, mut c) = start_live_session(Daemon::ToolLive).await;
     let read = c.call(TOOL_LIVE_FEATURE).await;
     c.event("main", turn("turn", 9, None));
     for revision in 1..=256 {

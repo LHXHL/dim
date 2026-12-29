@@ -154,36 +154,28 @@ impl Delivery {
         }
     }
 
-    fn notice(
-        &mut self,
-        method: String,
-        mut params: Value,
-        attached: &mut HashSet<String>,
-    ) -> bool {
+    fn notice(&mut self, method: String, mut params: Value) -> bool {
         if is_tool_live_notice(&method, &params) {
             if let Some(live) = self.live() {
                 let Value::String(session) = params["sessionId"].take() else {
                     return false;
                 };
-                if attached.contains(&session) {
-                    let Ok(snapshot) = serde_json::from_value(params["data"].take()) else {
-                        return false;
-                    };
-                    live.push(session, snapshot);
-                }
+                let Ok(snapshot) = serde_json::from_value(params["data"].take()) else {
+                    return false;
+                };
+                live.push(session, snapshot);
             }
             return true;
         }
         if method == "session.closed"
             && let Some(id) = params["sessionId"].as_str()
         {
-            self.detach(id, attached);
+            self.forget_live(id);
         }
         self.send(Native::Notice { method, params })
     }
 
-    fn detach(&mut self, id: &str, attached: &mut HashSet<String>) {
-        attached.remove(id);
+    fn forget_live(&mut self, id: &str) {
         if let Some(live) = self.live() {
             live.forget(id);
         }
@@ -379,9 +371,14 @@ impl Rpc {
     }
 }
 
+struct PendingCall {
+    reply: oneshot::Sender<Result<Value, Error>>,
+    detach: Option<String>,
+}
+
 struct Driver {
     state: Arc<RwLock<State>>,
-    pending: HashMap<u64, oneshot::Sender<Result<Value, Error>>>,
+    pending: HashMap<u64, PendingCall>,
 }
 
 impl Drop for Driver {
@@ -391,8 +388,8 @@ impl Drop for Driver {
             state.ready = false;
             std::mem::replace(&mut state.delivery, Delivery::Closed)
         };
-        for (_, reply) in self.pending.drain() {
-            let _ = reply.send(Err(unavailable()));
+        for (_, call) in self.pending.drain() {
+            let _ = call.reply.send(Err(unavailable()));
         }
         if let Delivery::Waiting(failure) = delivery {
             let _ = failure.send(());
@@ -424,7 +421,7 @@ async fn drive(
                         let _ = call.reply.send(Err(unavailable()));
                         continue;
                     }
-                    track(&mut attached, &call, state);
+                    let detach = track(&mut attached, &call);
                     let sent = tokio::select! {
                         biased;
                         () = stop.cancelled() => {
@@ -435,7 +432,7 @@ async fn drive(
                         sent = client.send(call.method, call.params) => sent,
                     };
                     match sent {
-                        Ok(id) => { pending.insert(id, call.reply); }
+                        Ok(id) => { pending.insert(id, PendingCall { reply: call.reply, detach }); }
                         Err(error) => {
                             let oversized = error
                                 .downcast_ref::<dim_client::RequestTooLarge>()
@@ -447,11 +444,14 @@ async fn drive(
                 }
                 message = client.next() => match message {
                     Ok(Message::Response { id, result }) => {
-                        let Some(reply) = pending.remove(&id) else { break 'connection };
-                        let _ = reply.send(result.map_err(|error| boundary(Box::new(error))));
+                        let Some(call) = pending.remove(&id) else { break 'connection };
+                        if result.is_ok() && let Some(session) = call.detach {
+                            state.write().unwrap().delivery.forget_live(&session);
+                        }
+                        let _ = call.reply.send(result.map_err(|error| boundary(Box::new(error))));
                     }
                     Ok(Message::Notice { method, params }) => {
-                        if !state.write().unwrap().delivery.notice(method, params, &mut attached) {
+                        if !state.write().unwrap().delivery.notice(method, params) {
                             break 'connection;
                         }
                     }
@@ -469,8 +469,8 @@ async fn drive(
                 live.order.clear();
                 live.latest.clear();
             }
-            for (_, reply) in pending.drain() {
-                let _ = reply.send(Err(unavailable()));
+            for (_, call) in pending.drain() {
+                let _ = call.reply.send(Err(unavailable()));
             }
             if !state.delivery.send(Native::Lost) {
                 break;
@@ -531,18 +531,15 @@ async fn drive(
     }
 }
 
-fn track(attached: &mut HashSet<String>, call: &Call, state: &RwLock<State>) {
-    let Some(id) = call.params.get("sessionId").and_then(Value::as_str) else {
-        return;
-    };
+fn track(attached: &mut HashSet<String>, call: &Call) -> Option<String> {
+    let id = call.params.get("sessionId")?.as_str()?;
     match call.method {
         "session.attach" => {
             attached.insert(id.to_owned());
+            None
         }
-        "session.detach" => {
-            state.write().unwrap().delivery.detach(id, attached);
-        }
-        _ => {}
+        "session.detach" => Some(attached.take(id).unwrap_or_else(|| id.to_owned())),
+        _ => None,
     }
 }
 
@@ -567,8 +564,7 @@ mod tests {
 
     #[test]
     fn v1_drops_tool_live_notices_before_enqueueing_while_v2_delivers_them() {
-        let mut attached = HashSet::from(["session".to_owned()]);
-        let mut notice = |delivery: &mut Delivery| {
+        let notice = |delivery: &mut Delivery| {
             delivery.notice(
                 "session.notice".into(),
                 json!({
@@ -577,7 +573,6 @@ mod tests {
                     "kind": dim_agent_types::TOOL_LIVE_NOTICE_KIND,
                     "data": {"branchId": "main", "revision": 1, "waiting": [], "batch": null},
                 }),
-                &mut attached,
             )
         };
         let (tx, mut rx) = mpsc::channel(1);
@@ -594,7 +589,7 @@ mod tests {
         };
         assert!(notice(&mut v2));
         assert!(notice(&mut v2));
-        assert!(v2.notice("session.model.progress".into(), json!({}), &mut attached));
+        assert!(v2.notice("session.model.progress".into(), json!({})));
         assert!(
             matches!(rx.try_recv(), Ok(Native::Notice { method, .. }) if method == "session.model.progress")
         );

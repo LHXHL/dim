@@ -55,6 +55,7 @@ enum Daemon {
     V2Parity,
     Questions,
     ToolLive,
+    ToolLiveHoldDetach,
     V2Extensions,
     Subagents,
     Script,
@@ -144,6 +145,7 @@ async fn greeted(
             | Daemon::ToolRead
             | Daemon::Questions
             | Daemon::ToolLive
+            | Daemon::ToolLiveHoldDetach
             | Daemon::V2Extensions
             | Daemon::Subagents
             | Daemon::HoldFirstDetach
@@ -165,6 +167,7 @@ async fn greeted(
         | Daemon::ToolRead
         | Daemon::Questions
         | Daemon::ToolLive
+        | Daemon::ToolLiveHoldDetach
         | Daemon::V2Extensions
         | Daemon::Subagents => {
             features.retain(|name| name.starts_with("session."));
@@ -296,10 +299,12 @@ async fn start_with(
                 | Daemon::ToolRead
                 | Daemon::Questions
                 | Daemon::ToolLive
+                | Daemon::ToolLiveHoldDetach
                 | Daemon::V2Extensions
                 | Daemon::Subagents
         ) {
-            let mut hold_detach = daemon == Daemon::HoldFirstDetach;
+            let mut hold_detach =
+                matches!(daemon, Daemon::HoldFirstDetach | Daemon::ToolLiveHoldDetach);
             let mut lines = read.lines();
             loop {
                 tokio::select! {
@@ -342,7 +347,7 @@ async fn start_with(
                             let methods = ["session.question.pending", "session.question.respond"]
                                 .map(|name|json!({"name":name,"mutating":name.ends_with("respond")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && daemon == Daemon::ToolLive {
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::ToolLive | Daemon::ToolLiveHoldDetach) {
                             let methods = [
                                 "session.question.pending",
                                 "session.question.respond",

@@ -149,15 +149,79 @@ async fn live_burst_preserves_terminal_events_and_replies_with_consumer_paused()
         assert!(remaining.is_empty());
         assert!(events.pending().next().is_none());
         assert!(rpc.ready());
-        peer.snapshot("one", ROOT_BRANCH_ID, 301).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_unread_snapshots_survive_pending_and_rejected_detach() {
+    timeout(Duration::from_secs(15), async {
+        let (_home, _listener, mut peer, rpc) = connect().await;
+        let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
+        peer.attach(&rpc, "one").await;
+        peer.snapshot("one", ROOT_BRANCH_ID, 50).await;
         peer.barrier(&rpc).await;
-        peer.call(&rpc, "session.detach", json!({"sessionId":"one"}), json!({})).await;
-        peer.snapshot("one", ROOT_BRANCH_ID, 302).await;
-        peer.snapshot("two", ROOT_BRANCH_ID, 301).await;
-        peer.barrier(&rpc).await;
-        let mut pending = events.pending();
-        assert!(matches!(pending.next(), Some(Native::ToolLive { session, .. }) if session == "two"));
-        assert!(pending.next().is_none());
+        let (result, ()) = tokio::join!(
+            rpc.call("session.detach", json!({"sessionId":"one"})),
+            async {
+                let id = peer.read("session.detach").await;
+                assert!(
+                    matches!(events.pending().next(), Some(Native::ToolLive { snapshot, .. })
+                if snapshot.revision == 50)
+                );
+                peer.snapshot("one", ROOT_BRANCH_ID, 51).await;
+                peer.send(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"busy"}}),
+                )
+                .await;
+            }
+        );
+        assert!(result.is_err());
+        assert!(
+            matches!(events.pending().next(), Some(Native::ToolLive { snapshot, .. })
+            if snapshot.revision == 51)
+        );
+        assert!(rpc.ready());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_reattach_starts_at_revision_one_after_detach_or_close() {
+    timeout(Duration::from_secs(15), async {
+        let (_home, _listener, mut peer, rpc) = connect().await;
+        let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
+        peer.attach(&rpc, "two").await;
+        for closed in [false, true] {
+            peer.attach(&rpc, "one").await;
+            peer.snapshot("one", ROOT_BRANCH_ID, 301).await;
+            peer.snapshot("two", ROOT_BRANCH_ID, 301).await;
+            peer.barrier(&rpc).await;
+            if closed {
+                peer.send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"one"}})).await;
+            } else {
+                let (result, ()) = tokio::join!(rpc.call("session.detach", json!({"sessionId":"one"})), async {
+                    let id = peer.read("session.detach").await;
+                    peer.snapshot("one", ROOT_BRANCH_ID, 302).await;
+                    peer.send(json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                });
+                result.unwrap();
+            }
+            peer.attach(&rpc, "one").await;
+            peer.snapshot("one", ROOT_BRANCH_ID, 1).await;
+            peer.barrier(&rpc).await;
+            let mut pending = events.pending();
+            if closed {
+                assert!(matches!(pending.next(), Some(Native::Notice { method, .. }) if method == "session.closed"));
+            }
+            for (expected, revision) in [("two", 301), ("one", 1)] {
+                assert!(matches!(pending.next(), Some(Native::ToolLive { session, snapshot })
+                    if session == expected && snapshot.revision == revision));
+            }
+            assert!(pending.next().is_none());
+        }
     })
     .await
     .unwrap();
