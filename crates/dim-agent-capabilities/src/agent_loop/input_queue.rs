@@ -85,6 +85,7 @@ enum EntryKind {
         mode: InputMode,
         released: bool,
         will_open: bool,
+        withdrawing: bool,
     },
     Handover {
         turn_id: String,
@@ -130,6 +131,7 @@ impl QueueState {
                 EntryKind::Input {
                     mode: InputMode::Queue,
                     released: false,
+                    withdrawing: false,
                     ..
                 }
             )
@@ -236,6 +238,7 @@ impl QueueState {
                 mode,
                 released: false,
                 will_open: false,
+                withdrawing: false,
             },
         });
         if self.ending {
@@ -247,6 +250,7 @@ impl QueueState {
                 EntryKind::Input {
                     mode: InputMode::Queue,
                     released: false,
+                    withdrawing: false,
                     ..
                 }
             ) && entry.id != id
@@ -330,6 +334,7 @@ impl QueueState {
             mode,
             released,
             will_open,
+            ..
         } = &mut entry.kind
         else {
             return Vec::new();
@@ -510,18 +515,20 @@ pub(crate) fn inspect_for_stop(
     reason: Option<String>,
     ended: bool,
 ) -> Result<StopInspection> {
-    let state = queue.state.lock().unwrap();
+    let mut state = queue.state.lock().unwrap();
     if state.ending || ended {
         return Ok(StopInspection::Ended);
     }
-    let Some(entry) = state.entries.iter().find(|entry| entry.id == input_id) else {
+    let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == input_id) else {
         return Ok(StopInspection::Missing {
             through: queue.timeline.committed(),
         });
     };
-    match &entry.kind {
+    match &mut entry.kind {
         EntryKind::Input {
-            released: false, ..
+            released: false,
+            withdrawing,
+            ..
         } => {
             let mut answers = queue.answers.lock().unwrap();
             if let Some((&sequence, _)) = answers
@@ -539,6 +546,7 @@ pub(crate) fn inspect_for_stop(
                 .timeline
                 .append_batch(vec![EventKind::InputWithdraw(command).into()])?;
             let sequence = events[0].sequence;
+            *withdrawing = true;
             answers.insert(
                 sequence,
                 PendingWithdrawal {

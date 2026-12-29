@@ -658,6 +658,7 @@ impl InputQueue {
                                 mode,
                                 released,
                                 will_open: false,
+                                withdrawing: false,
                             },
                         },
                     ));
@@ -686,6 +687,7 @@ impl InputQueue {
                 mode,
                 released: true,
                 will_open,
+                ..
             } = &mut entry.kind
                 && *mode != InputMode::Append
                 && entry.sequence > boundary
