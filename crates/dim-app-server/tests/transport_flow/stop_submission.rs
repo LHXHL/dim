@@ -718,20 +718,20 @@ async fn stop_running_turn_steer_ended_and_cross_branch_lookup() {
     settled("turn 1 holding tool", tools.started()).await;
 
     let sub_steer = uuid::Uuid::new_v4().to_string();
-    assert_ok(
-        &client
-            .rpc(
-                "session.submit",
-                json!({
-                    "sessionId": session_id,
-                    "branchId": "main",
-                    "submissionId": sub_steer,
-                    "mode": "steer",
-                    "text": "steer into turn 1",
-                }),
-            )
-            .await,
-    );
+    let steer = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_steer,
+                "mode": "steer",
+                "text": "steer into turn 1",
+            }),
+        )
+        .await;
+    assert_ok(&steer);
+    let steer_id = steer["result"]["event"]["id"].as_str().unwrap().to_owned();
 
     let sub_promoted = uuid::Uuid::new_v4().to_string();
     let queued = client
@@ -760,6 +760,24 @@ async fn stop_running_turn_steer_ended_and_cross_branch_lookup() {
         )
         .await;
     assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+    let promoted_steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut awaiting_applied = std::collections::HashSet::from([steer_id, promoted_steer_id]);
+    settled("steer and promoted inputs applied", async {
+        while !awaiting_applied.is_empty() {
+            let notice = client.notice("session.event").await;
+            let event = &notice["params"]["event"];
+            if event["type"] == "input"
+                && event["name"] == "applied"
+                && let Some(input_id) = event["data"]["input_id"].as_str()
+            {
+                awaiting_applied.remove(input_id);
+            }
+        }
+    })
+    .await;
 
     let before_none = session.sequence("main").unwrap();
     for foreign in [&sub_steer, &sub_promoted] {
