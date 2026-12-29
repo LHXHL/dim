@@ -934,7 +934,11 @@ impl RunArchive {
         Ok(activity)
     }
 
-    pub fn list_activities(&self, run_id: &str) -> Result<Vec<ActivityRecord>, ArchiveError> {
+    pub fn activity_names(
+        &self,
+        run_id: &str,
+        call_index: Option<u32>,
+    ) -> Result<Vec<(u32, u32)>, ArchiveError> {
         let directory = self.activities_dir(run_id)?;
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -946,23 +950,48 @@ impl RunArchive {
                 });
             }
         };
-        let mut activities = Vec::new();
+        let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|source| ArchiveError::Io {
                 path: directory.clone(),
                 source,
             })?;
-            let Some((call_index, attempt)) = entry
+            let Some((index, attempt)) = entry
                 .file_name()
                 .to_str()
                 .and_then(parse_activity_file_name)
             else {
                 continue;
             };
+            if call_index.is_none_or(|call_index| call_index == index) {
+                names.push((index, attempt));
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    pub fn list_activities(&self, run_id: &str) -> Result<Vec<ActivityRecord>, ArchiveError> {
+        let mut activities = Vec::new();
+        for (call_index, attempt) in self.activity_names(run_id, None)? {
             activities.push(self.read_activity(run_id, call_index, attempt)?);
         }
-        activities.sort_by_key(|activity| (activity.call_index, activity.attempt));
         Ok(activities)
+    }
+
+    pub fn latest_activity(
+        &self,
+        run_id: &str,
+        call_index: u32,
+    ) -> Result<Option<ActivityRecord>, ArchiveError> {
+        let Some((_, attempt)) = self
+            .activity_names(run_id, Some(call_index))?
+            .into_iter()
+            .next_back()
+        else {
+            return Ok(None);
+        };
+        self.read_activity(run_id, call_index, attempt).map(Some)
     }
 
     pub fn read_index(&self) -> Result<RunIndex, ArchiveError> {

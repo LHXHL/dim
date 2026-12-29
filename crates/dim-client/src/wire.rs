@@ -104,6 +104,7 @@ pub enum EventContent {
     Input(InputMessageData),
     InputApplied(InputAppliedData),
     InputDeleted(DeletedInput),
+    StopInterrupt,
     TurnEnd(TurnEndData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -126,6 +127,7 @@ pub enum EventContent {
     ModelUsage(ModelUsageData),
     ToolUseStart(ToolUseStartView),
     ToolStart(ToolStartData),
+    Compact,
     CompactionStart(ContextCompactionStartData),
     Compaction(ContextCompactionData),
     CompactionSummary(CompactionSummary),
@@ -211,6 +213,7 @@ impl<'de> Deserialize<'de> for Event {
                     replaced_by: wire.replaced_by,
                 })
             }
+            ("stop", "interrupt") => EventContent::StopInterrupt,
             ("turn", "end") => EventContent::TurnEnd(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
@@ -274,6 +277,7 @@ impl<'de> Deserialize<'de> for Event {
             ("step", "tool-start") => EventContent::ToolStart(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
+            ("context", "compact") => EventContent::Compact,
             ("context", "compaction-start") => EventContent::CompactionStart(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),

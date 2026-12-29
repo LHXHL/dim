@@ -11,7 +11,8 @@ use v2::ContentBlock as Block;
 #[derive(Default)]
 pub(super) struct State {
     activity: activity::Activity,
-    stops: HashSet<Uuid>,
+    stops: Vec<Stop>,
+    known_through: HashMap<String, u64>,
     commands: std::collections::VecDeque<Local>,
     pending: Vec<Pending>,
     done: HashMap<v2::IdempotencyKey, String>,
@@ -20,19 +21,62 @@ pub(super) struct State {
     running_at_close: Option<bool>,
 }
 
+#[derive(PartialEq)]
+enum StopTarget {
+    Turn(String),
+    Compaction {
+        operation: Option<u64>,
+        command: Option<Uuid>,
+    },
+}
+
+enum StopStage {
+    Waiting(HashSet<Uuid>),
+    Sent(Uuid),
+}
+
+struct Stop {
+    branch: String,
+    target: StopTarget,
+    stage: StopStage,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StopRequest<'a> {
+    #[serde(flatten)]
+    target: Target<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<&'a str>,
+}
+
 struct Local {
     token: Uuid,
     name: String,
     words: String,
-    server_compact: bool,
+    compact: Option<ManualCompaction>,
     cancel: CancellationToken,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Cancellation {
-    None,
-    Request,
-    Session,
+struct ManualCompaction {
+    sent: Arc<OnceLock<bool>>,
+    branch: String,
+}
+
+impl Local {
+    fn cancel(&self) {
+        if let Some(compact) = &self.compact
+            && *compact.sent.get_or_init(|| false)
+        {
+            return;
+        }
+        self.cancel.cancel();
+    }
+
+    fn sent_compaction(&self, branch: &str) -> Option<Uuid> {
+        let c = self.compact.as_ref()?;
+        (c.branch == branch && c.sent.get() == Some(&true)).then_some(self.token)
+    }
 }
 
 enum Notice {
@@ -48,7 +92,7 @@ struct Pending {
     replies: Vec<Responder>,
     done: CancellationToken,
     stage: Stage,
-    cancel: Cancellation,
+    cancelled: bool,
     sent: bool,
     redirected: bool,
     input: Option<Input>,
@@ -83,6 +127,11 @@ enum Stage {
 }
 
 impl Pending {
+    fn queued_on(&self, branch: &str) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.branch == branch)
+    }
     fn holds(&self, id: &str) -> bool {
         self.input.as_ref().is_some_and(|input| input.id == id)
     }
@@ -92,8 +141,8 @@ impl Pending {
             |key| submission(session, key, self.attempt),
         )
     }
-    fn cancel(&mut self, kind: Cancellation) {
-        self.cancel = self.cancel.max(kind);
+    fn cancel(&mut self) {
+        self.cancelled = true;
         self.withdraw_failed = None;
         self.abort_preparation();
     }
@@ -118,7 +167,7 @@ impl Pending {
 
 pub(crate) enum Action {
     Cancel(Uuid),
-    Command(Uuid, Result<Option<String>, Error>),
+    Command(Uuid, Result<Option<String>, Error>, Option<u64>),
     Stopped(Uuid),
     Delivered(Uuid, Result<Delivery, Error>),
     Retry(Uuid),
@@ -161,14 +210,127 @@ struct SessionId<'a> {
 }
 
 impl State {
+    fn discard_compaction_stop(&mut self, branch: &str, expired: impl Fn(Option<u64>) -> bool) {
+        self.stops.retain(|stop| {
+            stop.branch != branch
+                || matches!(stop.stage, StopStage::Sent(_))
+                || match stop.target {
+                    StopTarget::Turn(_) => true,
+                    StopTarget::Compaction { operation, .. } => !expired(operation),
+                }
+        });
+    }
+
+    pub(super) fn observe_through(&mut self, branch: String, through: u64) {
+        let known = self.known_through.entry(branch).or_default();
+        *known = (*known).max(through);
+    }
+
+    fn command_cancelled(&self, local: &Local, closing: bool) -> bool {
+        closing
+            || local.cancel.is_cancelled()
+            || self.stops.iter().any(|stop| {
+                matches!(
+                    stop.target,
+                    StopTarget::Compaction { command: Some(id), .. } if id == local.token
+                )
+            })
+    }
+
+    fn compact_reply(&mut self, token: Uuid, through: Option<u64>) {
+        self.stops.retain(|stop| {
+            let StopTarget::Compaction { operation, command } = stop.target else {
+                return true;
+            };
+            command != Some(token)
+                || matches!(stop.stage, StopStage::Sent(_))
+                || through.is_some_and(|end| operation.is_some_and(|id| id > end))
+        });
+    }
+
+    fn next_stop<'a>(
+        &'a mut self,
+        session_id: &'a str,
+        projection: &Projection,
+    ) -> Option<(Uuid, StopRequest<'a>)> {
+        let manual = self.activity.manual().or(self.activity.pending_manual);
+        let cmd = self
+            .commands
+            .front()
+            .and_then(|local| local.sent_compaction(&projection.branch));
+        let mut stopping_command = false;
+        self.stops.retain(|stop| {
+            let StopTarget::Compaction { operation, command } = stop.target else {
+                return true;
+            };
+            let local = cmd.is_some() && cmd == command;
+            if matches!(stop.stage, StopStage::Sent(_)) {
+                stopping_command |= local;
+                return true;
+            }
+            if stop.branch != projection.branch || projection.turn.is_some() {
+                return false;
+            }
+            operation.map_or(local, |id| Some(id) == manual)
+        });
+        let defer_compaction = stopping_command
+            || manual.is_none()
+            || self
+                .known_through
+                .get(&projection.branch)
+                .is_some_and(|&end| end > projection.through);
+        let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
+            StopStage::Sent(_) => false,
+            _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
+            StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
+                waiting.contains(&p.token)
+                    && p.withdraw_failed.is_none()
+                    && p.queued_on(&stop.branch)
+            }),
+        })?;
+        let token = Uuid::new_v4();
+        stop.stage = StopStage::Sent(token);
+        let turn_id = match &mut stop.target {
+            StopTarget::Turn(id) => Some(id.as_str()),
+            StopTarget::Compaction { operation, command } => {
+                *operation = manual;
+                if let Some(local) = self.commands.front()
+                    && *command == Some(local.token)
+                {
+                    local.cancel.cancel();
+                }
+                None
+            }
+        };
+        Some((
+            token,
+            StopRequest {
+                target: Target {
+                    session_id,
+                    branch_id: &stop.branch,
+                },
+                turn_id,
+            },
+        ))
+    }
+
     fn lost(&mut self) {
+        self.activity.pending_manual = None;
         for local in self.commands.drain(..) {
-            local.cancel.cancel();
+            local.cancel();
         }
         self.close_error = None;
         self.seen.clear();
-        self.stops.clear();
-        self.activity.stop_pending = false;
+        self.stops.retain(|stop| {
+            matches!(stop.stage, StopStage::Waiting(_))
+                && !matches!(
+                    stop.target,
+                    StopTarget::Compaction {
+                        operation: None,
+                        ..
+                    }
+                )
+        });
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
                 p.sent |= *sent.get_or_init(|| false);
@@ -274,15 +436,11 @@ impl State {
     }
     pub(super) fn abandon(&mut self) -> Result<(), Error> {
         for local in self.commands.drain(..) {
-            local.cancel.cancel();
+            local.cancel();
         }
         while let Some(p) = self.pending.first() {
             p.abort_preparation();
-            let error = if !p.written()
-                && p.input.is_none()
-                && p.key.is_none()
-                && p.cancel != Cancellation::None
-            {
+            let error = if !p.written() && p.input.is_none() && p.key.is_none() && p.cancelled {
                 Error::request_cancelled()
             } else {
                 rpc::unavailable()
@@ -293,25 +451,81 @@ impl State {
     }
     pub(super) fn close(&mut self) {
         self.close_error = None;
-        self.cancel_pending(Cancellation::Request);
+        self.cancel_pending();
     }
-    fn cancel_pending(&mut self, kind: Cancellation) {
+    fn cancel_pending(&mut self) {
         for p in &mut self.pending {
-            p.cancel(kind);
+            p.cancel();
         }
         for local in &self.commands {
-            local.cancel.cancel();
+            local.cancel();
         }
     }
 }
 
 impl Session {
-    pub(super) fn cancel_v2(&mut self, can_stop: bool) {
-        self.v2.cancel_pending(Cancellation::Session);
-        if can_stop {
-            self.v2.activity.cancelled_turn = self.projection.turn.clone();
-            self.v2.activity.stop_pending = true;
+    pub(super) fn cancel_v2(&mut self) {
+        let v = &mut self.v2;
+        let branch = &self.projection.branch;
+        v.cancel_pending();
+        let target = if let Some(turn) = &self.projection.turn {
+            StopTarget::Turn(turn.clone())
+        } else {
+            let running = v.activity.manual();
+            let command = v
+                .commands
+                .front()
+                .and_then(|local| local.sent_compaction(branch));
+            if command.is_none() && running.is_none() {
+                return;
+            }
+            StopTarget::Compaction {
+                operation: running.or(v.activity.pending_manual),
+                command,
+            }
+        };
+        let waiting = v
+            .pending
+            .iter()
+            .filter(|p| p.queued_on(branch))
+            .map(|p| p.token)
+            .collect();
+        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
+            use StopTarget::Compaction;
+            if matches!(stop.stage, StopStage::Waiting(_))
+                && (stop.target == target
+                    || matches!(
+                        (&stop.target, &target),
+                        (Compaction { .. }, Compaction { .. })
+                    ))
+            {
+                stop.target = target;
+                stop.stage = StopStage::Waiting(waiting);
+                return;
+            }
+            match (&stop.target, &target) {
+                (
+                    Compaction { operation, command },
+                    Compaction {
+                        operation: selected,
+                        command: local,
+                    },
+                ) => {
+                    if selected.is_some() && operation == selected
+                        || selected.is_none() && command == local
+                    {
+                        return;
+                    }
+                }
+                (a, b) if a == b => return,
+                _ => {}
+            }
         }
+        v.stops.push(Stop {
+            branch: branch.clone(),
+            target,
+            stage: StopStage::Waiting(waiting),
+        });
     }
 
     pub(super) fn closed_v2(&mut self) -> Result<Option<v2::SessionUpdate>, Error> {
@@ -335,12 +549,12 @@ impl Session {
         self.snapshot(None)
     }
 
-    pub(super) fn disconnected_v2(&mut self) -> Option<v2::SessionUpdate> {
+    pub(super) fn disconnected_v2(&mut self, closing: bool) -> Option<v2::SessionUpdate> {
         let command = self
             .v2
             .commands
             .front()
-            .map(|local| local.cancel.is_cancelled());
+            .map(|local| self.v2.command_cancelled(local, closing));
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled
@@ -378,16 +592,14 @@ impl Gateway {
                 .rev()
                 .find(|p| key.is_some() && p.key == key);
         if let Some(p) = previous.as_deref_mut() {
-            if p.cancel == Cancellation::None
-                && p.replies.iter().any(|r| r.cancellation().is_cancelled())
-            {
-                p.cancel(Cancellation::Request);
+            if !p.cancelled && p.replies.iter().any(|r| r.cancellation().is_cancelled()) {
+                p.cancel();
             }
             if matches!(p.stage, Stage::Retry(_)) {
                 p.stage = Stage::Held;
             }
         }
-        let (token, done) = if let Some(p) = previous.filter(|p| p.cancel == Cancellation::None) {
+        let (token, done) = if let Some(p) = previous.filter(|p| !p.cancelled) {
             p.replies.push(reply);
             (p.token, p.done.clone())
         } else {
@@ -400,7 +612,7 @@ impl Gateway {
                 blocks: r.prompt,
                 replies: vec![reply],
                 done: done.clone(),
-                cancel: Cancellation::None,
+                cancelled: false,
                 sent: false,
                 redirected: false,
                 input: None,
@@ -426,14 +638,21 @@ impl Gateway {
         });
         self.drive_v2(id)
     }
-    fn start_command(&self, id: String) {
-        let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
+    fn start_command(&mut self, id: String) {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return;
         };
-        let Some(local) = s.v2.commands.front() else {
+        let Some(local) = s.v2.commands.front_mut() else {
             return;
         };
-        let server_compact = local.server_compact;
+        let server_compact = local.name == "compact"
+            && local.words.is_empty()
+            && s.config.methods.contains("session.context.compact");
+        local.compact = server_compact.then(|| ManualCompaction {
+            sent: Arc::default(),
+            branch: s.projection.branch.clone(),
+        });
+        let sent = local.compact.as_ref().map(|c| c.sent.clone());
         let (token, name, words, cancel) = (
             local.token,
             local.name.clone(),
@@ -444,12 +663,28 @@ impl Gateway {
         let branch = s.projection.branch.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled(), if !server_compact => Err(Error::request_cancelled()),
-                result=crate::commands::run(&rpc,&id,&branch,&config,&name,&words,&cancel)=>result,
+            let (result, through) = if let Some(sent) = sent {
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(&format!("compact:{id}")).await;
+                if !cancel.is_cancelled() && sent.set(true).is_ok() {
+                    match crate::commands::compact(&rpc, &id, &branch).await {
+                        Ok(end) => (Ok(None), end),
+                        Err(error) => (Err(error), None),
+                    }
+                } else {
+                    (Err(Error::request_cancelled()), None)
+                }
+            } else {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::request_cancelled()),
+                    result = crate::commands::run(
+                        &rpc, &id, &branch, &config, &name, &words, &cancel
+                    ) => result,
+                };
+                (result, None)
             };
-            Work::PromptV2(id, Action::Command(token, result))
+            Work::PromptV2(id, Action::Command(token, result, through))
         });
     }
 
@@ -463,11 +698,10 @@ impl Gateway {
                 return Ok(());
             }
             let v = &mut s.v2;
-            let branch = s.projection.branch.clone();
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
                 let p = &mut rest[0];
-                let cancelled = p.cancel != Cancellation::None;
+                let cancelled = p.cancelled;
                 let mut job = None;
                 match p.stage {
                     Stage::Queued => {
@@ -554,39 +788,29 @@ impl Gateway {
                     continue;
                 }
             }
-            if v.activity.stop_pending {
-                if v.pending.iter().any(|p| {
-                    p.cancel == Cancellation::Session
-                        && p.withdraw_failed.is_none()
-                        && p.input.as_ref().is_some_and(|input| input.branch == branch)
-                }) {
-                    return Ok(());
-                }
-                v.activity.stop_pending = false;
-                let token = Uuid::new_v4();
-                v.stops.insert(token);
-                let args = encode_native(Target {
-                    session_id: &id,
-                    branch_id: &branch,
-                })?;
+            if let Some((token, request)) = v.next_stop(&id, &s.projection) {
+                let args = encode_native(request)?;
+                let session = id.clone();
                 self.spawn(async move {
                     let _ = rpc.call("session.stop", args).await;
-                    Work::PromptV2(id, Action::Stopped(token))
+                    Work::PromptV2(session, Action::Stopped(token))
                 });
-                return Ok(());
+                continue;
             }
             if !v.stops.is_empty() || s.removing {
                 return Ok(());
             }
-            let Some(i) = v.pending.iter().position(|p| {
-                p.input.is_none() && (p.cancel == Cancellation::None || p.operation().is_some())
-            }) else {
+            let Some(i) = v
+                .pending
+                .iter()
+                .position(|p| p.input.is_none() && (!p.cancelled || p.operation().is_some()))
+            else {
                 return Ok(());
             };
             let (prior, rest) = v.pending.split_at_mut(i);
             let p = &mut rest[0];
             if !matches!(p.stage, Stage::Queued)
-                || p.cancel != Cancellation::None
+                || p.cancelled
                 || p.key.is_some() && prior.iter().any(|q| q.key == p.key)
             {
                 return Ok(());
@@ -596,6 +820,7 @@ impl Gateway {
             let check = p.key.is_some() || p.sent;
             let redirected = p.redirected;
             let blocks = p.blocks.clone();
+            let branch = s.projection.branch.clone();
             let config = s.config.clone();
             let abort = CancellationToken::new();
             let sent = Arc::new(OnceLock::new());
@@ -668,16 +893,17 @@ impl Gateway {
         };
 
         match action {
-            Action::Command(token, result) => {
+            Action::Command(token, result, through) => {
                 if v.commands.front().is_none_or(|local| local.token != token) {
                     return Ok(());
                 }
                 let local = v.commands.pop_front().unwrap();
-                if local.server_compact {
-                    v.activity.stop_pending = false;
-                }
+                let sent = local
+                    .compact
+                    .as_ref()
+                    .filter(|c| c.sent.get() == Some(&true));
                 let mut output = None;
-                let reason = if local.cancel.is_cancelled() {
+                let reason = if sent.is_none() && local.cancel.is_cancelled() {
                     v2::StopReason::Cancelled
                 } else {
                     match result {
@@ -691,19 +917,25 @@ impl Gateway {
                             v2::StopReason::EndTurn
                         }
                         Err(e)
-                            if local.server_compact
-                                && e.data.as_ref().is_some_and(|data| {
-                                    matches!(
-                                        data["nativeAppError"].as_str(),
-                                        Some("compaction_cancelled" | "session_closed")
-                                    )
-                                }) =>
+                            if local.name == "compact"
+                                && match e.data.as_ref().and_then(|d| d["nativeAppError"].as_str())
+                                {
+                                    Some("compaction_cancelled" | "session_closed") => true,
+                                    Some("compaction_failed") => false,
+                                    _ => sent.is_some() && v.command_cancelled(&local, s.removing),
+                                } =>
                         {
                             v2::StopReason::Cancelled
                         }
                         Err(e) => activity::failure(&e.message, false),
                     }
                 };
+                if let Some(compact) = sent {
+                    if let Some(end) = through {
+                        v.observe_through(compact.branch.clone(), end);
+                    }
+                    v.compact_reply(token, through);
+                }
                 let idle = s.settle_v2(reason);
                 for update in output.into_iter().chain(idle) {
                     self.update_v2(&id, update)?;
@@ -712,11 +944,12 @@ impl Gateway {
             }
             Action::Cancel(token) => {
                 if let Some(p) = v.pending.iter_mut().find(|p| p.token == token) {
-                    p.cancel(Cancellation::Request)
+                    p.cancel()
                 }
             }
             Action::Stopped(token) => {
-                v.stops.remove(&token);
+                v.stops
+                    .retain(|stop| !matches!(stop.stage, StopStage::Sent(id) if id == token));
             }
             Action::Retry(op) => {
                 if let Some(p) = v
@@ -733,7 +966,7 @@ impl Gateway {
                 };
                 let p = &mut v.pending[i];
                 p.sent = p.written();
-                let cancelled = p.cancel != Cancellation::None;
+                let cancelled = p.cancelled;
                 match result {
                     Err(e) | Ok(Delivery::Rejected(e)) if !degradable(&e) => return Ok(()),
                     Ok(Delivery::Rejected(e)) => v.finish(i, Err(e))?,
@@ -745,9 +978,7 @@ impl Gateway {
                     Ok(Delivery::Command(name, words)) => {
                         let token = p.token;
                         let local = Local {
-                            server_compact: name == "compact"
-                                && words.is_empty()
-                                && s.config.methods.contains("session.context.compact"),
+                            compact: None,
                             token,
                             name,
                             words,
@@ -804,16 +1035,23 @@ impl Gateway {
                                 v.finish(i, Err(Error::request_cancelled()))?
                             }
                             Some(Disposition::Released) => {
-                                if r.branch_id == s.projection.branch
-                                    && (p.sent || p.input.is_some())
-                                    && r.replaced_by.is_none()
-                                    && !v.seen.contains_key(&mid)
-                                    && v.activity.echoed.insert(mid.clone())
-                                {
-                                    notify(v2::SessionUpdate::UserMessage(
-                                        v2::UserMessage::new(mid.clone())
-                                            .content(std::mem::take(&mut p.blocks)),
-                                    ))?;
+                                if r.branch_id == s.projection.branch {
+                                    let unseen =
+                                        (p.sent || p.input.is_some()) && !v.seen.contains_key(&mid);
+                                    if unseen
+                                        && r.replaced_by.is_none()
+                                        && v.activity.echoed.insert(mid.clone())
+                                    {
+                                        notify(v2::SessionUpdate::UserMessage(
+                                            v2::UserMessage::new(mid.clone())
+                                                .content(std::mem::take(&mut p.blocks)),
+                                        ))?;
+                                    }
+                                    v.discard_compaction_stop(&r.branch_id, |operation| {
+                                        unseen
+                                            || r.event.sequence
+                                                > operation.unwrap_or(s.projection.through)
+                                    });
                                 }
                                 v.finish(i, Ok(mid))?;
                             }

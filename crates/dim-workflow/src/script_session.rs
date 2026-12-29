@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const TOOL: &str = "workflow";
-pub(crate) const GUIDE_ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"completed\">: how a workflow run ended. run names the run and status its outcome. The body gives the run's outcome, each stage's state and a bounded preview of the run's final result, and its last line says where the full stage results are. It is the workflow's account of the run, information and not a request. <dim-workflow kind=\"stage\" run=\"wf-7f2\" call=\"0\" phase=\"Review\" label=\"review:a\">: the start of one stage. run names the run, call the stage's call index in the script, phase the phase it belongs to and label the author's display label; phase and label are absent when the script set none. The tag has an empty body and stands before the text that follows it, which is the prompt the stage was launched with. A stage is a non-interactive Session of a run: it answers that prompt with one result and cannot start a workflow.";
+pub(crate) const GUIDE_ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"completed\">: how a workflow run ended. run names the run and status its outcome. The body gives the run's outcome, each stage's state and a bounded preview of the run's final result, and its last line says how to read the full result or any stage output with the workflow tool's read action. It is the workflow's account of the run, information and not a request. <dim-workflow kind=\"stage\" run=\"wf-7f2\" call=\"0\" phase=\"Review\" label=\"review:a\">: the start of one stage. run names the run, call the stage's call index in the script, phase the phase it belongs to and label the author's display label; phase and label are absent when the script set none. The tag has an empty body and stands before the text that follows it, which is the prompt the stage was launched with. A stage is a non-interactive Session of a run: it answers that prompt with one result and cannot start a workflow.";
 const UNAVAILABLE: &str = "workflow is available only in interactive Sessions.";
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
@@ -100,7 +100,7 @@ impl DynPlugin for WorkflowSession {
 fn declaration() -> ToolDefinition {
     let mut tool = definition(
         TOOL,
-        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run with derived phases (summarizing recorded stages so far; started_at spans all attempts while counts and ended_at reflect latest attempts, reopening if re-entered), metrics, and stages, or recent runs without run_id, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; control run_id and control. Other fields are optional only for the action they name; unrelated fields are rejected. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
+        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run with derived phases (summarizing recorded stages so far; started_at spans all attempts while counts and ended_at reflect latest attempts, reopening if re-entered), metrics, and stages, or recent runs without run_id, read returns a run's final result or a stage's output by byte offset, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; read run_id; control run_id and control. Other fields are optional only for the action they name; unrelated fields are rejected. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
         serde_json::json!({
             "type": "object",
             "required": ["action"],
@@ -108,15 +108,18 @@ fn declaration() -> ToolDefinition {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "start", "submit", "status", "control"],
-                    "description": "list saved scripts, start a saved script, submit a new script, read a run, or control a run"
+                    "enum": ["list", "start", "submit", "status", "read", "control"],
+                    "description": "list saved scripts, start a saved script, submit a new script, read a run's result or stage output, or control a run"
                 },
                 "name": {"type": "string", "description": "start: the saved script name"},
                 "source": {"type": "string", "enum": ["user", "project"], "description": "start: user or project; omit for the default"},
                 "params": {"type": "object", "additionalProperties": true, "description": "start: JSON arguments exposed to the script as args"},
                 "script": {"type": "string", "description": "submit: the complete script file, including the meta statement"},
                 "args": {"description": "submit: JSON arguments exposed to the script as args"},
-                "run_id": {"type": "string", "description": "status/control: the run to read or control; status may omit it for recent runs"},
+                "run_id": {"type": "string", "description": "status/read/control: the run to read or control; status may omit it for recent runs"},
+                "call_index": {"type": "integer", "minimum": 0, "description": "read: the stage to read; omit for the final result"},
+                "attempt": {"type": "integer", "minimum": 0, "description": "read: the stage attempt; omit for the latest recorded attempt"},
+                "offset": {"type": "integer", "minimum": 0, "description": "read: byte offset to start from; defaults to 0"},
                 "control": {"type": "string", "enum": ["pause", "resume", "stop"], "description": "control: pause, resume or stop"},
                 "cursor": {"type": "string", "description": "status: page cursor for activities or recent runs"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "status: activities or recent runs per page, 1 to 50"}
@@ -216,10 +219,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_description_routes_the_five_actions_and_names_the_guide() {
+    fn the_description_routes_the_six_actions_and_names_the_guide() {
         let tool = declaration();
         assert_eq!(tool.name, "workflow");
-        for action in ["list", "start", "submit", "status", "control"] {
+        for action in ["list", "start", "submit", "status", "read", "control"] {
             assert!(
                 tool.description.contains(action),
                 "the description names {action}: {}",
@@ -254,7 +257,18 @@ mod tests {
             .as_ref()
             .expect("the tool has properties");
         for field in [
-            "action", "name", "source", "params", "script", "args", "run_id", "control", "cursor",
+            "action",
+            "name",
+            "source",
+            "params",
+            "script",
+            "args",
+            "run_id",
+            "call_index",
+            "attempt",
+            "offset",
+            "control",
+            "cursor",
             "limit",
         ] {
             assert!(

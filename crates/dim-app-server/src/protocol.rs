@@ -1321,6 +1321,14 @@ pub struct Stop {
     pub branch_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub reason: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub turn_id: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct StopTurnResult {
+    pub stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2259,6 +2267,7 @@ pub enum Reply {
     BranchReplace(crate::connection::tree_protocol::ReplaceResult),
     BranchSetDefault(crate::connection::tree_protocol::SetDefaultResult),
     Barrier(crate::connection::tree_protocol::BarrierResult),
+    StopTurn(StopTurnResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
     AgentDetail(AgentDetail),

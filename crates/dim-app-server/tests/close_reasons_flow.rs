@@ -161,7 +161,7 @@ impl Client {
 async fn a_full_outbound_queue_warns_once_with_its_occupancy() {
     let _serial = SERIAL.lock().await;
     let start = mark();
-    let server = launch(|config| config.write_timeout = Duration::from_secs(1)).await;
+    let server = launch(|config| config.write_timeout = Duration::from_secs(10)).await;
     let mut client = Client::connect(&server, "admission-probe").await;
     let blocking = "x".repeat(8 * 1024 * 1024);
     for _ in 0..6 {

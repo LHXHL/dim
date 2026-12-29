@@ -2,6 +2,7 @@
 
 mod support;
 
+use dim_agent_types::ToolCall;
 use dim_client::Message;
 use dim_workflow::run_archive::{
     CallerRef, INDEX_FORMAT, ReportState, ReportTarget, ResultRecord, RunArchive, RunIndex,
@@ -135,22 +136,7 @@ async fn a_terminal_run_deletes_its_stage_sessions() {
         .unwrap()
         .to_string();
 
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let read = client
-                .rpc(
-                    "session.history",
-                    json!({"sessionId": stage_session, "branchId": "main", "after": 0, "limit": 16}),
-                )
-                .await;
-            if read.is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the stage Session is deleted after the run ends");
+    wait_for_stage_sessions_gone(&mut client, &stage_session).await;
 
     let stored = std::fs::read(
         home.path()
@@ -166,6 +152,462 @@ async fn a_terminal_run_deletes_its_stage_sessions() {
         "the activity keeps the id as history"
     );
     server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_reads_the_full_result_and_every_stage_output_after_the_sessions_are_gone() {
+    let home = home();
+    let model = script();
+    let stages: Vec<String> = ["one", "two", "three", "four"]
+        .into_iter()
+        .map(|tail| format!("{}|{tail}", "一".repeat(1_600)))
+        .collect();
+    for (tail, text) in ["one", "two", "three", "four"].into_iter().zip(&stages) {
+        model.answer(&format!("STAGE-PROMPT-{}", tail.to_uppercase()), text);
+    }
+    let payload = "z".repeat(30_000);
+    let expected = json!({
+        "stages": stages,
+        "payload": payload,
+    });
+
+    let server = start_with(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    let body = "const one = await workflow.stage({ prompt: \"STAGE-PROMPT-\" + \"ONE\", label: \"review:one\" });\n\
+                const two = await workflow.stage({ prompt: \"STAGE-PROMPT-\" + \"TWO\", label: \"review:two\" });\n\
+                const three = await workflow.stage({ prompt: \"STAGE-PROMPT-\" + \"THREE\" });\n\
+                const four = await workflow.stage({ prompt: \"STAGE-PROMPT-\" + \"FOUR\" });\n\
+                return { stages: [one, two, three, four], payload: args.payload };";
+
+    model.push(vec![ToolCall {
+        id: "call-submit".into(),
+        name: "workflow".into(),
+        input: json!({"action": "submit", "script": script_with("review-changes", body), "args": {"payload": payload}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "run the review workflow"}),
+        )
+        .await
+        .unwrap();
+    let run_id = wait_for_run(home.path(), "tool").await;
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("completed")
+    })
+    .await;
+    assert_eq!(status["activities"]["total"], json!(4), "{status}");
+    let activities = status["activities"]["items"].as_array().unwrap();
+    let stage_sessions: Vec<String> = (0..stages.len())
+        .map(|index| {
+            let item = activities
+                .iter()
+                .find(|item| item["call_index"] == json!(index))
+                .unwrap_or_else(|| panic!("the status names stage {index}: {status}"));
+            assert_eq!(item["attempt"], json!(0), "stage {index} attempt");
+            item["session_id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    wait_for_report(&mut client, &session, &run_id).await;
+    for stage_session in &stage_sessions {
+        wait_for_stage_sessions_gone(&mut client, stage_session).await;
+    }
+
+    let (status_text, is_error) = tool(
+        &mut client,
+        &model,
+        &session,
+        "call-status",
+        json!({"action": "status", "run_id": run_id}),
+    )
+    .await;
+    assert!(!is_error, "{status_text}");
+    assert!(
+        status_text.contains("workflow \"review-changes\": completed"),
+        "{status_text}"
+    );
+    assert!(status_text.contains("activities: 4/4"), "{status_text}");
+    assert!(!status_text.contains("next_cursor"), "{status_text}");
+    for (index, text) in stages.iter().enumerate() {
+        assert!(
+            status_text.contains(&format!("\n  stage {index} (attempt 0")),
+            "the status names stage {index}: {status_text}"
+        );
+        assert!(
+            status_text.contains(&format!(": completed, {} bytes", text.len())),
+            "the status names the size of stage {index}: {status_text}"
+        );
+    }
+    assert!(
+        status_text.contains("label \"review:one\""),
+        "{status_text}"
+    );
+    assert!(
+        status_text.contains("label \"review:two\""),
+        "{status_text}"
+    );
+
+    let pages = read_result_pages(&mut client, &run_id).await;
+    assert!(pages.len() > 1, "the result is read in parts");
+    let joined: String = pages.iter().map(|page| page.content.as_str()).collect();
+    assert!(joined.len() > 32 * 1024, "{}", joined.len());
+    assert!(joined.len() < 64 * 1024, "{}", joined.len());
+    let archived = RunArchive::new(home.path()).read_result(&run_id).unwrap();
+    assert_eq!(
+        archived.value, expected,
+        "the archive holds the script result"
+    );
+    let compact = serde_json::to_string(&archived.value).unwrap();
+    assert_eq!(
+        joined, compact,
+        "the parts join back into the archived result byte for byte"
+    );
+    let head = pages[0].content.clone();
+    assert_eq!(pages[0].total_bytes, joined.len() as u64);
+    assert_eq!(pages[1].offset, head.len() as u64);
+
+    let (head_text, is_error) = tool(
+        &mut client,
+        &model,
+        &session,
+        "call-read-head",
+        json!({"action": "read", "run_id": run_id}),
+    )
+    .await;
+    assert!(!is_error, "{head_text}");
+    assert_eq!(
+        head_text,
+        format!(
+            "workflow \"review-changes\" result\nrun: {run_id}\nbytes: 0..{} of {}\nnext: offset {}\n\n{head}",
+            head.len(),
+            joined.len(),
+            head.len()
+        )
+    );
+
+    let (tail_text, is_error) = tool(
+        &mut client,
+        &model,
+        &session,
+        "call-read-tail",
+        json!({"action": "read", "run_id": run_id, "offset": head.len()}),
+    )
+    .await;
+    assert!(!is_error, "{tail_text}");
+    let tail = &joined[head.len()..];
+    assert_eq!(
+        tail_text,
+        format!(
+            "workflow \"review-changes\" result\nrun: {run_id}\nbytes: {}..{} of {} (complete)\n\n{tail}",
+            head.len(),
+            joined.len(),
+            joined.len()
+        )
+    );
+
+    for (index, text) in stages.iter().enumerate() {
+        let (stage_text, is_error) = tool(
+            &mut client,
+            &model,
+            &session,
+            &format!("call-read-stage-{index}"),
+            json!({"action": "read", "run_id": run_id, "call_index": index}),
+        )
+        .await;
+        assert!(!is_error, "{stage_text}");
+        assert_eq!(
+            stage_text,
+            format!(
+                "workflow \"review-changes\" stage {index}, attempt 0\nrun: {run_id}\nbytes: 0..{} of {} (complete)\n\n{text}",
+                text.len(),
+                text.len()
+            )
+        );
+    }
+
+    let stage: Value = client
+        .typed(
+            "workflow.read",
+            json!({"run_id": run_id, "call_index": 0, "attempt": 0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stage["content"], json!(stages[0]));
+    assert_eq!(stage["call_index"], json!(0));
+    assert_eq!(stage["attempt"], json!(0));
+    assert_eq!(stage["offset"], json!(0));
+    assert!(stage["next_offset"].is_null());
+
+    let other = create_session(&mut client, home.path()).await;
+    let (hidden, hidden_error) = tool(
+        &mut client,
+        &model,
+        &other,
+        "call-hidden",
+        json!({"action": "read", "run_id": run_id}),
+    )
+    .await;
+    let (unknown, unknown_error) = tool(
+        &mut client,
+        &model,
+        &other,
+        "call-unknown",
+        json!({"action": "read", "run_id": "run-missing"}),
+    )
+    .await;
+    assert!(hidden_error, "{hidden}");
+    assert!(unknown_error, "{unknown}");
+    assert_eq!(hidden, unknown);
+    assert!(hidden.contains("run_not_found"), "{hidden}");
+    assert!(hidden.contains("the run was not found"), "{hidden}");
+    server.shutdown();
+}
+
+struct ResultPage {
+    offset: u64,
+    total_bytes: u64,
+    content: String,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_run_record_reads_as_a_missing_run_for_every_session() {
+    let home = home();
+    let model = script();
+    let server = start_with(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    let submitted: Value = client
+        .typed(
+            "workflow.submit",
+            json!({
+                "script": script_with("review-changes", "return 1;"),
+                "cwd": home.path(),
+                "report_to": {"session_id": session, "branch_id": "main"},
+            }),
+        )
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+    wait_for(&mut client, &run_id, |status| {
+        status["run"]["report"]["state"] == json!("delivered")
+    })
+    .await;
+    let other = create_session(&mut client, home.path()).await;
+    let archive = RunArchive::new(home.path());
+    let run_file = archive.run_file(&run_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let cleaned = std::fs::read(&run_file).ok().and_then(|bytes| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .filter(|run| run["stage_sessions_cleaned"] == json!(true))
+            });
+            if cleaned.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the terminal run finishes its cleanup before the record is damaged");
+    let stored = std::fs::read(&run_file).unwrap();
+    let mut rejected: Value = serde_json::from_slice(&stored).unwrap();
+    rejected["result_file"] = Value::Null;
+
+    let damaged = [
+        (b"{".to_vec(), "run record must be JSON"),
+        (
+            serde_json::to_vec(&rejected).unwrap(),
+            "a completed run must have a result file",
+        ),
+    ];
+    for (variant, (bytes, reason)) in damaged.into_iter().enumerate() {
+        std::fs::write(&run_file, &bytes).unwrap();
+        for input in [
+            json!({"action": "status", "run_id": run_id}),
+            json!({"action": "read", "run_id": run_id}),
+            json!({"action": "control", "run_id": run_id, "control": "stop"}),
+        ] {
+            let action = input["action"].as_str().unwrap().to_string();
+            let (starter, starter_error) = tool(
+                &mut client,
+                &model,
+                &session,
+                &format!("call-damaged-{variant}-{action}-starter"),
+                input.clone(),
+            )
+            .await;
+            let (outsider, outsider_error) = tool(
+                &mut client,
+                &model,
+                &other,
+                &format!("call-damaged-{variant}-{action}-outsider"),
+                input.clone(),
+            )
+            .await;
+            let mut missing_input = input;
+            missing_input["run_id"] = json!("run-missing");
+            let (missing, missing_error) = tool(
+                &mut client,
+                &model,
+                &session,
+                &format!("call-damaged-{variant}-{action}-missing"),
+                missing_input,
+            )
+            .await;
+            assert!(starter_error && outsider_error && missing_error);
+            assert_eq!(starter, missing, "{reason}: {action}");
+            assert_eq!(outsider, missing, "{reason}: {action}");
+            assert!(starter.contains("run_not_found"), "{starter}");
+            assert!(
+                !starter.contains(reason) && !starter.contains(home.path().to_str().unwrap()),
+                "{starter}"
+            );
+        }
+        for (method, params) in [
+            ("workflow.status", json!({"run_id": run_id})),
+            ("workflow.read", json!({"run_id": run_id})),
+            (
+                "workflow.control",
+                json!({"run_id": run_id, "action": "stop"}),
+            ),
+        ] {
+            let error = client.rpc(method, params).await.unwrap_err();
+            assert_eq!(
+                dim_client::app_error(&error),
+                Some("invalid_data"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(reason), "{method}: {error}");
+            if method == "workflow.read" {
+                assert!(
+                    !error.to_string().contains(home.path().to_str().unwrap()),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    std::fs::write(&run_file, &stored).unwrap();
+    for input in [
+        json!({"action": "status", "run_id": "run/1"}),
+        json!({"action": "read", "run_id": "run/1"}),
+        json!({"action": "control", "run_id": "run/1", "control": "stop"}),
+    ] {
+        let action = input["action"].as_str().unwrap().to_string();
+        let (text, is_error) = tool(
+            &mut client,
+            &model,
+            &session,
+            &format!("call-format-{action}"),
+            input,
+        )
+        .await;
+        assert!(is_error, "{text}");
+        assert!(text.contains("invalid run id"), "{text}");
+        assert!(!text.contains("run_not_found"), "{text}");
+    }
+    server.shutdown();
+}
+
+async fn read_result_pages(client: &mut dim_client::Client, run_id: &str) -> Vec<ResultPage> {
+    let mut pages = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page: Value = client
+            .typed("workflow.read", json!({"run_id": run_id, "offset": offset}))
+            .await
+            .unwrap();
+        assert!(page["call_index"].is_null(), "{page}");
+        assert!(page["attempt"].is_null(), "{page}");
+        assert_eq!(page["offset"], json!(offset), "the page starts where asked");
+        pages.push(ResultPage {
+            offset,
+            total_bytes: page["total_bytes"].as_u64().unwrap(),
+            content: page["content"].as_str().unwrap().to_string(),
+        });
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => return pages,
+        }
+    }
+}
+
+async fn tool(
+    client: &mut dim_client::Client,
+    model: &std::sync::Arc<support::Script>,
+    session: &str,
+    id: &str,
+    input: Value,
+) -> (String, bool) {
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    model.push(vec![ToolCall {
+        id: id.into(),
+        name: "workflow".into(),
+        input: input.as_object().unwrap().clone(),
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "call the workflow tool"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(result) = model.tool_result(id) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the tool call answers")
+}
+
+async fn wait_for_stage_sessions_gone(client: &mut dim_client::Client, stage_session: &str) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let read = client
+                .rpc(
+                    "session.history",
+                    json!({"sessionId": stage_session, "branchId": "main", "after": 0, "limit": 16}),
+                )
+                .await;
+            if read.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the stage Sessions are deleted once the run ends");
+}
+
+async fn wait_for_report(client: &mut dim_client::Client, session: &str, run_id: &str) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let reported = input_blocks(client, session).await.iter().any(|block| {
+                block.starts_with("<dim-workflow kind=\"report\"") && block.contains(run_id)
+            });
+            if reported {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run reports to the Session that started it")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -791,7 +1233,7 @@ async fn a_run_announces_every_change_on_the_session_that_started_it() {
     assert_eq!(reports.len(), 1, "the run reports once: {reports:?}");
     assert!(
         reports[0].ends_with(&format!(
-            "\nEvery stage result is in the run archive; use the workflow tool with action &quot;status&quot; and run_id {run_id} to read them.</dim-workflow>"
+            "\nFull output is in the run archive; call workflow with action &quot;read&quot; and run_id {run_id} (add call_index for a stage, or use &quot;status&quot; to list stages).</dim-workflow>"
         )),
         "the report keeps its guidance as the last line: {}",
         reports[0]
@@ -992,7 +1434,7 @@ async fn colliding_management_writes_leave_exactly_one_change() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stage_runs_under_the_policy_its_run_captured() {
-    use dim_agent_types::{PermissionPolicy, PermissionPreset, ToolCall};
+    use dim_agent_types::{PermissionPolicy, PermissionPreset};
 
     let body = "const first = await workflow.stage({ prompt: \"review a\" });\n\
                 const second = await workflow.stage({ prompt: \"review b\" });\n\
@@ -1087,8 +1529,6 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_run_stops_when_its_starting_session_closes_during_a_stage() {
-    use dim_agent_types::ToolCall;
-
     let tool_home = home();
     let model = script();
     model.hold("HELD-STAGE-ONE");

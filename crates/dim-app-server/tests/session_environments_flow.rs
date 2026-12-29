@@ -426,25 +426,27 @@ impl Client {
         .expect("rpc timed out")
     }
 
-    async fn next_notice(&mut self, predicate: impl Fn(&Value) -> bool) -> Value {
-        if let Some(pos) = self.notices.iter().position(&predicate) {
-            return self.notices.remove(pos);
-        }
-        let stream = &mut self.stream;
-        let notices = &mut self.notices;
-        tokio::time::timeout(WAIT_TIMEOUT, async move {
-            loop {
-                let mut line = String::new();
-                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                let message: Value = serde_json::from_str(&line).unwrap();
-                if predicate(&message) {
-                    return message;
-                }
-                notices.push(message);
+    #[track_caller]
+    fn next_notice(&mut self, predicate: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
+        let caller = std::panic::Location::caller();
+        async move {
+            if let Some(pos) = self.notices.iter().position(&predicate) {
+                return self.notices.remove(pos);
             }
-        })
-        .await
-        .expect("timed out waiting for notice")
+            tokio::time::timeout(WAIT_TIMEOUT, async move {
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(self.stream.read_line(&mut line).await.unwrap(), 0);
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if predicate(&message) {
+                        return message;
+                    }
+                    self.notices.push(message);
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for notice requested at {caller}"))
+        }
     }
 }
 
@@ -3356,7 +3358,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
         .await
         .expect("client_y get parked on parked target refresh");
 
-    slow_release.notify_waiters();
+    slow_release.notify_one();
     let ready_while_parked = client
         .next_notice(|msg| notice_target_online(msg, "failing") == Some(true))
         .await;
@@ -3375,7 +3377,7 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
         "disconnect during parked get must emit offline notice exactly once"
     );
 
-    parked_release.notify_waiters();
+    parked_release.notify_one();
     let (mut client_y, parked_reply) = tokio::time::timeout(WAIT_TIMEOUT, parked_get)
         .await
         .unwrap()
@@ -17654,6 +17656,158 @@ mod decoupled_and_on_demand_wake {
             .await
             .expect("hostPlatform ready");
         view
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn newly_attached_session_receives_queued_availability_changes_in_order() {
+        use dim_app_server::environment::{
+            EnvironmentAvailabilityChanged, session::AvailabilityHold,
+        };
+
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let hold = Arc::new(AvailabilityHold::default());
+        server.root().provide_as(hold.clone()).unwrap();
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({"envs": [{"target": "worker-a", "cwd": home.worker_a()}]}),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"));
+        tokio::time::timeout(WAIT_TIMEOUT, hold.entered.notified())
+            .await
+            .expect("availability forwarder did not start");
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        let snapshot = client
+            .rpc("session.env.get", json!({"sessionId": session_id}))
+            .await;
+        assert_eq!(snapshot["result"]["envs"][0]["target"], "worker-a");
+        assert_eq!(snapshot["result"]["envs"][0]["online"], false);
+
+        let (observed, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let observer = server
+            .root()
+            .on::<EnvironmentAvailabilityChanged>(
+                move |event: Arc<EnvironmentAvailabilityChanged>, _| {
+                    if event.target.as_str() == "worker-a" {
+                        let _ = observed.send(event.online);
+                    }
+                    async { Ok(None) }
+                },
+            )
+            .unwrap();
+        let (files, manifest) = mount_files_only(&server, "worker-a", &home.worker_a()).await;
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            assert_eq!(events.recv().await, Some(true));
+            manifest.dispose().await.unwrap();
+            assert_eq!(events.recv().await, Some(false));
+        })
+        .await
+        .expect("registry did not publish both availability changes");
+        hold.release.notify_one();
+        for online in [true, false] {
+            let notice = client
+                .next_notice(|msg| {
+                    msg["method"] == "session.notice"
+                        && msg["params"]["source"] == "SessionEnvironments"
+                        && msg["params"]["kind"] == "environments"
+                })
+                .await;
+            assert_eq!(notice["params"]["sessionId"], session_id);
+            let env = &notice["params"]["data"]["envs"][0];
+            assert_eq!(env["target"], "worker-a");
+            assert_eq!(env["online"], online);
+        }
+
+        observer.dispose().await.unwrap();
+        files.dispose().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detach_cannot_be_overtaken_by_an_older_availability_notice() {
+        use dim_app_server::environment::session::AvailabilityHold;
+
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let hold = Arc::new(AvailabilityHold {
+            after_read: Some((MountTarget::remote("worker-a").unwrap(), WAIT_TIMEOUT)),
+            ..Default::default()
+        });
+        server.root().provide_as(hold.clone()).unwrap();
+        let mut owner = Client::connect(&server).await;
+        let created = owner
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": ["local", {"target": "worker-a", "cwd": home.worker_a()}],
+                    "defaultEnv": "local"
+                }),
+            )
+            .await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"));
+        let mut observer = Client::connect(&server).await;
+        let (files, manifest) = mount_files_only(&server, "worker-a", &home.worker_a()).await;
+        tokio::time::timeout(WAIT_TIMEOUT, hold.entered.notified())
+            .await
+            .expect("availability forwarder did not read the snapshot");
+        let attached = observer
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+
+        let detached = owner
+            .rpc(
+                "session.env.detach",
+                json!({"sessionId": session_id, "target": "worker-a"}),
+            )
+            .await;
+        hold.release.notify_one();
+        assert!(detached.get("error").is_none(), "{detached}");
+
+        let environments = |msg: &Value| {
+            msg["method"] == "session.notice"
+                && msg["params"]["sessionId"] == session_id
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+        };
+        let first = observer.next_notice(environments).await;
+        let last = observer.next_notice(environments).await;
+        let first = &first["params"]["data"];
+        let last = &last["params"]["data"];
+        assert!(
+            first["version"].as_u64().unwrap() <= last["version"].as_u64().unwrap(),
+            "environment version regressed from {first} to {last}"
+        );
+        assert!(
+            first["envs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|env| env["target"] == "worker-a" && env["online"] == true),
+            "{first}"
+        );
+        assert_eq!(last["version"], detached["result"]["version"]);
+        assert_eq!(last["envs"].as_array().unwrap().len(), 1);
+        assert_eq!(last["envs"][0]["target"], "local");
+
+        manifest.dispose().await.unwrap();
+        files.dispose().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
