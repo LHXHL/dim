@@ -82,8 +82,14 @@ pub(super) struct StopRequest<'a> {
 }
 
 pub(crate) enum LocalKind {
-    Slash { name: String, words: String },
-    Goal(crate::lody::Action),
+    Slash {
+        name: String,
+        words: String,
+    },
+    Goal {
+        control: crate::lody::Action,
+        branch: String,
+    },
 }
 
 struct Local {
@@ -149,7 +155,7 @@ struct Pending {
     key: Option<v2::IdempotencyKey>,
     attempt: u32,
     blocks: Vec<Block>,
-    goal: Option<crate::lody::Action>,
+    goal: Option<(crate::lody::Action, String)>,
     replies: Vec<Responder>,
     done: CancellationToken,
     stage: Stage,
@@ -881,6 +887,7 @@ impl Gateway {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
             let blocks = if goal.is_some() { Vec::new() } else { r.prompt };
+            let goal = goal.map(|action| (action, s.projection.branch.clone()));
             s.v2.pending.push(Pending {
                 token,
                 key,
@@ -969,7 +976,20 @@ impl Gateway {
                     Work::PromptV2(id, Action::Command(token, result, through, None))
                 });
             }
-            LocalKind::Goal(control) => {
+            LocalKind::Goal {
+                control,
+                branch: target,
+            } => {
+                if *target != branch {
+                    local.cancel();
+                    self.spawn(async move {
+                        Work::PromptV2(
+                            id,
+                            Action::Command(token, Err(Error::request_cancelled()), None, None),
+                        )
+                    });
+                    return;
+                }
                 let control = control.clone();
                 let owner = s.goal.owner;
                 self.spawn(async move {
@@ -1190,8 +1210,8 @@ impl Gateway {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&id).await;
                     }
-                    if let Some(goal) = goal {
-                        return Ok(Delivery::Command(LocalKind::Goal(goal)));
+                    if let Some((control, branch)) = goal {
+                        return Ok(Delivery::Command(LocalKind::Goal { control, branch }));
                     }
                     if let [Block::Text(t)] = blocks.as_slice()
                         && let Some((name, words)) = crate::commands::parse_text(&t.text)

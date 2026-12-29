@@ -2947,3 +2947,119 @@ async fn v2_in_flight_goal_control_handles_branch_switch_disconnect_and_close() 
     }
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_queued_goal_control_cancels_when_branch_changes_before_dispatch() {
+    let (mut h, mut c, mut server) = open_declared_ext().await;
+    h.request(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "set", "objective": "main work"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    let held = c.call("session.goal.set").await;
+    assert_eq!(held["params"]["branchId"], "main");
+
+    h.request(
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "clear"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(4).await["result"]["messageId"].is_string());
+
+    server.goal = Some(Ok(json!({
+        "branchId": "child",
+        "through": 2,
+        "goal": {"objective": "unrelated child", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event("main", changed("child", 1));
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.turn.get" => c.ok(&call, json!({"branchId": "child", "through": 2, "turn": null})),
+                    "session.history" => c.ok(&call, page(2, json!([]))),
+                    "session.branches" => c.ok(&call, json!({
+                        "defaultBranchId": "child",
+                        "branches": [{"branchId": "child", "head": 2, "state": "open"}]
+                    })),
+                    _ => assert!(server.answer_call(&c, &call), "{call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame["params"]["update"]["_meta"]["ai.lody/goal"]["objective"] == "unrelated child" {
+                    break;
+                }
+            }
+        }
+    }
+
+    c.ok(&held, json!({"sequence": 3}));
+    let idle = loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert_ne!(
+                    call["method"], "session.goal.clear",
+                    "queued clear from main must not run after branch switch: {call}"
+                );
+                if call["method"] == "session.goal.get" && call["params"]["branchId"] == "main" {
+                    c.ok(&call, json!({
+                        "branchId": "main",
+                        "through": 3,
+                        "goal": {"objective": "main work", "status": {"kind": "active"}, "evaluator": false}
+                    }));
+                } else {
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+            }
+            frame = h.frame() => {
+                if frame["params"]["update"]["sessionUpdate"] == "state_update"
+                    && frame["params"]["update"]["state"] == "idle"
+                {
+                    break frame;
+                }
+            }
+        }
+    };
+    assert_eq!(
+        idle["params"]["update"]["stopReason"], "cancelled",
+        "{idle}"
+    );
+
+    h.request(5, "session/list", json!({})).await;
+    let (list, trailing) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        assert_ne!(
+            call["method"], "session.goal.clear",
+            "clear must not be dispatched after cancellation: {call}"
+        );
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    assert!(list["result"]["sessions"].is_array(), "{list}");
+    for frame in trailing {
+        assert!(
+            !(frame["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && frame["params"]["update"]["_meta"]
+                    .get("ai.lody/goal")
+                    .is_some()),
+            "child branch goal must stay intact: {frame}"
+        );
+    }
+    h.finish().await;
+}
