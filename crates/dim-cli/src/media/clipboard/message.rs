@@ -46,14 +46,6 @@ fn redact_storage_labels(mut text: String, history_missing: bool) -> String {
                 else {
                     continue;
                 };
-                if let Some((_, trailing)) = path.rsplit_once(']')
-                    && let Some((prose, other)) = trailing.split_once('[')
-                    && prose.starts_with(char::is_whitespace)
-                    && !prose.contains(['/', '\\'])
-                    && stored_name(other).is_some()
-                {
-                    continue;
-                }
                 path
             } else {
                 match rest.split_once(suffix) {

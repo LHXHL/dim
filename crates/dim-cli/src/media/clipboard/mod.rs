@@ -208,17 +208,20 @@ mod native_flow {
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
             let id = "ea2630c7-a0b7-4ad7-8cea-d0b930f8236e";
-            let comparison = format!(
-                "[Attached file: /fixture/notes.txt] with [/fixture/db.session-files/{id}/notes.txt]"
-            );
+            let comparison = "[Attached file: /x/notes.txt] compare a/b with [/other/notes.txt]";
             let web = format!(
                 "[Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
                  [Attached file: /tmp/projects]archive/db.session-files/{id}/a.txt]\n\
                  [Attached file: /tmp/projects [old/db.session-files/{id}/b.txt]\n\
-                 [Attached file: /tmp/work [team]/archive [/backup]/db.session-files/{id}/c.txt]"
+                 [Attached file: /tmp/work [team]/archive [/backup]/db.session-files/{id}/c.txt]\n\
+                 [Attached file: /tmp/work] [/backup/db.session-files/{id}/d.txt]\n\
+                 [Attached file: /x/notes.txt] with [/x/db.session-files/{id}/notes.txt]\n\
+                 [Attached file: /x/notes.txt] compare a/b with [/x/db.session-files/{id}/e.txt]"
             );
             let labels = "[Attached file: notes.txt]\n[Attached file: a.txt]\n\
-                          [Attached file: b.txt]\n[Attached file: c.txt]";
+                          [Attached file: b.txt]\n[Attached file: c.txt]\n\
+                          [Attached file: d.txt]\n[Attached file: notes.txt]\n\
+                          [Attached file: e.txt]";
             let typed = format!(
                 "[setup](docs/setup.md) then read .session-files/{id}/notes.txt\n\
                 [typed](./.session-files/{id}/setup.md)\n{comparison}"
