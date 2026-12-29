@@ -38,6 +38,7 @@ struct ImageDestination<'a> {
 pub(crate) struct PreparedRequest {
     pub options: CallOptions,
     pub tool_names: ToolNames,
+    pub omit_effort: bool,
     pub recording: Option<crate::recording::Capture>,
 }
 
@@ -368,6 +369,7 @@ pub(crate) fn convert_on_route(
             "is not sent by the OpenAI Chat protocol; use kind \"openai-compatible\", which sends top_k",
         ));
     }
+    let mut omit_effort = false;
     if matches!(
         kind,
         ProviderKind::OpenaiChat | ProviderKind::OpenaiCompatible
@@ -379,6 +381,11 @@ pub(crate) fn convert_on_route(
         if capabilities.is_reasoning_model {
             reasoning_model_rules(&mut options, kind, preset, &capabilities);
         }
+        omit_effort = *kind == ProviderKind::OpenaiChat
+            && !capabilities.supports_chat_function_tools_with_reasoning
+            && options.tools.is_some()
+            && !options.provider_options.as_ref().and_then(|p| p.get("openai"))
+                .is_some_and(|p| p.contains_key("reasoningEffort"));
     }
     if *kind == ProviderKind::Xai
         && let Some(max_tokens) = request.config.as_ref().and_then(|config| config.max_tokens)
@@ -493,6 +500,7 @@ pub(crate) fn convert_on_route(
     Ok(PreparedRequest {
         options,
         tool_names,
+        omit_effort,
         recording,
     })
 }

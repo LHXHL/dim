@@ -259,12 +259,19 @@ struct ResponseReport {
 
 struct ResponseWatch {
     inner: FetchFunction,
+    omit_effort: bool,
     status: Mutex<Option<tokio::sync::oneshot::Sender<ResponseReport>>>,
 }
 
 #[async_trait::async_trait]
 impl Fetch for ResponseWatch {
-    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+    async fn fetch(&self, mut request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        if self.omit_effort {
+            let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&request.body)
+                .map_err(|error| FetchError::Other(error.into()))?;
+            body.retain(|key, _| key != "reasoning_effort");
+            request.body = serde_json::to_vec(&body).map_err(|error| FetchError::Other(error.into()))?.into();
+        }
         let response = self.inner.fetch(request).await?;
         let received = tokio::time::Instant::now();
         if let Some(status) = self.status.lock().unwrap().take() {
@@ -786,10 +793,6 @@ impl ModelDriver for AimuxDriver {
                 };
             let transport = BodyLimitedFetch::new(inner, network, model_limit);
             let (report, mut response) = tokio::sync::oneshot::channel();
-            let fetch: FetchFunction = Arc::new(ResponseWatch {
-                inner: transport.clone(),
-                status: Mutex::new(Some(report)),
-            });
             if preset == Some(OPENAI_CODEX_PRESET) && protocol != ModelProtocol::OpenaiResponses {
                 return Err(HostError::classified(
                     HostErrorKind::InvalidRequest,
@@ -819,6 +822,7 @@ impl ModelDriver for AimuxDriver {
             let request::PreparedRequest {
                 mut options,
                 tool_names,
+                omit_effort,
                 recording,
             } = request::convert_on_route(
                 &request,
@@ -891,6 +895,11 @@ impl ModelDriver for AimuxDriver {
             options.headers = Some(headers);
             let abort = AbortSignal::new();
             options.abort_signal = Some(abort.clone());
+            let fetch: FetchFunction = Arc::new(ResponseWatch {
+                inner: transport.clone(),
+                omit_effort,
+                status: Mutex::new(Some(report)),
+            });
             let model = match build_model(
                 &connection,
                 BuildRoute {
@@ -912,6 +921,10 @@ impl ModelDriver for AimuxDriver {
                 capture.input(&options, model.provider(), &model_id);
                 capture.pending()
             });
+            if omit_effort {
+                options.provider_options.get_or_insert_default().entry("openai".into()).or_default()
+                    .insert("reasoningEffort".into(), "medium".into());
+            }
             let result = {
                 let mut awaiting_headers = true;
                 let mut headers_arrived = false;

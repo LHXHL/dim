@@ -1514,6 +1514,29 @@ async fn recorded_body(request: ModelRequest, connection: ModelConnection) -> Va
 }
 
 #[tokio::test]
+async fn chat_tools_preserve_the_requested_effort_and_sampling() {
+    for model in ["gpt-5.4", "gpt-5.5", "gpt-5.6-sol", "gpt-6-astra", "gpt-6-sol", "relay-model"] {
+        for tools in [false, true] {
+            for effort in [None, Some("provider-default"), Some("none"), Some("medium")] {
+                let mut call = request();
+                call.model_id = model.into();
+                call.tools = tools.then(|| Arc::new(vec![function_tool()]));
+                let mut config = json!({"temperature":0.25});
+                if let Some(effort) = effort {
+                    config["reasoning"] = json!({"effort":effort});
+                }
+                call.config = Some(serde_json::from_value(config).unwrap());
+                let body = recorded_body(call, connection(ModelProtocol::OpenaiChat)).await;
+                let expected = effort.filter(|e| *e != "provider-default" && !(model == "gpt-6-astra" && *e == "none"));
+                assert_eq!(body.get("reasoning_effort"), expected.map(Value::from).as_ref(), "{body}");
+                let sampling = model == "relay-model" || (model.starts_with("gpt-5.") && effort == Some("none"));
+                assert_eq!(body.get("temperature"), sampling.then(|| json!(0.25)).as_ref(), "{body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn official_route_search_without_function_tools_omits_tool_choice() {
     let body = recorded_body(
         search_request(Some(true), vec![Message::text(Role::User, "查一下")]),
