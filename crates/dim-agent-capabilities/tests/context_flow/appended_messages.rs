@@ -1154,6 +1154,10 @@ async fn a_declared_bookkeeping_field_keeps_the_saved_usage_after_restore() {
     }
     assert_provider_delta(&fed.turns, 2);
     let before = fed.turns[2].usage.expect("the third request reports usage");
+    assert_eq!(
+        fed.usage().await.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
     agent.close().await.unwrap();
 
     let agent = start_agent(builder(), Doubling::new()).await;
@@ -1589,6 +1593,10 @@ async fn overflow_recovery_keeps_a_declared_bookkeeping_field_working() {
     let next = fed.feed("next".into()).await;
     assert_eq!(next.start, None, "{next:?}");
     assert_eq!(next.ended, Some("completed"), "{next:?}");
+    fed.feed("another".into()).await;
+    assert_eq!(fed.turns[3].source(), BaselineSource::ProviderBaseline);
+    assert_eq!(fed.turns[4].source(), BaselineSource::FullEstimate);
+    assert_provider_delta(&fed.turns, 5);
     let events = chain_events(&fed.session, "main", ..).await.unwrap();
     let calls: Vec<_> = events[before..]
         .iter()
@@ -1599,14 +1607,14 @@ async fn overflow_recovery_keeps_a_declared_bookkeeping_field_working() {
         .collect();
     assert_eq!(
         calls.len(),
-        3,
-        "rejected attempt, its retry and the next turn"
+        4,
+        "rejected attempt, its retry and two more turns"
     );
     let counts = driver.counts();
     assert_eq!(
         counts.len(),
-        6,
-        "three accepted turns, the rejection, its retry and the next turn"
+        7,
+        "three accepted turns, the rejection, its retry and two more turns"
     );
     assert!(
         counts[3] > CAP,
@@ -1663,20 +1671,24 @@ async fn a_declared_bookkeeping_field_survives_a_manual_compaction() {
         .unwrap()
         .compact()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&fed.session, "main", ..).await.unwrap();
-            if events.iter().any(|event| {
-                matches!(&event.kind,
-                    EventKind::ContextCompaction(data) if data.command == Some(command))
+            if let Some(data) = events.iter().find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(data) if data.command == Some(command) => Some(data),
+                _ => None,
             }) {
-                break;
+                break data.outcome.clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    assert!(
+        matches!(outcome, ContextCompactionResult::Completed { .. }),
+        "the manual compaction completes: {outcome:?}"
+    );
     fed.feed(text(3)).await;
     fed.feed(text(4)).await;
     assert_provider_delta(&fed.turns, 4);
@@ -2577,6 +2589,10 @@ async fn revised_estimate(edit: Edit, change: TraceChange, reports: [f64; 2], by
     assert_eq!(second.usage, Some(reports[1]));
     if matches!(change, TraceChange::UpdateThenRestore) {
         let id = fed.session.id().to_owned();
+        assert_eq!(
+            fed.usage().await.baseline_source,
+            BaselineSource::ProviderBaseline
+        );
         agent.close().await.unwrap();
         agent = start_agent(builder(), driver).await;
         fed.session = agent
@@ -3173,6 +3189,7 @@ async fn restore_counter(original: Algorithm, changed: Algorithm) {
     let id = session.id().to_owned();
     let mut fed = Fed::new_with(session, algorithm_tokens);
     assert_eq!(fed.feed("seed".into()).await.usage, Some(800.));
+    let _ = fed.preparation().usage().await;
     agent.close().await.unwrap();
 
     for (counter, report, reuse) in [
@@ -3203,6 +3220,7 @@ async fn restore_counter(original: Algorithm, changed: Algorithm) {
         } else {
             next.assert_local();
         }
+        let _ = fed.preparation().usage().await;
         agent.close().await.unwrap();
     }
 
