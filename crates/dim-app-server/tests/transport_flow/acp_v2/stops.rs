@@ -1509,3 +1509,274 @@ async fn concurrent_queue_edit_keeps_single_in_flight_submission_stop() {
     f.finish().await;
     relay.forward.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_queued_cancel_during_reconnect_stops_consumed_opener() {
+    let mut f = Fixture::start().await;
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+    let dir = private_temp_dir("acp-lookup-reconnect-two-");
+    let endpoint = dir.path().join("relay");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server_path = f.server.unix_path.clone().unwrap();
+    let (cut_tx, mut cut_rx) = oneshot::channel::<()>();
+    let (held_tx, mut held_rx) = mpsc::unbounded_channel::<(Value, oneshot::Sender<()>)>();
+    let forward = tokio::spawn(async move {
+        for round in 0..2 {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut native = UnixStream::connect(&server_path).await.unwrap();
+            let (read, mut replies) = client.split();
+            let (responses_in, mut write) = native.split();
+            let (to_upstream, mut upstream_rx) = mpsc::unbounded_channel::<String>();
+            let held_tx = held_tx.clone();
+            let requests = async {
+                let mut lines = BufReader::new(read).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    if round == 1
+                        && matches!(
+                            frame["method"].as_str(),
+                            Some("session.input_lookup" | "session.stop")
+                        )
+                    {
+                        let (resume, wait) = oneshot::channel();
+                        held_tx.send((frame, resume)).unwrap();
+                        let to_upstream = to_upstream.clone();
+                        tokio::spawn(async move {
+                            if wait.await.is_ok() {
+                                let _ = to_upstream.send(line);
+                            }
+                        });
+                    } else {
+                        let _ = to_upstream.send(line);
+                    }
+                }
+            };
+            let writer = async {
+                while let Some(line) = upstream_rx.recv().await {
+                    if write
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let downstream = async {
+                let mut lines = BufReader::new(responses_in).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if replies
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            if round == 0 {
+                tokio::select! {
+                    _ = &mut cut_rx => {},
+                    _ = requests => {},
+                    _ = writer => {},
+                    _ = downstream => {},
+                }
+            } else {
+                tokio::select! {
+                    _ = requests => {},
+                    _ = writer => {},
+                    _ = downstream => {},
+                }
+            }
+        }
+    });
+    let mut peer = Peer::connect_to(endpoint, None).await;
+    peer.initialize().await;
+    std::mem::swap(&mut f.peer, &mut peer);
+    peer.finish().await;
+    f.attach().await;
+    f.peer.updates.clear();
+
+    assert_ok(
+        &other
+            .rpc(
+                "session.submit",
+                json!({"sessionId":f.id,"branchId":"main","text":"first-turn"}),
+            )
+            .await,
+    );
+    let first_call = f.call().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let queued_req = f.send("queued-b").await;
+    let trailing = f.send("queued-c").await;
+    let ids = f.inputs("main", 2).await;
+    let barrier = f.send("/usage help").await;
+    f.peer.accepted(barrier).await;
+    let session = f.session();
+    let mut sids = Vec::new();
+    for e in branch_events(&session, "main", ..).await.unwrap() {
+        if let EventKind::InputMessage(d) = &e.kind
+            && ids.contains(&e.id)
+        {
+            sids.push(d.submission_id.clone().unwrap());
+        }
+    }
+    assert_eq!(sids.len(), 2);
+    cut_tx.send(()).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (lookup, release) = settled("reconnect lookup held", held_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(lookup["method"], "session.input_lookup", "{lookup}");
+        assert!(
+            sids.iter()
+                .any(|id| lookup["params"]["submissionId"] == *id)
+        );
+        held.push(release);
+    }
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    first_call.send(Ok(())).unwrap();
+    let mut second_call = f.call().await;
+    let opened = f.peer.accepted(queued_req).await;
+    assert_eq!(opened, ids[0]);
+    f.peer.ok("session/list", json!({})).await;
+    assert!(
+        branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == opened))
+    );
+    for release in held {
+        release.send(()).unwrap();
+    }
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        let (frame, release) = settled("reconnect stop", held_rx.recv()).await.unwrap();
+        assert_eq!(frame["method"], "session.stop", "{frame}");
+        stops.push(frame["params"].clone());
+        release.send(()).unwrap();
+        if stops.iter().any(|s| s["submissionId"] == sids[0])
+            && stops.iter().any(|s| s["submissionId"] == sids[1])
+        {
+            break;
+        }
+    }
+    assert_eq!(f.peer.reply(trailing).await["error"]["code"], -32800);
+    assert!(
+        stops
+            .iter()
+            .any(|s| s == &json!({"sessionId":f.id,"submissionId":sids[1]})),
+        "{stops:?}"
+    );
+    assert!(
+        stops
+            .iter()
+            .any(|s| s == &json!({"sessionId":f.id,"submissionId":sids[0]})),
+        "{stops:?}"
+    );
+    settled("cancelled B", second_call.closed()).await;
+    f.peer.ended_after_message(&opened).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    f.finish().await;
+    forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_cancel_holds_keyed_resend_until_in_flight_stop_settles() {
+    let mut f = Fixture::start().await;
+    let session = f.session();
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let branch = json!({
+        "sessionId":f.id,
+        "parentBranchId":"main",
+        "at":session.sequence("main").unwrap(),
+        "prompt":"branch"
+    });
+    let result = native.rpc("session.branch_create", branch).await;
+    assert_ok(&result);
+    let child = result["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    f.model.1.store(true, Ordering::SeqCst);
+    let mut relay = OrderedRelay::connect(&mut f).await;
+
+    let first = f.send("redirect-key").await;
+    let (old, send_old) = relay.next("session.submit").await;
+    assert_eq!(old["params"]["branchId"], "main");
+    f.peer
+        .notify("$/cancel_request", json!({"requestId":first}))
+        .await;
+    let (stop, send_stop) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":f.id,"submissionId":old["params"]["submissionId"]})
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":f.id,"branchId":child}),
+            )
+            .await,
+    );
+    send_old.send(()).unwrap();
+    let rejected = relay.response_for(&old["id"]).await;
+    assert_eq!(
+        rejected["error"]["data"]["appError"], "branch_not_default",
+        "{rejected}"
+    );
+    assert_eq!(f.peer.reply(first).await["error"]["code"], -32800);
+
+    let again = f.send("redirect-key").await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(
+        relay.calls.try_recv().is_err(),
+        "resend must wait until in-flight stop settles"
+    );
+
+    send_stop.send(()).unwrap();
+    let stop_reply = relay.response_for(&stop["id"]).await;
+    assert_eq!(
+        stop_reply["result"],
+        json!({"stopped":true,"outcome":"refused"})
+    );
+
+    let (stale, send_stale) = relay.next("session.submit").await;
+    assert_eq!(stale["params"]["branchId"], child);
+    assert_eq!(
+        stale["params"]["submissionId"],
+        old["params"]["submissionId"]
+    );
+    send_stale.send(()).unwrap();
+    let stale_reply = relay.response_for(&stale["id"]).await;
+    assert_eq!(
+        stale_reply["error"]["data"]["appError"], "submission_cancelled",
+        "{stale_reply}"
+    );
+
+    let (new, send_new) = relay.next("session.submit").await;
+    assert_eq!(new["params"]["branchId"], child);
+    assert_ne!(
+        new["params"]["submissionId"],
+        old["params"]["submissionId"]
+    );
+    send_new.send(()).unwrap();
+    let mid = f.peer.accepted(again).await;
+    let call = f.call().await;
+    assert!(relay.calls.try_recv().is_err());
+    call.send(Ok(())).expect("resend turn stays running");
+    f.peer.ended_after_message(&mid).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
