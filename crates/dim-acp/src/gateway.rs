@@ -3253,17 +3253,11 @@ impl Gateway {
                         }
                         session.projection.through = prepared.through;
                         let opened = (self.protocol == ProtocolVersion::V2).then(|| {
-                            let meta = self
-                                .declarations
-                                .lody
-                                .then(|| {
-                                    crate::lody::model_capabilities_v2(
-                                        &session.config,
-                                        session.agent_id.as_deref(),
-                                        self.declarations.lody,
-                                    )
-                                })
-                                .flatten();
+                            let meta = crate::lody::model_capabilities_v2(
+                                &session.config,
+                                session.agent_id.as_deref(),
+                                self.declarations.lody,
+                            );
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
                                 .available_commands(crate::commands::v2_commands(&session.config))
@@ -3666,7 +3660,18 @@ impl Gateway {
                     None if error.is_none() && cursor.model_through == session.model_through => {}
                     _ => config.model.clone_from(&session.config.model),
                 }
+                let before_model = session
+                    .config
+                    .model
+                    .as_ref()
+                    .map(|model| (model.provider_id.clone(), model.model_id.clone()));
                 let provider_moved = replace_config(session, config);
+                let model_moved = session
+                    .config
+                    .model
+                    .as_ref()
+                    .map(|model| (&model.provider_id, &model.model_id))
+                    != before_model.as_ref().map(|(provider, id)| (provider, id));
                 let current_mode = session.config.preset.filter(|_| mode && error.is_none());
                 if let Some(error) = error {
                     reply.respond_with_error(error)?;
@@ -3690,6 +3695,9 @@ impl Gateway {
                         )),
                     )
                     .await?;
+                }
+                if self.protocol == ProtocolVersion::V2 && model_moved {
+                    self.usage(&id);
                 }
                 if provider_moved {
                     self.rate_limits_refresh(&id);
@@ -4713,6 +4721,7 @@ impl Gateway {
                 command.reply.respond_with_error(rpc::unavailable())?;
             }
             session.usage_pending = false;
+            session.usage_again = false;
             if let Some(turn) = session.suggestion.clear() {
                 self.outbox.suggestion(&self.cx, &id, &turn, None)?;
             }
@@ -4994,7 +5003,8 @@ impl Gateway {
                 return Ok(());
             }
             session.v2.activity.config_through = sequence;
-            if matches!(notice.event.content, EventContent::Configuration(_)) {
+            let configured = matches!(notice.event.content, EventContent::Configuration(_));
+            if configured {
                 if sequence <= session.model_through {
                     return Ok(());
                 }
@@ -5003,7 +5013,11 @@ impl Gateway {
                 session.policy_revision += 1;
             }
             session.config.event(&notice.event);
-            return self.update_configured(&notice.session_id).await;
+            self.update_configured(&notice.session_id).await?;
+            if configured {
+                self.usage(&notice.session_id);
+            }
+            return Ok(());
         }
         if self.protocol == ProtocolVersion::V2
             && (notice.branch_id != session.projection.branch
@@ -5152,6 +5166,9 @@ impl Gateway {
             self.questions(&notice.session_id);
             for (input, read) in images {
                 self.load_image(notice.session_id.clone(), input, read);
+            }
+            if matches!(&notice.event.content, EventContent::TurnEnd(_)) {
+                self.usage(&notice.session_id);
             }
             return self.drive_prompts_v2(notice.session_id);
         }
@@ -5459,15 +5476,17 @@ impl Gateway {
         if !session.config.methods.contains("session.context.usage") {
             return;
         }
+        if self.protocol == ProtocolVersion::V2
+            && (session.v2.switching.is_some()
+                || self.resumes.contains_key(id)
+                || session.config_delivery != resume::ConfigDelivery::Live)
+        {
+            return;
+        }
         if session.usage_pending {
             if self.protocol == ProtocolVersion::V2 {
                 session.usage_again = true;
             }
-            return;
-        }
-        if self.protocol == ProtocolVersion::V2
-            && (session.v2.switching.is_some() || self.resumes.contains_key(id))
-        {
             return;
         }
         session.usage_pending = true;
@@ -5501,8 +5520,9 @@ impl Gateway {
         session.usage_pending = false;
         let again = std::mem::take(&mut session.usage_again);
         let current = session.projection.branch == branch;
+        let settled = session.v2.switching.is_none() && !self.resumes.contains_key(id);
         let sent = session.usage_sent;
-        if current {
+        if current && settled {
             match result {
                 Ok(value) => {
                     if let Some((used, size)) = usage_totals(value)? {

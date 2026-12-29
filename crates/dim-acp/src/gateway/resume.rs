@@ -1918,6 +1918,7 @@ impl Gateway {
                 }
             }
         }
+        self.usage(&id);
         self.questions(&id);
         self.drive_prompts_v2(id)
     }
@@ -2220,6 +2221,7 @@ impl Gateway {
             self.begin_switch(id.into(), branch);
         }
         self.interaction_state(id)?;
+        self.usage(id);
         self.questions(id);
         self.drive_prompts_v2(id.into())
     }
@@ -2417,18 +2419,11 @@ impl Gateway {
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config.v2_options())
             .available_commands(crate::commands::v2_commands(&s.config))
-            .meta(
-                self.declarations
-                    .lody
-                    .then(|| {
-                        crate::lody::model_capabilities_v2(
-                            &s.config,
-                            s.agent_id.as_deref(),
-                            self.declarations.lody,
-                        )
-                    })
-                    .flatten(),
-            );
+            .meta(crate::lody::model_capabilities_v2(
+                &s.config,
+                s.agent_id.as_deref(),
+                self.declarations.lody,
+            ));
         if let Some(update) = state {
             self.update_v2(&id, update)?;
         }
@@ -2442,6 +2437,7 @@ impl Gateway {
             .await?;
         }
         pending.reply.respond(response)?;
+        self.usage(&id);
         for request in requests {
             self.spawn(request);
         }
