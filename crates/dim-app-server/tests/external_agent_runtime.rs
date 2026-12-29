@@ -2461,16 +2461,28 @@ async fn external_agent_stop_by_submission_id_covers_all_outcomes_and_turn_race(
             )
             .await,
     );
-    let steer_none = client
+    let steer_stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_steer}),
+        )
+        .await;
+    assert_eq!(steer_stopped["result"]["stopped"], true, "{steer_stopped}");
+    assert_eq!(
+        steer_stopped["result"]["outcome"], "turnStopped",
+        "{steer_stopped}"
+    );
+    assert!(steer_stopped["result"]["sequence"].as_u64().is_some());
+    let steer_repeat = client
         .rpc(
             "session.stop",
             json!({"sessionId": id, "submissionId": sub_steer}),
         )
         .await;
     assert_eq!(
-        steer_none["result"],
+        steer_repeat["result"],
         json!({"stopped": false, "outcome": "none"}),
-        "{steer_none}"
+        "{steer_repeat}"
     );
 
     let stopped_turn1 = client
@@ -2576,6 +2588,137 @@ async fn external_agent_stop_by_submission_id_covers_all_outcomes_and_turn_race(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn named_stop_wins_over_an_external_completion_before_dispatch() {
     complete_before_stop_dispatch(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_steer_during_running_turn_is_disarmed_without_stopping_running_turn() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: Arc::new(Notify::new()),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "queue",
+                    "text": "request A",
+                }),
+            )
+            .await,
+    );
+    wait_for_recorded_turns(&state, 1).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "steer",
+                    "submissionId": sub_b,
+                    "text": "cancelled B",
+                }),
+            )
+            .await,
+    );
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+    let repeat_before_end = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(
+        repeat_before_end["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat_before_end}"
+    );
+    release_turn.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(
+        turns.len(),
+        1,
+        "disarmed steer B must not open a second turn"
+    );
+    assert!(!turn_input_text(&turns[0]).contains("cancelled B"));
+
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "mode": "queue",
+                    "submissionId": sub_c,
+                    "text": "followup C",
+                }),
+            )
+            .await,
+    );
+    wait_for_recorded_turns(&state, 2).await;
+    let stop_b_during_c = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(
+        stop_b_during_c["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{stop_b_during_c}"
+    );
+    release_turn.notify_one();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": id, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    assert!(turn_input_text(&turns[1]).contains("followup C"));
+    assert!(turn_input_text(&turns[1]).contains("cancelled B"));
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

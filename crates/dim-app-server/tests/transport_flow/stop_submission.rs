@@ -1024,20 +1024,23 @@ async fn stop_released_submission_waiting_on_manual_compaction() {
     settled("manual compaction running", gate.ready.notified()).await;
 
     let sub_released = uuid::Uuid::new_v4().to_string();
-    assert_ok(
-        &client
-            .rpc(
-                "session.submit",
-                json!({
-                    "sessionId": session_id,
-                    "branchId": "main",
-                    "submissionId": sub_released,
-                    "mode": "steer",
-                    "text": "released during compaction",
-                }),
-            )
-            .await,
-    );
+    let submitted_released = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_released,
+                "mode": "steer",
+                "text": "released during compaction",
+            }),
+        )
+        .await;
+    assert_ok(&submitted_released);
+    let released_input_id = submitted_released["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let sub_next = uuid::Uuid::new_v4().to_string();
     assert_ok(
@@ -1123,6 +1126,16 @@ async fn stop_released_submission_waiting_on_manual_compaction() {
         EventKind::ContextCompaction(data)
             if matches!(data.outcome, dim_agent_types::ContextCompactionResult::Completed { .. })
     )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == released_input_id
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::StopInterrupt(_))),
+        "disarming an unstarted submission must not write stop/interrupt"
+    );
 
     server.shutdown();
     server.join().await.unwrap();
@@ -1588,6 +1601,1011 @@ async fn concurrent_stops_at_fifo_cap_preserve_linearizable_cancellations() {
         }
     }
 
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_while_stop_waits_still_withdraws_latest_version() {
+    stop_edit_race(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_after_stop_appended_withdraws_latest_version() {
+    stop_edit_race(true).await;
+}
+
+async fn stop_edit_race(after_append: bool) {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    let submission = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("A in tools", tools.started()).await;
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "queue",
+                "text": "B",
+                "submissionId": submission,
+            }),
+        )
+        .await;
+    assert_ok(&queued);
+    let original_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let mut gate = hold_publication(
+        id,
+        "main",
+        if after_append {
+            "input/withdraw"
+        } else {
+            "input/message"
+        },
+    );
+    let stop = json!({"sessionId": id, "branchId": "main", "submissionId": submission});
+    let first = if after_append {
+        stopper.send("session.stop", stop.clone()).await
+    } else {
+        client
+            .send(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "text": "C",
+                    "mode": "queue",
+                }),
+            )
+            .await
+    };
+    settled("publication gate arrived", gate.arrived()).await;
+    let through = line.timeline().committed();
+    let edit = client
+        .send(
+            "session.input.update",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "inputId": original_id,
+                "user": {"content": [{"type": "text", "text": "edited B"}]},
+            }),
+        )
+        .await;
+    settled("edit committed before publication", async {
+        while line.timeline().committed() < through + 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let stopping = if after_append {
+        first
+    } else {
+        stopper.send("session.stop", stop).await
+    };
+    gate.release();
+    let updated = client.response(edit).await;
+    assert_eq!(updated["result"]["status"], "updated", "{updated}");
+    let reply = stopper.response(stopping).await;
+    let replacement_id = updated["result"]["inputId"].as_str().unwrap();
+    let lookup = client
+        .rpc(
+            "session.input_lookup",
+            json!({
+                "sessionId": id,
+                "acrossBranches": true,
+                "submissionId": submission,
+            }),
+        )
+        .await;
+    assert_eq!(reply["result"]["stopped"], true, "{reply}");
+    assert_eq!(reply["result"]["outcome"], "withdrawn", "{reply}");
+    assert!(reply["result"]["sequence"].as_u64().is_some(), "{reply}");
+    assert_eq!(lookup["result"]["state"], "deleted", "{lookup}");
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let consumed = events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == replacement_id)
+    });
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert!(!consumed, "edited B must not be consumed");
+    assert_eq!(
+        starts,
+        if after_append { 1 } else { 2 },
+        "edited B must not start a turn"
+    );
+    if !after_append {
+        assert!(
+            !events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::InputWithdraw(data) if data.input_id == original_id
+            )),
+            "stop after committed edit must not write a stale withdraw for the replaced id"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct StoppingHoldTool {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl ToolDriver for StoppingHoldTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = MockTools.definitions();
+        definitions.push(ToolDefinition {
+            risk: Some("session".into()),
+            ..dim_agent_capabilities::tool_registry::definition(
+                "hold",
+                "Hold until released even after turn stop",
+                json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            )
+        });
+        definitions
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        if call.name != "hold" {
+            return MockTools.execute(call, context, cancel);
+        }
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(ToolResult::text("Held"))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steer_submitted_while_previous_turn_is_stopping_is_disarmed_not_started() {
+    let held = StoppingHoldTool::default();
+    let (server, agent) = launch_with_agent(Arc::new(held.clone()), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": id, "branchId": "main", "text": "tool:hold {}"}),
+            )
+            .await,
+    );
+    settled("A in tools", held.entered.notified()).await;
+    let old = session.state("main").unwrap().turn_id.unwrap();
+    let stop_a = stopper
+        .send("session.stop", json!({"sessionId": id, "turnId": old}))
+        .await;
+    settled("A enters stopping phase", async {
+        loop {
+            let notice = client.notice("session.state").await;
+            if notice["params"]["branchId"] == json!("main")
+                && notice["params"]["stopping"] == json!(true)
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    let sub = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "submissionId": sub,
+                    "mode": "steer",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    let stop_b = settled(
+        "stop B returns before A settles",
+        client.rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub}),
+        ),
+    )
+    .await;
+    assert_eq!(stop_b["result"]["stopped"], true, "{stop_b}");
+    assert_eq!(stop_b["result"]["outcome"], "turnStopped", "{stop_b}");
+    assert!(stop_b["result"]["sequence"].as_u64().is_some(), "{stop_b}");
+    let state_during_stop = session.state("main").unwrap();
+    assert!(state_during_stop.stopping);
+    assert_eq!(state_during_stop.turn_id.as_deref(), Some(old.as_str()));
+    held.release.notify_one();
+    let ended = stopper.response(stop_a).await;
+    assert_eq!(ended["result"]["stopped"], true, "{ended}");
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(starts, 1, "disarmed steer B must not start a second turn");
+    let repeat = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": sub}),
+        )
+        .await;
+    assert_eq!(
+        repeat["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_finishing_before_pending_stop_still_releases_queued_followup() {
+    use super::branch_context::{CompactionGate, launch_context};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    let submitted_b = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": id,
+                "branchId": "main",
+                "mode": "steer",
+                "text": "B",
+                "submissionId": sub_b,
+            }),
+        )
+        .await;
+    assert_ok(&submitted_b);
+    let b_id = submitted_b["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "C",
+                    "submissionId": sub_c,
+                }),
+            )
+            .await,
+    );
+    line.reached(line.timeline().committed()).await.unwrap();
+    let mut hold = hold_publication(id, "main", "context/compaction");
+    gate.proceed.notify_one();
+    settled("compaction publication held", hold.arrived()).await;
+    let stopped = settled(
+        "stop B returns while compaction completion is unpublished",
+        stopper.rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        ),
+    )
+    .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+    hold.release();
+    let completed = client.response(compact).await;
+    assert_eq!(completed["result"]["status"], "completed", "{completed}");
+    session.idle("main").await.unwrap();
+    let lookup = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    assert_ok(&lookup);
+    assert_eq!(lookup["result"]["state"], "released", "{lookup}");
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(starts, turns_before + 1, "only C should open a turn");
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::InputConsumed(data) if data.input_id == b_id
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::StopInterrupt(_))),
+        "disarming B before compaction publishes must not write stop/interrupt"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_turn_start_unpublished_stop_cancels_before_model_and_runs_queued() {
+    use super::branch_context::{CompactionGate, launch_context};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "steer",
+                    "text": "B",
+                    "submissionId": sub_b,
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "C",
+                    "submissionId": sub_c,
+                }),
+            )
+            .await,
+    );
+    line.reached(line.timeline().committed()).await.unwrap();
+    let mut turn_start = hold_publication(id, "main", "turn/start");
+    gate.proceed.notify_one();
+    settled("turn/start held unpublished", turn_start.arrived()).await;
+    let through = line.timeline().committed();
+    let stop = stopper
+        .send(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    settled("stop/interrupt committed behind turn/start", async {
+        loop {
+            if line.timeline().committed() > through {
+                let reply = line
+                    .timeline()
+                    .query(dim_agent_runtime::TimelineQuery {
+                        scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                        from: Some(dim_agent_types::TimelinePosition {
+                            branch_id: "main".into(),
+                            sequence: through + 1,
+                        }),
+                        through: None,
+                        include_publishing: true,
+                        query: dim_agent_runtime::QuerySpec {
+                            filter: Some(dim_agent_runtime::QueryFilter::Compare {
+                                left: dim_agent_runtime::QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                comparison: dim_agent_runtime::QueryComparison::Eq,
+                                right: dim_agent_runtime::QueryOperand::Value {
+                                    value: json!("stop/interrupt"),
+                                },
+                            }),
+                            select: dim_agent_runtime::QuerySelect::Events,
+                            group_by: Vec::new(),
+                            pick: None,
+                            order_by: Vec::new(),
+                        },
+                        page: Some(dim_agent_runtime::QueryPage {
+                            limit: std::num::NonZeroU64::MIN,
+                            after: None,
+                        }),
+                    })
+                    .await
+                    .unwrap();
+                if let dim_agent_runtime::QueryOutput::Events { events } = reply.result
+                    && !events.is_empty()
+                {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    turn_start.release();
+    let stopped = stopper
+        .response_with_timeout(stop, Duration::from_secs(10))
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+    assert!(
+        stopped["result"]["sequence"].as_u64().is_some(),
+        "{stopped}"
+    );
+    let completed = client.response(compact).await;
+    assert_eq!(completed["result"]["status"], "completed", "{completed}");
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let turn_ids: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn_ids.len(), turns_before + 2);
+    let b_turn_id = &turn_ids[turns_before];
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ModelStart(data) if &data.turn_id == b_turn_id
+        )),
+        "stopped turn must end before model start"
+    );
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(data)
+            if &data.turn_id == b_turn_id
+                && matches!(data.outcome, dim_agent_types::TurnOutcome::Cancelled { .. })
+    )));
+    let c_turn_id = &turn_ids[turns_before + 1];
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(data)
+            if &data.turn_id == c_turn_id
+                && matches!(data.outcome, dim_agent_types::TurnOutcome::Completed { .. })
+    )));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_two_steers_stop_first_keeps_second_and_holds_queue() {
+    use super::branch_context::{CompactionGate, launch_context};
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let gate = Arc::new(CompactionGate {
+        tools: Some(tools.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+    let sub_b1 = uuid::Uuid::new_v4().to_string();
+    let sub_b2 = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "steer",
+                    "text": "first steer",
+                    "submissionId": sub_b1,
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "steer",
+                    "text": "tool:hold {}",
+                    "submissionId": sub_b2,
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "queued C",
+                    "submissionId": sub_c,
+                }),
+            )
+            .await,
+    );
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let stop_second_early = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b2}),
+        )
+        .await;
+    assert_eq!(
+        stop_second_early["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{stop_second_early}"
+    );
+    let stop_first = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b1}),
+        )
+        .await;
+    assert_eq!(stop_first["result"]["stopped"], true, "{stop_first}");
+    assert_eq!(
+        stop_first["result"]["outcome"], "turnStopped",
+        "{stop_first}"
+    );
+
+    gate.proceed.notify_one();
+    let completed = client.response(compact).await;
+    assert_eq!(completed["result"]["status"], "completed", "{completed}");
+    settled("B2 opens its turn and holds tool", tools.started()).await;
+
+    let c_while_b2_runs = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    assert_eq!(
+        c_while_b2_runs["result"]["state"], "queued",
+        "queued C must stay held while B2 opens its turn: {c_while_b2_runs}"
+    );
+
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    let c_after = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    assert_eq!(c_after["result"]["state"], "released", "{c_after}");
+    let starts = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(starts, turns_before + 2);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuous_unrelated_queue_appends_do_not_starve_withdrawal() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let store = super::deletion::Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = agent.get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    let submission = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("A in tools", tools.started()).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "B",
+                    "submissionId": submission,
+                }),
+            )
+            .await,
+    );
+    line.reached(line.timeline().committed()).await.unwrap();
+    let mut gate = hold_publication(id, "main", "input/message");
+    let queue = |i| {
+        json!({
+            "sessionId": id,
+            "branchId": "main",
+            "text": format!("Q{i}"),
+            "mode": "queue",
+        })
+    };
+    let _ = client.send("session.submit", queue(0)).await;
+    settled("Q0 held", gate.arrived()).await;
+    let baseline = line.timeline().committed();
+    let seq = stopper
+        .send(
+            "session.stop",
+            json!({"sessionId": id, "submissionId": submission}),
+        )
+        .await;
+    settled("withdrawal commits while Q0 is still unpublished", async {
+        while line.timeline().committed() <= baseline {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut next = hold_publication(id, "main", "input/message");
+    let _ = client.send("session.submit", queue(1)).await;
+    settled("Q1 committed", async {
+        while line.timeline().committed() < baseline + 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    gate.release();
+    settled("Q1 arrived", next.arrived()).await;
+    next.release();
+    let reply = stopper
+        .response_with_timeout(seq, Duration::from_secs(10))
+        .await;
+    assert_eq!(reply["result"]["stopped"], true, "{reply}");
+    assert_eq!(reply["result"]["outcome"], "withdrawn", "{reply}");
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let first_withdraw = events
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::InputWithdraw(_)))
+        .expect("withdrawal written")
+        .sequence;
+    assert_eq!(
+        first_withdraw,
+        baseline + 1,
+        "withdrawal must commit immediately without waiting for unrelated appends"
+    );
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_queue_reload_preserves_disarmed_steer_and_releases_queue() {
+    use super::branch_context::{CompactionGate, launch_context};
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "model": {"provider": "mock", "modelId": "initial"},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    for _ in 0..3 {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": id,
+                        "branchId": "main",
+                        "mode": "queue",
+                        "text": "hello ".repeat(24),
+                    }),
+                )
+                .await,
+        );
+        session.idle("main").await.unwrap();
+    }
+    let turns_before = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let compact = client
+        .send(
+            "session.context.compact",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let sub_c = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "steer",
+                    "text": "disarmed before queue reload",
+                    "submissionId": sub_b,
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "queued after queue reload",
+                    "submissionId": sub_c,
+                }),
+            )
+            .await,
+    );
+    line.reached(line.timeline().committed()).await.unwrap();
+    let stopped = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": id, "branchId": "main", "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+    assert_eq!(stopped["result"]["outcome"], "turnStopped", "{stopped}");
+
+    let queue_id = session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .iter()
+        .find(|part| part.name == "InputQueue")
+        .unwrap()
+        .id;
+    settled(
+        "InputQueue reloads alone",
+        server.root().view(queue_id).unwrap().restart(),
+    )
+    .await
+    .unwrap();
+
+    gate.proceed.notify_one();
+    let completed = client.response(compact).await;
+    assert_eq!(completed["result"]["status"], "completed", "{completed}");
+    session.idle("main").await.unwrap();
+    let lookup = client
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "submissionId": sub_c, "acrossBranches": true}),
+        )
+        .await;
+    assert_eq!(lookup["result"]["state"], "released", "{lookup}");
+    let starts = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(starts, turns_before + 1);
     server.shutdown();
     server.join().await.unwrap();
 }
