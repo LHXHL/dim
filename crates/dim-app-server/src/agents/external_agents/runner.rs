@@ -126,6 +126,24 @@ struct RunnerState {
 }
 
 impl RunnerState {
+    fn stop_turn(&self, turn_id: &str, reason: String) -> dim_agent_runtime::Result<Option<u64>> {
+        let mut slot = self.turn.lock().unwrap();
+        let Some(turn) = slot.as_mut().filter(|turn| {
+            turn.turn_id == turn_id
+                && !turn.ending
+                && turn.interrupted.is_none()
+                && !turn.cancel.is_cancelled()
+        }) else {
+            return Ok(None);
+        };
+        let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
+        else {
+            return Ok(None);
+        };
+        turn.interrupted = Some(reason);
+        Ok(Some(sequence))
+    }
+
     fn publish_loop(&self, slot: &Option<RunningTurn>) {
         let phase = match slot {
             Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
@@ -534,7 +552,7 @@ impl RunnerState {
                         },
                         &message,
                     );
-                    let _ = runner.settle_turn_drafts(&turn_id, drafts);
+                    let _ = runner.settle_turn_drafts(drafts);
                 } else {
                     runner.registry.unregister(&turn_id);
                     runner.progress_cell.set(ModelProgress::default());
@@ -1004,7 +1022,7 @@ impl RunnerState {
                             },
                             "Tool call ended without result",
                         );
-                        let _ = self.settle_turn_drafts(&turn_id, drafts);
+                        let _ = self.settle_turn_drafts(drafts);
                     }
                     ExternalTurnOutcome::Cancelled => {
                         let reason = interrupted_reason.unwrap_or_else(|| "Turn cancelled".into());
@@ -1017,7 +1035,7 @@ impl RunnerState {
                             },
                             &reason,
                         );
-                        let _ = self.settle_turn_drafts(&turn_id, drafts);
+                        let _ = self.settle_turn_drafts(drafts);
                     }
                 }
             }
@@ -1035,7 +1053,7 @@ impl RunnerState {
                         },
                         &error,
                     );
-                    let _ = self.settle_turn_drafts(&turn_id, drafts);
+                    let _ = self.settle_turn_drafts(drafts);
                 } else {
                     let reason = interrupted_reason.unwrap_or_else(|| {
                         if self.closed.load(Ordering::Acquire) {
@@ -1053,7 +1071,7 @@ impl RunnerState {
                         },
                         &reason,
                     );
-                    let _ = self.settle_turn_drafts(&turn_id, drafts);
+                    let _ = self.settle_turn_drafts(drafts);
                 }
             }
             TurnCallResult::DriverFailed => {
@@ -1072,7 +1090,7 @@ impl RunnerState {
                     },
                     &message,
                 );
-                let _ = self.settle_turn_drafts(&turn_id, drafts);
+                let _ = self.settle_turn_drafts(drafts);
             }
             TurnCallResult::Failed(error) => {
                 let message = failed_reason.unwrap_or(error);
@@ -1088,7 +1106,7 @@ impl RunnerState {
                     },
                     &message,
                 );
-                let _ = self.settle_turn_drafts(&turn_id, drafts);
+                let _ = self.settle_turn_drafts(drafts);
             }
         }
     }
@@ -1211,36 +1229,43 @@ impl RunnerState {
         model_outcome: ModelOutputOutcome,
         turn_outcome: TurnOutcome,
     ) -> dim_agent_runtime::Result<()> {
-        let drafts = vec![
-            EventDraft::from(EventKind::ModelOutputEnd(ModelOutputEndData {
-                turn_id: turn_id.to_owned(),
-                request_id: request_id.to_owned(),
-                outcome: model_outcome,
-            })),
-            EventDraft::from(EventKind::TurnEnd(TurnEndData {
+        self.settle_turn_drafts((
+            vec![
+                EventKind::ModelOutputEnd(ModelOutputEndData {
+                    turn_id: turn_id.to_owned(),
+                    request_id: request_id.to_owned(),
+                    outcome: model_outcome,
+                })
+                .into(),
+            ],
+            TurnEndData {
                 turn_id: turn_id.to_owned(),
                 outcome: turn_outcome,
-            })),
-        ];
-        self.settle_turn_drafts(turn_id, drafts)
+            },
+        ))
     }
 
     fn settle_turn_drafts(
         &self,
-        turn_id: &str,
-        drafts: Vec<EventDraft>,
+        (drafts, end): (Vec<EventDraft>, TurnEndData),
     ) -> dim_agent_runtime::Result<()> {
-        {
+        let result = {
             let mut slot = self.turn.lock().unwrap();
-            let Some(turn) = slot.as_mut().filter(|turn| turn.turn_id == turn_id) else {
+            let Some(turn) = slot
+                .as_mut()
+                .filter(|turn| turn.turn_id == end.turn_id && !turn.ending)
+            else {
                 return Ok(());
             };
-            if turn.ending {
-                return Ok(());
-            }
             turn.ending = true;
-        }
-        if let Err(error) = self.timeline.append_batch(drafts) {
+            dim_agent_runtime::core::append_turn_end(
+                &self.timeline,
+                drafts,
+                end,
+                turn.interrupted.as_deref(),
+            )
+        };
+        if let Err(error) = result {
             if !matches!(
                 error,
                 AgentError::Closed(_) | AgentError::Cancelled(_) | AgentError::BranchEnded(_)
@@ -1474,11 +1499,6 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 .config;
             let identity = branch_lifecycle.identity();
             let lifecycle = ctx.cancellation_token();
-            let (loop_service, loop_cell) = external_agent_loop(
-                timeline.clone(),
-                branch_lifecycle.clone(),
-                lifecycle.clone(),
-            );
             let (provider_service, progress_cell) = external_model_provider(lifecycle.clone());
             let state = Arc::new(RunnerState {
                 session_id: identity.session_id,
@@ -1497,7 +1517,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 prompt_snapshot,
                 environments,
                 registry,
-                loop_cell,
+                loop_cell: Arc::new(StateCell::new(LoopSnapshot::default())),
                 progress_cell,
                 lifecycle: lifecycle.clone(),
                 tasks: TaskTracker::new(),
@@ -1510,6 +1530,14 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 messages: Mutex::new(HashMap::new()),
                 cursor: Mutex::new(CursorState::default()),
             });
+
+            let runner = state.clone();
+            let loop_service = external_agent_loop(
+                state.loop_cell.clone(),
+                branch_lifecycle,
+                lifecycle,
+                move |id, reason| runner.stop_turn(id, reason),
+            );
 
             let teardown = state.clone();
             ctx.effect(move || async move {

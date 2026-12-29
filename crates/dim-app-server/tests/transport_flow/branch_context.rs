@@ -16,19 +16,32 @@ use dim_agent_types::{
     PromptEntry, PromptScope,
 };
 
-struct Window;
+struct Window(Option<Arc<CompactionGate>>);
 impl ResolveContextModel for Window {
     fn resolve(
         &self,
         request: Arc<dim_agent_types::ModelRequest>,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
-        Box::pin(async move { Ok(window_facts(16_000, 200., &request)) })
+        Box::pin(async move {
+            if let Some(gate) = &self.0
+                && gate.hold_resolution.swap(false, Ordering::SeqCst)
+            {
+                gate.ready.notify_one();
+                cancel.cancelled().await;
+                return Err(dim_agent_capabilities::host::HostError::Cancelled(
+                    "stopped".into(),
+                ));
+            }
+            Ok(window_facts(16_000, 200., &request))
+        })
     }
 }
 
 #[derive(Default)]
 pub(super) struct CompactionGate {
+    pub hold_resolution: AtomicBool,
+    tools: Option<super::collaboration::GateTools>,
     pub ready: tokio::sync::Notify,
     pub proceed: tokio::sync::Notify,
 }
@@ -126,12 +139,18 @@ fn context_builder(
     gate: Option<Arc<CompactionGate>>,
 ) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
+    let tools: Arc<dyn ToolDriver> = match gate.as_ref().and_then(|gate| gate.tools.clone()) {
+        Some(tools) => Arc::new(tools),
+        None => Arc::new(MockTools),
+    };
     defaults::install_with_prompt(&mut builder, Arc::new(InitialSource), initial);
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window)))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window(
+            gate.clone(),
+        ))))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(
             KeepsHistory(gate),
         )))))
@@ -145,7 +164,7 @@ fn context_builder(
                 Ok(Box::new(ContextMethodsPlugin::new(names)?))
             }),
         );
-    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    defaults::tool_host(&mut builder, tools);
     builder
 }
 
@@ -272,6 +291,262 @@ fn adopted_system(history: &[Arc<dim_agent_types::AgentEvent>]) -> Vec<&PromptEn
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_preserves_a_later_turn_and_releases_the_queue_on_a_match() {
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let home = tempfile::tempdir().unwrap();
+    let (server, agent) = launch_with_agent(
+        Arc::new(tools.clone()),
+        ServerConfig {
+            database_path: Some(home.path().join("temporary.sqlite")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut first = Client::new_version(&server, false, 3).await;
+    let mut second = Client::new_version(&server, false, 3).await;
+    assert!(
+        first
+            .features
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "session.stop.turnId")
+    );
+    for named in [false, true] {
+        let created = first
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd":std::env::temp_dir(),"tools":["branch","hold"],
+                    "permissionPolicy":{"allowedTools":["branch","hold"]}
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let session = agent.get_session(id).unwrap();
+        let branch = json!({"sessionId":id,"branchId":"main"});
+        assert_ok(&first.rpc("session.attach", json!({"sessionId":id})).await);
+        let input =
+            |text: &str| json!({"sessionId":id,"branchId":"main","text":text,"mode":"queue"});
+        assert_ok(&first.rpc("session.submit", input("tool:hold {}")).await);
+        settled("first tool", tools.started()).await;
+        let old = session.state("main").unwrap().turn_id.unwrap();
+        assert_ok(&second.rpc("session.submit", input("tool:hold {}")).await);
+        tools.add_permits(1);
+        settled("second tool", tools.started()).await;
+        let current = session.state("main").unwrap().turn_id.unwrap();
+        assert_ne!(old, current);
+        assert_ok(&second.rpc("session.submit", input("after stop")).await);
+        let mut stop = branch.clone();
+        if named {
+            let other_line = open_line(&mut first, id).await;
+            let wrong_branch = first
+                .rpc(
+                    "session.stop",
+                    json!({"sessionId":id,"branchId":other_line,"turnId":current}),
+                )
+                .await;
+            assert_eq!(
+                wrong_branch["result"],
+                json!({"stopped":false}),
+                "{wrong_branch}"
+            );
+            let before = session.sequence("main").unwrap();
+            for stale in [json!(old), json!("unknown")] {
+                stop["turnId"] = stale;
+                let reply = first.rpc("session.stop", stop.clone()).await;
+                assert_eq!(reply["result"], json!({"stopped":false}), "{reply}");
+            }
+            assert_eq!(session.sequence("main").unwrap(), before);
+            assert_eq!(
+                session.state("main").unwrap().turn_id.as_deref(),
+                Some(current.as_str())
+            );
+            stop["turnId"] = json!(current);
+            stop["reason"] = json!("stop this turn");
+        }
+        let reply = if named {
+            let mut held = dim_app_server::storage::timeline_testing::hold_publication(
+                id,
+                "main",
+                "stop/interrupt",
+            );
+            let call = first.send("session.stop", stop.clone()).await;
+            tokio::time::timeout(Duration::from_secs(10), held.arrived())
+                .await
+                .unwrap();
+            let duplicate = second.rpc("session.stop", stop).await;
+            assert_eq!(duplicate["result"], json!({"stopped":false}), "{duplicate}");
+            held.release();
+            first.response(call).await
+        } else {
+            first.rpc("session.stop", stop).await
+        };
+        let seq = reply["result"]["sequence"].as_u64().unwrap();
+        let notices: Vec<_> = first
+            .notices
+            .iter()
+            .filter(|n| {
+                n["method"] == "session.event"
+                    && n["params"]["sessionId"] == id
+                    && n["params"]["branchId"] == "main"
+            })
+            .map(|n| &n["params"]["event"])
+            .filter(|e| {
+                (e["type"] == "stop" && e["name"] == "interrupt")
+                    || (e["type"] == "turn"
+                        && e["name"] == "end"
+                        && e["data"]["turn_id"] == current)
+            })
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0]["name"], "interrupt");
+        assert_eq!(notices[1]["name"], "end");
+        assert!(
+            notices[0]["sequence"].as_u64().unwrap() < notices[1]["sequence"].as_u64().unwrap()
+        );
+        let expected = if named {
+            json!({"stopped":true,"sequence":seq})
+        } else {
+            json!({"sequence":seq})
+        };
+        assert_eq!(reply["result"], expected);
+        assert_ok(&second.rpc("session.idle", branch).await);
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let stops = events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+            .count();
+        assert_eq!(stops, 1);
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::TurnEnd(data) => Some((e.sequence, data)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends.len(), 3);
+        assert_eq!(ends[1].1.turn_id, current);
+        assert!(ends[1].0 <= seq);
+        assert!(
+            matches!(&ends[1].1.outcome, dim_agent_types::TurnOutcome::Cancelled { reason }
+            if reason == if named {"stop this turn"} else {"User interrupted the run."})
+        );
+        assert!(matches!(
+            ends[2].1.outcome,
+            dim_agent_types::TurnOutcome::Completed { .. }
+        ));
+        assert_ok(&second.rpc("session.close", json!({"sessionId":id})).await);
+        let closed = first
+            .rpc(
+                "session.stop",
+                json!({"sessionId":id,"branchId":"main","turnId":current}),
+            )
+            .await;
+        assert_eq!(
+            closed["error"]["data"]["appError"], "session_closed",
+            "{closed}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_stop_finishes_without_cancelling_or_waiting_for_manual_compaction() {
+    for running in [false, true] {
+        let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+        let gate = Arc::new(CompactionGate {
+            tools: Some(tools.clone()),
+            ..Default::default()
+        });
+        let server = launch_context(Some(gate.clone())).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd":std::env::temp_dir(),"tools":["hold"],
+                    "permissionPolicy":{"allowedTools":["hold"]},
+                    "model":{"provider":"mock","modelId":"initial"}
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        let branch = json!({"sessionId":id,"branchId":"main"});
+        assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+        let input =
+            |text: &str| json!({"sessionId":id,"branchId":"main","text":text,"mode":"queue"});
+        for _ in 0..3 {
+            assert_ok(
+                &client
+                    .rpc("session.submit", input(&"hello ".repeat(24)))
+                    .await,
+            );
+            assert_ok(&client.rpc("session.idle", branch.clone()).await);
+        }
+        assert_ok(&client.rpc("session.submit", input("tool:hold {}")).await);
+        settled("tool before compaction", tools.started()).await;
+        let turn = session.state("main").unwrap().turn_id.unwrap();
+        let compact = client.send("session.context.compact", branch.clone()).await;
+        loop {
+            let notice = client.notice("session.event").await;
+            let event = &notice["params"]["event"];
+            if event["type"] == "context" && event["name"] == "compact" {
+                break;
+            }
+        }
+        if running {
+            tools.add_permits(1);
+            settled("compaction in the turn", gate.ready.notified()).await;
+        }
+        assert_ok(&client.rpc("session.submit", input("next")).await);
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.rpc("session.stop", json!({"sessionId":id,"turnId":turn})),
+        )
+        .await
+        .expect("the turn must settle before manual compaction is released");
+        assert_eq!(stopped["result"]["stopped"], true, "{stopped}");
+        if !running {
+            settled("compaction after the turn", gate.ready.notified()).await;
+        }
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::TurnEnd(data)
+            if data.turn_id == turn
+                && matches!(data.outcome, dim_agent_types::TurnOutcome::Cancelled {..})))
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+                .count(),
+            4
+        );
+        gate.proceed.notify_one();
+        let result = client.response(compact).await;
+        assert_eq!(result["result"]["status"], "completed", "{result}");
+        assert_ok(&client.rpc("session.idle", branch).await);
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+                .count(),
+            5
+        );
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
     let server = launch_context(None).await;
     let agent = server.agent().unwrap();
@@ -337,6 +612,13 @@ async fn context_usage_tells_an_absent_line_from_an_ended_one() {
         )
         .await;
     assert_ok(&ended);
+    for params in [
+        json!({"sessionId":sid,"branchId":line}),
+        json!({"sessionId":sid,"branchId":line,"turnId":"gone"}),
+    ] {
+        let stop = client.rpc("session.stop", params).await;
+        assert_eq!(stop["error"]["data"]["appError"], "branch_ended", "{stop}");
+    }
     let usage = client
         .rpc(
             "session.context.usage",

@@ -1253,6 +1253,7 @@ impl Gateway {
                     "session.history",
                     "session.history.latestTurn",
                     "session.input.acrossBranches",
+                    "session.stop.turnId",
                     "session.submit.requireDefault",
                     "session.branches",
                 ]
@@ -2578,7 +2579,7 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2(!self.recovering && self.rpc.ready());
+                    s.cancel_v2();
                     self.release_interactions(&id);
                     return self.drive_v2(id);
                 }
@@ -2716,7 +2717,13 @@ impl Gateway {
             }
         }
         match work {
-            Work::PromptV2(id, action) => return self.action_v2(id, action),
+            Work::PromptV2(id, action) => {
+                #[cfg(feature = "testing")]
+                if matches!(action, prompts::Action::Command(..)) {
+                    crate::lookup_gate::pause(&format!("command-reply:{id}")).await;
+                }
+                return self.action_v2(id, action);
+            }
             Work::Suggestion(request, accepted) => self.suggestion(
                 &request.session_id,
                 &request.turn_id,
@@ -4314,8 +4321,9 @@ impl Gateway {
     }
 
     fn lost(&mut self) -> Result<(), Error> {
-        for id in self.closing.keys().cloned().collect::<Vec<_>>() {
-            self.finish_close(&id, Err(rpc::unavailable()))?;
+        let closing = self.closing.keys().cloned().collect::<HashSet<_>>();
+        for id in &closing {
+            self.finish_close(id, Err(rpc::unavailable()))?;
         }
 
         self.recovering = true;
@@ -4354,7 +4362,7 @@ impl Gateway {
                 reply.respond_with_error(rpc::unavailable())?;
             }
             if self.protocol == ProtocolVersion::V2
-                && let Some(update) = session.disconnected_v2()
+                && let Some(update) = session.disconnected_v2(closing.contains(&id))
             {
                 self.update_v2(&id, update)?;
             }

@@ -7,10 +7,10 @@ use v2::{SessionUpdate as Update, StopReason as Reason, ToolCallStatus as Status
 
 #[derive(Default)]
 pub(super) struct Activity {
-    pub(super) stop_pending: bool,
-    pub(super) cancelled_turn: Option<String>,
+    interrupted: bool,
+    pub(super) pending_manual: Option<u64>,
     pub(super) echoed: HashSet<String>,
-    pub(super) compacting: HashMap<u64, CompactionTrigger>,
+    pub(super) compacting: HashMap<u64, Option<u64>>,
     background: BTreeSet<String>,
     model: LastModel,
     deferred: Option<Reason>,
@@ -18,12 +18,23 @@ pub(super) struct Activity {
 }
 
 impl Activity {
-    fn finish_compaction(&mut self, start: Option<u64>) -> bool {
-        let trigger = start.and_then(|start| self.compacting.remove(&start));
-        if matches!(trigger, None | Some(CompactionTrigger::Manual)) {
-            self.stop_pending = false;
+    pub(super) fn manual(&self) -> Option<u64> {
+        self.compacting.values().flatten().copied().max()
+    }
+}
+
+impl Session {
+    fn finish_compaction(&mut self, start: Option<u64>, command: Option<u64>) -> bool {
+        let activity = &mut self.v2.activity;
+        let operation = start.and_then(|id| activity.compacting.remove(&id));
+        if command == activity.pending_manual {
+            activity.pending_manual = None;
         }
-        trigger.is_some()
+        if command.is_some() || operation.flatten().is_some() {
+            self.v2
+                .discard_compaction_stop(&self.projection.branch, |_| true);
+        }
+        operation.is_some()
     }
 }
 
@@ -100,9 +111,8 @@ impl Session {
             return Vec::new();
         }
         self.v2.activity.ended_through = sequence;
-        let activity = &mut self.v2.activity;
-        activity.stop_pending = false;
-        let cancelled = activity.cancelled_turn.take().as_deref() == Some(id);
+        let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
+            && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
@@ -150,7 +160,10 @@ impl Session {
         moved: bool,
     ) -> Vec<Update> {
         let active = self.active_v2();
-        self.projection.turn = turn;
+        if self.projection.turn != turn {
+            self.v2.activity.interrupted = false;
+            self.projection.turn = turn;
+        }
         let mut updates = Vec::new();
         let mut current = BTreeSet::new();
         for task in tasks {
@@ -174,7 +187,10 @@ impl Session {
     pub(in crate::gateway) fn switch_v2(&mut self) -> Option<Update> {
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
-        self.v2.activity = Activity::default();
+        let previous = std::mem::take(&mut self.v2.activity);
+        if previous.interrupted {
+            return self.settle_v2(Reason::Cancelled);
+        }
         if running {
             return self.settle_v2(failure(
                 "The default branch changed. Work is still running on the previous branch.",
@@ -267,20 +283,26 @@ impl Session {
             )),
             EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             EventContent::TurnStart(d) => {
-                activity.stop_pending = false;
+                activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
+            }
+            EventContent::StopInterrupt if projection.turn.is_some() => {
+                activity.interrupted = true;
             }
             EventContent::TurnEnd(d) => {
                 return self.end_v2(event.sequence, &d.turn_id, &d.outcome);
             }
+            EventContent::Compact => activity.pending_manual = Some(event.sequence),
             EventContent::CompactionStart(data) => {
-                if data.trigger == CompactionTrigger::Manual {
-                    activity.stop_pending = false;
-                }
-                activity.compacting.insert(event.sequence, data.trigger);
+                let manual = (data.trigger == CompactionTrigger::Manual).then(|| {
+                    data.command
+                        .or(activity.pending_manual.take())
+                        .unwrap_or(event.sequence)
+                });
+                activity.compacting.insert(event.sequence, manual);
             }
             EventContent::Compaction(d) => {
-                if !activity.finish_compaction(d.start) {
+                if !self.finish_compaction(d.start, d.command) {
                     return updates;
                 }
                 settled = Some(match &d.outcome {
@@ -289,8 +311,10 @@ impl Session {
                     _ => Reason::EndTurn,
                 });
             }
-            EventContent::CompactionSummary(d) if activity.finish_compaction(d.start) => {
-                settled = Some(Reason::EndTurn);
+            EventContent::CompactionSummary(d) => {
+                settled = self
+                    .finish_compaction(d.start, None)
+                    .then_some(Reason::EndTurn);
             }
             EventContent::ExecStarted(d) => {
                 let id = json!(["background", d.task_id]).to_string();
@@ -353,10 +377,26 @@ pub(in crate::gateway) async fn recover_gap(
         outstanding.remove(&sequence);
     }
     let original = child.events.len();
-    let through = child
+    let gap = child
         .events
         .first()
         .map_or(prepared.through, |e| e.sequence.saturating_sub(1));
+    let through = if prepared.turn.is_some()
+        && DisplayMode::negotiate(|feature| rpc.supports(feature)).is_transcript()
+    {
+        prepared.through
+    } else {
+        child
+            .events
+            .iter()
+            .rev()
+            .take_while(|event| event.sequence > after)
+            .find(|event| {
+                matches!(&event.content, EventContent::TurnEnd(end)
+                if matches!(end.outcome, TurnOutcome::Failed { .. }))
+            })
+            .map_or(gap, |event| event.sequence)
+    };
     while after < through {
         let query = Page {
             target: Target {
@@ -371,14 +411,14 @@ pub(in crate::gateway) async fn recover_gap(
         let next = page.next(after, Some(through)).map_err(cursor_error)?;
         for raw in page.events {
             let event = decode_native::<Event>(raw)?;
-            if start(&event).is_some_and(|sequence| outstanding.remove(&sequence))
-                || matches!(&event.content, EventContent::TurnEnd(_))
-                || matches!(
-                    &event.content,
-                    EventContent::ModelEnd(m)
-                        if matches!(&m.outcome, ModelOutputOutcome::Failed { .. })
-                )
-            {
+            let include = match &event.content {
+                EventContent::StopInterrupt => true,
+                _ if event.sequence > gap => false,
+                EventContent::TurnStart(_) | EventContent::TurnEnd(_) => true,
+                EventContent::ModelEnd(m) => matches!(m.outcome, ModelOutputOutcome::Failed { .. }),
+                _ => start(&event).is_some_and(|sequence| outstanding.remove(&sequence)),
+            };
+            if include {
                 child.events.push(event);
             }
         }
@@ -387,6 +427,7 @@ pub(in crate::gateway) async fn recover_gap(
     }
     if original != child.events.len() {
         child.events.sort_by_key(|event| event.sequence);
+        child.events.dedup_by_key(|event| event.sequence);
     }
     if same_instance {
         outstanding.clear();

@@ -26,9 +26,13 @@ impl Peer {
     }
 
     async fn connect_as(server: &RunningServer, agent_id: Option<String>) -> Self {
+        Self::connect_to(server.unix_path.clone().unwrap(), agent_id).await
+    }
+
+    async fn connect_to(endpoint: std::path::PathBuf, agent_id: Option<String>) -> Self {
         let native = dim_client::Client::connect_with_features(
             &dim_client::ConnectionConfig {
-                endpoint: server.unix_path.clone().unwrap(),
+                endpoint,
                 server: dim_client::Server {
                     program: "unused".into(),
                     embedded: false,
