@@ -211,6 +211,13 @@ mod native_flow {
             let comparison = format!(
                 "[Attached file: /fixture/notes.txt] with [/fixture/db.session-files/{id}/notes.txt]"
             );
+            let web = format!(
+                "[Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
+                 [Attached file: /tmp/projects]archive/db.session-files/{id}/a.txt]\n\
+                 [Attached file: /tmp/projects [old/db.session-files/{id}/b.txt]"
+            );
+            let labels =
+                "[Attached file: notes.txt]\n[Attached file: a.txt]\n[Attached file: b.txt]";
             let typed = format!(
                 "[setup](docs/setup.md) then read .session-files/{id}/notes.txt\n\
                 [typed](./.session-files/{id}/setup.md)\n{comparison}"
@@ -219,7 +226,7 @@ mod native_flow {
                 format!(
                     "[Image #1] [note](<blob:session-files/{id}/a b>)\n\
                     [Pasted text: /tmp/db.session-files/{id}/paste.txt (4 lines)]\n\
-                    [Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
+                    {web}\n\
                     file:///original\n@blob:session-files/{id}/paste.txt\n\
                     [setup](./.session-files/setup.md)\n{typed}"
                 ),
@@ -243,14 +250,14 @@ mod native_flow {
                     .to_string(),
                 format!(
                     "[Image #1] [note](<a b>)\n[Pasted text: paste.txt (4 lines)]\n\
-                 [Attached file: notes.txt]\nfile:///original\n@paste.txt\n\
+                 {labels}\nfile:///original\n@paste.txt\n\
                  [setup](./.session-files/setup.md)\n{typed}"
                 )
             );
             let legacy = format!(
                 "{comparison}\n[typed](/tmp/db.session-files/{id}/notes.txt)\n\
                  [Pasted text: /tmp/work [team]/db.session-files/{id}/paste.txt (4 lines)]\n\
-                 [Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
+                 {web}\n\
                  file:///original\n@blob:session-files/{id}/paste.txt"
             );
             plain.input = Some(dim_agent_types::UserInput {
@@ -261,7 +268,7 @@ mod native_flow {
                 plain.text,
                 format!(
                     "{comparison}\n[typed](/tmp/db.session-files/{id}/notes.txt)\n\
-                     [Pasted text: paste.txt (4 lines)]\n[Attached file: notes.txt]\n\
+                     [Pasted text: paste.txt (4 lines)]\n{labels}\n\
                      file:///original\n@paste.txt"
                 )
             );

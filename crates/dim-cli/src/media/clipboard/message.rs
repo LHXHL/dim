@@ -34,24 +34,33 @@ fn redact_storage_labels(mut text: String, history_missing: bool) -> String {
         while let Some(offset) = text[cursor..].find(prefix) {
             cursor += offset + prefix.len();
             let rest = &text[cursor..];
-            let end = if prefix == "[Attached file: " {
-                let mut depth = 1usize;
-                rest.split('\n').next().unwrap_or_default().find(|c| {
-                    match c {
-                        '[' => depth += 1,
-                        ']' => depth -= 1,
-                        _ => (),
-                    }
-                    depth == 0
-                })
+            let mut path = if prefix == "[Attached file: " {
+                let start = cursor - prefix.len();
+                if start != 0 && !text[..start].ends_with('\n') {
+                    continue;
+                }
+                let Some(path) = rest
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_suffix(suffix))
+                else {
+                    continue;
+                };
+                if let Some((_, trailing)) = path.split_once(']')
+                    && trailing
+                        .split('[')
+                        .skip(1)
+                        .any(|part| stored_name(part).is_some())
+                {
+                    continue;
+                }
+                path
             } else {
-                rest.find(suffix)
-            };
-            let mut path = match end {
-                Some(end) => &rest[..end],
-                None if prefix == "\n@" => rest,
-                None if prefix == "[Attached file: " => continue,
-                None => break,
+                match rest.split_once(suffix) {
+                    Some((path, _)) => path,
+                    None if prefix == "\n@" => rest,
+                    None => break,
+                }
             };
             if path.contains('\n') || (prefix == "](" && path.contains(char::is_whitespace)) {
                 continue;
