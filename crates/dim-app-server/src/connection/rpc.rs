@@ -24,9 +24,6 @@ impl Connection {
         use dim_agent_capabilities::agent_loop::{AgentLoop, LoopOperationError};
 
         let session = self.session(rpc, &params.session_id)?;
-        let reason = params
-            .reason
-            .unwrap_or_else(|| "User interrupted the run.".into());
         if let Some(submission_id) = params.submission_id {
             return self
                 .stop_submission(
@@ -35,7 +32,7 @@ impl Connection {
                     &params.session_id,
                     params.branch_id,
                     submission_id,
-                    reason,
+                    params.reason,
                     delivery,
                 )
                 .await;
@@ -45,6 +42,9 @@ impl Connection {
             None => self.unnamed_branch(&session)?,
         };
         let line = self.line_ended_aware(&session, &branch)?;
+        let reason = params
+            .reason
+            .unwrap_or_else(|| "User interrupted the run.".into());
         let Some(turn_id) = params.turn_id else {
             let sequence = line.context().stop(reason).await.map_err(|error| {
                 tracing::error!(%error, session_id=%params.session_id, "Session stop failed");
@@ -84,14 +84,24 @@ impl Connection {
     )]
     async fn stop_submission(
         self: &Arc<Self>,
-        _rpc: &RpcService,
+        rpc: &RpcService,
         session: &Session,
         session_id: &str,
         branch_id: Option<String>,
         submission_id: String,
-        _reason: String,
-        _delivery: Option<Arc<subscription::Delivery>>,
+        reason: Option<String>,
+        delivery: Option<Arc<subscription::Delivery>>,
     ) -> Result<Reply, RpcError> {
+        use dim_agent_capabilities::agent_loop::input_queue::{
+            ConditionalWithdrawal, withdraw_if_held,
+        };
+        use dim_agent_capabilities::timeline_tree::read::SubmissionMatch;
+
+        enum FoundSubmission {
+            Branch { branch: String, input_id: String },
+            Session(SubmissionMatch),
+        }
+
         let found = {
             let gate = self.hub.submission_gate(session_id, &submission_id);
             let _guard = gate.lock().await;
@@ -101,7 +111,10 @@ impl Connection {
                     line.context()
                         .lookup(submission_id.clone())
                         .await?
-                        .is_some()
+                        .map(|event| FoundSubmission::Branch {
+                            branch: branch.to_owned(),
+                            input_id: event.id.clone(),
+                        })
                 }
                 None => {
                     let tree = crate::agents::session_tree::tree(session)?;
@@ -111,25 +124,65 @@ impl Connection {
                         None,
                     )
                     .await?
-                    .is_some()
+                    .map(FoundSubmission::Session)
                 }
             };
-            if !found {
+            let Some(found) = found else {
                 self.record_cancelled_submission(session_id, &submission_id);
                 return Ok(Reply::StopTurn(StopTurnResult {
                     stopped: true,
                     outcome: Some(StopSubmissionOutcome::Refused),
                     sequence: None,
                 }));
-            }
+            };
             found
         };
-        let _ = found;
-        Ok(Reply::StopTurn(StopTurnResult {
-            stopped: false,
-            outcome: Some(StopSubmissionOutcome::None),
-            sequence: None,
-        }))
+
+        let (branch, input_id) = match found {
+            FoundSubmission::Branch { branch, input_id } => (branch, input_id),
+            FoundSubmission::Session(matched) => {
+                let row = matched.published().await?;
+                (row.position.branch_id, row.event.id.clone())
+            }
+        };
+        let line = match self.line(session, &branch) {
+            Ok(line) => line,
+            Err(_) if ended_head(session, &branch).unwrap_or(None).is_some() => {
+                return Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: false,
+                    outcome: Some(StopSubmissionOutcome::None),
+                    sequence: None,
+                }));
+            }
+            Err(error) => return Err(error),
+        };
+        let tree = crate::agents::session_tree::tree(session)?;
+        let withdrawal = match withdraw_if_held(&line, &tree, &input_id, reason).await {
+            Ok(withdrawal) => withdrawal,
+            Err(AgentError::BranchEnded(_)) => {
+                return Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: false,
+                    outcome: Some(StopSubmissionOutcome::None),
+                    sequence: None,
+                }));
+            }
+            Err(error) => return Err(RpcError::from(error)),
+        };
+        match withdrawal {
+            ConditionalWithdrawal::Deleted { sequence } => {
+                self.barrier(sequence, delivery, &rpc.unloading).await?;
+                Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: true,
+                    outcome: Some(StopSubmissionOutcome::Withdrawn),
+                    sequence: Some(sequence),
+                }))
+            }
+            ConditionalWithdrawal::NotHeld { .. } => Ok(Reply::StopTurn(StopTurnResult {
+                stopped: false,
+                outcome: Some(StopSubmissionOutcome::None),
+                sequence: None,
+            })),
+        }
     }
 }
 

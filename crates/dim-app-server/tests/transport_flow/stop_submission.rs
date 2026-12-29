@@ -273,3 +273,164 @@ async fn uncancelled_ordinary_submit_still_commits_after_disconnect() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_queued_submission_withdraws_and_follows_queue_edits() {
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools.clone()), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["hold"],
+                "permissionPolicy": {"allowedTools": ["hold"]},
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&session_id).unwrap();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": session_id}))
+            .await,
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "mode": "queue",
+                    "text": "tool:hold {}",
+                }),
+            )
+            .await,
+    );
+    settled("first turn holding tool", tools.started()).await;
+
+    let sub_a = uuid::Uuid::new_v4().to_string();
+    let first_queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_a,
+                "mode": "queue",
+                "text": "queued first",
+            }),
+        )
+        .await;
+    assert_ok(&first_queued);
+    let first_input_id = first_queued["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sub_b = uuid::Uuid::new_v4().to_string();
+    let second_queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "submissionId": sub_b,
+                "mode": "queue",
+                "text": "queued second",
+            }),
+        )
+        .await;
+    assert_ok(&second_queued);
+    let mut latest_b = second_queued["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for text in ["edited once", "edited twice"] {
+        let updated = client
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "inputId": latest_b,
+                    "user": {"content": [{"type": "text", "text": text}]},
+                }),
+            )
+            .await;
+        assert_eq!(updated["result"]["status"], "updated", "{updated}");
+        latest_b = updated["result"]["inputId"].as_str().unwrap().to_owned();
+    }
+
+    let withdrawn_a = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_a}),
+        )
+        .await;
+    assert_eq!(withdrawn_a["result"]["stopped"], true, "{withdrawn_a}");
+    assert_eq!(
+        withdrawn_a["result"]["outcome"], "withdrawn",
+        "{withdrawn_a}"
+    );
+    let seq_a = withdrawn_a["result"]["sequence"].as_u64().unwrap();
+
+    let repeat_a = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_a}),
+        )
+        .await;
+    assert_eq!(
+        repeat_a["result"],
+        json!({"stopped": false, "outcome": "none"}),
+        "{repeat_a}"
+    );
+    assert_eq!(session.sequence("main").unwrap(), seq_a);
+
+    let withdrawn_b = client
+        .rpc(
+            "session.stop",
+            json!({"sessionId": session_id, "submissionId": sub_b}),
+        )
+        .await;
+    assert_eq!(withdrawn_b["result"]["stopped"], true, "{withdrawn_b}");
+    assert_eq!(
+        withdrawn_b["result"]["outcome"], "withdrawn",
+        "{withdrawn_b}"
+    );
+    let seq_b = withdrawn_b["result"]["sequence"].as_u64().unwrap();
+
+    tools.add_permits(1);
+    session.idle("main").await.unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| {
+        event.sequence == seq_a
+            && matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == first_input_id)
+    }));
+    assert!(events.iter().any(|event| {
+        event.sequence == seq_b
+            && matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == latest_b)
+    }));
+    let turn_starts = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(turn_starts, 1, "withdrawn messages must not open new turns");
+    let withdraws = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::InputWithdraw(_)))
+        .count();
+    assert_eq!(
+        withdraws, 2,
+        "repeat stop on already-withdrawn input must not write an empty withdraw"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

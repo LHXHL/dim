@@ -374,6 +374,131 @@ enum SteerOrigin {
     Promoted,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalWithdrawal {
+    Deleted { sequence: u64 },
+    NotHeld { input_id: String, through: u64 },
+}
+
+async fn latest_replacement(
+    tree: &TimelineTree,
+    branch: &str,
+    input_id: &str,
+    through: u64,
+) -> Result<Option<String>> {
+    let mut current = input_id.to_owned();
+    let mut replaced = false;
+    loop {
+        let result = tree
+            .read(
+                branch.to_owned(),
+                dim_agent_runtime::TimelineQuery {
+                    scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                    from: None,
+                    through: Some(through),
+                    include_publishing: false,
+                    query: dim_agent_runtime::QuerySpec {
+                        filter: Some(dim_agent_runtime::QueryFilter::And {
+                            conditions: vec![
+                                dim_agent_runtime::QueryFilter::In {
+                                    value: dim_agent_runtime::QueryOperand::Field {
+                                        path: "kind".into(),
+                                    },
+                                    values: vec!["input/deleted".into()],
+                                },
+                                dim_agent_runtime::QueryFilter::In {
+                                    value: dim_agent_runtime::QueryOperand::Field {
+                                        path: "data.input_id".into(),
+                                    },
+                                    values: vec![current.clone().into()],
+                                },
+                            ],
+                        }),
+                        select: dim_agent_runtime::QuerySelect::Events,
+                        group_by: Vec::new(),
+                        pick: Some(dim_agent_runtime::QueryPick::First),
+                        order_by: Vec::new(),
+                    },
+                    page: Some(dim_agent_runtime::QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
+                    }),
+                },
+            )
+            .await?;
+        let dim_agent_runtime::QueryOutput::Events { events } = result.result else {
+            unreachable!("input deletion selects events");
+        };
+        let Some(row) = events.first() else {
+            return Ok(replaced.then_some(current));
+        };
+        let deleted = row.position.sequence;
+        let Some(next) = input_replacements(tree, branch, deleted)
+            .await?
+            .remove(&deleted)
+        else {
+            return Ok(replaced.then_some(current));
+        };
+        current = next;
+        replaced = true;
+    }
+}
+
+pub async fn withdraw_if_held(
+    line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
+    initial_input_id: &str,
+    reason: Option<String>,
+) -> Result<ConditionalWithdrawal> {
+    let queue = line.service::<InputQueue>()?;
+    let branch = queue.timeline.branch_id();
+    let mut input_id = initial_input_id.to_owned();
+    loop {
+        let through = queue.timeline.committed();
+        queue.wait_dispatched(through).await?;
+        let held = {
+            let state = queue.state.lock().unwrap();
+            !state.ending
+                && state.entries.iter().any(|entry| {
+                    entry.id == input_id
+                        && matches!(
+                            entry.kind,
+                            EntryKind::Input {
+                                released: false,
+                                ..
+                            }
+                        )
+                })
+        };
+        if !held {
+            queue.wait_published(through).await?;
+            if let Some(next) = latest_replacement(tree, &branch, &input_id, through).await? {
+                input_id = next;
+                continue;
+            }
+            return Ok(ConditionalWithdrawal::NotHeld { input_id, through });
+        }
+        let command = InputWithdrawData {
+            input_id: input_id.clone(),
+            reason: reason.clone(),
+            steer: None,
+        };
+        let sequence = {
+            let mut answers = queue.answers.lock().unwrap();
+            let drafts = vec![EventKind::InputWithdraw(command).into()];
+            let Some(events) = queue.timeline.append_at(through, drafts)? else {
+                continue;
+            };
+            answers.insert(events[0].sequence, None);
+            events[0].sequence
+        };
+        let (withdrawal, _) = queue.wait_withdrawal_answer(sequence).await?;
+        if let Withdrawal::Deleted { sequence } = withdrawal {
+            return Ok(ConditionalWithdrawal::Deleted { sequence });
+        }
+    }
+}
+
 #[rutis::service]
 impl InputQueue {
     pub async fn withdraw(&self, command: InputWithdrawData) -> Result<WithdrawalOutcome> {
@@ -476,6 +601,25 @@ impl InputQueue {
             return Ok(false);
         }
         refused.map_or(Ok(true), Err)
+    }
+
+    async fn wait_published(&self, through: u64) -> Result<()> {
+        let short = || {
+            self.timeline
+                .failure()
+                .map(AgentError::from)
+                .unwrap_or_else(|| AgentError::Closed("InputQueue".into()))
+        };
+        tokio::select! {
+            result = self.timeline.published(through) => match result {
+                Ok(()) => Ok(()),
+                Err(_) => Err(short()),
+            },
+            _ = self.lifecycle.cancelled() => match self.timeline.sequence() >= through {
+                true => Ok(()),
+                false => Err(short()),
+            },
+        }
     }
 
     async fn wait_dispatched(&self, through: u64) -> Result<()> {
@@ -811,6 +955,10 @@ impl InputQueue {
             answers.insert(events[0].sequence, None);
             break events[0].sequence;
         };
+        self.wait_withdrawal_answer(sequence).await
+    }
+
+    async fn wait_withdrawal_answer(&self, sequence: u64) -> Result<WithdrawalAnswer> {
         let _waiter = WithdrawalWaiter {
             queue: self,
             sequence,
