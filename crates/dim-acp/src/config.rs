@@ -525,7 +525,13 @@ impl Config {
         Ok((config, initial))
     }
 
-    pub(crate) async fn recover_model(rpc: &Rpc, id: &str, value: &str) -> Result<Self, Error> {
+    pub(crate) async fn recover_model(
+        rpc: &Rpc,
+        id: &str,
+        cwd: Option<&str>,
+        value: &str,
+        v2: bool,
+    ) -> Result<Self, Error> {
         let branch = if rpc.supports("session.branches") {
             let directory: dim_client::wire::BranchDirectory = rpc
                 .typed("session.branches", json!({"sessionId":id}))
@@ -537,7 +543,24 @@ impl Config {
             ROOT_BRANCH_ID.to_owned()
         };
         let mut config = Self::read(rpc, id, &branch, None).await?;
-        let model = SelectedModel::find(&config.models, value).ok_or_else(Error::invalid_params)?;
+        let model = if v2 {
+            config.v2_model(value)
+        } else {
+            SelectedModel::find(&config.models, value)
+        }
+        .ok_or_else(Error::invalid_params)?;
+        if let Some(cwd) = cwd
+            && rpc.supports("session.model.preview")
+        {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Preview<'a> {
+                cwd: &'a str,
+                model: &'a SelectedModel,
+            }
+            let args = crate::gateway::encode_native(Preview { cwd, model: &model })?;
+            rpc.call("session.model.preview", args).await?;
+        }
         let root = Self::update_model(rpc, id, ROOT_BRANCH_ID, &model, true).await;
         if branch == ROOT_BRANCH_ID {
             root?;
