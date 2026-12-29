@@ -5969,3 +5969,82 @@ async fn pack_guard_allows_tool_call_and_failed_overwrite_preserves_active_conte
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_plugin_installed_with_replace_updates_and_still_rejects_manifest_rename() {
+    ssh_stand_in();
+    let home = home();
+    let config = config(&home);
+    let (server, _, _) = start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let repo = home.join("replace-repo");
+    std::fs::create_dir_all(repo.join("skills")).unwrap();
+    std::fs::write(
+        repo.join("dim-plugin.json"),
+        r#"{"name":"custom-reviewer","skills":"skills"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("skills/one.md"),
+        "---\nname: review-v1\ndescription: v1\n---\n\nv1\n",
+    )
+    .unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "v1"]);
+
+    let url = format!("ssh://fixture{}", repo.display());
+    let installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"git": url}, "replace": "AutoReview"}),
+    )
+    .await;
+    assert_eq!(installed["result"]["name"], "AutoReview", "{installed}");
+    assert_eq!(installed["result"]["id"], "custom-reviewer", "{installed}");
+    assert_eq!(installed["result"]["enabled"], true, "{installed}");
+
+    std::fs::write(
+        repo.join("skills/two.md"),
+        "---\nname: review-v2\ndescription: v2\n---\n\nv2\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "v2"]);
+    let second = git(&repo, &["rev-parse", "HEAD"]);
+
+    let updated = call(
+        &mut client,
+        "plugin.update",
+        json!({"id": "custom-reviewer"}),
+    )
+    .await;
+    assert_eq!(updated["result"]["commit"], second.as_str(), "{updated}");
+    assert!(
+        recorded_dir(&home, "custom-reviewer")
+            .join("skills/two.md")
+            .is_file()
+    );
+
+    std::fs::write(
+        repo.join("dim-plugin.json"),
+        r#"{"name":"other-reviewer","skills":"skills"}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "rename"]);
+
+    let renamed = call(
+        &mut client,
+        "plugin.update",
+        json!({"id": "custom-reviewer"}),
+    )
+    .await;
+    assert_eq!(app_error(&renamed), "name_changed", "{renamed}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

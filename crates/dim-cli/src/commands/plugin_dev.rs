@@ -634,6 +634,7 @@ export default definePlugin({{\n\
                                 {
                                     "type": "command",
                                     "command": "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"",
+                                    "commandWindows": "cmd /c call \"%DIM_PLUGIN_ROOT%\\scripts\\guard.cmd\"",
                                     "onFailure": "block"
                                 }
                             ]
@@ -642,6 +643,7 @@ export default definePlugin({{\n\
                 }
             });
             let guard_sh = "#!/bin/sh\nexit 0\n".to_owned();
+            let guard_cmd = "@echo off\r\nexit /b 0\r\n".to_owned();
             vec![
                 (
                     "dim-plugin.json",
@@ -653,6 +655,7 @@ export default definePlugin({{\n\
                     format!("{}\n", serde_json::to_string_pretty(&hooks_json).unwrap()),
                 ),
                 ("scripts/guard.sh", guard_sh),
+                ("scripts/guard.cmd", guard_cmd),
             ]
         }
         _ => {
@@ -2780,6 +2783,14 @@ mod tests {
             .as_str()
             .unwrap();
         assert_eq!(command, "sh \"$DIM_PLUGIN_ROOT/scripts/guard.sh\"");
+        let command_windows = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["commandWindows"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            command_windows,
+            "cmd /c call \"%DIM_PLUGIN_ROOT%\\scripts\\guard.cmd\""
+        );
+        assert!(dir.join("scripts/guard.cmd").is_file());
 
         std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o600)).unwrap();
         let status = std::process::Command::new("sh")

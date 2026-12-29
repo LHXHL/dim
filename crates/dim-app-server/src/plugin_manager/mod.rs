@@ -902,7 +902,7 @@ impl Manager {
         }
         phase("check");
         let manifest = acquire::manifest_of(&staging)?;
-        if manifest.name != entry.name {
+        if manifest.name != entry.name && !self.is_slot_alias(&entry, &manifest) {
             return Err(PluginError::new(
                 "name_changed",
                 format!("the new commit names {:?}; install it again", manifest.name),
@@ -957,6 +957,11 @@ impl Manager {
         Ok(Value::Object(reply))
     }
 
+    fn is_slot_alias(&self, entry: &Installed, manifest: &Manifest) -> bool {
+        self.shipped(&entry.name).is_some()
+            && Manifest::read(&entry.dir).is_ok_and(|previous| previous.name == manifest.name)
+    }
+
     async fn update_optional(
         &self,
         entry: Installed,
@@ -995,7 +1000,7 @@ impl Manager {
         acquire::copy(shipped, &acquire::work_dir(&staging))?;
         phase("check");
         let manifest = acquire::manifest_of(&staging)?.require_version()?;
-        if manifest.name != entry.name {
+        if manifest.name != entry.name && !self.is_slot_alias(&entry, &manifest) {
             return Err(PluginError::new(
                 "name_changed",
                 format!(
