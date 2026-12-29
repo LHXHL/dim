@@ -566,8 +566,11 @@ impl State {
                     }
                 }
             } else {
-                self.submissions
-                    .retain(|r| !(r.released && r.input.as_deref() == Some(d.input_id.as_str())));
+                self.submissions.retain(|r| {
+                    !r.released
+                        || matches!(r.stop, SubmissionStop::InFlight(_))
+                        || r.input.as_deref() != Some(d.input_id.as_str())
+                });
             }
         }
         if let EventContent::InputApplied(d) = &event.content
@@ -579,8 +582,10 @@ impl State {
             r.released = true;
         }
         if let EventContent::InputConsumed(d) = &event.content {
-            self.submissions
-                .retain(|r| r.input.as_deref() != Some(d.input_id.as_str()));
+            self.submissions.retain(|r| {
+                !matches!(r.stop, SubmissionStop::Idle)
+                    || r.input.as_deref() != Some(d.input_id.as_str())
+            });
         }
         if let EventContent::Input(d) = &event.content
             && let Some(sid) = &d.submission_id
@@ -674,7 +679,8 @@ impl State {
     fn finish(&mut self, i: usize, result: Result<String, Error>) -> Result<(), Error> {
         let p = self.pending.remove(i);
         if result.is_err() {
-            self.submissions.retain(|r| r.token != p.token);
+            self.submissions
+                .retain(|r| r.token != p.token || matches!(r.stop, SubmissionStop::InFlight(_)));
         }
         p.done.cancel();
         if self.pending.is_empty() {
@@ -708,16 +714,19 @@ impl State {
         for receipt in self.awaiting_receipt.values_mut() {
             receipt.timed_out = true;
         }
-        for r in &mut self.submissions {
-            if matches!(r.stop, SubmissionStop::InFlight(_)) {
-                r.stop = SubmissionStop::Idle;
-                if let Some(p) = self.pending.iter_mut().find(|p| {
-                    p.token == r.token && matches!(p.stage, Stage::Held | Stage::Retry(_))
-                }) {
+        self.submissions.retain_mut(|r| {
+            if !matches!(r.stop, SubmissionStop::InFlight(_)) {
+                return true;
+            }
+            r.stop = SubmissionStop::Idle;
+            if let Some(p) = self.pending.iter_mut().find(|p| p.token == r.token) {
+                if matches!(p.stage, Stage::Held | Stage::Retry(_)) {
                     p.withdraw_failed.get_or_insert_with(stop_timed_out);
                 }
+                return true;
             }
-        }
+            r.released
+        });
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
             if p.operation().is_some() {
@@ -1083,7 +1092,11 @@ impl Gateway {
                             continue 'drive;
                         }
                     }
-                    Stage::Held | Stage::Retry(_) if cancelled && p.withdraw_failed.is_none() => {
+                    Stage::Held | Stage::Retry(_)
+                        if cancelled
+                            && p.withdraw_failed.is_none()
+                            && v.submissions.iter().any(|r| r.token == p.token) =>
+                    {
                         if !(closing
                             && p.key.is_some()
                             && v.awaiting_receipt.contains_key(&p.token))
@@ -1437,13 +1450,15 @@ impl Gateway {
                                 true,
                             ))
                         }
-                        Err(e) => {
-                            v.submissions[row].stop = SubmissionStop::Idle;
-                            Ok(Delivery::FailedWithdrawal(e, true))
-                        }
                         other => {
-                            v.submissions[row].stop = SubmissionStop::Idle;
-                            other
+                            if v.submissions[row].released
+                                || v.pending.iter().any(|p| p.token == token)
+                            {
+                                v.submissions[row].stop = SubmissionStop::Idle;
+                            } else {
+                                v.submissions.remove(row);
+                            }
+                            Ok(other.unwrap_or_else(|e| Delivery::FailedWithdrawal(e, true)))
                         }
                     };
                 }
@@ -1580,7 +1595,10 @@ impl Gateway {
                                 if (!p.sent && p.input.is_none())
                                     || (submitted && p.key.is_some() && !r.inserted)
                                 {
-                                    v.submissions.retain(|r| r.token != token);
+                                    v.submissions.retain(|r| {
+                                        r.token != token
+                                            || matches!(r.stop, SubmissionStop::InFlight(_))
+                                    });
                                 } else if let Some(row) =
                                     v.submissions.iter_mut().find(|row| row.token == token)
                                 {
@@ -1645,7 +1663,10 @@ impl Gateway {
                     Err(_) | Ok(Delivery::Missing) if p.input.is_some() => {
                         p.input.as_mut().unwrap().unchecked = true;
                         p.stage = Stage::Held;
-                        if !cancelled || p.withdraw_failed.is_some() {
+                        if !cancelled
+                            || p.withdraw_failed.is_some()
+                            || !v.submissions.iter().any(|r| r.token == token)
+                        {
                             self.retry_read(id.clone(), i);
                         }
                     }
