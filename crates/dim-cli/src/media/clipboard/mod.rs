@@ -208,9 +208,12 @@ mod native_flow {
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
             let id = "ea2630c7-a0b7-4ad7-8cea-d0b930f8236e";
+            let comparison = format!(
+                "[Attached file: /fixture/notes.txt] with [/fixture/db.session-files/{id}/notes.txt]"
+            );
             let typed = format!(
                 "[setup](docs/setup.md) then read .session-files/{id}/notes.txt\n\
-                [typed](./.session-files/{id}/setup.md)"
+                [typed](./.session-files/{id}/setup.md)\n{comparison}"
             );
             let mut plain = message::Message::new(
                 format!(
@@ -245,7 +248,7 @@ mod native_flow {
                 )
             );
             let legacy = format!(
-                "[typed](/tmp/db.session-files/{id}/notes.txt)\n\
+                "{comparison}\n[typed](/tmp/db.session-files/{id}/notes.txt)\n\
                  [Pasted text: /tmp/work [team]/db.session-files/{id}/paste.txt (4 lines)]\n\
                  [Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
                  file:///original\n@blob:session-files/{id}/paste.txt"
@@ -257,7 +260,7 @@ mod native_flow {
             assert_eq!(
                 plain.text,
                 format!(
-                    "[typed](/tmp/db.session-files/{id}/notes.txt)\n\
+                    "{comparison}\n[typed](/tmp/db.session-files/{id}/notes.txt)\n\
                      [Pasted text: paste.txt (4 lines)]\n[Attached file: notes.txt]\n\
                      file:///original\n@paste.txt"
                 )

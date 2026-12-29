@@ -34,20 +34,23 @@ fn redact_storage_labels(mut text: String, history_missing: bool) -> String {
         while let Some(offset) = text[cursor..].find(prefix) {
             cursor += offset + prefix.len();
             let rest = &text[cursor..];
-            if prefix == "[Attached file: " {
-                let line = rest.split('\n').next().unwrap_or_default();
-                let label = line.split(prefix).next().unwrap_or_default();
-                if let Some(len) = label
-                    .match_indices(']')
-                    .find_map(|(end, _)| stored_name(&label[..end]).map(|name| end - name.len()))
-                {
-                    text.replace_range(cursor..cursor + len, "");
-                }
-                continue;
-            }
-            let mut path = match rest.split_once(suffix) {
-                Some((path, _)) => path,
+            let end = if prefix == "[Attached file: " {
+                let mut depth = 1usize;
+                rest.split('\n').next().unwrap_or_default().find(|c| {
+                    match c {
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        _ => (),
+                    }
+                    depth == 0
+                })
+            } else {
+                rest.find(suffix)
+            };
+            let mut path = match end {
+                Some(end) => &rest[..end],
                 None if prefix == "\n@" => rest,
+                None if prefix == "[Attached file: " => continue,
                 None => break,
             };
             if path.contains('\n') || (prefix == "](" && path.contains(char::is_whitespace)) {
