@@ -216,7 +216,7 @@ mod native_flow {
                 format!(
                     "[Image #1] [note](<blob:session-files/{id}/a b>)\n\
                     [Pasted text: /tmp/db.session-files/{id}/paste.txt (4 lines)]\n\
-                    [Attached file: /tmp/db.session-files/{id}/notes.txt]\n\
+                    [Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
                     file:///original\n@blob:session-files/{id}/paste.txt\n\
                     [setup](./.session-files/setup.md)\n{typed}"
                 ),
@@ -242,6 +242,24 @@ mod native_flow {
                     "[Image #1] [note](<a b>)\n[Pasted text: paste.txt (4 lines)]\n\
                  [Attached file: notes.txt]\nfile:///original\n@paste.txt\n\
                  [setup](./.session-files/setup.md)\n{typed}"
+                )
+            );
+            let legacy = format!(
+                "[typed](/tmp/db.session-files/{id}/notes.txt)\n\
+                 [Pasted text: /tmp/work [team]/db.session-files/{id}/paste.txt (4 lines)]\n\
+                 [Attached file: /tmp/work [team]/db.session-files/{id}/notes.txt]\n\
+                 file:///original\n@blob:session-files/{id}/paste.txt"
+            );
+            plain.input = Some(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text { text: legacy }],
+            });
+            plain.prepare_text();
+            assert_eq!(
+                plain.text,
+                format!(
+                    "[typed](/tmp/db.session-files/{id}/notes.txt)\n\
+                     [Pasted text: paste.txt (4 lines)]\n[Attached file: notes.txt]\n\
+                     file:///original\n@paste.txt"
                 )
             );
             let mut message =

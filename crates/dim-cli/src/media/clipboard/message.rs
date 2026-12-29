@@ -19,7 +19,7 @@ fn stored_name(path: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn fallback_text(mut text: String) -> String {
+fn redact_storage_labels(mut text: String, history_missing: bool) -> String {
     for (prefix, suffix) in [
         ("[Pasted text: ", " lines)]"),
         ("[Attached file: ", "]"),
@@ -27,10 +27,24 @@ fn fallback_text(mut text: String) -> String {
         ("](<", ">)"),
         ("](", ")"),
     ] {
+        if !history_missing && prefix.starts_with("](") {
+            continue;
+        }
         let mut cursor = 0;
         while let Some(offset) = text[cursor..].find(prefix) {
             cursor += offset + prefix.len();
             let rest = &text[cursor..];
+            if prefix == "[Attached file: " {
+                let line = rest.split('\n').next().unwrap_or_default();
+                let label = line.split(prefix).next().unwrap_or_default();
+                if let Some(len) = label
+                    .match_indices(']')
+                    .find_map(|(end, _)| stored_name(&label[..end]).map(|name| end - name.len()))
+                {
+                    text.replace_range(cursor..cursor + len, "");
+                }
+                continue;
+            }
             let mut path = match rest.split_once(suffix) {
                 Some((path, _)) => path,
                 None if prefix == "\n@" => rest,
@@ -96,12 +110,13 @@ impl Message {
     }
 
     pub fn prepare_text(&mut self) {
-        self.text = match &self.input {
+        let text = match &self.input {
             Some(input) => {
                 crate::projection::user_lines(&input.content, |_, name| format!("[{name}]"))
             }
-            None => fallback_text(std::mem::take(&mut self.text)),
+            None => std::mem::take(&mut self.text),
         };
+        self.text = redact_storage_labels(text, self.input.is_none());
     }
 
     pub async fn load(
