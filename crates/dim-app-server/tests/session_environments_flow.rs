@@ -830,6 +830,139 @@ async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
+    enum Change {
+        Patch,
+        Metadata,
+        Omitted,
+    }
+    for (sizes, escaped, expected, exportable) in [
+        (vec![2_090_000], false, Change::Metadata, true),
+        (vec![2_100_000], false, Change::Omitted, true),
+        (vec![32_730; 10], false, Change::Patch, true),
+        (vec![32_730; 25], true, Change::Metadata, true),
+        (vec![32_730; 100], false, Change::Omitted, true),
+        (vec![32_730; 128], false, Change::Omitted, false),
+        (vec![32_730; 100], true, Change::Omitted, false),
+        (
+            vec![4_100_000, 31_000, 31_000],
+            false,
+            Change::Omitted,
+            true,
+        ),
+        (
+            vec![8_278_000, 31_000, 31_000],
+            false,
+            Change::Omitted,
+            false,
+        ),
+    ] {
+        let home = Home::new();
+        let mut read = Vec::new();
+        let mut edit = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let path = format!("asset{i}.js");
+            let text = if escaped {
+                "a\"".repeat(size / 2)
+            } else {
+                "x".repeat(size)
+            };
+            std::fs::write(
+                home.local_dir().join(&path),
+                format!("// generated\nconst old = '{text}';\n"),
+            )
+            .unwrap();
+            read.push(("read", json!({"path":path,"limit":1})));
+            edit.push((
+                "edit",
+                json!({
+                    "path":path,"edits":[{"oldText":"const old","newText":"const now"}]
+                }),
+            ));
+        }
+        let (model, _) = CapturingScriptedModel::new(vec![read, edit, vec![]]);
+        let server = launch_server(&home, model, false).await;
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd":home.local_dir(),"permissionPolicy":{"preset":"full-access"},
+                    "tools":["read","edit"]
+                }),
+            )
+            .await;
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let mut watch = Client::connect(&server).await;
+        let attached = watch.rpc("session.attach", json!({"sessionId":id})).await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        let (_, notice) = tokio::join!(
+            run_turn(&mut client, id, "rename variables"),
+            watch.next_notice(|msg| {
+                let event = &msg["params"]["event"];
+                event["name"] == "tool-result"
+                    && event["data"]["results"][0]["result"]["structuredContent"]["diff"]
+                        .is_string()
+            }),
+        );
+        drop(watch);
+        let live = &notice["params"]["event"];
+        let results = live["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), sizes.len());
+        for (i, item) in results.iter().enumerate() {
+            let fields = &item["result"]["structuredContent"];
+            let path = home.local_dir().join(format!("asset{i}.js"));
+            match expected {
+                Change::Omitted => assert!(fields.get("fileChange").is_none()),
+                Change::Patch | Change::Metadata => {
+                    let change = &fields["fileChange"];
+                    assert_eq!(change["path"], json!(path));
+                    assert_eq!(change["operation"], "modify");
+                    assert_eq!(
+                        change.get("hunks").is_some(),
+                        matches!(expected, Change::Patch)
+                    );
+                }
+            }
+            assert!(fields["diff"].as_str().unwrap().contains("const now"));
+            assert!(
+                std::fs::read(path)
+                    .unwrap()
+                    .starts_with(b"// generated\nconst now")
+            );
+        }
+        let after = live["sequence"].as_u64().unwrap() - 1;
+        let history = client
+            .rpc(
+                "session.history",
+                json!({
+                    "sessionId":id,"branchId":"main","limit":1,"after":after
+                }),
+            )
+            .await;
+        assert!(
+            history["result"]["events"][0] == *live,
+            "history differs from live event"
+        );
+        if exportable {
+            let export = client.rpc("session.export", json!({"sessionId":id})).await;
+            let events = export["result"]["archive"]["events"].as_array().unwrap();
+            let archived = events
+                .iter()
+                .find(|event| event["id"] == live["id"])
+                .unwrap();
+            assert!(
+                archived["data"] == live["data"],
+                "exported tool results differ from live results"
+            );
+        }
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_only_session_routes_tools_isolates_local_and_never_falls_back() {
     let home = Home::new();
     std::fs::write(home.local_dir().join("secret.txt"), "TOP_SECRET_LOCAL").unwrap();
@@ -905,6 +1038,25 @@ async fn remote_only_session_routes_tools_isolates_local_and_never_falls_back() 
         results[0]
     );
     assert!(!results[1].1, "{:?}", results[1]);
+    for (index, operation) in [(1, "add"), (2, "modify")] {
+        let change = &results[index].3.as_ref().unwrap()["fileChange"];
+        assert_eq!(change["path"], json!(home.worker_a().join("created.txt")));
+        assert_eq!(change["operation"], operation);
+        assert!(change["hunks"].is_string());
+    }
+    {
+        use dim_agent_types::{MessageContent, MessagePart};
+        let captured = requests.lock().unwrap();
+        let messages = &captured.last().unwrap().messages;
+        for result in &results[1..=2] {
+            assert!(messages.iter().any(|message| {
+                matches!(&message.content, MessageContent::Parts(parts)
+                    if parts.iter().any(|part| matches!(part, MessagePart::ToolResult {
+                        content: ToolContent::Text(text), structured_content: None, ..
+                    } if text == &result.2)))
+            }));
+        }
+    }
     assert!(!home.local_dir().join("created.txt").exists());
     assert_eq!(
         std::fs::read_to_string(home.worker_a().join("created.txt")).unwrap(),

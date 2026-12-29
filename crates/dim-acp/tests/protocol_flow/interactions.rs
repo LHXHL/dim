@@ -1768,6 +1768,35 @@ async fn a_permission_on_another_branch_gets_one_outcome_for_its_subject() {
 }
 
 #[tokio::test]
+async fn file_changes_follow_a_write_permission_on_another_branch() {
+    let (mut h, mut c) = client(true, json!({})).await;
+    let mut request = approval("call", "write", json!({}));
+    request["branchId"] = json!("other");
+    c.notice("approval.request", request);
+    let shown = h.frame().await;
+    assert_eq!(shown["method"], PERMISSION);
+    h.respond(&shown, selected("allow_once")).await;
+    c.answer("approval.respond", json!({})).await;
+    c.resolve_on("other", "approval-call", "allow");
+    let mut end = result(12, "call");
+    end["data"]["results"][0]["result"]["structuredContent"] =
+        json!({"fileChange":{"path":"/file","operation":"add"}});
+    c.event("other", end);
+    let done = &h.frame().await["params"]["update"];
+    assert_eq!(
+        done["toolCallId"],
+        shown["params"]["subject"]["toolCall"]["toolCallId"]
+    );
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["content"][0]["content"]["text"], "done");
+    assert_eq!(
+        done["content"][1]["changes"],
+        json!([{"path":"/file","operation":"add"}])
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn a_permission_before_the_switch_snapshot_joins_the_same_tool_afterwards() {
     let (mut h, mut c) = client(true, json!({})).await;
     c.event(

@@ -99,75 +99,160 @@ fn image(image: v2::ImageContent, available: &mut usize) -> v2::ToolCallContent 
     block
 }
 
-fn visible(
-    block: &ToolContentBlock,
-    missing: &str,
-    available: &mut usize,
-) -> Option<v2::ToolCallContent> {
-    match block {
-        ToolContentBlock::Text { text: value } => {
-            Some(text(preview(&ToolContent::Text(value.clone()))))
+fn requires_verbatim(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    component.ends_with(['.', ' '])
+        || matches!(
+            stem.as_str(),
+            "AUX" | "CON" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
+        )
+        || matches!(
+            stem.strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT")),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+
+fn file_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    if raw.starts_with('/') {
+        return Some(raw.to_owned());
+    }
+    let verbatim = raw.strip_prefix(r"\\?\");
+    let path = match verbatim.and_then(|s| s.split_at_checked(4)) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case(r"UNC\") => format!(r"\\{rest}"),
+        _ => verbatim.unwrap_or(raw).to_owned(),
+    };
+    let drive = matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+    );
+    let unc = path
+        .strip_prefix(r"\\")
+        .and_then(|s| s.split_once('\\'))
+        .is_some_and(|(host, share)| {
+            !host.is_empty() && !share.starts_with('\\') && !share.is_empty()
+        });
+    if !drive && !unc {
+        return None;
+    }
+    if verbatim.is_some()
+        && (path.encode_utf16().count() >= 260 || path.split('\\').any(requires_verbatim))
+    {
+        return Some(raw.to_owned());
+    }
+    Some(path)
+}
+
+fn git_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in path.bytes() {
+        match b {
+            b'"' | b'\\' => write!(out, "\\{}", b as char).unwrap(),
+            7..=13 => {
+                out.push_str([r"\a", r"\b", r"\t", r"\n", r"\v", r"\f", r"\r"][(b - 7) as usize])
+            }
+            b' '..=b'~' => out.push(b as char),
+            _ => write!(out, "\\{b:03o}").unwrap(),
         }
-        ToolContentBlock::Image { source } => match &source.data {
-            Some(data) => Some(image(
-                v2::ImageContent::new(data, &source.media_type),
-                available,
-            )),
-            None if source.file_id.is_some() => Some(text(missing)),
-            None => None,
-        },
+    }
+    if out == path {
+        out
+    } else {
+        format!("\"{out}\"")
     }
 }
 
-fn visible_blocks(blocks: &[ToolContentBlock], missing: &str) -> Vec<v2::ToolCallContent> {
-    let mut available = IMAGE_BUDGET;
-    blocks
-        .iter()
-        .filter_map(|b| visible(b, missing, &mut available))
-        .collect()
+fn file_diff(change: &Value) -> Option<v2::ToolCallContent> {
+    let path = file_path(change.get("path")?.as_str()?)?;
+    let (entry, mode) = match change.get("operation")?.as_str()? {
+        "add" => (v2::DiffChange::add(path.as_str()), "new file mode 100644\n"),
+        "modify" => (v2::DiffChange::modify(path.as_str()), ""),
+        _ => return None,
+    };
+    let Some(hunks) = change.get("hunks") else {
+        return Some(v2::Diff::new(vec![entry]).into());
+    };
+    let hunks = hunks.as_str().filter(|h| h.starts_with("@@ "))?;
+    let name = git_path(&path);
+    let tab = if path.contains(' ') { "\t" } else { "" };
+    let new = format!("{name}{tab}");
+    let old = if mode.is_empty() { &new } else { "/dev/null" };
+    let patch = format!("diff --git {name} {name}\n{mode}--- {old}\n+++ {new}\n{hunks}");
+    Some(v2::Diff::patch(patch, vec![entry]).into())
 }
 
-fn content(result: &ToolContent) -> Vec<v2::ToolCallContent> {
+#[derive(Clone)]
+pub(in crate::gateway) struct Output {
+    content: Vec<v2::ToolCallContent>,
+    files: Vec<(usize, String, String)>,
+    available: usize,
+}
+
+fn render(result: &ToolContent, diff: Option<v2::ToolCallContent>, missing: &str) -> Output {
+    let mut available = IMAGE_BUDGET;
+    let mut files = Vec::new();
+    let mut content = Vec::new();
     match result {
-        ToolContent::Text(_) => vec![text(preview(result))],
-        ToolContent::Blocks(blocks) => visible_blocks(blocks, "[Loading image…]"),
+        ToolContent::Text(_) => content.push(text(preview(result))),
+        ToolContent::Blocks(blocks) => {
+            if let Some(diff) = &diff {
+                available =
+                    available.saturating_sub(serde_json::to_vec(diff).expect("diff is JSON").len());
+            }
+            for block in blocks {
+                match block {
+                    ToolContentBlock::Text { text: value } => {
+                        content.push(text(preview(&ToolContent::Text(value.clone()))))
+                    }
+                    ToolContentBlock::Image { source } => {
+                        if let Some(file) = &source.file_id {
+                            files.push((content.len(), file.clone(), source.media_type.clone()));
+                            content.push(text(missing));
+                        } else if let Some(data) = &source.data {
+                            content.push(image(
+                                v2::ImageContent::new(data, &source.media_type),
+                                &mut available,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    content.extend(diff);
+    Output {
+        content,
+        files,
+        available,
     }
 }
 
 impl ImageRead {
     pub(in crate::gateway) fn interrupted(self) -> Option<Update> {
-        let Self::Tool(call, blocks) = self else {
+        let Self::Tool(call, output) = self else {
             return None;
         };
-        let output = visible_blocks(&blocks, UNAVAILABLE_IMAGE);
-        Some(Update::ToolCallUpdate((*call).content(output)))
+        Some(Update::ToolCallUpdate((*call).content(output.content)))
     }
 }
 
-pub(super) async fn loaded_result(
-    rpc: &Rpc,
-    id: &str,
-    call: Call,
-    blocks: Vec<ToolContentBlock>,
-) -> Update {
-    let mut available = IMAGE_BUDGET;
-    let mut files = Vec::new();
-    let mut output = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        match block {
-            ToolContentBlock::Image {
-                source:
-                    dim_agent_types::ImageSource {
-                        file_id: Some(file),
-                        media_type,
-                        ..
-                    },
-            } => {
-                files.push((output.len(), file, media_type));
-                output.push(text(OVERSIZED_IMAGE));
-            }
-            block => output.extend(visible(&block, UNAVAILABLE_IMAGE, &mut available)),
-        }
+pub(super) async fn loaded_result(rpc: &Rpc, id: &str, call: Call, result: Output) -> Update {
+    let Output {
+        content: mut output,
+        files,
+        mut available,
+    } = result;
+    for &(index, ..) in &files {
+        output[index] = text(OVERSIZED_IMAGE);
     }
     let fallback = Update::ToolCallUpdate(call.clone().content(output.clone()));
     let overhead = serde_json::to_vec(&v2::UpdateSessionNotification::new(id, fallback))
@@ -271,7 +356,8 @@ impl Tools {
             && let Some((status, result)) = self.exits.remove(&(r.branch.clone(), task.clone()))
         {
             let patch = Call::new(r.call.tool_call_id.clone()).status(status);
-            r.call.apply_update(patch.content(content(&result.content)));
+            let output = render(&result.content, None, "[Loading image…]");
+            r.call.apply_update(patch.content(output.content));
         }
     }
 
@@ -482,96 +568,109 @@ impl Tools {
                 .map(|(id, r)| (id.clone(), r.turn.clone())),
             _ => None,
         };
-        let mut apply =
-            |turn: &str, mut patch: Call, result: Option<&ToolResult>| {
-                let key = patch.tool_call_id.to_string();
-                if self.finished.contains_key(&key)
-                    || view != View::Current && !self.records.contains_key(&key)
-                {
+        let mut apply = |turn: &str, mut patch: Call, result: Option<&ToolResult>| {
+            let key = patch.tool_call_id.to_string();
+            if self.finished.contains_key(&key)
+                || view != View::Current && !self.records.contains_key(&key)
+            {
+                return;
+            }
+            let r = self
+                .records
+                .entry(key.clone())
+                .or_insert_with(|| Record::new(branch, turn, &patch));
+            if terminal(&r.call) {
+                return;
+            }
+            if sequence != 0 && r.sequence >= sequence {
+                if !patch.raw_input.is_value() || r.call.raw_input.is_value() {
                     return;
                 }
-                let r = self
-                    .records
-                    .entry(key.clone())
-                    .or_insert_with(|| Record::new(branch, turn, &patch));
-                if terminal(&r.call) {
-                    return;
-                }
-                if sequence != 0 && r.sequence >= sequence {
-                    if !patch.raw_input.is_value() || r.call.raw_input.is_value() {
-                        return;
-                    }
-                    patch.status = Default::default();
-                }
-                if matches!(event, EventContent::ToolUseStart(_)) && r.call.name.is_value() {
-                    return;
-                }
+                patch.status = Default::default();
+            }
+            if matches!(event, EventContent::ToolUseStart(_)) && r.call.name.is_value() {
+                return;
+            }
 
-                if let EventContent::ExecStarted(start) = event {
-                    r.deferred = matches!(view, View::Switching(_)) && r.task.is_none();
-                    r.task = Some(start.task_id.clone());
-                    if r.call.name.is_value() {
-                        patch.title = Default::default();
-                        patch.kind = Default::default();
-                    }
-                } else if matches!(event, EventContent::ToolResult(_)) {
-                    if r.unlinked_exec()
-                        && patch.status.value() == Some(&Status::Completed)
-                        && let Some(data) = result.and_then(|r| r.structured_content.as_ref())
-                        && data.get("type").and_then(Value::as_str) == Some("running")
-                        && let Some(task) = data.get("taskId").and_then(Value::as_str)
-                    {
-                        r.task = Some(task.to_owned());
-                        r.deferred = matches!(view, View::Switching(_));
-                    }
-                    if r.task.is_some() {
-                        patch = patch.status(Status::InProgress);
-                    }
+            if let EventContent::ExecStarted(start) = event {
+                r.deferred = matches!(view, View::Switching(_)) && r.task.is_none();
+                r.task = Some(start.task_id.clone());
+                if r.call.name.is_value() {
+                    patch.title = Default::default();
+                    patch.kind = Default::default();
                 }
-                let exit = r
-                    .task
-                    .as_ref()
-                    .and_then(|task| self.exits.remove(&(r.branch.clone(), task.clone())));
-                let result = if let Some((status, result)) = &exit {
-                    patch = patch.status(status.clone());
-                    Some(result)
-                } else {
-                    result
-                };
-                if let Some(result) = result.map(|r| &r.content) {
-                    if terminal(&patch)
-                    && let ToolContent::Blocks(blocks) = result
-                    && blocks.iter().any(
-                        |b| matches!(b,ToolContentBlock::Image{source} if source.file_id.is_some()),
-                    )
+            } else if matches!(event, EventContent::ToolResult(_)) {
+                if r.unlinked_exec()
+                    && patch.status.value() == Some(&Status::Completed)
+                    && let Some(data) = result.and_then(|r| r.structured_content.as_ref())
+                    && data.get("type").and_then(Value::as_str) == Some("running")
+                    && let Some(task) = data.get("taskId").and_then(Value::as_str)
                 {
+                    r.task = Some(task.to_owned());
+                    r.deferred = matches!(view, View::Switching(_));
+                }
+                if r.task.is_some() {
+                    patch = patch.status(Status::InProgress);
+                }
+            }
+            let exit = r
+                .task
+                .as_ref()
+                .and_then(|task| self.exits.remove(&(r.branch.clone(), task.clone())));
+            let result = if let Some((status, result)) = &exit {
+                patch = patch.status(status.clone());
+                Some(result)
+            } else {
+                result
+            };
+            if let Some(result) = result {
+                let diff = if matches!(event, EventContent::ToolResult(_))
+                    && patch.status.value() == Some(&Status::Completed)
+                    && matches!(
+                        r.call.name.value().map(String::as_str),
+                        Some("write" | "edit")
+                    ) {
+                    result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|data| file_diff(data.get("fileChange")?))
+                } else {
+                    None
+                };
+                let missing = if terminal(&patch) {
+                    UNAVAILABLE_IMAGE
+                } else {
+                    "[Loading image…]"
+                };
+                let output = render(&result.content, diff, missing);
+                if terminal(&patch) && !output.files.is_empty() {
                     r.sequence = r.sequence.max(sequence);
                     r.before_history = None;
                     r.call.apply_update(patch.clone());
                     let call = if self.replay { r.call.clone() } else { patch };
-                    r.call=r.call.clone().content(visible_blocks(blocks,UNAVAILABLE_IMAGE));
-                    images.push((key, ImageRead::Tool(Box::new(call),blocks.clone())));
+                    r.call = r.call.clone().content(output.content.clone());
+                    images.push((key, ImageRead::Tool(Box::new(call), output)));
                     return;
                 }
-                    patch = patch.content(content(result));
-                }
-                if view == View::Recovering
-                    && r.unlinked_exec()
-                    && patch.status.value() == Some(&Status::Completed)
-                {
-                    r.before_history = Some(Box::new(patch));
-                    return;
-                }
-                if r.task.is_some() || terminal(&patch) {
-                    r.before_history = None;
-                }
-                r.sequence = r.sequence.max(sequence);
-                if let Some(update) = r.change(patch, self.replay)
-                    && (!r.deferred || terminal(&r.call))
-                {
-                    updates.push(update);
-                }
-            };
+                patch = patch.content(output.content);
+            }
+            if view == View::Recovering
+                && r.unlinked_exec()
+                && patch.status.value() == Some(&Status::Completed)
+            {
+                r.before_history = Some(Box::new(patch));
+                return;
+            }
+            if r.task.is_some() || terminal(&patch) {
+                r.before_history = None;
+            }
+            r.sequence = r.sequence.max(sequence);
+            if let Some(update) = r.change(patch, self.replay)
+                && (!r.deferred || terminal(&r.call))
+            {
+                updates.push(update);
+            }
+        };
         match event {
             EventContent::TurnEnd(d) => return self.finish_turn(branch, &d.turn_id, &d.outcome),
             EventContent::ToolUseStart(d) => apply(

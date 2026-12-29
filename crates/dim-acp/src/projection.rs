@@ -1191,6 +1191,34 @@ mod tests {
     }
 
     #[test]
+    fn file_change_metadata_does_not_change_v1_updates() {
+        let render = |structured: Value| {
+            let mut p = Projection::new("main", "/work", false);
+            p.event(&event(json!({
+                "id":"calls","sequence":1,"create_at":1,"type":"step","name":"tool-call",
+                "data":{"turn_id":"t","request_id":"r","calls":[
+                    {"id":"w","name":"write","input":{"path":"a","content":"new"}},
+                    {"id":"e","name":"edit","input":{"path":"a","oldText":"new","newText":"end"}}
+                ]}
+            })));
+            let updates = p.event(&event(json!({
+                "id":"done","sequence":2,"create_at":1,"type":"step","name":"tool-result",
+                "data":{"turn_id":"t","request_id":"r","results":[
+                    {"call_id":"w","result":{"content":"wrote","structuredContent":structured}},
+                    {"call_id":"e","result":{"content":"edited","structuredContent":structured}}
+                ]}
+            })));
+            assert_eq!(updates.len(), 2);
+            serde_json::to_vec(&updates).unwrap()
+        };
+        let mut fields = json!({"diff":"--- /dev/null\n+++ a\n@@ -0,0 +1,1 @@\n+new"});
+        let before = render(fields.clone());
+        fields["fileChange"] =
+            json!({"operation":"add","path":"/remote/a","hunks":"@@ -0,0 +1 @@\n+new\n"});
+        assert_eq!(render(fields), before);
+    }
+
+    #[test]
     fn a_blank_parameter_is_absent_but_a_present_one_keeps_its_edges() {
         let input = json!({"path":" src/parser.rs ","command":"  echo  hi  ","title":"   "});
         assert_eq!(argument(&input, "path"), Some(" src/parser.rs "));

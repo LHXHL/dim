@@ -1267,6 +1267,263 @@ fn definitions_match_the_ts_tool_contracts() {
     assert!(item_properties["newText"].get("maxLength").is_none());
 }
 
+fn apply_change(workspace: &Workspace, before: Option<&[u8]>, result: &ToolResult) {
+    let change = &structured(result)["fileChange"];
+    let target = workspace.path("file");
+    assert_eq!(change["path"], json!(target));
+    let expected = workspace.bytes("file");
+    let old = if let Some(bytes) = before {
+        assert_eq!(change["operation"], "modify");
+        workspace.put("file", bytes);
+        "a/file"
+    } else {
+        assert_eq!(change["operation"], "add");
+        fs::remove_file(target).unwrap();
+        "/dev/null"
+    };
+    let hunks = change["hunks"].as_str().expect("exact file change");
+    workspace.put(
+        "change.patch",
+        format!("--- {old}\n+++ b/file\n{hunks}").as_bytes(),
+    );
+    let output = std::process::Command::new("git")
+        .current_dir(&workspace.root)
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "apply",
+            "--whitespace=nowarn",
+            "change.patch",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(workspace.bytes("file"), expected);
+}
+
+#[tokio::test]
+async fn file_change_hunks_apply_to_the_original_bytes() {
+    for (before, tool, input) in [
+        (None, "write", json!({"content":"héllo\r\nworld"})),
+        (Some(""), "write", json!({"content":"first\n"})),
+        (Some("last\n"), "write", json!({"content":""})),
+        (Some("old"), "write", json!({"content":"old\n"})),
+        (Some("old\n"), "write", json!({"content":"old"})),
+        (Some("b\na\n"), "write", json!({"content":"a\na\n"})),
+        (Some("b\na\n"), "edit", json!({"oldText":"b","newText":"a"})),
+        (Some("a\na\na\n"), "write", json!({"content":"b\na\n"})),
+        (
+            Some("b\na\n1\n2\n3\n4\n5\n6\n7\n8\nb\na\n"),
+            "write",
+            json!({"content":"a\na\na\n1\n2\n3\n4\n5\n6\n7\n8\na\na\n"}),
+        ),
+        (
+            Some("a\na\n1\n2\n3\n4\n5\n6\n7\n8\nb\na\n"),
+            "write",
+            json!({"content":"a\n1\n2\n3\n4\n5\n6\n7\n8\na\na\n"}),
+        ),
+        (
+            Some("one\r\ntwo\r\n"),
+            "write",
+            json!({"content":"one\nthree\n"}),
+        ),
+        (
+            Some("one\rtwo\r"),
+            "write",
+            json!({"content":"one\rthree\r"}),
+        ),
+        (Some("\u{feff}old\r\n"), "write", json!({"content":"new\n"})),
+        (
+            Some("old"),
+            "edit",
+            json!({"oldText":"old","newText":"new"}),
+        ),
+        (
+            Some("old\r\nend"),
+            "edit",
+            json!({"oldText":"old","newText":"a\nb"}),
+        ),
+        (
+            Some("\u{feff}old\r\nsecond\nlast\r"),
+            "edit",
+            json!({"oldText":"old","newText":"new"}),
+        ),
+        (
+            Some("old\r\n1\n2\n3\n4\n5\n6\n7\n8\nlast"),
+            "edit",
+            json!({"edits":[
+                {"oldText":"old","newText":"a\nb"}, {"oldText":"last","newText":"end\n"}
+            ]}),
+        ),
+    ] {
+        let workspace = Workspace::new();
+        let reads = branch();
+        if let Some(text) = before {
+            workspace.put("file", text.as_bytes());
+            ok(&workspace.read(&reads, "file").await);
+        }
+        let mut args = input;
+        args["path"] = json!("file");
+        let result = workspace.call(&reads, tool, args).await;
+        let verb = if tool == "write" { "Wrote" } else { "Edited" };
+        assert_eq!(ok(&result), format!("{verb} file"));
+        if before.is_none() {
+            assert_eq!(
+                structured(&result)["diff"],
+                "--- /dev/null\n+++ file\n@@ -0,0 +1,2 @@\n+héllo\n+world"
+            );
+        }
+        if tool == "edit" && before == Some("old") {
+            assert_eq!(structured(&result)["diff"], "@@ -1,1 +1,1 @@\n-old\n+new");
+        }
+        apply_change(&workspace, before.map(str::as_bytes), &result);
+    }
+}
+
+#[tokio::test]
+async fn file_changes_bound_each_file_and_the_complete_hunks_independently() {
+    const LIMIT: usize = 64 * 1024;
+    let prefix = "a\n1\n2\n3\n4\n";
+    let file = |len: usize| format!("{prefix}{}", "x".repeat(len - prefix.len()));
+    for (old, replacement, new) in [
+        (LIMIT, "b", LIMIT),
+        (LIMIT + 1, "", LIMIT),
+        (LIMIT, "bb", LIMIT + 1),
+    ] {
+        let workspace = Workspace::new();
+        let reads = branch();
+        let before = file(old);
+        workspace.put("file", before.as_bytes());
+        ok(&workspace.read(&reads, "file").await);
+        let result = workspace.edit(&reads, "file", "a", replacement).await;
+        assert_eq!(ok(&result), "Edited file");
+        assert_eq!(workspace.bytes("file").len(), new);
+        if old == LIMIT && new == LIMIT {
+            apply_change(&workspace, Some(before.as_bytes()), &result);
+        } else {
+            assert_eq!(
+                structured(&result)["fileChange"],
+                json!({
+                    "path":workspace.path("file"),"operation":"modify"
+                })
+            );
+        }
+    }
+
+    for size in [LIMIT, LIMIT + 1] {
+        let workspace = Workspace::new();
+        let content = "x".repeat(size - "@@ -0,0 +1 @@\n+\n".len()) + "\n";
+        let result = workspace
+            .call(&branch(), "write", json!({"path":"file","content":content}))
+            .await;
+        ok(&result);
+        let change = &structured(&result)["fileChange"];
+        if size == LIMIT {
+            assert_eq!(change["hunks"].as_str().unwrap().len(), size);
+            apply_change(&workspace, None, &result);
+        } else {
+            assert_eq!(
+                change,
+                &json!({"path":workspace.path("file"),"operation":"add"})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rewrites_omit_hunks_when_unmatched_lines_alone_exceed_the_limit() {
+    let p = "const p = 1;\n";
+    let q = "const q = 2;\n";
+    for common in [0, 1] {
+        let workspace = Workspace::new();
+        let reads = branch();
+        let before = p.repeat(5000 - common) + &q.repeat(common);
+        let after = p.repeat(common) + &q.repeat(5000 - common);
+        workspace.put("file", before.as_bytes());
+        ok(&workspace.read(&reads, "file").await);
+        let result = workspace
+            .call(&reads, "write", json!({"path":"file","content":after}))
+            .await;
+        ok(&result);
+        assert_eq!(workspace.bytes("file"), after.as_bytes());
+        assert_eq!(
+            structured(&result)["fileChange"],
+            json!({"path":workspace.path("file"),"operation":"modify"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_unchanged_binary_and_non_utf8_files_keep_only_the_change_identity() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    for content in ["", "a\0b"] {
+        let result = workspace
+            .call(&reads, "write", json!({"path":"file","content":content}))
+            .await;
+        ok(&result);
+        assert_eq!(
+            structured(&result)["fileChange"],
+            json!({
+                "path":workspace.path("file"), "operation":"add"
+            })
+        );
+        fs::remove_file(workspace.path("file")).unwrap();
+    }
+    let rejected = workspace.edit(&reads, "file", "old", "old").await;
+    assert_eq!(code(&rejected), "no_change");
+    assert!(!structured(&rejected).contains_key("fileChange"));
+    for (bytes, edits) in [
+        (
+            b"old".to_vec(),
+            json!([
+                {"oldText":"old","newText":"new"},
+                {"oldText":"new","newText":"old"}
+            ]),
+        ),
+        (
+            [vec![0xff, 0xfe], utf16le("old")].concat(),
+            json!([{"oldText":"old","newText":"new"}]),
+        ),
+    ] {
+        workspace.put("file", &bytes);
+        ok(&workspace.read(&reads, "file").await);
+        for result in [
+            workspace.edits(&reads, "file", edits).await,
+            workspace
+                .call(&reads, "write", json!({"path":"file","content":"old"}))
+                .await,
+        ] {
+            ok(&result);
+            assert_eq!(
+                structured(&result)["fileChange"],
+                json!({
+                    "path":workspace.path("file"),"operation":"modify"
+                })
+            );
+        }
+        assert_eq!(workspace.bytes("file"), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_change_follows_the_target_of_a_symlink() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("file", b"old");
+    std::os::unix::fs::symlink("file", workspace.path("link")).unwrap();
+    ok(&workspace.read(&reads, "link").await);
+    let result = workspace.edit(&reads, "link", "old", "new").await;
+    assert_eq!(ok(&result), "Edited link");
+    assert_eq!(structured(&result)["path"], "link");
+    apply_change(&workspace, Some(b"old"), &result);
+}
+
 #[tokio::test]
 async fn write_comparisons_stay_bounded_without_limiting_the_mutation() {
     let workspace = Workspace::new();
@@ -1286,6 +1543,12 @@ async fn write_comparisons_stay_bounded_without_limiting_the_mutation() {
         )
         .await;
     ok(&result);
+    assert_eq!(
+        structured(&result)["fileChange"],
+        json!({
+            "path":workspace.path("large.txt"),"operation":"modify"
+        })
+    );
     assert_eq!(workspace.bytes("large.txt"), b"small\n");
     assert!(
         structured(&result)["diff"].is_null(),
@@ -5419,6 +5682,10 @@ mod toolhost {
         assert!(
             endpoint_home.join("tilde-target.txt").exists(),
             "the bytes land under the fs host home: {ran:?}"
+        );
+        assert_eq!(
+            structured(&ran)["fileChange"]["path"],
+            json!(endpoint_home.join("tilde-target.txt"))
         );
         let _ = std::fs::remove_dir_all(&root);
     }

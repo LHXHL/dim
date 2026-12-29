@@ -3,6 +3,7 @@ use super::super::file_reads::{
 };
 #[cfg(unix)]
 use super::NewFile;
+use super::change::{DIFF_MAX_BYTES, FileChange, Operation, exact_hunks};
 use super::codec;
 use super::edit::unified_diff;
 use super::{
@@ -19,8 +20,6 @@ use std::{
     path::Path,
 };
 use tokio_util::sync::CancellationToken;
-
-const WRITE_DIFF_MAX_BYTES: usize = 64 * 1024;
 
 pub(super) fn definition() -> Value {
     json!({
@@ -313,9 +312,9 @@ fn write_locked(
             Err(conflict) => return done(conflict),
         };
         Cancelled::check(cancel)?;
-        let before = if bytes.len() <= WRITE_DIFF_MAX_BYTES {
+        let before = if bytes.len() <= DIFF_MAX_BYTES {
             match codec::decode_text(&bytes, &binding) {
-                Ok(text) => Some(text),
+                Ok(text) => Some((bytes, text)),
                 Err(error) => return done(error.into_result()),
             }
         } else {
@@ -331,15 +330,32 @@ fn write_locked(
             bom: Bom::None,
             eol: codec::detect_eol(content),
         };
-        (binding, Some(String::new()), content.to_owned())
+        (
+            binding,
+            Some((Vec::new(), String::new())),
+            content.to_owned(),
+        )
     };
     let bytes = match codec::encode_text(&text, &binding) {
         Ok(bytes) => bytes,
         Err(error) => return done(error.into_result()),
     };
     Cancelled::check(cancel)?;
+    let change = FileChange {
+        path,
+        operation: if exists {
+            Operation::Modify
+        } else {
+            Operation::Add
+        },
+        hunks: before
+            .as_ref()
+            .and_then(|(raw, _)| exact_hunks(&binding.encoding, raw, &bytes)),
+    };
+    Cancelled::check(cancel)?;
     let diff = before
-        .filter(|before| before.len().saturating_add(text.len()) <= WRITE_DIFF_MAX_BYTES)
+        .map(|(_, text)| text)
+        .filter(|before| before.len().saturating_add(text.len()) <= DIFF_MAX_BYTES)
         .map(|before| {
             format!(
                 "--- {}\n+++ {display}\n{}",
@@ -347,7 +363,7 @@ fn write_locked(
                 unified_diff(&before.replace("\r\n", "\n"), &text.replace("\r\n", "\n")),
             )
         })
-        .filter(|diff| diff.len() <= WRITE_DIFF_MAX_BYTES);
+        .filter(|diff| diff.len() <= DIFF_MAX_BYTES);
     Cancelled::check(cancel)?;
     if let Target::Path(target_path) = &target
         && let Some(parent) = target_path.parent()
@@ -383,7 +399,13 @@ fn write_locked(
                 warning.unwrap_or_default()
             )
         },
-        json!({ "path": display, "bytesWritten": bytes.len(), "revision": hex(&raw_revision), "diff": diff }),
+        json!({
+            "path": display,
+            "bytesWritten": bytes.len(),
+            "revision": hex(&raw_revision),
+            "diff": diff,
+            "fileChange": change,
+        }),
         display,
     );
     let binding = TextFileBinding {

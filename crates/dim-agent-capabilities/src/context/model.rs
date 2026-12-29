@@ -286,8 +286,8 @@ impl io::Write for SerializedSize {
     }
 }
 
-fn size(value: &impl serde::Serialize) -> u64 {
+pub(crate) fn size(value: &impl serde::Serialize) -> u64 {
     let mut size = SerializedSize(0);
-    serde_json::to_writer(&mut size, value).expect("model request parts serialize");
+    serde_json::to_writer(&mut size, value).expect("JSON value serializes");
     size.0
 }
