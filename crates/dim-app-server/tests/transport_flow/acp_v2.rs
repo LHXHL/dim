@@ -1928,8 +1928,8 @@ async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
         "{response}"
     );
     let target = format!("{p2}/alpha");
-    tokio::time::timeout(
-        Duration::from_secs(3),
+    settled(
+        "config_option_update after fork catch-up",
         peer.wait_update(|u| {
             u["sessionUpdate"] == "config_option_update"
                 && u["configOptions"].as_array().is_some_and(|opts| {
@@ -1938,16 +1938,14 @@ async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
                 })
         }),
     )
-    .await
-    .expect("expected config_option_update after fork catch-up");
-    tokio::time::timeout(
-        Duration::from_secs(3),
+    .await;
+    settled(
+        "session_info_update after fork catch-up",
         peer.wait_update(|u| {
             u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed during MCP bind"
         }),
     )
-    .await
-    .expect("expected session_info_update after fork catch-up");
+    .await;
 
     peer.ok("session/list", json!({"cwd": cwd})).await;
     peer.finish().await;
