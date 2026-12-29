@@ -1090,8 +1090,7 @@ fn format_exception(exception: &Exception<'_>, code: &str) -> String {
     if name == "TypeError"
         && message == "not a function"
         && let Some(location) = primary
-        && let Some(source_line) = lines.get(location.line.saturating_sub(1))
-        && let Some(tool_name) = direct_tools_call_name(source_line, location.col)
+        && let Some(tool_name) = direct_tools_call_name(code, &lines, location)
     {
         let quoted = serde_json::to_string(&tool_name).expect("string serializes");
         message = format!(
@@ -1327,97 +1326,259 @@ fn excerpt_line(line: &str, col: Option<usize>, max_chars: usize) -> String {
     format!("{prefix}{}{suffix}", &line[slice_start..slice_end])
 }
 
-fn direct_tools_call_name(line: &str, col: Option<usize>) -> Option<String> {
-    let bytes = line.as_bytes();
-    let mut search_from = 0;
-    while let Some(offset) = line[search_from..].find("tools") {
-        let start = search_from + offset;
-        search_from = start + 5;
-        if start > 0 {
-            let prev = bytes[start - 1];
-            if is_js_ident_continue(prev) || prev == b'.' {
-                continue;
-            }
+struct DirectToolsCallSpan {
+    start: usize,
+    end: usize,
+    name: String,
+}
+
+fn direct_tools_call_name(code: &str, lines: &[&str], location: UserLocation) -> Option<String> {
+    let source_line = *lines.get(location.line.saturating_sub(1))?;
+    let line_start = source_line.as_ptr() as usize - code.as_ptr() as usize;
+    let (target_start, target_end) = match location.col {
+        Some(column) => {
+            let offset = line_start + column.saturating_sub(1).min(source_line.len());
+            (offset, offset)
         }
-        let mut cursor = start + 5;
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
+        None => (line_start, line_start + source_line.len()),
+    };
+
+    let bytes = code.as_bytes();
+    let mut index = 0;
+    let mut paren_depth = 0usize;
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut open_calls: Vec<(usize, usize)> = Vec::new();
+    let mut spans: Vec<DirectToolsCallSpan> = Vec::new();
+
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            index = skip_js_line_comment(bytes, index + 2);
+            continue;
         }
-        let (name, after_prop) = match bytes.get(cursor) {
-            Some(&b'.') => {
-                cursor += 1;
-                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                    cursor += 1;
-                }
-                let name_start = cursor;
-                if !bytes.get(cursor).is_some_and(|b| is_js_ident_start(*b)) {
-                    continue;
-                }
-                cursor += 1;
-                while bytes.get(cursor).is_some_and(|b| is_js_ident_continue(*b)) {
-                    cursor += 1;
-                }
-                (&line[name_start..cursor], cursor)
+        if bytes[index..].starts_with(b"/*") {
+            index = skip_js_block_comment(bytes, index + 2);
+            continue;
+        }
+        match bytes[index] {
+            b'\'' | b'"' => {
+                index = skip_quoted_js_string(bytes, index);
             }
-            Some(&b'[') => {
-                cursor += 1;
-                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                    cursor += 1;
+            b'`' => {
+                index = advance_template_static(bytes, index + 1, &mut template_braces);
+            }
+            b'{' => {
+                if let Some(depth) = template_braces.last_mut() {
+                    *depth += 1;
                 }
-                let Some(&quote @ (b'"' | b'\'')) = bytes.get(cursor) else {
-                    continue;
-                };
-                cursor += 1;
-                let name_start = cursor;
-                while let Some(&byte) = bytes.get(cursor) {
-                    if byte == quote || byte == b'\\' {
-                        break;
+                index += 1;
+            }
+            b'}' => {
+                if let Some(depth) = template_braces.last_mut() {
+                    if *depth == 0 {
+                        template_braces.pop();
+                        index = advance_template_static(bytes, index + 1, &mut template_braces);
+                    } else {
+                        *depth -= 1;
+                        index += 1;
                     }
-                    cursor += 1;
+                } else {
+                    index += 1;
                 }
-                if bytes.get(cursor) != Some(&quote) {
-                    continue;
-                }
-                let name = &line[name_start..cursor];
-                cursor += 1;
-                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                    cursor += 1;
-                }
-                if bytes.get(cursor) != Some(&b']') {
-                    continue;
-                }
-                (name, cursor + 1)
             }
-            _ => continue,
-        };
-        if name.is_empty()
-            || matches!(
-                name,
-                "list" | "search" | "schema" | "call" | "then" | "toJSON"
-            )
-        {
-            continue;
-        }
-        let mut paren = after_prop;
-        while bytes.get(paren).is_some_and(u8::is_ascii_whitespace) {
-            paren += 1;
-        }
-        if bytes.get(paren) != Some(&b'(') {
-            continue;
-        }
-        if let Some(column) = col {
-            let leading = line[..start]
-                .trim_end_matches(|ch: char| ch.is_ascii_whitespace())
-                .len();
-            let start_col = leading + 1;
-            let end_col = paren + 1;
-            if column < start_col || column > end_col {
-                continue;
+            b'(' => {
+                paren_depth += 1;
+                index += 1;
+            }
+            b')' => {
+                if let Some(&(span_idx, open_depth)) = open_calls.last()
+                    && open_depth == paren_depth
+                {
+                    spans[span_idx].end = index;
+                    open_calls.pop();
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+                index += 1;
+            }
+            b't' if bytes[index..].starts_with(b"tools") => {
+                if let Some((name, open_paren)) = parse_direct_tools_callee(bytes, index) {
+                    paren_depth += 1;
+                    let span_idx = spans.len();
+                    spans.push(DirectToolsCallSpan {
+                        start: direct_tools_span_start(bytes, index),
+                        end: bytes.len().saturating_sub(1),
+                        name,
+                    });
+                    open_calls.push((span_idx, paren_depth));
+                    index = open_paren + 1;
+                } else {
+                    index += 1;
+                }
+            }
+            _ => {
+                index += 1;
             }
         }
-        return Some(name.to_owned());
     }
-    None
+
+    spans
+        .into_iter()
+        .rev()
+        .find(|span| span.start <= target_end && target_start <= span.end)
+        .map(|span| span.name)
+}
+
+fn skip_js_line_comment(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() {
+        if matches!(bytes[index], b'\n' | b'\r')
+            || bytes[index..].starts_with("\u{2028}".as_bytes())
+            || bytes[index..].starts_with("\u{2029}".as_bytes())
+        {
+            break;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn skip_js_block_comment(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"*/") {
+            return index + 2;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+fn skip_js_trivia(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+        } else if bytes[index..].starts_with(b"//") {
+            index = skip_js_line_comment(bytes, index + 2);
+        } else if bytes[index..].starts_with(b"/*") {
+            index = skip_js_block_comment(bytes, index + 2);
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn skip_quoted_js_string(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            byte if byte == quote => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn advance_template_static(
+    bytes: &[u8],
+    mut index: usize,
+    template_braces: &mut Vec<usize>,
+) -> usize {
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'`' => return index + 1,
+            b'$' if bytes.get(index + 1) == Some(&b'{') => {
+                template_braces.push(0);
+                return index + 2;
+            }
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn direct_tools_span_start(bytes: &[u8], tools_start: usize) -> usize {
+    let mut start = tools_start;
+    while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+        start -= 1;
+    }
+    if start >= 5
+        && &bytes[start - 5..start] == b"await"
+        && (start == 5 || (!is_js_ident_continue(bytes[start - 6]) && bytes[start - 6] != b'.'))
+    {
+        start -= 5;
+    }
+    start
+}
+
+fn parse_direct_tools_callee(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if is_js_ident_continue(prev) || prev == b'.' {
+            return None;
+        }
+    }
+    if bytes
+        .get(start + 5)
+        .is_some_and(|b| is_js_ident_continue(*b))
+    {
+        return None;
+    }
+    let cursor = skip_js_trivia(bytes, start + 5);
+    let (name, after_prop) = match bytes.get(cursor) {
+        Some(&b'.') => {
+            let name_start = skip_js_trivia(bytes, cursor + 1);
+            if !bytes.get(name_start).is_some_and(|b| is_js_ident_start(*b)) {
+                return None;
+            }
+            let mut name_end = name_start + 1;
+            while bytes
+                .get(name_end)
+                .is_some_and(|b| is_js_ident_continue(*b))
+            {
+                name_end += 1;
+            }
+            let name = std::str::from_utf8(&bytes[name_start..name_end]).ok()?;
+            (name, name_end)
+        }
+        Some(&b'[') => {
+            let quote_pos = skip_js_trivia(bytes, cursor + 1);
+            let Some(&quote @ (b'"' | b'\'')) = bytes.get(quote_pos) else {
+                return None;
+            };
+            let name_start = quote_pos + 1;
+            let mut name_end = name_start;
+            while let Some(&byte) = bytes.get(name_end) {
+                if byte == quote || byte == b'\\' {
+                    break;
+                }
+                name_end += 1;
+            }
+            if bytes.get(name_end) != Some(&quote) {
+                return None;
+            }
+            let close_bracket = skip_js_trivia(bytes, name_end + 1);
+            if bytes.get(close_bracket) != Some(&b']') {
+                return None;
+            }
+            let name = std::str::from_utf8(&bytes[name_start..name_end]).ok()?;
+            (name, close_bracket + 1)
+        }
+        _ => return None,
+    };
+    if name.is_empty()
+        || matches!(
+            name,
+            "list" | "search" | "schema" | "call" | "then" | "toJSON"
+        )
+    {
+        return None;
+    }
+    let open_paren = skip_js_trivia(bytes, after_prop);
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    Some((name.to_owned(), open_paren))
 }
 
 fn is_js_ident_start(byte: u8) -> bool {
