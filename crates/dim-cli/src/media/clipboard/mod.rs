@@ -215,7 +215,12 @@ mod native_flow {
                 .into(),
                 false,
             );
-            plain.files.push(("note".into(), paths[1].clone()));
+            plain.files.push(crate::media::attachments::SentFile {
+                block: 0,
+                byte_offset: 0,
+                link: "note".into(),
+                path: paths[1].clone(),
+            });
             assert!(plain.write(&board));
             let items = board.pasteboardItems().unwrap();
             assert_eq!(items.len(), 1);
@@ -229,7 +234,7 @@ mod native_flow {
             );
             let mut message =
                 message::Message::new("Compare [Image #1] with the note".into(), true);
-            message.files.push(("note".into(), paths[1].clone()));
+            message.files = plain.files;
             message.images.push(("public.png", png.into_inner()));
             assert!(message.write(&board));
             let items = board.pasteboardItems().unwrap();

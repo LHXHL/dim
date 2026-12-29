@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::StatefulWidgetRef;
 use xai_ratatui_textarea::{ElementId, ElementKind, TextArea, TextAreaState};
 
-use crate::media::attachments::{MAX_IMAGES, file_link};
+use crate::media::attachments::{MAX_IMAGES, SentFile, file_link};
 use crate::model::session::DraftPart;
 use crate::ui::i18n::{t, tf};
 use crate::ui::render::markdown::{Cell, cells_to_ansi};
@@ -50,7 +50,7 @@ pub enum Outcome {
     SubmitDraft {
         text: String,
         parts: Vec<DraftPart>,
-        files: Vec<(String, std::path::PathBuf)>,
+        files: Vec<SentFile>,
     },
     Shell {
         command: String,
@@ -482,11 +482,7 @@ impl Composer {
         self.insert_message(input, &[]);
     }
 
-    pub(super) fn insert_message(
-        &mut self,
-        input: dim_agent_types::UserInput,
-        files: &[(String, std::path::PathBuf)],
-    ) {
+    pub(super) fn insert_message(&mut self, input: dim_agent_types::UserInput, files: &[SentFile]) {
         self.skill_query_start = None;
         let mut files = files.iter().peekable();
         let mut previous_text = false;
@@ -499,26 +495,28 @@ impl Composer {
                     if previous_text {
                         self.area.insert_str("\n");
                     }
-                    let mut rest = text.as_str();
-                    while let Some((link, path)) = files.peek()
-                        && let Some((before, after)) = rest.split_once(link)
+                    let mut at = 0;
+                    while let Some(file) = files.peek()
+                        && file.block == index
+                        && let Some(before) = text.get(at..file.byte_offset)
+                        && text[file.byte_offset..].starts_with(&file.link)
                     {
                         self.area.insert_str(before);
                         let label = format!(
                             "[{}]",
-                            path.file_name().unwrap_or_default().to_string_lossy()
+                            file.path.file_name().unwrap_or_default().to_string_lossy()
                         );
                         self.insert_token(
                             label,
-                            link.clone(),
+                            file.link.clone(),
                             None,
-                            Some(path.clone()),
+                            Some(file.path.clone()),
                             String::new(),
                         );
-                        rest = after;
+                        at = file.byte_offset + file.link.len();
                         files.next();
                     }
-                    self.area.insert_str(rest);
+                    self.area.insert_str(&text[at..]);
                     previous_text = true;
                 }
                 block => {
@@ -1317,6 +1315,10 @@ impl Composer {
             if files.is_empty() {
                 return Outcome::Submit(expanded);
             }
+            let leading = expanded.len() - expanded.trim_start().len();
+            for file in &mut files {
+                file.byte_offset -= leading;
+            }
             parts = vec![DraftPart::Text(expanded.trim().to_owned())];
         }
         Outcome::SubmitDraft {
@@ -1326,10 +1328,7 @@ impl Composer {
         }
     }
 
-    fn parts(
-        &self,
-        files: &mut Vec<(String, std::path::PathBuf)>,
-    ) -> Result<Vec<DraftPart>, String> {
+    fn parts(&self, files: &mut Vec<SentFile>) -> Result<Vec<DraftPart>, String> {
         let text = self.area.text();
         let mut elements: Vec<_> = self.area.elements().to_vec();
         elements.sort_by_key(|e| e.range.start);
@@ -1399,14 +1398,21 @@ impl Composer {
                                     DraftPart::Block(image.block())
                                 }
                                 Ok(crate::media::images::Item::Text(_)) => {
-                                    DraftPart::Text(token.content.clone())
+                                    typed.push_str(&token.content);
+                                    at = element.range.end;
+                                    continue;
                                 }
                                 Err(error) => return Err(format!("{}: {error}", token.label)),
                             }
                         }
                         (None, Some(path)) => {
                             if !token.content.is_empty() && path.is_file() {
-                                files.push((token.content.clone(), path.clone()));
+                                files.push(SentFile {
+                                    block: parts.len(),
+                                    byte_offset: typed.len(),
+                                    link: token.content.clone(),
+                                    path: path.clone(),
+                                });
                             }
                             typed.push_str(&token.content);
                             at = element.range.end;
@@ -2220,6 +2226,29 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_copied_file_does_not_convert_an_identical_typed_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("notes.txt");
+        std::fs::write(&note, "plain").unwrap();
+        let link = format!("[notes.txt]({})", note.display());
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, &format!("  文 {link} then "));
+        attach(&mut c, &[note]).unwrap();
+        let Outcome::SubmitDraft { parts, files, .. } = c.submit() else {
+            panic!("expected a file draft");
+        };
+        let input = crate::model::session::submission::prepared_user(&parts);
+        c.insert_message(input, &files);
+        assert_eq!(c.display_text(), format!("文 {link} then [notes.txt]"));
+        c.handle_key(key(KeyCode::Backspace));
+        typed(&mut c, "edited");
+        assert_eq!(
+            c.submit(),
+            Outcome::Submit(format!("文 {link} then edited"))
+        );
+    }
+
+    #[test]
     fn files_and_long_pastes_submit_as_ordered_parts() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("shot.png");
@@ -2353,7 +2382,14 @@ mod tests {
             Outcome::SubmitDraft {
                 text: format!("{link} {link}"),
                 parts: vec![DraftPart::Text(format!("{link} {link}"))],
-                files: vec![(link, image.clone()); 2],
+                files: [0, link.len() + 1]
+                    .map(|byte_offset| SentFile {
+                        block: 0,
+                        byte_offset,
+                        link: link.clone(),
+                        path: image.clone(),
+                    })
+                    .into(),
             }
         );
         let image = crate::media::images::from_bytes(std::fs::read(&image).unwrap()).unwrap();
@@ -2714,7 +2750,20 @@ mod tests {
             Outcome::SubmitDraft {
                 text: text.clone(),
                 parts: vec![DraftPart::Text(text)],
-                files: vec![(first, notes), (second, main)],
+                files: vec![
+                    SentFile {
+                        block: 0,
+                        byte_offset: 5,
+                        link: first.clone(),
+                        path: notes
+                    },
+                    SentFile {
+                        block: 0,
+                        byte_offset: 6 + first.len(),
+                        link: second,
+                        path: main
+                    },
+                ],
             }
         );
         typed(&mut c, "!ls @s");

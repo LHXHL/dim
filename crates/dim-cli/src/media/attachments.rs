@@ -1,5 +1,13 @@
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentFile {
+    pub block: usize,
+    pub byte_offset: usize,
+    pub link: String,
+    pub path: PathBuf,
+}
+
 pub const COMPLETION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(60);
 
 pub async fn complete(

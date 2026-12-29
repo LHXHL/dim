@@ -1,4 +1,5 @@
 use dim_agent_types::{AgentEvent, EventKind, ReferencedAttachments, UserInput};
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 fn clipboard_text(mut text: String) -> String {
@@ -39,7 +40,7 @@ pub(crate) struct Message {
     #[cfg(target_os = "macos")]
     media: bool,
     pub input: Option<UserInput>,
-    pub files: Vec<(String, PathBuf)>,
+    pub files: Vec<crate::media::attachments::SentFile>,
     pub revision: Option<isize>,
     #[cfg(target_os = "macos")]
     pub images: Vec<(&'static str, Vec<u8>)>,
@@ -228,7 +229,7 @@ impl Message {
             .files
             .iter()
             .filter(|_| self.media)
-            .map(|(_, path)| path)
+            .map(|file| &file.path)
             .chain(self.exports.iter().map(|(_, path)| path))
         {
             let Ok(url) = url::Url::from_file_path(path) else {

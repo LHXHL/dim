@@ -358,7 +358,7 @@ struct App {
     clipboard: Option<ClipboardRead>,
     copying: Option<tokio::sync::oneshot::Receiver<CopiedMessage>>,
     copied: Option<CopiedMessage>,
-    sent_files: HashMap<String, Vec<(String, PathBuf)>>,
+    sent_files: HashMap<String, Vec<crate::media::attachments::SentFile>>,
     image_read: Option<ImageRead>,
     terminal_clipboard: bool,
     clipboard_reads: u64,
