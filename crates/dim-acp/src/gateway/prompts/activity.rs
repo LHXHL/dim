@@ -451,6 +451,11 @@ impl Session {
         }
         self.snapshot(None)
     }
+    fn background(&self) -> Vec<v2::BackgroundWork> {
+        let mut background = self.v2.tools.background();
+        background.extend(self.v2.subagents.background());
+        background
+    }
     pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
         let running = self.active_v2();
         if let Some(reported) = &mut self.v2.close_report {
@@ -459,7 +464,7 @@ impl Session {
             }
             *reported = CloseReport::Idle;
         }
-        let background = self.v2.tools.background();
+        let background = self.background();
         Some(Update::StateUpdate(
             if running && self.v2.activity.requires_action {
                 v2::StateUpdate::RequiresAction(
@@ -495,6 +500,22 @@ impl Session {
             updates.extend(self.background_changed());
         }
         updates
+    }
+
+    pub(in crate::gateway) fn subagent_updates(
+        &mut self,
+        root: &str,
+        event: &Event,
+    ) -> Vec<subagents::Sent> {
+        let before = self.v2.subagents.background();
+        let mut sent = Vec::new();
+        self.v2.subagents.event(root, event, &mut sent);
+        if before != self.v2.subagents.background()
+            && let Some(update) = self.background_changed()
+        {
+            sent.push(subagents::Sent::Parent(update));
+        }
+        sent
     }
 
     pub(in crate::gateway) fn project_v2(

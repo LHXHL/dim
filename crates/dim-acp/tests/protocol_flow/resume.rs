@@ -4,6 +4,8 @@ use super::*;
 mod display;
 #[path = "resume/questions.rs"]
 mod questions;
+#[path = "resume/subagents.rs"]
+mod subagents;
 
 fn replay() -> Value {
     json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}})

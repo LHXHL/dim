@@ -5080,6 +5080,7 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2 {
             let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
             let updates = session.project_v2(&notice.event, &mut images);
+            let subagents = session.subagent_updates(&notice.session_id, &notice.event);
             let state = session.interaction_update(
                 &notice.session_id,
                 &self.interactions,
@@ -5087,6 +5088,9 @@ impl Gateway {
             );
             for update in state.into_iter().chain(updates) {
                 session.send_update(&self.cx, &self.outbox, &notice.session_id, update)?;
+            }
+            for sent in subagents {
+                session.send_subagent(&self.cx, &self.outbox, &notice.session_id, sent)?;
             }
             session.delivered_through(notice.event.sequence);
             session.v2.event(&notice)?;

@@ -273,7 +273,40 @@ impl Session {
         if matches!(&update, Update::StateUpdate(_)) {
             self.v2.activity.reported = true;
         }
-        let data = Encoded::new(id, update)?;
+        self.publish_update(cx, outbox, Encoded::new(id, update)?)
+    }
+
+    pub(super) fn send_child_update(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        update: Update,
+    ) -> Result<(), Error> {
+        self.publish_update(cx, outbox, Encoded::child(id, update)?)
+    }
+
+    pub(super) fn send_subagent(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        root: &str,
+        sent: prompts::subagents::Sent,
+    ) -> Result<(), Error> {
+        match sent {
+            prompts::subagents::Sent::Parent(update) => self.send_update(cx, outbox, root, update),
+            prompts::subagents::Sent::Child(id, update) => {
+                self.send_child_update(cx, outbox, &id, update)
+            }
+        }
+    }
+
+    fn publish_update(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        data: Encoded,
+    ) -> Result<(), Error> {
         if self.v2.switching.as_ref().is_some_and(Switch::reconnecting)
             && (!self.v2.delivery.frames.is_empty() || !outbox.replay_fits(data.size))
         {
@@ -1105,12 +1138,21 @@ pub(crate) struct Frame {
 struct Encoded {
     notification: Box<v2::UpdateSessionNotification>,
     size: usize,
+    child: bool,
     open: Option<(Box<prompts::tools::Record>, bool)>,
     fact: Option<u64>,
 }
 
 impl Encoded {
     fn new(id: &str, update: Update) -> Result<Self, Error> {
+        Self::build(id, update, false)
+    }
+
+    fn child(id: &str, update: Update) -> Result<Self, Error> {
+        Self::build(id, update, true)
+    }
+
+    fn build(id: &str, update: Update, child: bool) -> Result<Self, Error> {
         let notification = Box::new(v2::UpdateSessionNotification::new(id, update));
         let size = size(&notification)? + UPDATE_OVERHEAD_BYTES;
         if size > crate::FRAME_LIMIT {
@@ -1122,6 +1164,7 @@ impl Encoded {
         Ok(Self {
             notification,
             size,
+            child,
             open: None,
             fact: None,
         })
@@ -1144,7 +1187,9 @@ impl Encoded {
             }
         }
         outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
-        if let Some(s) = session {
+        if let Some(s) = session
+            && !self.child
+        {
             match self.notification.update {
                 Update::ToolCallUpdate(call) => {
                     if prompts::tools::terminal(&call) {
