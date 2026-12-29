@@ -72,6 +72,7 @@ image-webp = { opt-level = 2 }
 memchr = { opt-level = 2 }
 miniz_oxide = { opt-level = 2 }
 png = { opt-level = 2 }
+proc-macro2 = { opt-level = 2 }
 ra-ap-rustc_lexer = { opt-level = 2 }
 regex = { opt-level = 2 }
 regex-automata = { opt-level = 2 }
