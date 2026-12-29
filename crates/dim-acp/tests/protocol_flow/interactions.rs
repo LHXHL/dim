@@ -214,7 +214,12 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
             if v2 {
                 let _: agent_client_protocol::v2::schema::RequestPermissionRequest =
                     serde_json::from_value(p.clone()).unwrap();
-                assert_eq!(p["sessionId"], "session");
+                let expected_session = if member.is_some() {
+                    json!(["subagent", "session", "child"]).to_string()
+                } else {
+                    "session".to_owned()
+                };
+                assert_eq!(p["sessionId"], expected_session);
                 let description = p["description"].as_str().unwrap();
                 let target = params["env"].as_str().unwrap();
                 assert!(description.contains(target));
@@ -229,15 +234,18 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                 if member.is_some() {
                     assert!(description.contains("Check access"));
                     assert!(p["title"].as_str().unwrap().contains("reviewer"));
+                    assert!(p.get("subject").is_none(), "{p}");
+                } else {
+                    let subject = &p["subject"];
+                    let source = &params["source"];
+                    assert_ne!(source["call_id"], id);
+                    let tool_id =
+                        json!(["main", source["request_id"], source["call_id"]]).to_string();
+                    assert_eq!(subject["type"], "tool_call");
+                    assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
+                    assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
+                    assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
                 }
-                let subject = &p["subject"];
-                let source = &params["source"];
-                assert_ne!(source["call_id"], id);
-                let tool_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
-                assert_eq!(subject["type"], "tool_call");
-                assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
-                assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
-                assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
             }
             h.respond(&frame, selected(choice)).await;
             if member.is_some() {
