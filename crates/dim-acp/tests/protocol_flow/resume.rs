@@ -6124,26 +6124,46 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
 async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared() {
     let cwd = std::fs::canonicalize("/tmp").unwrap();
     let models = json!({"models":[{"providerId":"plain","model":{"id":"beta","name":"Beta"}}]});
-    let expected_meta = json!({"ai.lody/turn_id": "t1", "lody": {"turnId": "t1"}});
+    let meta = |turn: &str| json!({"ai.lody/turn_id": turn, "lody": {"turnId": turn}});
 
     let events = vec![
         json!({
             "id":"u1","sequence":1,"create_at":1,"type":"input","name":"message",
-            "data":{"user":{"content":[{"type":"text","text":"ask"}]}}
+            "data":{"user":{"content":[{"type":"text","text":"ask one"}]}}
         }),
         terminal("u1", 2, "applied"),
         turn("t1", 3, None),
         json!({"id":"cons1","sequence":4,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"u1"}}),
-        json!({"id":"th1","sequence":5,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t1","request_id":"r1","delta":"plan"}}),
-        json!({"id":"tx1","sequence":6,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t1","request_id":"r1","delta":"answer"}}),
+        json!({"id":"th1","sequence":5,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t1","request_id":"r1","delta":"plan one"}}),
+        json!({"id":"tx1","sequence":6,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t1","request_id":"r1","delta":"answer one"}}),
         json!({"id":"tc1","sequence":7,"create_at":1,"type":"step","name":"tool-call","data":{"turn_id":"t1","request_id":"r1","calls":[{"id":"c1","name":"read","input":{"path":"a.rs"}}]}}),
         json!({"id":"tr1","sequence":8,"create_at":1,"type":"step","name":"tool-result","data":{"turn_id":"t1","request_id":"r1","results":[{"call_id":"c1","result":{"content":"ok"}}]}}),
         json!({"id":"me1","sequence":9,"create_at":1,"type":"step","name":"model-output-end","data":{"turn_id":"t1","request_id":"r1","status":"completed","finish_reason":"end_turn"}}),
         json!({"id":"cs1","sequence":10,"create_at":1,"type":"context","name":"compaction-start","data":{"trigger":"threshold","strategy":"summary","through":9,"turn_id":"t1"}}),
         compacted(11, 10, "completed"),
         turn("t1", 12, Some("done")),
-        compacting(13),
-        compacted(14, 13, "completed"),
+        json!({
+            "id":"u2","sequence":13,"create_at":1,"type":"input","name":"message",
+            "data":{"user":{"content":[{"type":"text","text":"ask two"}]}}
+        }),
+        terminal("u2", 14, "applied"),
+        turn("t2", 15, None),
+        json!({"id":"cons2","sequence":16,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"u2"}}),
+        json!({"id":"th2","sequence":17,"create_at":1,"type":"step","name":"thinking","data":{"turn_id":"t2","request_id":"r2","delta":"plan two"}}),
+        json!({"id":"tx2","sequence":18,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t2","request_id":"r2","delta":"answer two"}}),
+        json!({"id":"tc2","sequence":19,"create_at":1,"type":"step","name":"tool-call","data":{"turn_id":"t2","request_id":"r2","calls":[{"id":"c2","name":"read","input":{"path":"b.rs"}}]}}),
+        json!({"id":"tr2","sequence":20,"create_at":1,"type":"step","name":"tool-result","data":{"turn_id":"t2","request_id":"r2","results":[{"call_id":"c2","result":{"content":"ok"}}]}}),
+        json!({"id":"me2","sequence":21,"create_at":1,"type":"step","name":"model-output-end","data":{"turn_id":"t2","request_id":"r2","status":"completed","finish_reason":"end_turn"}}),
+        json!({"id":"cs2","sequence":22,"create_at":1,"type":"context","name":"compaction-start","data":{"trigger":"threshold","strategy":"summary","through":21,"turn_id":"t2"}}),
+        compacted(23, 22, "completed"),
+        turn("t2", 24, Some("done")),
+        compacting(25),
+        compacted(26, 25, "completed"),
+    ];
+
+    let turns = [
+        ("t1", "u1", "r1", "c1", r#"["compaction",10]"#),
+        ("t2", "u2", "r2", "c2", r#"["compaction",22]"#),
     ];
 
     let (mut h, mut c, _) = parity_client(true).await;
@@ -6182,7 +6202,7 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         if frame["method"] == "session/update" {
             let u = frame["params"]["update"].clone();
             let done = u["sessionUpdate"] == "compaction_update"
-                && u["compactionId"] == r#"["compaction",13]"#
+                && u["compactionId"] == r#"["compaction",25]"#
                 && u["status"] == "completed";
             live_updates.push(u);
             if done {
@@ -6190,43 +6210,66 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
             }
         }
     }
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "user_message"
-                && u["messageId"] == "u1"
-                && u["_meta"] == expected_meta
-        }),
-        "missing user_message turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "agent_thought_chunk" && u["_meta"] == expected_meta
-        }),
-        "missing thought turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "agent_message_chunk" && u["_meta"] == expected_meta
-        }),
-        "missing message turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates
+    for (turn_id, user_id, req_id, call_id, compact_id) in turns {
+        let expected = meta(turn_id);
+        let user_frames: Vec<_> = live_updates
             .iter()
-            .any(|u| { u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta }),
-        "missing tool_call_update turn_id: {live_updates:?}"
-    );
-    assert!(
-        live_updates.iter().any(|u| {
-            u["sessionUpdate"] == "compaction_update"
-                && u["compactionId"] == r#"["compaction",10]"#
-                && u["_meta"] == expected_meta
-        }),
-        "missing in-turn compaction turn_id: {live_updates:?}"
-    );
-    for u in live_updates.iter().filter(|u| {
-        u["sessionUpdate"] == "compaction_update" && u["compactionId"] == r#"["compaction",13]"#
-    }) {
+            .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == user_id)
+            .collect();
+        assert_eq!(user_frames.len(), 2, "{turn_id}: {user_frames:?}");
+        assert!(user_frames[0].get("_meta").is_none(), "{user_frames:?}");
+        assert!(user_frames[1].get("content").is_none(), "{user_frames:?}");
+        assert_eq!(user_frames[1]["_meta"], expected);
+        assert!(
+            live_updates.iter().any(|u| {
+                u["sessionUpdate"] == "agent_thought_chunk"
+                    && u["messageId"] == format!("thought:{req_id}")
+                    && u["_meta"] == expected
+            }),
+            "missing thought turn_id for {turn_id}: {live_updates:?}"
+        );
+        assert!(
+            live_updates.iter().any(|u| {
+                u["sessionUpdate"] == "agent_message_chunk"
+                    && u["messageId"] == req_id
+                    && u["_meta"] == expected
+            }),
+            "missing message turn_id for {turn_id}: {live_updates:?}"
+        );
+        let tool_frames: Vec<_> = live_updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "tool_call_update"
+                    && u["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.contains(call_id))
+            })
+            .collect();
+        assert_eq!(tool_frames.len(), 2, "{turn_id}: {tool_frames:?}");
+        assert_eq!(tool_frames[0]["status"], "pending");
+        assert_eq!(tool_frames[0]["_meta"], expected);
+        assert_eq!(tool_frames[1]["status"], "completed");
+        assert_eq!(tool_frames[1]["_meta"], expected);
+        let compact_frames: Vec<_> = live_updates
+            .iter()
+            .filter(|u| {
+                u["sessionUpdate"] == "compaction_update" && u["compactionId"] == compact_id
+            })
+            .collect();
+        assert_eq!(compact_frames.len(), 2, "{turn_id}: {compact_frames:?}");
+        assert_eq!(compact_frames[0]["status"], "in_progress");
+        assert_eq!(compact_frames[0]["_meta"], expected);
+        assert_eq!(compact_frames[1]["status"], "completed");
+        assert_eq!(compact_frames[1]["_meta"], expected);
+    }
+    let manual_live: Vec<_> = live_updates
+        .iter()
+        .filter(|u| {
+            u["sessionUpdate"] == "compaction_update" && u["compactionId"] == r#"["compaction",25]"#
+        })
+        .collect();
+    assert_eq!(manual_live.len(), 2, "{manual_live:?}");
+    for u in manual_live {
         assert!(u.get("_meta").is_none(), "manual compaction has meta: {u}");
     }
     h.finish().await;
@@ -6241,24 +6284,24 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
         .await;
         c.answer(
             "session.attach",
-            json!({"sequence":14,"model":{"providerId":"plain","modelId":"beta"}}),
+            json!({"sequence":26,"model":{"providerId":"plain","modelId":"beta"}}),
         )
         .await;
-        let tree = json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":14}]});
+        let tree = json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":26}]});
         c.answer("session.branches", tree.clone()).await;
         c.answer("session.permission.get", policy("workspace-write"))
             .await;
         c.answer("provider.models.query", models.clone()).await;
         c.answer("account.providers", json!([])).await;
         let hist = c.call("session.history").await;
-        c.ok(&hist, page(14, Value::Array(events.clone())));
+        c.ok(&hist, page(26, Value::Array(events.clone())));
         let mut replayed = Vec::new();
         loop {
             tokio::select! {
                 call = timeout_at(c.deadline, c.native.recv()) => {
                     let call = call.unwrap().unwrap();
                     match call["method"].as_str().unwrap_or_default() {
-                        "session.model.get" => c.ok(&call, json!({"branchId":"main","through":14,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}})),
+                        "session.model.get" => c.ok(&call, json!({"branchId":"main","through":26,"configuration":{"model":{"providerId":"plain","modelId":"beta"}}})),
                         "session.permission.get" => c.ok(&call, policy("workspace-write")),
                         "session.branches" => c.ok(&call, tree.clone()),
                         other => panic!("unexpected call {other}: {call}"),
@@ -6275,44 +6318,78 @@ async fn v2_turn_ids_emit_both_keys_on_live_and_replay_and_omit_when_undeclared(
             }
         }
         if declared {
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "user_message"
-                        && u["messageId"] == "u1"
-                        && u["_meta"] == expected_meta
-                }),
-                "missing replayed user_message turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "agent_thought" && u["_meta"] == expected_meta
-                }),
-                "missing replayed thought turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "agent_message" && u["_meta"] == expected_meta
-                }),
-                "missing replayed message turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
-                    u["sessionUpdate"] == "tool_call_update" && u["_meta"] == expected_meta
-                }),
-                "missing replayed tool_call_update turn_id: {replayed:?}"
-            );
-            assert!(
-                replayed.iter().any(|u| {
+            for (turn_id, user_id, req_id, call_id, compact_id) in turns {
+                let expected = meta(turn_id);
+                let user_frames: Vec<_> = replayed
+                    .iter()
+                    .filter(|u| u["sessionUpdate"] == "user_message" && u["messageId"] == user_id)
+                    .collect();
+                assert_eq!(user_frames.len(), 2, "replay {turn_id}: {user_frames:?}");
+                assert!(user_frames[0].get("_meta").is_none(), "{user_frames:?}");
+                assert!(user_frames[1].get("content").is_none(), "{user_frames:?}");
+                assert_eq!(user_frames[1]["_meta"], expected);
+                assert!(
+                    replayed.iter().any(|u| {
+                        u["sessionUpdate"] == "agent_thought"
+                            && u["messageId"] == format!("thought:{req_id}")
+                            && u["_meta"] == expected
+                    }),
+                    "missing replayed thought turn_id for {turn_id}: {replayed:?}"
+                );
+                assert!(
+                    replayed.iter().any(|u| {
+                        u["sessionUpdate"] == "agent_message"
+                            && u["messageId"] == req_id
+                            && u["_meta"] == expected
+                    }),
+                    "missing replayed message turn_id for {turn_id}: {replayed:?}"
+                );
+                let tool_frames: Vec<_> = replayed
+                    .iter()
+                    .filter(|u| {
+                        u["sessionUpdate"] == "tool_call_update"
+                            && u["toolCallId"]
+                                .as_str()
+                                .is_some_and(|id| id.contains(call_id))
+                    })
+                    .collect();
+                assert!(
+                    tool_frames
+                        .iter()
+                        .any(|u| u["status"] == "completed" && u["_meta"] == expected),
+                    "missing replayed completed tool turn_id for {turn_id}: {tool_frames:?}"
+                );
+                for u in &tool_frames {
+                    assert_eq!(
+                        u["_meta"], expected,
+                        "replay tool frame missing turn_id: {u}"
+                    );
+                }
+                let compact_frames: Vec<_> = replayed
+                    .iter()
+                    .filter(|u| {
+                        u["sessionUpdate"] == "compaction_update" && u["compactionId"] == compact_id
+                    })
+                    .collect();
+                assert_eq!(
+                    compact_frames.len(),
+                    2,
+                    "replay {turn_id}: {compact_frames:?}"
+                );
+                assert_eq!(compact_frames[0]["status"], "in_progress");
+                assert_eq!(compact_frames[0]["_meta"], expected);
+                assert_eq!(compact_frames[1]["status"], "completed");
+                assert_eq!(compact_frames[1]["_meta"], expected);
+            }
+            let manual_replayed: Vec<_> = replayed
+                .iter()
+                .filter(|u| {
                     u["sessionUpdate"] == "compaction_update"
-                        && u["compactionId"] == r#"["compaction",10]"#
-                        && u["_meta"] == expected_meta
-                }),
-                "missing replayed in-turn compaction turn_id: {replayed:?}"
-            );
-            for u in replayed.iter().filter(|u| {
-                u["sessionUpdate"] == "compaction_update"
-                    && u["compactionId"] == r#"["compaction",13]"#
-            }) {
+                        && u["compactionId"] == r#"["compaction",25]"#
+                })
+                .collect();
+            assert_eq!(manual_replayed.len(), 2, "{manual_replayed:?}");
+            for u in manual_replayed {
                 assert!(
                     u.get("_meta").is_none(),
                     "replayed manual compaction has meta: {u}"
