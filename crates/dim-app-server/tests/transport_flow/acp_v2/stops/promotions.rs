@@ -432,6 +432,89 @@ async fn a_delayed_submission_stop_cancels_the_opener_after_natural_compaction()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_compaction_leaves_another_clients_opener_and_its_followers_pending() {
+    let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
+    let session = f.session();
+    let from = session.sequence("main").unwrap();
+    let other_sid = uuid::Uuid::new_v4().to_string();
+    let x = other
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId":f.id,"branchId":"main","mode":"queue",
+                "text":"other-opener","submissionId":other_sid
+            }),
+        )
+        .await;
+    assert_ok(&x);
+    let opener = promote(
+        &mut other,
+        &f.id,
+        &x["result"]["event"]["id"],
+        "other-opener",
+    )
+    .await;
+    let (sid, mine) = queue_and_promote(&mut f, &mut relay, &mut other, "my-follower").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let stop = relay.next("session.stop").await;
+    answer_stop(&mut relay, stop, &sid, "none").await;
+    let compact = relay.next("session.stop").await;
+    stop_compaction(&mut relay, &f.id, compact).await;
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "cancelled");
+    settled("compaction stopped", session.idle("main"))
+        .await
+        .unwrap();
+    let events = branch_events(&session, "main", from + 1..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::TurnStart(_) | EventKind::InputConsumed(_) | EventKind::ModelCall(_)
+    )));
+    for id in [json!(other_sid), sid] {
+        let stop = other
+            .rpc("session.stop", json!({"sessionId":f.id,"submissionId":id}))
+            .await;
+        assert_eq!(stop["result"]["outcome"], "none", "{stop}");
+    }
+    let before = session.sequence("main").unwrap();
+    let next = other
+        .rpc(
+            "session.submit",
+            json!({"sessionId":f.id,"branchId":"main","text":"other-follow-up"}),
+        )
+        .await;
+    assert_ok(&next);
+    f.peer.ended(2).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    let events = branch_events(&session, "main", before + 1..).await.unwrap();
+    for id in [
+        opener.as_str(),
+        mine.as_str(),
+        next["result"]["event"]["id"].as_str().unwrap(),
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == id))
+        );
+    }
+    assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ModelCall(call) if {
+        let text = serde_json::to_string(&call.request.messages).unwrap();
+        text.contains("other-opener") && text.contains("my-follower") && text.contains("other-follow-up")
+    })));
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_clients_opener_runs_or_its_deletion_unblocks_the_retry() {
     for delete in [false, true] {
         let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
