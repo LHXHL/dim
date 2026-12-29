@@ -1,6 +1,8 @@
 mod compact_order;
 use super::*;
 
+#[path = "extensions.rs"]
+mod extensions;
 #[path = "resume.rs"]
 mod resume;
 
