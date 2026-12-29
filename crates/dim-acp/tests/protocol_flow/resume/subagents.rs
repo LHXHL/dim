@@ -2540,6 +2540,104 @@ async fn resume_to_other_branch(
 }
 
 #[tokio::test]
+async fn resume_handoff_keeps_work_delivered_after_old_branch_pending_read() {
+    let (mut h, mut c) = initialized_subagents().await;
+    let child = child_session_id("m");
+    h.request(2, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence": 10})).await;
+    c.answer("session.branches", tree_with_default(10, 8, "main"))
+        .await;
+    c.answer(
+        "session.history",
+        page(
+            10,
+            json!([
+                collab_request("old", 8, Some("First")),
+                collab_delivered_ok(9, "old", "m"),
+                collab_result(10, "old", "m", json!({"status": "completed"}))
+            ]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "main", "through": 10, "requests": []}),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "other", "through": 8, "requests": []}),
+    )
+    .await;
+    c.answer("session.branches", tree_with_default(11, 8, "main"))
+        .await;
+    resume_updates(&mut h, 2).await;
+    c.event("main", changed("other", 11));
+    h.request(20, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 20);
+
+    let verify = resume_to_other_branch(&mut h, &mut c, true, json!([]), json!([])).await;
+    c.event("main", member_request("new", 12, "Late"));
+    c.event("main", collab_delivered_ok(13, "new", "m"));
+    c.ok(&verify, cross_branch_tree(13, 8));
+    let assert_running = |frames: &[Value]| {
+        let view = post_replay_frames(frames);
+        let state = |session: &str| {
+            view.iter()
+                .rev()
+                .find(|f| {
+                    f["sessionId"] == session && f["update"]["sessionUpdate"] == "state_update"
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            state(&child)["update"]["state"],
+            "running",
+            "{}",
+            json!(frames)
+        );
+        let mirror = view
+            .iter()
+            .rev()
+            .find(|f| f["update"]["sessionId"] == child && f["update"].get("state").is_some())
+            .unwrap();
+        assert_eq!(mirror["update"]["state"]["state"], "running");
+        assert_eq!(
+            state("session")["update"]["background"],
+            json!([{"type": "subagent", "sessionId": child}])
+        );
+    };
+    assert_running(&resume_updates(&mut h, 3).await);
+
+    h.request(4, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence": 13})).await;
+    c.answer("session.branches", cross_branch_tree(13, 8)).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.history", page(5, json!([]))).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "other", "through": 8, "requests": []}),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId": "main", "through": 13,
+            "requests": [member_pending("new", 12, "Late", true)]}),
+    )
+    .await;
+    c.answer("session.branches", cross_branch_tree(13, 8)).await;
+    assert_running(&resume_updates(&mut h, 4).await);
+    c.event(
+        "main",
+        collab_result(14, "new", "m", json!({"status": "completed"})),
+    );
+    assert_member_completes_end_turn(&mut h, &child).await;
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn cross_branch_resume_reports_child_state_before_parent_background() {
     for with_replay in [true, false] {
         let (mut h, mut c) = initialized_subagents().await;
