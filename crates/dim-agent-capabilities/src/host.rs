@@ -196,6 +196,9 @@ pub trait PrepareContext: Send + Sync + 'static {
         source: ContextSource,
         cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<ModelRequest>>;
+    fn bookkeeping_extensions(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 pub struct PrepareContextHost(pub Arc<dyn PrepareContext>);
 

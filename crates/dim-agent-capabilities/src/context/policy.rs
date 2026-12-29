@@ -983,6 +983,7 @@ impl ContextPolicy {
         source: &ContextPrepareData,
         projection: Option<crate::history::StreamedContext>,
         usage: Option<&crate::context::usage::ContextUsage>,
+        ignored: &crate::context::usage::IgnoredExtensions,
         appended: &std::sync::Mutex<AppendedUsage>,
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
@@ -1082,6 +1083,7 @@ impl ContextPolicy {
                     source.through,
                     &request,
                     model.as_ref(),
+                    ignored,
                     None,
                     cancel.clone(),
                 )
@@ -1161,6 +1163,7 @@ impl ContextPolicy {
                                     prepared_through,
                                     &view.prepared,
                                     model.as_ref(),
+                                    ignored,
                                     prepared_compaction.as_deref(),
                                     cancel.clone(),
                                 )
@@ -1209,7 +1212,7 @@ impl ContextPolicy {
                     config: request.config.clone(),
                     startup: metadata.and_then(|m| m.startup.clone()),
                     web_search: metadata.and_then(|m| m.web_search).unwrap_or(false),
-                    extensions: super::usage::counting_extensions(request)
+                    extensions: super::usage::counting_extensions(request, ignored)
                         .map(|(name, value)| (name.clone(), value.clone()))
                         .collect(),
                     system: request.system.clone(),
@@ -1364,6 +1367,7 @@ impl ContextPolicy {
                     source.through,
                     &prepared.request,
                     prepared.model.as_ref(),
+                    ignored,
                     None,
                     cancel,
                 )
