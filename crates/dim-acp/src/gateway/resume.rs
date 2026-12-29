@@ -2624,6 +2624,7 @@ impl Gateway {
                                 .v2
                                 .compaction_ended
                                 .contains(c.compaction_id.0.as_ref()),
+                            Update::SessionInfoUpdate(_) if goal.is_some() => false,
                             _ => true,
                         });
                     } else if pending.replay {

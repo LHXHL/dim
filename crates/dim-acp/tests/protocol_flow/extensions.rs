@@ -3227,3 +3227,158 @@ async fn v2_stalled_goal_control_post_write_read_times_out_and_unblocks_queue() 
     drop(held_read);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn v2_branch_switch_clears_displayed_goal_even_if_refresh_fails_and_skips_undeclared() {
+    let (mut h, mut c, mut server) = open_declared_ext().await;
+    server.goal = Some(Ok(json!({
+        "branchId": "main",
+        "through": 1,
+        "goal": {"objective": "only main", "status": {"kind": "active"}, "evaluator": false}
+    })));
+    c.event(
+        "main",
+        goal_input(
+            1,
+            "<dim-goal kind=\"state\" status=\"active\">only main</dim-goal>",
+        ),
+    );
+    let _ = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["_meta"]["ai.lody/goal"]["objective"] == "only main"
+    })
+    .await;
+
+    h.request(
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": "session",
+            "prompt": [],
+            "_meta": {"ai.lody/goal_control": {"version": 1, "action": "pause"}}
+        }),
+    )
+    .await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    let held = c.call("session.goal.pause").await;
+
+    c.event("main", changed("child", 2));
+    let mut failed = false;
+    let mut updates = Vec::new();
+    while !failed {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.turn.get" => c.ok(&call, json!({"branchId": "child", "through": 2, "turn": null})),
+                    "session.history" => c.ok(&call, page(2, json!([]))),
+                    "session.branches" => c.ok(&call, json!({
+                        "defaultBranchId": "child",
+                        "branches": [{"branchId": "child", "head": 2, "state": "open"}]
+                    })),
+                    "session.goal.get" => {
+                        assert_eq!(call["params"]["branchId"], "child");
+                        c.reject(&call, "temporarily_unavailable");
+                        failed = true;
+                    }
+                    _ => assert!(server.answer_call(&c, &call), "{call}"),
+                }
+            }
+            frame = h.frame() => updates.push(frame),
+        }
+    }
+
+    c.ok(&held, json!({"sequence": 3}));
+    loop {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.goal.get" && call["params"]["branchId"] == "main" {
+                    c.ok(&call, json!({
+                        "branchId": "main",
+                        "through": 3,
+                        "goal": {"objective": "only main", "status": {"kind": "paused", "reason": "user"}, "evaluator": false}
+                    }));
+                } else {
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+            }
+            frame = h.frame() => {
+                let idle = frame["params"]["update"]["state"] == "idle";
+                updates.push(frame);
+                if idle {
+                    break;
+                }
+            }
+        }
+    }
+    h.request(4, "session/list", json!({})).await;
+    let (_, trailing) = drive_until_reply(&mut h, &mut c, 4, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    updates.extend(trailing);
+    let clears: Vec<_> = updates
+        .iter()
+        .filter(|f| {
+            f["params"]["update"]["sessionUpdate"] == "session_info_update"
+                && f["params"]["update"]["_meta"].get("ai.lody/goal") == Some(&Value::Null)
+        })
+        .collect();
+    assert_eq!(
+        clears.len(),
+        1,
+        "expected single clear on branch switch: {updates:?}"
+    );
+    for frame in &updates {
+        assert_ne!(
+            frame["params"]["update"]["_meta"]["ai.lody/goal"]["objective"], "only main",
+            "old branch goal must not re-appear: {frame}"
+        );
+    }
+    h.finish().await;
+
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    open_new_ext(&mut h, &mut c, 2, &server).await;
+    drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    c.event("main", changed("child", 2));
+    let mut plain_updates = Vec::new();
+    let mut switched_usage = false;
+    while !switched_usage {
+        tokio::select! {
+            call = timeout_at(c.deadline, c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                assert_ne!(call["method"], "session.goal.get", "undeclared client must not read goal: {call}");
+                match call["method"].as_str().unwrap_or_default() {
+                    "session.turn.get" => c.ok(&call, json!({"branchId": "child", "through": 2, "turn": null})),
+                    "session.history" => c.ok(&call, page(2, json!([]))),
+                    "session.branches" => c.ok(&call, json!({
+                        "defaultBranchId": "child",
+                        "branches": [{"branchId": "child", "head": 2, "state": "open"}]
+                    })),
+                    _ => assert!(server.answer_call(&c, &call), "{call}"),
+                }
+            }
+            frame = h.frame() => {
+                if frame["params"]["update"]["sessionUpdate"] == "usage_update" {
+                    switched_usage = true;
+                }
+                plain_updates.push(frame);
+            }
+        }
+    }
+    for frame in &plain_updates {
+        assert_ne!(
+            frame["params"]["update"]["sessionUpdate"], "session_info_update",
+            "undeclared client must not receive goal clear on branch switch: {frame}"
+        );
+    }
+    h.finish().await;
+}

@@ -565,6 +565,12 @@ impl Session {
                 false,
             )));
         }
+        if let Some(read) = &mut self.goal.read {
+            read.through = 0;
+            if read.goal.take().is_some() {
+                updates.push(crate::lody::goal_update_v2(None));
+            }
+        }
         updates
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
