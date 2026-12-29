@@ -2,31 +2,55 @@ use dim_agent_types::{AgentEvent, EventKind, ReferencedAttachments, UserInput};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-fn clipboard_text(mut text: String) -> String {
-    for marker in ["blob:session-files/", ".session-files/", ".session-files\\"] {
+fn stored_name(path: &str) -> Option<&str> {
+    let mut segments = path.rsplitn(3, ['/', '\\']);
+    let name = segments.next()?;
+    uuid::Uuid::parse_str(segments.next()?).ok()?;
+    let directory = segments.next()?;
+    if directory != "blob:session-files" {
+        let absolute = directory.starts_with('/')
+            || directory.starts_with("\\\\")
+            || directory.get(1..3) == Some(":\\");
+        let base = directory.rsplit(['/', '\\']).next()?;
+        if !absolute || base.strip_suffix(".session-files")?.is_empty() {
+            return None;
+        }
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+fn fallback_text(mut text: String) -> String {
+    for (prefix, suffix) in [
+        ("[Pasted text: ", " lines)]"),
+        ("[Attached file: ", "]"),
+        ("\n@", "\n"),
+        ("](<", ">)"),
+        ("](", ")"),
+    ] {
         let mut cursor = 0;
-        while let Some(offset) = text[cursor..].find(marker) {
-            let at = cursor + offset;
-            cursor = at + marker.len();
-            let Some((id, _)) = text[cursor..].split_once(['/', '\\']) else {
-                break;
+        while let Some(offset) = text[cursor..].find(prefix) {
+            cursor += offset + prefix.len();
+            let rest = &text[cursor..];
+            let mut path = match rest.split_once(suffix) {
+                Some((path, _)) => path,
+                None if prefix == "\n@" => rest,
+                None => break,
             };
-            if uuid::Uuid::parse_str(id).is_err() {
+            if path.contains('\n') || (prefix == "](" && path.contains(char::is_whitespace)) {
                 continue;
             }
-            let end = cursor + id.len() + 1;
-            let Some(start) = ["[Pasted text: ", "[Attached file: ", "\n@", "](<", "]("]
-                .iter()
-                .filter_map(|prefix| text[..at].rfind(prefix).map(|pos| pos + prefix.len()))
-                .max()
-            else {
-                continue;
-            };
-            if text[start..at].contains('\n') {
-                continue;
+            if prefix == "[Pasted text: " {
+                let Some((file, count)) = path.rsplit_once(" (") else {
+                    continue;
+                };
+                if count.parse::<usize>().is_err() {
+                    continue;
+                }
+                path = file;
             }
-            text.replace_range(start..end, "");
-            cursor = start;
+            if let Some(name) = stored_name(path) {
+                text.replace_range(cursor..cursor + path.len() - name.len(), "");
+            }
         }
     }
     text
@@ -57,7 +81,7 @@ impl Message {
 
     pub fn new(text: String, _media: bool) -> Self {
         Self {
-            text: clipboard_text(text),
+            text,
             submission_id: None,
             #[cfg(target_os = "macos")]
             media: _media,
@@ -69,6 +93,15 @@ impl Message {
             #[cfg(target_os = "macos")]
             exports: Vec::new(),
         }
+    }
+
+    pub fn prepare_text(&mut self) {
+        self.text = match &self.input {
+            Some(input) => {
+                crate::projection::user_lines(&input.content, |_, name| format!("[{name}]"))
+            }
+            None => fallback_text(std::mem::take(&mut self.text)),
+        };
     }
 
     pub async fn load(
@@ -112,12 +145,9 @@ impl Message {
             return Ok(());
         };
         let shown = crate::projection::user_lines(&input.content, |text, _| text.to_owned());
-        if clipboard_text(shown) != self.text {
+        if shown != self.text {
             return Ok(());
         }
-        self.text = clipboard_text(crate::projection::user_lines(&input.content, |_, name| {
-            format!("[{name}]")
-        }));
         self.submission_id = data.submission_id;
         self.input = Some(input);
         #[cfg(target_os = "macos")]

@@ -208,13 +208,17 @@ mod native_flow {
                 matches!(&parts[1], DraftPart::Text(text) if text.contains(paths[1].to_str().unwrap()) && !text.contains("/.file/"))
             );
             let id = "ea2630c7-a0b7-4ad7-8cea-d0b930f8236e";
+            let typed = format!(
+                "[setup](docs/setup.md) then read .session-files/{id}/notes.txt\n\
+                [typed](./.session-files/{id}/setup.md)"
+            );
             let mut plain = message::Message::new(
                 format!(
                     "[Image #1] [note](<blob:session-files/{id}/a b>)\n\
                     [Pasted text: /tmp/db.session-files/{id}/paste.txt (4 lines)]\n\
                     [Attached file: /tmp/db.session-files/{id}/notes.txt]\n\
                     file:///original\n@blob:session-files/{id}/paste.txt\n\
-                    [setup](./.session-files/setup.md)"
+                    [setup](./.session-files/setup.md)\n{typed}"
                 ),
                 false,
             );
@@ -224,6 +228,7 @@ mod native_flow {
                 link: "note".into(),
                 path: paths[1].clone(),
             });
+            plain.prepare_text();
             assert!(plain.write(&board));
             let items = board.pasteboardItems().unwrap();
             assert_eq!(items.len(), 1);
@@ -233,9 +238,11 @@ mod native_flow {
                 item.stringForType(&NSString::from_str("public.utf8-plain-text"))
                     .unwrap()
                     .to_string(),
-                "[Image #1] [note](<a b>)\n[Pasted text: paste.txt (4 lines)]\n\
+                format!(
+                    "[Image #1] [note](<a b>)\n[Pasted text: paste.txt (4 lines)]\n\
                  [Attached file: notes.txt]\nfile:///original\n@paste.txt\n\
-                 [setup](./.session-files/setup.md)"
+                 [setup](./.session-files/setup.md)\n{typed}"
+                )
             );
             let mut message =
                 message::Message::new("Compare [Image #1] with the note".into(), true);

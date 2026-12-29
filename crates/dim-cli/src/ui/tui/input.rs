@@ -835,6 +835,7 @@ impl App {
         if message.revision != clipboard_revision() {
             return;
         }
+        message.prepare_text();
         if let Some(id) = &message.submission_id
             && let Some(files) = self.sent_files.get(id)
         {

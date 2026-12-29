@@ -1550,7 +1550,8 @@ fn fullscreen_copies_the_clicked_message_with_its_attachment_markers() {
     let mut projection = crate::projection::Projection::default();
     let image = serde_json::json!({"type": "image", "source": {"type": "url", "mediaType": "image/png", "url": "https://invalid.example/private.png"}});
     let file = serde_json::json!({"type": "attachment", "text": "[notes.txt](/files/notes.txt)", "fileId": "private-id", "name": "notes.txt", "bytes": 12});
-    let text = "  Inspect this long line without copying the terminal wrap.\n  Next line  ";
+    let text = "  Inspect this long line without copying the terminal wrap.\n\
+        [typed](/tmp/db.session-files/ea2630c7-a0b7-4ad7-8cea-d0b930f8236e/notes.txt)  ";
     let messages = [
         vec![
             image.clone(),
@@ -1633,10 +1634,14 @@ fn fullscreen_copies_the_clicked_message_with_its_attachment_markers() {
             message.input = Some(dim_agent_types::UserInput {
                 content: original.clone(),
             });
+            message.prepare_text();
+            let paste = message.text.replace('\n', "\r");
+            assert_eq!(
+                message.text,
+                text.replace("[notes.txt](/files/notes.txt)", "[notes.txt]")
+            );
             drawn.app.copied = Some(message);
-            drawn
-                .app
-                .handle(InputEvent::Paste(text.replace('\n', "\r")));
+            drawn.app.handle(InputEvent::Paste(paste));
             let ComposerOutcome::SubmitDraft { parts, .. } = drawn.app.composer.submit() else {
                 panic!("paste must restore real attachment blocks");
             };
