@@ -61,12 +61,6 @@ impl Live {
             .and_then(|snapshot| snapshot.batch.as_ref())
     }
 
-    pub(in crate::gateway) fn newer_than(mut self, held: &Self) -> Self {
-        self.snapshots
-            .retain(|_, snapshot| held.would_accept(snapshot));
-        self
-    }
-
     pub(in crate::gateway) fn waiting_status(
         &self,
         held: Option<&Self>,

@@ -79,6 +79,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    LiveRead(String, u64, dim_agent_types::ToolLiveSnapshot),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
@@ -270,7 +271,6 @@ pub(crate) struct Prepared {
     title_revision: u64,
     title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
-    live: prompts::Live,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
@@ -423,6 +423,12 @@ enum Preparation {
     Load,
     Resume,
 }
+struct LiveReads {
+    incoming: mpsc::Sender<Incoming>,
+    generation: u64,
+    token: u64,
+}
+
 struct Loading {
     preparation: u64,
     mcp_added: bool,
@@ -1082,6 +1088,14 @@ impl Gateway {
         }
     }
 
+    fn live_reads(&self, token: u64) -> LiveReads {
+        LiveReads {
+            incoming: self.incoming.clone(),
+            generation: self.rpc.generation(),
+            token,
+        }
+    }
+
     fn spawn(&self, future: impl Future<Output = Work> + Send + 'static) {
         self.spawn_generation(self.rpc.generation(), future);
     }
@@ -1489,7 +1503,8 @@ impl Gateway {
                 previous,
             }),
         );
-        self.spawn(async move {
+        let reads = self.live_reads(preparation);
+        self.spawn_generation(reads.generation, async move {
             let result = async {
                 let (attached, directory) = attach_history(
                     &rpc,
@@ -1499,8 +1514,16 @@ impl Gateway {
                     route_admission,
                 )
                 .await?;
-                let prepared =
-                    read_history(&rpc, &id, attached, directory, None, goals, v2).await?;
+                let prepared = read_history(
+                    &rpc,
+                    &id,
+                    attached,
+                    directory,
+                    None,
+                    goals,
+                    v2.then_some(&reads),
+                )
+                .await?;
                 mcp.ensure(&id).await?;
                 Ok(prepared)
             }
@@ -3098,6 +3121,11 @@ impl Gateway {
         }
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
+            Work::LiveRead(id, token, snapshot) => {
+                if self.current_live_read(&id, token) {
+                    self.apply_tool_live(&id, snapshot)?;
+                }
+            }
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
             Work::MemberApprovalDetail(ready) => return self.dispatch_member_approval(ready),
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
@@ -3617,11 +3645,7 @@ impl Gateway {
                                 self.title(&id, title, title_revision, title_source).await?;
                             }
                         }
-                        let mut live = prepared.live;
-                        for snapshot in loading.live.into_snapshots() {
-                            live.accept(snapshot);
-                        }
-                        self.apply_live_set(&id, live);
+                        self.apply_live_set(&id, loading.live);
                         for (method, params) in loading.buffered {
                             self.notice(method, params).await?;
                         }
@@ -5165,7 +5189,7 @@ impl Gateway {
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
                     let prepared =
-                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, false)
+                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, None)
                             .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
@@ -6754,7 +6778,7 @@ async fn read_history(
     directory: Option<dim_client::wire::BranchDirectory>,
     ancestor_deadline: Option<tokio::time::Instant>,
     goals: bool,
-    v2: bool,
+    live_reads: Option<&LiveReads>,
 ) -> Result<Prepared, Error> {
     let grantable = attached
         .origin
@@ -7024,7 +7048,7 @@ async fn read_history(
     let output = turn.output;
     let turn = turn.turn.filter(|t| !t.ended);
     let goal = if goals && config.methods.contains("session.goal.get") {
-        if v2 {
+        if live_reads.is_some() {
             read_goal_optional(rpc, id, &conversation, through).await
         } else {
             read_goal(rpc, id, &conversation, through).await.ok()
@@ -7032,15 +7056,16 @@ async fn read_history(
     } else {
         None
     };
-    let mut live = prompts::Live::default();
-    if v2 && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE) {
+    if let Some(reads) = live_reads
+        && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE)
+    {
         resume::read_open_live(
             rpc,
             id,
             Some(&conversation),
             directory.as_ref(),
             config.methods.contains("session.question.pending"),
-            &mut live,
+            reads,
         )
         .await?;
     }
@@ -7059,7 +7084,6 @@ async fn read_history(
         title_revision: attached.title_revision,
         title_source: attached.title_source,
         questions,
-        live,
         tasks,
         delegations,
         inputs,
