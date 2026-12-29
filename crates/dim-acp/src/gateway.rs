@@ -4675,10 +4675,6 @@ impl Gateway {
     async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
         let id = params.get("sessionId").and_then(Value::as_str);
         if let Some(Slot::Loading(loading)) = id.and_then(|id| self.sessions.get_mut(id)) {
-            if self.protocol == ProtocolVersion::V2 && rpc::is_tool_live_notice(&method, &params) {
-                loading.live.accept(decode_native(params["data"].clone())?);
-                return Ok(());
-            }
             if loading.buffered.len() >= 256 {
                 return Err(Error::new(-32001, "Native replay buffer overflow"));
             }
@@ -4740,9 +4736,7 @@ impl Gateway {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && s.v2.hold_switch(&method, &params)?
             {
-                if !rpc::is_tool_live_notice(&method, &params) {
-                    self.questions(id);
-                }
+                self.questions(id);
                 return Ok(());
             }
         }
@@ -4896,12 +4890,6 @@ impl Gateway {
                         title.title_source,
                     )
                     .await?;
-                } else if self.protocol == ProtocolVersion::V2
-                    && notice.source == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
-                    && notice.kind == dim_agent_types::TOOL_LIVE_NOTICE_KIND
-                {
-                    let snapshot: dim_agent_types::ToolLiveSnapshot = decode_native(notice.data)?;
-                    self.apply_tool_live(&notice.session_id, snapshot)?;
                 }
             }
             _ => {}
@@ -5776,6 +5764,25 @@ impl Gateway {
         id: &str,
         snapshot: dim_agent_types::ToolLiveSnapshot,
     ) -> Result<(), Error> {
+        if let Some(pending) = self.resumes.get_mut(id) {
+            pending.held.live.accept(snapshot);
+            return Ok(());
+        }
+        match self.sessions.get_mut(id) {
+            Some(Slot::Loading(loading)) => {
+                loading.live.accept(snapshot);
+                return Ok(());
+            }
+            Some(Slot::Ready(session)) => {
+                if let Some(switch) = &mut session.v2.switching {
+                    if !switch.closed() {
+                        switch.held.live.accept(snapshot);
+                    }
+                    return Ok(());
+                }
+            }
+            None => return Ok(()),
+        }
         let mut live = prompts::Live::default();
         live.accept(snapshot);
         if !self.apply_live_set(id, live) {
@@ -6168,7 +6175,7 @@ impl Gateway {
     pub(crate) async fn run(
         mut self,
         mut incoming: mpsc::Receiver<Incoming>,
-        mut native: mpsc::Receiver<Native>,
+        mut native: rpc::NativeReceiver,
     ) -> Result<(), Error> {
         let cx = self.cx.clone();
         let stop = self.stop.clone();
@@ -6204,8 +6211,7 @@ impl Gateway {
                         }
                         Some(Incoming::Notification(notification)) => self.cancel(notification)?,
                         Some(Incoming::Work(generation, work)) => {
-                            for _ in 0..native.len() {
-                                let Ok(message) = native.try_recv() else { break };
+                            for message in native.pending() {
                                 self.handle_native(Some(message)).await?;
                             }
                             self.work(generation, *work).await?;
@@ -6239,6 +6245,9 @@ impl Gateway {
     async fn handle_native(&mut self, message: Option<Native>) -> Result<(), Error> {
         match message {
             Some(Native::Notice { method, params }) => self.notice(method, params).await?,
+            Some(Native::ToolLive { session, snapshot }) => {
+                self.apply_tool_live(&session, snapshot)?
+            }
             Some(Native::Lost)
                 if self.provider_routes_used || self.pending_provider_routes != 0 =>
             {

@@ -1,20 +1,25 @@
 use agent_client_protocol::{Error, schema::ProtocolVersion};
+use dim_agent_types::ToolLiveSnapshot;
 use dim_client::{Client, Message};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) enum Native {
     Notice {
         method: String,
         params: Value,
+    },
+    ToolLive {
+        session: String,
+        snapshot: ToolLiveSnapshot,
     },
     Lost,
     Restored {
@@ -27,28 +32,167 @@ pub(crate) enum Native {
 
 enum Delivery {
     Waiting(oneshot::Sender<()>),
-    Active { tx: mpsc::Sender<Native>, v2: bool },
+    Active {
+        tx: mpsc::Sender<Native>,
+        live: Option<LiveQueue>,
+    },
     Closed,
 }
 
-pub(crate) fn is_tool_live_notice(method: &str, params: &Value) -> bool {
+#[derive(Default)]
+struct LiveQueue {
+    order: VecDeque<(String, String)>,
+    latest: HashMap<(String, String), ToolLiveSnapshot>,
+    wake: Arc<Notify>,
+}
+
+impl LiveQueue {
+    fn push(&mut self, session: String, snapshot: ToolLiveSnapshot) {
+        let key = (session, snapshot.branch_id.clone());
+        if let Some(previous) = self.latest.get_mut(&key) {
+            if snapshot.revision > previous.revision {
+                *previous = snapshot;
+            }
+        } else {
+            self.order.push_back(key.clone());
+            self.latest.insert(key, snapshot);
+            self.wake.notify_one();
+        }
+    }
+
+    fn pop(&mut self) -> Option<Native> {
+        let key = self.order.pop_front()?;
+        let snapshot = self.latest.remove(&key).unwrap();
+        Some(Native::ToolLive {
+            session: key.0,
+            snapshot,
+        })
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.order.retain(|(session, _)| session != id);
+        self.latest.retain(|(session, _), _| session != id);
+    }
+}
+
+pub(crate) struct NativeReceiver {
+    reliable: mpsc::Receiver<Native>,
+    state: Arc<RwLock<State>>,
+    generation: Option<u64>,
+    wake: Arc<Notify>,
+    prefer_reliable: bool,
+}
+
+impl NativeReceiver {
+    fn reliable(&mut self, event: Native) -> Native {
+        if let Native::Restored { generation, .. } = &event {
+            self.generation = Some(*generation);
+        }
+        self.prefer_reliable = false;
+        event
+    }
+
+    fn live(&mut self) -> Option<Native> {
+        let mut state = self.state.write().unwrap();
+        if !state.ready || Some(state.generation) != self.generation {
+            return None;
+        }
+        let event = state.delivery.live()?.pop()?;
+        self.prefer_reliable = true;
+        Some(event)
+    }
+
+    pub(crate) fn pending(&mut self) -> impl Iterator<Item = Native> + '_ {
+        let (mut reliable, mut live) = {
+            let state = self.state.read().unwrap();
+            let count = match &state.delivery {
+                Delivery::Active { live: Some(q), .. } => q.order.len(),
+                _ => 0,
+            };
+            (self.reliable.len(), count)
+        };
+        std::iter::from_fn(move || {
+            if reliable > 0 {
+                reliable -= 1;
+                let event = self.reliable.try_recv().ok()?;
+                return Some(self.reliable(event));
+            }
+            live = live.checked_sub(1)?;
+            self.live()
+        })
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<Native> {
+        loop {
+            if self.prefer_reliable
+                && let Ok(event) = self.reliable.try_recv()
+            {
+                return Some(self.reliable(event));
+            }
+            if let Some(event) = self.live() {
+                return Some(event);
+            }
+            tokio::select! {
+                event = self.reliable.recv() => return event.map(|event| self.reliable(event)),
+                () = self.wake.notified() => {}
+            }
+        }
+    }
+}
+
+fn is_tool_live_notice(method: &str, params: &Value) -> bool {
     method == "session.notice"
         && params["source"] == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
         && params["kind"] == dim_agent_types::TOOL_LIVE_NOTICE_KIND
 }
 
 impl Delivery {
+    fn live(&mut self) -> Option<&mut LiveQueue> {
+        match self {
+            Self::Active { live, .. } => live.as_mut(),
+            _ => None,
+        }
+    }
+
+    fn notice(
+        &mut self,
+        method: String,
+        mut params: Value,
+        attached: &mut HashSet<String>,
+    ) -> bool {
+        if is_tool_live_notice(&method, &params) {
+            if let Some(live) = self.live() {
+                let Value::String(session) = params["sessionId"].take() else {
+                    return false;
+                };
+                if attached.contains(&session) {
+                    let Ok(snapshot) = serde_json::from_value(params["data"].take()) else {
+                        return false;
+                    };
+                    live.push(session, snapshot);
+                }
+            }
+            return true;
+        }
+        if method == "session.closed"
+            && let Some(id) = params["sessionId"].as_str()
+        {
+            self.detach(id, attached);
+        }
+        self.send(Native::Notice { method, params })
+    }
+
+    fn detach(&mut self, id: &str, attached: &mut HashSet<String>) {
+        attached.remove(id);
+        if let Some(live) = self.live() {
+            live.forget(id);
+        }
+    }
+
     fn send(&self, event: Native) -> bool {
         match self {
+            Self::Active { tx, .. } => tx.try_send(event).is_ok(),
             Self::Waiting(_) => true,
-            Self::Active { tx, v2 } => match &event {
-                Native::Notice { method, params }
-                    if !*v2 && is_tool_live_notice(method, params) =>
-                {
-                    true
-                }
-                _ => tx.try_send(event).is_ok(),
-            },
             Self::Closed => false,
         }
     }
@@ -155,20 +299,27 @@ impl Rpc {
             .is_ok_and(|state| matches!(state.delivery, Delivery::Waiting(_)))
     }
 
-    pub(crate) fn subscribe(
-        &self,
-        protocol: ProtocolVersion,
-    ) -> Result<mpsc::Receiver<Native>, Error> {
+    pub(crate) fn subscribe(&self, protocol: ProtocolVersion) -> Result<NativeReceiver, Error> {
         let mut state = self.state.write().map_err(|_| unavailable())?;
         if !matches!(state.delivery, Delivery::Waiting(_)) {
             return Err(unavailable());
         }
         let (notices, events) = mpsc::channel(256);
+        let wake = Arc::new(Notify::new());
         state.delivery = Delivery::Active {
             tx: notices,
-            v2: protocol == ProtocolVersion::V2,
+            live: (protocol == ProtocolVersion::V2).then(|| LiveQueue {
+                wake: wake.clone(),
+                ..Default::default()
+            }),
         };
-        Ok(events)
+        Ok(NativeReceiver {
+            reliable: events,
+            state: self.state.clone(),
+            generation: state.ready.then_some(state.generation),
+            wake,
+            prefer_reliable: false,
+        })
     }
 
     pub(crate) fn supports(&self, method: &str) -> bool {
@@ -273,7 +424,7 @@ async fn drive(
                         let _ = call.reply.send(Err(unavailable()));
                         continue;
                     }
-                    track(&mut attached, &call);
+                    track(&mut attached, &call, state);
                     let sent = tokio::select! {
                         biased;
                         () = stop.cancelled() => {
@@ -300,8 +451,9 @@ async fn drive(
                         let _ = reply.send(result.map_err(|error| boundary(Box::new(error))));
                     }
                     Ok(Message::Notice { method, params }) => {
-                        let notice = Native::Notice { method, params };
-                        if !state.read().unwrap().delivery.send(notice) { break 'connection; }
+                        if !state.write().unwrap().delivery.notice(method, params, &mut attached) {
+                            break 'connection;
+                        }
                     }
                     Err(error) if error.downcast_ref::<std::io::Error>().is_some() => break,
                     Err(_) => break 'connection,
@@ -313,6 +465,10 @@ async fn drive(
             let mut state = state.write().unwrap();
             state.ready = false;
             state.generation += 1;
+            if let Some(live) = state.delivery.live() {
+                live.order.clear();
+                live.latest.clear();
+            }
             for (_, reply) in pending.drain() {
                 let _ = reply.send(Err(unavailable()));
             }
@@ -375,7 +531,7 @@ async fn drive(
     }
 }
 
-fn track(attached: &mut HashSet<String>, call: &Call) {
+fn track(attached: &mut HashSet<String>, call: &Call, state: &RwLock<State>) {
     let Some(id) = call.params.get("sessionId").and_then(Value::as_str) else {
         return;
     };
@@ -384,7 +540,7 @@ fn track(attached: &mut HashSet<String>, call: &Call) {
             attached.insert(id.to_owned());
         }
         "session.detach" => {
-            attached.remove(id);
+            state.write().unwrap().delivery.detach(id, attached);
         }
         _ => {}
     }
@@ -402,35 +558,50 @@ fn send_error(error: dim_client::Error) -> Error {
     }
 }
 
+#[cfg(all(test, unix))]
+mod flow;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn v1_drops_tool_live_notices_before_enqueueing_while_v2_delivers_them() {
-        let notice = || Native::Notice {
-            method: "session.notice".into(),
-            params: json!({
-                "sessionId": "session",
-                "source": dim_agent_types::TOOL_LIVE_NOTICE_SOURCE,
-                "kind": dim_agent_types::TOOL_LIVE_NOTICE_KIND,
-                "data": {"branchId": "main", "revision": 1, "waiting": [], "batch": null},
-            }),
+        let mut attached = HashSet::from(["session".to_owned()]);
+        let mut notice = |delivery: &mut Delivery| {
+            delivery.notice(
+                "session.notice".into(),
+                json!({
+                    "sessionId": "session",
+                    "source": dim_agent_types::TOOL_LIVE_NOTICE_SOURCE,
+                    "kind": dim_agent_types::TOOL_LIVE_NOTICE_KIND,
+                    "data": {"branchId": "main", "revision": 1, "waiting": [], "batch": null},
+                }),
+                &mut attached,
+            )
         };
         let (tx, mut rx) = mpsc::channel(1);
-        let v1 = Delivery::Active { tx, v2: false };
+        let mut v1 = Delivery::Active { tx, live: None };
         for _ in 0..4 {
-            assert!(v1.send(notice()));
+            assert!(notice(&mut v1));
         }
         assert!(rx.try_recv().is_err());
 
         let (tx, mut rx) = mpsc::channel(1);
-        let v2 = Delivery::Active { tx, v2: true };
-        assert!(v2.send(notice()));
-        assert!(!v2.send(notice()));
+        let mut v2 = Delivery::Active {
+            tx,
+            live: Some(LiveQueue::default()),
+        };
+        assert!(notice(&mut v2));
+        assert!(notice(&mut v2));
+        assert!(v2.notice("session.model.progress".into(), json!({}), &mut attached));
+        assert!(
+            matches!(rx.try_recv(), Ok(Native::Notice { method, .. }) if method == "session.model.progress")
+        );
         assert!(matches!(
-            rx.try_recv(),
-            Ok(Native::Notice { method, params }) if is_tool_live_notice(&method, &params)
+            v2.live().unwrap().pop(),
+            Some(Native::ToolLive { .. })
         ));
+        assert!(v2.live().unwrap().pop().is_none());
     }
 }

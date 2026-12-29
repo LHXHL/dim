@@ -310,12 +310,6 @@ impl Held {
     }
 
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
-        if rpc::is_tool_live_notice(method, params) {
-            let snapshot: dim_agent_types::ToolLiveSnapshot =
-                decode_native(params["data"].clone())?;
-            self.live.accept(snapshot);
-            return Ok(true);
-        }
         let bytes = size(params)?;
         if is_title_notice(method, params)
             && let Some(pos) = self
@@ -553,9 +547,6 @@ impl prompts::State {
         }
         if method == "approval.request" && switch.reconnecting() {
             return switch.held.push(method, params);
-        }
-        if rpc::is_tool_live_notice(method, params) {
-            return switch.held.push(method, params).map(|_| true);
         }
         if !matches!(
             method,
