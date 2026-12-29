@@ -59,6 +59,13 @@ pub(crate) enum TaskKind {
     Command(Arc<super::command::CommandTask>),
     ShellCommand(Arc<shell::ShellCommand>),
     Job(Arc<shell::ShellJob>),
+    #[cfg_attr(
+        not(any(feature = "pty", test)),
+        allow(
+            dead_code,
+            reason = "shell tasks are only constructed when PTY support is enabled"
+        )
+    )]
     Shell(Arc<shell::ShellTask>),
 }
 

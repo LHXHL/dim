@@ -5,9 +5,10 @@ use super::command_line::{
 };
 use super::{WindowsBackend, WindowsSandboxPlan, pipe_reader_stream, pipe_writer_stream};
 use crate::host_platform::{
-    ProcessSpec, ProcessStderr, ProcessStdin, ProcessStdout, ProcessTree, PtyProcessTree, PtySize,
-    SpawnStdin, native,
+    ProcessSpec, ProcessStderr, ProcessStdin, ProcessStdout, ProcessTree, SpawnStdin, native,
 };
+#[cfg(feature = "pty")]
+use crate::host_platform::{PtyProcessTree, PtySize};
 use mxc_sdk::mxc_common::filesystem_object::{
     ExistingObjectComparison, compare_existing_filesystem_objects,
 };
@@ -904,11 +905,13 @@ fn create_anonymous_pipe() -> io::Result<(OwnedWinHandle, OwnedWinHandle)> {
     Ok((OwnedWinHandle(read), OwnedWinHandle(write)))
 }
 
+#[cfg(feature = "pty")]
 pub(crate) struct NativeConPty {
     process: OwnedWinHandle,
     hpc: OwnedPseudoConsole,
 }
 
+#[cfg(feature = "pty")]
 impl NativeConPty {
     pub(crate) fn resize(&self, size: PtySize) -> io::Result<()> {
         self.hpc.resize(COORD {
@@ -953,6 +956,7 @@ impl NativeConPty {
     }
 }
 
+#[cfg(feature = "pty")]
 fn spawn_conpty_process(
     app_path: &str,
     command_line: &str,
@@ -1049,6 +1053,7 @@ fn spawn_conpty_process(
     ))
 }
 
+#[cfg(feature = "pty")]
 pub(crate) fn spawn_plain_pty(spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
     let app_path = normalize_windows_policy_path(&spec.executable)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -1065,6 +1070,7 @@ pub(crate) fn spawn_plain_pty(spec: ProcessSpec, size: PtySize) -> io::Result<Pt
     )
 }
 
+#[cfg(feature = "pty")]
 pub(crate) fn spawn_pty(
     spec: ProcessSpec,
     plan: &WindowsSandboxPlan,

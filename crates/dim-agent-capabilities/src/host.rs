@@ -205,6 +205,10 @@ pub trait LoadPrompt: Send + Sync + 'static {
         target: PromptSourceTarget,
         cancel: CancellationToken,
     ) -> HostFuture<'_, Option<PromptEntry>>;
+
+    fn default_sources(&self) -> Vec<String> {
+        vec![crate::prompt::sources::BASE.to_owned()]
+    }
 }
 
 pub struct EmptyPrompt;
@@ -224,6 +228,10 @@ impl LoadPrompt for EmptyPrompt {
                 ))
             }
         })
+    }
+
+    fn default_sources(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 

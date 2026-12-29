@@ -1,20 +1,28 @@
+use super::output::Decoder;
 use super::output::bounded_preview;
-use super::output::{Decoder, head_bytes, tail_bytes};
-use super::{
-    ExecShellRuntime, HostPlatform, ProcessSpec, ProcessSpecError, PtyProcessTree, PtySize,
-    ShellEdition, ShellStatus,
-};
-use super::{TaskKind, TaskRecord, job_tree, kill_job};
+#[cfg(any(feature = "pty", test))]
+use super::output::{head_bytes, tail_bytes};
+use super::{ExecShellRuntime, HostPlatform, ProcessSpecError, PtyProcessTree, PtySize};
+#[cfg(feature = "pty")]
+use super::{ProcessSpec, ShellEdition, ShellStatus, TaskKind, TaskRecord, job_tree, kill_job};
+#[cfg(all(not(feature = "pty"), test))]
+use super::{ShellEdition, TaskKind, TaskRecord};
 use crate::host_platform::output::{OutputPageError, PAGE_CHAR_TRAILING_BYTES, decode_page};
+#[cfg(feature = "pty")]
+use std::io::{Read, Write};
+#[cfg(any(feature = "pty", test))]
+use std::sync::LazyLock;
+#[cfg(feature = "pty")]
+use std::time::Duration;
 use std::{
-    io::{self, Read, Write},
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
-    time::Duration,
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "pty")]
 const RETAINED_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -35,19 +43,36 @@ pub(crate) struct ShellTask {
 
 pub(crate) struct ShellCommand {
     pub(crate) shell: Arc<ShellTask>,
+    #[cfg_attr(
+        not(any(feature = "pty", test)),
+        allow(
+            dead_code,
+            reason = "shell markers are only parsed when PTY support is enabled"
+        )
+    )]
     start_marker: String,
+    #[cfg_attr(
+        not(any(feature = "pty", test)),
+        allow(
+            dead_code,
+            reason = "shell markers are only parsed when PTY support is enabled"
+        )
+    )]
     end_marker: String,
     path: PathBuf,
     state: Mutex<ShellCommandState>,
 }
 
 struct ShellCommandState {
+    #[cfg(any(feature = "pty", test))]
     started: bool,
+    #[cfg(any(feature = "pty", test))]
     code: Option<String>,
     output: String,
     bytes: u64,
     omitted: usize,
     tail: String,
+    #[cfg(any(feature = "pty", test))]
     file: Option<std::fs::File>,
 }
 
@@ -58,23 +83,28 @@ impl ShellCommand {
         end_marker: String,
         path: PathBuf,
     ) -> Self {
+        let _ = (&start_marker, &end_marker);
         Self {
             shell,
             start_marker,
             end_marker,
             path,
             state: Mutex::new(ShellCommandState {
+                #[cfg(any(feature = "pty", test))]
                 started: false,
+                #[cfg(any(feature = "pty", test))]
                 code: None,
                 output: String::new(),
                 bytes: 0,
                 omitted: 0,
                 tail: String::new(),
+                #[cfg(any(feature = "pty", test))]
                 file: None,
             }),
         }
     }
 
+    #[cfg(any(feature = "pty", test))]
     fn feed(&self, line: &str) -> Option<String> {
         let mut state = self.state.lock().unwrap();
         let mut rest = line;
@@ -161,6 +191,7 @@ impl ShellCommand {
     }
 }
 
+#[cfg(any(feature = "pty", test))]
 fn append_command_output(state: &mut ShellCommandState, text: &str) {
     if text.is_empty() {
         return;
@@ -185,6 +216,13 @@ fn append_command_output(state: &mut ShellCommandState, text: &str) {
 }
 
 pub(crate) struct ShellJob {
+    #[cfg_attr(
+        not(any(feature = "pty", test)),
+        allow(
+            dead_code,
+            reason = "shell job tracking reads shell only when PTY support is enabled"
+        )
+    )]
     pub(crate) shell: Weak<ShellTask>,
     pub(crate) pid: watch::Sender<Option<u32>>,
     pub(crate) end_marker: String,
@@ -238,8 +276,10 @@ impl ShellJob {
     }
 }
 
+#[cfg(any(feature = "pty", test))]
 const VT_PAD: &str = r"(?:\s|\x1b\[[0-?]*[ -/]*[JKXhlm]|\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\))*";
 
+#[cfg(any(feature = "pty", test))]
 fn foreground_code(tail: &str) -> String {
     static ZERO: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(&format!(r"\A{VT_PAD}0{VT_PAD}\z")).unwrap());
@@ -250,6 +290,7 @@ fn foreground_code(tail: &str) -> String {
     code.to_owned()
 }
 
+#[cfg(any(feature = "pty", test))]
 fn parse_shell_job(line: &str) -> Option<(String, u32)> {
     let (prefix, tail) = last_full_marker(line)?;
     if prefix != "__DIM_END_" {
@@ -273,6 +314,7 @@ fn parse_shell_job(line: &str) -> Option<(String, u32)> {
     Some((fields[2].to_owned(), fields[1].parse().ok()?))
 }
 
+#[cfg(any(feature = "pty", test))]
 fn last_full_marker(line: &str) -> Option<(&'static str, &str)> {
     let mut found: Option<(usize, (&'static str, &str))> = None;
     for (prefix, position) in [
@@ -303,11 +345,13 @@ fn last_full_marker(line: &str) -> Option<(&'static str, &str)> {
     found.map(|(_, marker)| marker)
 }
 
+#[cfg(feature = "pty")]
 #[derive(Default)]
 struct OutputFilter {
     decoder: Decoder,
 }
 
+#[cfg(feature = "pty")]
 impl OutputFilter {
     fn new() -> Self {
         Self {
@@ -328,12 +372,14 @@ impl OutputFilter {
     }
 }
 
+#[cfg(feature = "pty")]
 #[derive(Default)]
 struct LineSplitter {
     pending: String,
     finished: bool,
 }
 
+#[cfg(feature = "pty")]
 impl LineSplitter {
     fn push(&mut self, chunk: &str) -> Vec<String> {
         self.pending.push_str(chunk);
@@ -356,6 +402,7 @@ impl LineSplitter {
     }
 }
 
+#[cfg(any(feature = "pty", test))]
 fn classify_line(
     line: &str,
     pump: &Arc<ShellTask>,
@@ -415,6 +462,29 @@ fn classify_line(
 }
 
 impl HostPlatform {
+    #[cfg(not(feature = "pty"))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches the PTY-enabled start_shell signature"
+    )]
+    pub(super) async fn start_shell(
+        &self,
+        _id: &str,
+        _cwd: &Path,
+        _roots: &[PathBuf],
+        _grants: &[super::SandboxGrant],
+        _directory: &Path,
+        _confine: super::SpawnConfine,
+        _temp_scope: Option<&str>,
+        _size: PtySize,
+    ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
+        Err(ProcessSpecError {
+            code: "pty_disabled",
+            reason: "interactive shell requires the `pty` feature".into(),
+        })
+    }
+
+    #[cfg(feature = "pty")]
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit shell launch inputs avoid a single-use parameter struct"
@@ -912,6 +982,7 @@ impl ShellTask {
     }
 }
 
+#[cfg(any(feature = "pty", test))]
 fn shell_command_terminal(
     record: &super::TaskRecord,
     command: &ShellCommand,
@@ -995,6 +1066,7 @@ pub(crate) fn job_completion_terminal(
     }
 }
 
+#[cfg(any(feature = "pty", test))]
 fn job_terminal(record: &super::TaskRecord, job: &ShellJob, code: Option<&str>) -> super::Terminal {
     let (output, read_failure) = job.output_record();
     let (status, exit_code, failure) = match code {
@@ -1024,6 +1096,7 @@ fn job_terminal(record: &super::TaskRecord, job: &ShellJob, code: Option<&str>) 
     }
 }
 
+#[cfg(feature = "pty")]
 fn shell_terminal(
     record: &super::TaskRecord,
     output: super::OutputRecord,

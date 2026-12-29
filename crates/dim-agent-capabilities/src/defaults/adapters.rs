@@ -160,22 +160,18 @@ pub struct MockTools;
 impl ToolDriver for MockTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         vec![
-            ToolDefinition {
-                risk: Some("session".into()),
-                ..definition(
-                    "echo",
-                    "Return text without side effects.",
-                    serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string"}}}),
-                )
-            },
-            ToolDefinition {
-                risk: Some("session".into()),
-                ..definition(
-                    "wait",
-                    "Wait for milliseconds, then return text. Cancellation waits for the host to finish.",
-                    serde_json::json!({"type":"object","required":["millis"],"additionalProperties":false,"properties":{"millis":{"type":"number","minimum":0,"maximum":60000},"text":{"type":"string"}}}),
-                )
-            },
+            definition(
+                "echo",
+                "Return text without side effects.",
+                serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string"}}}),
+            )
+            .with_risk(ToolRisk::Session),
+            definition(
+                "wait",
+                "Wait for milliseconds, then return text. Cancellation waits for the host to finish.",
+                serde_json::json!({"type":"object","required":["millis"],"additionalProperties":false,"properties":{"millis":{"type":"number","minimum":0,"maximum":60000},"text":{"type":"string"}}}),
+            )
+            .with_risk(ToolRisk::Session),
         ]
     }
     fn execute(

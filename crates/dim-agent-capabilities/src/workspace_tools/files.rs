@@ -7,12 +7,36 @@ mod change;
 mod codec;
 mod edit;
 mod read;
+#[cfg(feature = "search")]
 mod search;
-pub(crate) use search::scope_failure_text;
 mod write;
 
 pub use read::WorkspaceReadReply;
 pub use write::WorkspaceWriteReply;
+
+pub(super) fn scope_code(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "file_not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename => "invalid_input",
+        _ => "read_error",
+    }
+}
+
+pub(crate) fn scope_failure_text(error: &std::io::Error, path: &Path, cwd: &Path) -> String {
+    let message = match scope_code(error) {
+        "file_not_found" => format!("Search path not found: {}", display_path(path)),
+        "permission_denied" => {
+            format!("Search path permission denied: {}", display_path(path))
+        }
+        "invalid_input" => format!(
+            "Search path is not a valid path: {}: {error}",
+            display_path(path)
+        ),
+        _ => format!("Search path is unreadable: {}: {error}", display_path(path)),
+    };
+    format!("{message}\nSearched from: {}", display_path(cwd))
+}
 
 use super::file_reads::{FileReads, TextFileBinding, WriteBinding};
 use crate::environment::{EnvService, MountTarget, RemoteEnvError, RemoteFsClient};
@@ -20,12 +44,13 @@ use crate::file_storage::{
     WorkspaceBoundary, WorkspaceEditRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
 };
 use crate::host::{HostError, SessionFiles};
+#[cfg(feature = "search")]
+use crate::host_platform::path::{
+    PathFailure, expand_tilde, inside, join_lexical, resolve_bounded_path, windows_path,
+};
 use crate::host_platform::{
     FileToolBoundary,
-    path::{
-        Access, PathError, PathFailure, display_path, expand_tilde, inside, join_lexical,
-        resolve_bounded_path, resolve_path, windows_path,
-    },
+    path::{Access, PathError, display_path, resolve_path},
 };
 use dim_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResult};
 use serde_json::{Value, json};
@@ -82,7 +107,7 @@ pub struct WorkspaceFs {
     before_commit: Option<CommitHook>,
     #[cfg(all(test, unix))]
     before_sync: Option<CommitHook>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "search"))]
     before_search: Option<SearchHook>,
 }
 
@@ -97,7 +122,7 @@ pub(crate) struct MutationHooks {
 }
 #[cfg(test)]
 type ResolveHook = Arc<dyn Fn(&Path) + Send + Sync>;
-#[cfg(test)]
+#[cfg(all(test, feature = "search"))]
 type SearchHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 impl WorkspaceFs {
@@ -125,7 +150,7 @@ impl WorkspaceFs {
             before_commit: None,
             #[cfg(all(test, unix))]
             before_sync: None,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "search"))]
             before_search: None,
         }
     }
@@ -183,7 +208,18 @@ impl WorkspaceFs {
         input: &JsonObject,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
-        search::op_glob(self, cwd, input, cancel).await
+        #[cfg(feature = "search")]
+        {
+            search::op_glob(self, cwd, input, cancel).await
+        }
+        #[cfg(not(feature = "search"))]
+        {
+            let _ = (cwd, input, cancel);
+            Ok(failed(
+                "workspace search tools require the `search` feature",
+                json!({ "code": "feature_disabled" }),
+            ))
+        }
     }
 
     pub async fn grep(
@@ -192,7 +228,18 @@ impl WorkspaceFs {
         input: &JsonObject,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
-        search::op_grep(self, cwd, input, cancel).await
+        #[cfg(feature = "search")]
+        {
+            search::op_grep(self, cwd, input, cancel).await
+        }
+        #[cfg(not(feature = "search"))]
+        {
+            let _ = (cwd, input, cancel);
+            Ok(failed(
+                "workspace search tools require the `search` feature",
+                json!({ "code": "feature_disabled" }),
+            ))
+        }
     }
 }
 
@@ -456,6 +503,7 @@ impl FsHost {
         }
     }
 
+    #[cfg(feature = "search")]
     pub(crate) async fn glob(
         &self,
         cwd: &Path,
@@ -481,6 +529,7 @@ impl FsHost {
         }
     }
 
+    #[cfg(feature = "search")]
     pub(crate) async fn grep(
         &self,
         cwd: &Path,
@@ -701,16 +750,22 @@ impl FileTools {
     }
 
     pub fn definitions() -> Vec<ToolDefinition> {
-        [
-            read::definition(),
-            write::definition(),
-            edit::definition(),
-            search::glob_definition(),
-            search::grep_definition(),
-        ]
-        .into_iter()
-        .map(|value| serde_json::from_value(value).expect("built-in tool definition is valid"))
-        .collect()
+        #[cfg_attr(
+            not(feature = "search"),
+            allow(
+                unused_mut,
+                reason = "search feature appends glob and grep definitions"
+            )
+        )]
+        let mut raw = vec![read::definition(), write::definition(), edit::definition()];
+        #[cfg(feature = "search")]
+        {
+            raw.push(search::glob_definition());
+            raw.push(search::grep_definition());
+        }
+        raw.into_iter()
+            .map(|value| serde_json::from_value(value).expect("built-in tool definition is valid"))
+            .collect()
     }
 
     pub fn handles(name: &str) -> bool {
@@ -776,8 +831,15 @@ impl FileTools {
             "read" => read::run(self, &env, &call.id, input, reads, cancel).await,
             "write" => write::run(self, &env, input, reads, cancel).await,
             "edit" => edit::run(self, &env, input, reads, cancel).await,
+            #[cfg(feature = "search")]
             "glob" => search::glob(self, &env, input, cancel).await,
+            #[cfg(feature = "search")]
             "grep" => search::grep(self, &env, input, cancel).await,
+            #[cfg(not(feature = "search"))]
+            "glob" | "grep" => Ok(failed(
+                "workspace search tools require the `search` feature",
+                json!({ "code": "feature_disabled" }),
+            )),
             name => Err(FsHostError::Host(HostError::failed(format!(
                 "unknown file tool: {name}"
             )))),
@@ -3375,6 +3437,7 @@ mod bounded_search_tests {
             .unwrap()
     }
 
+    #[cfg(feature = "search")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_bounded_grep_reads_no_file_outside_the_roots() {
         let root = std::env::temp_dir().join(format!("dim-search-{}", uuid::Uuid::new_v4()));
