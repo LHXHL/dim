@@ -6022,6 +6022,8 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
             4,
             json!({"ai.lody/fork_at_turn": {"version": 1, "turnId": ""}}),
         ),
+        (41, json!({"ai.lody/fork_at_turn": [1, "t1"]})),
+        (42, json!({"lody": {"forkAtTurn": [1, "t1"]}})),
     ] {
         h.request(
             id,

@@ -1627,11 +1627,17 @@ async fn v2_goal_controls_cover_set_pause_resume_clear_placeholders_and_legacy_f
             6,
             json!({"ai.lody/goal_control": {"version": 1, "action": "clear", "objective": "no"}}),
         ),
+        (41, json!({"ai.lody/goal_control": [1, "clear", null]})),
+        (42, json!({"lody": {"goalControl": [1, "clear", null]}})),
     ] {
         h.request(
             id,
             "session/prompt",
-            json!({"sessionId": "session", "prompt": [], "_meta": meta}),
+            json!({
+                "sessionId": "session",
+                "prompt": [{"type": "text", "text": "ordinary message"}],
+                "_meta": meta
+            }),
         )
         .await;
         assert_eq!(h.answer(id).await["error"]["code"], -32602, "id={id}");

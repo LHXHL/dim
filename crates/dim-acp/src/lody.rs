@@ -172,6 +172,9 @@ pub(crate) fn goal_control_v2(
     if !supported {
         return Err(unsupported("goalControl"));
     }
+    if !value.is_object() {
+        return Err(Error::invalid_params());
+    }
     parse_goal_control(value).map(Some)
 }
 
@@ -198,7 +201,8 @@ pub(crate) fn fork_turn_v2(
         return Ok(None);
     }
     match extension_field(meta, crate::protocol::FORK_AT_TURN, "forkAtTurn") {
-        Some(value) => parse_fork_turn(value),
+        Some(value) if value.is_object() => parse_fork_turn(value),
+        Some(_) => Err(Error::invalid_params()),
         None => Ok(None),
     }
 }
