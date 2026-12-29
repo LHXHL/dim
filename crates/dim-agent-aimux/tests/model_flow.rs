@@ -41,6 +41,7 @@ impl TestServer {
         let endpoint = Endpoint::default();
         let router = Router::new()
             .route("/v1/chat/completions", post(respond))
+            .route("/v1/messages", post(limit_tool_input))
             .route("/v1/responses", post(respond_responses))
             .route("/v1/tags/responses", post(respond_tags))
             .route(
@@ -113,6 +114,29 @@ fn sse_value(events: &[Value]) -> String {
         body.push_str(&format!("data: {event}\n\n"));
     }
     body
+}
+
+async fn limit_tool_input(
+    State(endpoint): State<Endpoint>,
+    Json(request): Json<Value>,
+) -> Response {
+    let partial = if request["messages"].to_string().contains("partial") {
+        r#"{"text":"#
+    } else {
+        "{}"
+    };
+    endpoint.requests.lock().unwrap().push(request);
+    let body = sse_value(&[
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"test-model","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"echo","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":partial}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]);
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(body))
+        .unwrap()
 }
 
 async fn respond_responses(
@@ -821,6 +845,41 @@ async fn interrupt_releases_native_request_and_keeps_other_branches_usable() {
         session.idle("main").await.unwrap();
         agent.close().await.unwrap(); server.close().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_output_limits_never_dispatch_an_unclosed_tool() {
+    let server = TestServer::start().await;
+    let mut config = configuration(&server.url);
+    config.providers[0].kind = ModelProtocol::Anthropic;
+    let agent = model_agent(Arc::new(AimuxModels::from_config(config).unwrap()), None).await;
+    for prompt in ["partial", "valid object"] {
+        let session = agent
+            .create_session(session_config(), Default::default())
+            .await
+            .unwrap();
+        session
+            .submit(prompt.into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+            .await
+            .unwrap()
+            .unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            output_failure(&events).is_some_and(|error| error.contains("max_tokens")),
+            "{events:?}"
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::ToolCall(_) | EventKind::ToolResult(_)
+        )));
+        session.close().await.unwrap();
+    }
+    assert_eq!(server.endpoint.requests.lock().unwrap().len(), 2);
+    agent.close().await.unwrap();
+    server.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

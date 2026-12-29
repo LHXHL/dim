@@ -167,6 +167,9 @@ pub(crate) fn convert_on_route(
             };
             if let Some(failure) = unfinished_call.take() {
                 match &part {
+                    StreamPart::Finish { finish_reason, .. }
+                        if protocol == ModelProtocol::Anthropic
+                            && finish_reason.unified == FinishReasonUnified::Length => {}
                     StreamPart::Finish { finish_reason, .. } => {
                         if finish_reason.unified == FinishReasonUnified::ContentFilter {
                             break Some(Err(content_filter_failure()));
