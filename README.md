@@ -90,6 +90,10 @@ An ACP client can also start a source-built binary with an explicit home and mod
   --model-config /absolute/path/to/model.json
 ```
 
+`dimcode acp` defaults to ACP v1. To try the ACP v2 preview, set the client’s launch command to `dimcode acp --protocol auto` and reconnect. Clients requesting v1 still get v1. The version stays fixed for the connection. To return to v1 only, remove `--protocol auto` and reconnect.
+
+With v2, you can send another message while a turn runs. If your client saved a v1 model name without its provider, new v2 sessions use the default model. Select the model again to save the provider-qualified name.
+
 ## API-key setup
 
 For Bash, from a source checkout:
