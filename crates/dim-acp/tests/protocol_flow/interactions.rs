@@ -1724,6 +1724,11 @@ async fn v1_questions_remain_answerable_when_session_deletion_fails() {
 }
 
 async fn reissued_pair(h: &mut Harness, form: &Value, permission: &Value) -> (Value, Value) {
+    let warning = h.frame().await;
+    let update = &warning["params"]["update"];
+    assert_eq!(update["sessionUpdate"], "notice", "{warning}");
+    assert_eq!(update["severity"], "warning");
+    assert!(update["title"].as_str().unwrap().contains("confirm"));
     let first = h.frame().await;
     let second = h.frame().await;
     let (question, retry) = if first["method"] == FORM {

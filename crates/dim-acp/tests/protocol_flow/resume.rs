@@ -3713,7 +3713,7 @@ async fn interrupted_stop_never_targets_a_successor_on_either_branch() {
         c.event("main", turn("mine", 9, None));
         h.state("running").await;
         h.cancel().await;
-        let _old = c.call("session.stop").await;
+        let old = c.call("session.stop").await;
         if moved {
             c.frames.send(json!("fixture")).unwrap();
             assert_eq!(c.next_method().await, "reconnected");
@@ -3738,6 +3738,10 @@ async fn interrupted_stop_never_targets_a_successor_on_either_branch() {
         }
         h.state("idle").await;
         h.state("running").await;
+        if moved {
+            let stops = stops_after_reload_warning(&mut h, &mut c).await;
+            assert_eq!(stops, [old["params"].clone()]);
+        }
         h.barrier(&mut c, 4).await;
         h.finish().await;
     }
@@ -8695,4 +8699,335 @@ async fn recovery_target_settles_a_rejected_write_while_directory_reads_fail() {
     assert_eq!(h.answer(6).await["result"]["messageId"], "accepted");
     h.barrier(&mut c, 7).await;
     h.finish().await;
+}
+
+async fn cancellation_effects(h: &mut Harness, c: &mut Controls) -> (Vec<Value>, Vec<Value>) {
+    let mut stops = Vec::new();
+    let mut notices = Vec::new();
+    for id in 20..22 {
+        h.request(id, "session/list", json!({})).await;
+        loop {
+            let request = timeout_at(c.deadline, c.native.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if request["method"] == "session.list" {
+                c.ok(&request, json!([]));
+                break;
+            }
+            assert_eq!(request["method"], "session.stop", "{request}");
+            stops.push(request["params"].clone());
+            c.ok(&request, stop_none());
+        }
+        loop {
+            let frame = h.frame().await;
+            if frame["id"] == id {
+                assert!(frame["result"].is_object(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] == "notice" {
+                notices.push(update.clone());
+            }
+        }
+    }
+    (stops, notices)
+}
+
+async fn stops_after_reload_warning(h: &mut Harness, c: &mut Controls) -> Vec<Value> {
+    loop {
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "notice" {
+            check_reload_warning(update);
+            break;
+        }
+    }
+    let (stops, notices) = cancellation_effects(h, c).await;
+    assert!(notices.is_empty(), "{notices:?}");
+    stops
+}
+
+async fn interrupted_turn_stop() -> (Harness, Controls, Value) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("mine", 9, None));
+    h.state("running").await;
+    h.cancel().await;
+    let old = c.call("session.stop").await;
+    assert_eq!(old["params"]["turnId"], "mine");
+    let read = reconnect_read(&mut c, "fixture", 9).await;
+    c.ok(&read, page(9, json!([])));
+    let retry = c.call("session.stop").await;
+    assert_eq!(retry["params"], old["params"]);
+    (h, c, retry)
+}
+
+#[tokio::test]
+async fn cancellation_warns_once_if_a_retried_turn_stop_fails() {
+    let (mut h, mut c, retry) = interrupted_turn_stop().await;
+    c.reject(&retry, "storage_failed");
+    let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+    assert!(stops.is_empty(), "{stops:?}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["severity"], "warning");
+    let title = notices[0]["title"].as_str().unwrap().to_lowercase();
+    assert!(
+        title.contains("cancel") && title.contains("confirm"),
+        "{title}"
+    );
+    h.cancel().await;
+    let explicit = c.call("session.stop").await;
+    assert_eq!(explicit["params"], retry["params"]);
+    c.ok(&explicit, json!({"stopped":true,"sequence":10}));
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancellation_retries_the_same_turn_after_a_second_disconnect() {
+    let (mut h, mut c, retry) = interrupted_turn_stop().await;
+    let read = reconnect_read(&mut c, "fixture", 9).await;
+    c.ok(&read, page(9, json!([])));
+    let again = c.call("session.stop").await;
+    assert_eq!(again["params"], retry["params"]);
+    c.ok(&again, json!({"stopped":true,"sequence":10}));
+    assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancellation_survives_a_write_failure_before_disconnect() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("lost-write", 9, None));
+    h.state("running").await;
+    let (writing, fail) = dim_acp::lookup_gate::install("fail-stop-write:lost-write".into());
+    h.cancel().await;
+    timeout_at(c.deadline, writing).await.unwrap().unwrap();
+    fail.send(()).unwrap();
+    assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+    let read = reconnect_read(&mut c, "fixture", 9).await;
+    c.ok(&read, page(9, json!([])));
+    update(&mut h, "session_info_update").await;
+    update(&mut h, "config_option_update").await;
+    let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+    assert!(notices.is_empty());
+    assert_eq!(
+        stops,
+        [json!({"sessionId":"session","branchId":"main","turnId":"lost-write"})]
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancellation_warns_once_if_a_released_submission_stop_fails() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    h.cancel().await;
+    let first = c.stop_submission().await;
+    assert_eq!(first["params"]["submissionId"], sid);
+    c.reject(&first, "storage_failed");
+    let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+    assert!(stops.is_empty());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["severity"], "warning");
+    assert!(notices[0]["title"].as_str().unwrap().contains("confirm"));
+    h.cancel().await;
+    let again = c.stop_submission().await;
+    assert_eq!(again["params"], first["params"]);
+    c.ok(&again, stop_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancellation_during_close_leaves_failure_reporting_to_close() {
+    for failed in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.directory("main").await;
+        let clients = c.call("session.list").await;
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["turnId"], "a");
+        c.reject(&stop, "storage_failed");
+        assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+        if failed {
+            c.reject(&clients, "busy");
+            assert_eq!(update(&mut h, "state_update").await["state"], "running");
+            assert_eq!(h.frame().await["error"]["data"]["nativeAppError"], "busy");
+        } else {
+            c.ok(
+                &clients,
+                json!([{"sessionId":"session","attachedClients":2}]),
+            );
+            assert_eq!(c.next_method().await, "session.detach");
+            assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+            assert_eq!(h.frame().await["result"], json!({}));
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_delivers_the_warning_after_the_switch() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("a", 9, None));
+    h.state("running").await;
+    h.cancel().await;
+    let stop = c.call("session.stop").await;
+    c.event("main", changed("child", 10));
+    let snapshot = c.call("session.turn.get").await;
+    c.reject(&stop, "storage_failed");
+    assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+    c.ok(
+        &snapshot,
+        json!({"branchId":"child","through":0,"turn":null}),
+    );
+    c.directory("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+    assert!(stops.is_empty());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["severity"], "warning");
+    assert!(notices[0]["title"].as_str().unwrap().contains("confirm"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancellation_only_treats_an_ended_branch_as_proof_the_turn_is_gone() {
+    for error in ["branch_ended", "session_closed", "session_not_found"] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        c.reject(&stop, error);
+        let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+        assert!(stops.is_empty());
+        assert_eq!(
+            notices.len(),
+            usize::from(error != "branch_ended"),
+            "{error}"
+        );
+        h.finish().await;
+    }
+}
+
+fn check_cancellation_warning(notices: &[Value]) {
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["severity"], "warning");
+    assert!(notices[0]["title"].as_str().unwrap().contains("confirm"));
+}
+
+#[tokio::test]
+async fn named_cancel_reports_failed_switch_only_for_an_unfinished_turn() {
+    for ended in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        c.event("main", changed("child", 10));
+        let snapshot = c.call("session.turn.get").await;
+        c.reject(&stop, "storage_failed");
+        assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+        if ended {
+            c.event("main", turn("a", 11, Some("done")));
+            assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+        }
+        c.reject(&snapshot, "storage_failed");
+        let first = c.call("session.branches").await;
+        c.reject(&first, "service_reloading");
+        let retry = c.call("session.branches").await;
+        let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+        assert!(stops.is_empty());
+        if ended {
+            assert!(notices.is_empty());
+        } else {
+            check_cancellation_warning(&notices);
+        }
+        c.ok(&retry, json!({"defaultBranchId":"child","branches":[{"branchId":"child","head":8,"state":"open"}]}));
+        c.switched("child").await;
+        assert!(stops_after_reload_warning(&mut h, &mut c).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn named_cancel_warns_once_during_recovery_and_retries_the_original_stop() {
+    for submission in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        if submission {
+            release_before_start(&mut h, &mut c).await;
+        } else {
+            c.event("main", turn("a", 9, None));
+            h.state("running").await;
+        }
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        let end = if submission { 10 } else { 9 };
+        let read = reconnect_read(&mut c, "fixture", end).await;
+        c.reject(&read, "service_reloading");
+        let retry = c.call("session.history").await;
+        c.reject(&retry, "storage_failed");
+        let retry = c.call("session.history").await;
+        let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+        assert!(stops.is_empty());
+        check_cancellation_warning(&notices);
+        c.ok(&retry, page(end, json!([])));
+        let again = c.call("session.stop").await;
+        assert_eq!(again["params"], stop["params"]);
+        c.reject(&again, "storage_failed");
+        assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn named_cancel_retries_if_disconnected_while_handling_an_error() {
+    let id = "stop-error-disconnect";
+    for submission in [false, true] {
+        let (mut h, mut c) = open_session(false, id).await;
+        if submission {
+            h.request(
+                3,
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"first"}]}),
+            )
+            .await;
+            let submit = c.call("session.submit").await;
+            c.ok(
+                &submit,
+                receipt("main", input(&submit, "one", 9), "released"),
+            );
+            assert_eq!(h.answer(3).await["result"]["messageId"], "one");
+        } else {
+            c.frames.send(json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":id,"branchId":"main","event":turn("a",9,None)}})).unwrap();
+            h.state("running").await;
+        }
+        send(
+            &mut h.writer,
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+        )
+        .await;
+        let stop = c.call("session.stop").await;
+        let (paused, resume) = dim_acp::lookup_gate::install(format!("stop-error:{id}"));
+        c.reject(&stop, "storage_failed");
+        timeout_at(c.deadline, paused).await.unwrap().unwrap();
+        c.frames.send(json!("fixture")).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.attach("main").await;
+        update(&mut h, "session_info_update").await;
+        update(&mut h, "config_option_update").await;
+        let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(stops, [stop["params"].clone()]);
+        h.finish().await;
+    }
 }

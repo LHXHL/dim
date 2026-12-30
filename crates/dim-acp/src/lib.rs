@@ -487,11 +487,13 @@ pub mod lookup_gate {
         (paused, release)
     }
 
-    pub(crate) async fn pause(id: &str) {
+    pub(crate) async fn pause(id: &str) -> bool {
         let gate = GATES.lock().unwrap().remove(id);
         if let Some((ready, resume)) = gate {
             let _ = ready.send(());
             let _ = resume.await;
+            return true;
         }
+        false
     }
 }

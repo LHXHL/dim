@@ -3109,6 +3109,16 @@ impl Gateway {
                 if matches!(action, prompts::Action::Command(..)) {
                     crate::lookup_gate::pause(&format!("command-reply:{id}")).await;
                 }
+                #[cfg(feature = "testing")]
+                if matches!(
+                    action,
+                    prompts::Action::Stopped(_, Err(_)) | prompts::Action::Delivered(_, _, Err(_))
+                ) && crate::lookup_gate::pause(&format!("stop-error:{id}")).await
+                {
+                    while self.rpc.generation() == generation {
+                        tokio::task::yield_now().await;
+                    }
+                }
                 self.action_v2(id.clone(), action)?;
                 self.check_resume_buffer(&id).await?;
             }
@@ -3516,6 +3526,7 @@ impl Gateway {
                                 self.declarations.model_capabilities,
                             );
                             let commands = crate::commands::v2_commands(&session.config);
+                            session.v2.adopt_progress(&session.projection);
                             session.v2.bind_view(&session.projection.branch);
                             session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())

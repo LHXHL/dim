@@ -41,8 +41,23 @@ enum View {
     Stale,
 }
 
+pub(super) fn cancellation_warning() -> v2::SessionUpdate {
+    v2::SessionUpdate::Notice(v2::Notice::new(
+        v2::NoticeSeverity::Warning,
+        "Cancellation could not be confirmed and the turn may still be running.",
+    ))
+}
+
+#[derive(Default)]
+struct BranchProgress {
+    turn_at: u64,
+    turn: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    branches: HashMap<String, BranchProgress>,
+    cancellation_warnings: Vec<FailedStop>,
     view: View,
     pub(super) activity: activity::Activity,
     pub(super) live: activity::Live,
@@ -93,7 +108,13 @@ enum StopStage {
     Recovering,
 }
 
+enum FailedStop {
+    Turn(String, String),
+    Submission(String),
+}
+
 struct Stop {
+    warned: bool,
     branch: String,
     target: StopTarget,
     stage: StopStage,
@@ -241,6 +262,7 @@ struct Submission {
     phase: Phase,
     progress_through: u64,
     stop: SubmissionStop,
+    stop_warned: bool,
 }
 impl Submission {
     fn new(branch: String) -> Self {
@@ -252,6 +274,7 @@ impl Submission {
             phase: Phase::Unbound,
             progress_through: 0,
             stop: SubmissionStop::Idle { failed: false },
+            stop_warned: false,
         }
     }
 
@@ -304,6 +327,7 @@ impl Submission {
 
     fn request_stop(&mut self) {
         if matches!(self.stop, SubmissionStop::Idle { .. }) {
+            self.stop_warned = false;
             self.stop = SubmissionStop::Wanted;
         }
     }
@@ -411,6 +435,27 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 }
 
 impl State {
+    pub(super) fn observe_progress(&mut self, notice: &EventNotice) {
+        let turn = match &notice.event.content {
+            EventContent::TurnStart(start) => Some(start.turn_id.clone()),
+            EventContent::TurnEnd(_) => None,
+            _ => return,
+        };
+        let progress = self.branches.entry(notice.branch_id.clone()).or_default();
+        if notice.event.sequence > progress.turn_at {
+            progress.turn_at = notice.event.sequence;
+            progress.turn = turn;
+        }
+    }
+
+    pub(super) fn adopt_progress(&mut self, projection: &Projection) {
+        let progress = self.branches.entry(projection.branch.clone()).or_default();
+        if projection.through >= progress.turn_at {
+            progress.turn_at = projection.through;
+            progress.turn.clone_from(&projection.turn);
+        }
+    }
+
     pub(super) fn viewed(&self) -> Option<&str> {
         match &self.view {
             View::Current(branch) => Some(branch),
@@ -466,7 +511,12 @@ impl State {
 
     fn prune(&mut self) {
         self.submissions.retain(|sid, r| {
-            if matches!(r.stop, SubmissionStop::InFlight { .. }) {
+            if matches!(r.stop, SubmissionStop::InFlight { .. })
+                || self
+                    .cancellation_warnings
+                    .iter()
+                    .any(|failed| matches!(failed, FailedStop::Submission(id) if id == sid))
+            {
                 return true;
             }
             let writing = self.writes.values().any(|w| &w.sid == sid);
@@ -602,7 +652,11 @@ impl State {
                 && let StopTarget::Turn(turn) = &stop.target
             {
                 return switching
-                    || stop.branch == projection.branch && projection.turn.as_ref() == Some(turn);
+                    || self
+                        .branches
+                        .get(&stop.branch)
+                        .and_then(|b| b.turn.as_ref())
+                        == Some(turn);
             }
             let StopTarget::Compaction { operation, command } = stop.target else {
                 return true;
@@ -809,6 +863,7 @@ impl State {
                         phase: r.phase.clone(),
                         progress_through: r.progress_through,
                         stop: SubmissionStop::Idle { failed: false },
+                        stop_warned: false,
                     },
                 )
             }));
@@ -955,6 +1010,7 @@ impl State {
     }
 
     pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
+        self.observe_progress(notice);
         self.observe_submission(&notice.branch_id, &notice.event);
         if let EventContent::Input(d) = &notice.event.content
             && let Some(sid) = &d.submission_id
@@ -1037,6 +1093,43 @@ impl State {
         }
         Ok(())
     }
+    pub(super) fn take_cancellation_warnings(&mut self, recovery_failed: bool) -> usize {
+        let mut count =
+            self.cancellation_warnings
+                .drain(..)
+                .filter(|failed| match failed {
+                    FailedStop::Turn(branch, turn) => {
+                        self.branches.get(branch).and_then(|b| b.turn.as_ref()) == Some(turn)
+                    }
+                    FailedStop::Submission(sid) => self.submissions.get(sid).is_some_and(|r| {
+                        matches!(r.phase, Phase::Released(..) | Phase::Consumed(..))
+                    }),
+                })
+                .count();
+        if recovery_failed {
+            for stop in &mut self.stops {
+                if !stop.warned
+                    && let Some((branch, turn)) = stop.turn()
+                    && self.branches.get(branch).and_then(|b| b.turn.as_deref()) == Some(turn)
+                {
+                    stop.warned = true;
+                    count += 1;
+                }
+            }
+            for (sid, row) in &mut self.submissions {
+                if !row.stop_warned
+                    && matches!(row.stop, SubmissionStop::Wanted)
+                    && matches!(row.phase, Phase::Released(..) | Phase::Consumed(..))
+                    && !self.pending.iter().any(|p| p.sid == *sid)
+                {
+                    row.stop_warned = true;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     pub(super) fn fail_switch(&mut self, error: Error) -> Result<(), Error> {
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
@@ -1260,6 +1353,7 @@ impl Session {
             }
         }
         v.stops.push(Stop {
+            warned: false,
             branch: branch.clone(),
             target,
             stage: StopStage::Waiting(waiting),
@@ -1564,6 +1658,11 @@ impl Gateway {
             }
             let received = s.received_through();
             let v = &mut s.v2;
+            if v.switching.is_none() && !self.resumes.contains_key(&id) {
+                v.branches.retain(|branch, progress| {
+                    *branch == s.projection.branch || progress.turn.is_some()
+                });
+            }
             v.prune();
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
@@ -1720,6 +1819,15 @@ impl Gateway {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
+                    #[cfg(feature = "testing")]
+                    if let Some(turn) = args["turnId"].as_str()
+                        && crate::lookup_gate::pause(&format!("fail-stop-write:{turn}")).await
+                    {
+                        return Work::PromptV2(
+                            session,
+                            Action::Stopped(token, Err(rpc::unavailable())),
+                        );
+                    }
                     let result = rpc.call("session.stop", args).await.map(drop);
                     Work::PromptV2(session, Action::Stopped(token, result))
                 });
@@ -1884,6 +1992,22 @@ impl Gateway {
             )
         };
 
+        let mut warn = |error: &Error, target: FailedStop| {
+            if s.removal.is_some()
+                || error
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d["nativeAppError"] == "branch_ended")
+            {
+                return Ok(());
+            }
+            if v.switching.is_some() {
+                v.cancellation_warnings.push(target);
+                return Ok(());
+            }
+            notify(cancellation_warning())
+        };
+
         match action {
             Action::Command(token, result, through, goal) => {
                 if v.commands.front().is_none_or(|local| local.token != token) {
@@ -1960,17 +2084,27 @@ impl Gateway {
                 }
             }
             Action::Stopped(token, result) => {
+                let connected = self.rpc.ready();
+                if matches!(&result, Err(error) if !degradable(error) || !connected) {
+                    return Ok(());
+                }
                 if let Some(i) = v
                     .stops
                     .iter()
                     .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
                 {
                     let stop = v.stops.remove(i);
-                    if self.rpc.ready()
+                    if connected
                         && s.removal.is_none()
                         && let Some((branch, turn)) = stop.turn()
                     {
-                        if result.is_err() {
+                        if let Err(error) = result {
+                            if !stop.warned
+                                && v.branches.get(branch).and_then(|b| b.turn.as_deref())
+                                    == Some(turn)
+                            {
+                                warn(&error, FailedStop::Turn(branch.to_owned(), turn.to_owned()))?;
+                            }
                             self.reopen_interactions(&id, |request| {
                                 request.foreground(&id, branch, turn)
                             });
@@ -1994,7 +2128,7 @@ impl Gateway {
                 if let Some((sid, r)) = v.submissions.iter_mut().find(|(_, r)| {
                     matches!(&r.stop, SubmissionStop::InFlight { op: stop, .. } if stop.id == op)
                 }) {
-                    if matches!(&result, Err(e) if !degradable(e))
+                    if matches!(&result, Err(e) if !degradable(e) || !self.rpc.ready())
                         || matches!(result, Ok(Delivery::Aborted))
                     {
                         return Ok(());
@@ -2041,6 +2175,13 @@ impl Gateway {
                             result
                         }
                         other => {
+                            if let Err(error) = &other
+                                && !r.stop_warned
+                                && matches!(r.phase, Phase::Released(..) | Phase::Consumed(..))
+                                && !v.pending.iter().any(|p| p.sid == *sid)
+                            {
+                                warn(error, FailedStop::Submission(sid.clone()))?;
+                            }
                             r.stop = SubmissionStop::Idle { failed: true };
                             Ok(other.unwrap_or_else(|e| Delivery::FailedWithdrawal(e, true)))
                         }

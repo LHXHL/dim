@@ -422,6 +422,25 @@ impl Session {
         self.publish_update(cx, outbox, Encoded::new(id, update)?)
     }
 
+    fn send_cancellation_warnings(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+    ) -> Result<(), Error> {
+        if self.removal.is_none() {
+            let recovering = self
+                .v2
+                .switching
+                .as_ref()
+                .is_some_and(|s| s.reconnecting() || s.refresh);
+            for _ in 0..self.v2.take_cancellation_warnings(recovering) {
+                self.send_update(cx, outbox, id, prompts::cancellation_warning())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn send_child_update(
         &mut self,
         cx: &ConnectionTo<Client>,
@@ -574,10 +593,12 @@ impl prompts::State {
                 self.observe_default(&change.branch);
                 self.destination = Some(Destination::new(change.branch));
             }
-        } else if matches!(event["type"].as_str(), Some("turn" | "context"))
-            && let Some(next) = &mut self.destination
-        {
-            next.observe(&decode_event(method, params)?);
+        } else if matches!(event["type"].as_str(), Some("turn" | "context")) {
+            let notice = decode_event(method, params)?;
+            self.observe_progress(&notice);
+            if let Some(next) = &mut self.destination {
+                next.observe(&notice);
+            }
         }
         let switch = self.switching.as_mut().unwrap();
         if !switch.reconnecting()
@@ -675,6 +696,7 @@ impl Session {
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
         self.v2.observe_default(&session.projection.branch);
+        self.v2.adopt_progress(&session.projection);
         self.v2.reconcile(&session.v2);
         self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
@@ -2292,7 +2314,6 @@ impl Gateway {
             self.wait_for_delivery(id, token, page);
             return Ok(());
         }
-        let switch = s.v2.switching.as_mut().unwrap();
         if let Err(e) = &result
             && (e.code == crate::protocol::session_not_found(&id).code
                 || e.data
@@ -2306,6 +2327,13 @@ impl Gateway {
                 )
                 .await;
         }
+        let failed = result
+            .as_ref()
+            .is_err_and(|error| degradable(error) && self.rpc.ready());
+        if failed {
+            s.send_cancellation_warnings(&self.cx, &self.outbox, &id)?;
+        }
+        let switch = s.v2.switching.as_mut().unwrap();
         if s.removal.is_some() && !switch.reconnecting() {
             s.v2.destination.get_or_insert_default();
         } else if switch.stale && !switch.reconnecting() {
@@ -2318,12 +2346,7 @@ impl Gateway {
         } else {
             match result {
                 Err(error) => {
-                    if self.rpc.ready()
-                        && error
-                            .data
-                            .as_ref()
-                            .is_none_or(|data| data["code"] != "daemon_unavailable")
-                    {
+                    if failed {
                         s.v2.fail_switch(error)?;
                     }
                     self.sync(id, None, true);
@@ -2599,6 +2622,7 @@ impl Gateway {
             {
                 s.send_update(&self.cx, &self.outbox, &id, notice)?;
             }
+            s.send_cancellation_warnings(&self.cx, &self.outbox, &id)?;
             if reload_images {
                 for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
                     self.load_image(id.clone(), input, read);
@@ -3244,6 +3268,7 @@ impl Gateway {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();
                     }
+                    session.v2.adopt_progress(&session.projection);
                     session.v2.bind_view(&session.projection.branch);
                     session.client_has_usage = true;
                     session.usage_scope = self
@@ -3586,6 +3611,7 @@ impl Gateway {
                     session.usage_scope = Some(scope);
                 }
                 let commands = crate::commands::v2_commands(&session.config);
+                session.v2.adopt_progress(&session.projection);
                 session.v2.bind_view(&session.projection.branch);
                 session.v2.available_commands = commands.clone();
                 let meta = crate::lody::model_capabilities_v2(
