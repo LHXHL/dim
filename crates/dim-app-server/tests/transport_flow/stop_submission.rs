@@ -1025,7 +1025,7 @@ async fn stop_released_submission_waiting_on_manual_compaction() {
                         "sessionId": session_id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -2429,7 +2429,7 @@ async fn session_with_history(
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -2711,7 +2711,7 @@ async fn compaction_turn_start_unpublished_stop_cancels_before_model_and_runs_qu
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -2900,7 +2900,7 @@ async fn compaction_two_steers_stop_first_keeps_second_and_holds_queue() {
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -3165,7 +3165,7 @@ async fn input_queue_reload_preserves_disarmed_steer_and_releases_queue() {
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -4024,7 +4024,7 @@ async fn withdraw_during_unpublished_compaction(by_submission: bool) {
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -4311,7 +4311,7 @@ async fn verify_stopped_unstarted_steer_survives(boundary: DurabilityBoundary) {
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,

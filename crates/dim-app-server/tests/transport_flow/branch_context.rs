@@ -518,7 +518,7 @@ async fn named_stop_finishes_without_cancelling_or_waiting_for_manual_compaction
         for _ in 0..3 {
             assert_ok(
                 &client
-                    .rpc("session.submit", input(&"hello ".repeat(24)))
+                    .rpc("session.submit", input(&"hello ".repeat(160)))
                     .await,
             );
             assert_ok(&client.rpc("session.idle", branch.clone()).await);

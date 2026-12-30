@@ -46,6 +46,11 @@ fn prompt(id: &str, key: &str) -> Value {
     json!({"sessionId":id,"idempotencyKey":key,"prompt":[{"type":"text","text":key}]})
 }
 
+fn compaction_prompt(id: &str, n: usize, repeats: usize) -> Value {
+    json!({"sessionId":id,"idempotencyKey":format!("seed-{n}"),
+        "prompt":[{"type":"text","text":format!("{}-{n}", "hello ".repeat(repeats))}]})
+}
+
 impl Peer {
     async fn ended(&mut self, count: usize) {
         while self
@@ -1440,11 +1445,8 @@ async fn joining_manual_compaction_finishes_once_and_allows_more_prompts() {
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
     for n in 1..=3 {
-        peer.ok(
-            "session/prompt",
-            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
-        )
-        .await;
+        peer.ok("session/prompt", compaction_prompt(id, n, 160))
+            .await;
         peer.ended(n).await;
     }
     peer.updates.clear();
@@ -2906,11 +2908,8 @@ async fn compaction_update_matches_live_and_replay_on_real_server() {
     let opened = peer.ok("session/new", json!({"cwd":cwd})).await;
     let id = opened["sessionId"].as_str().unwrap();
     for n in 1..=3 {
-        peer.ok(
-            "session/prompt",
-            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
-        )
-        .await;
+        peer.ok("session/prompt", compaction_prompt(id, n, 160))
+            .await;
         peer.ended(n).await;
     }
     peer.updates.clear();
@@ -3084,7 +3083,7 @@ async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_
             &native
                 .rpc(
                     "session.submit",
-                    json!({"sessionId":id,"branchId":"main","text":format!("{}-{n}","hello ".repeat(24))}),
+                    json!({"sessionId":id,"branchId":"main","text":format!("{}-{n}","hello ".repeat(160))}),
                 )
                 .await,
         );

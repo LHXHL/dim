@@ -1127,11 +1127,8 @@ async fn cancelling_queued_prompt_during_manual_compaction_keeps_compaction_runn
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
     for n in 1..=3 {
-        peer.ok(
-            "session/prompt",
-            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
-        )
-        .await;
+        peer.ok("session/prompt", compaction_prompt(id, n, 160))
+            .await;
         peer.ended(n).await;
     }
     peer.updates.clear();
@@ -1637,7 +1634,10 @@ async fn before_compaction() -> (Fixture, OrderedRelay, Client, Arc<CompactionGa
         id,
     };
     for n in 1..=3 {
-        let req = f.send(&format!("{}-{n}", "hello ".repeat(24))).await;
+        let req = f
+            .peer
+            .send("session/prompt", compaction_prompt(&f.id, n, 160))
+            .await;
         f.peer.accepted(req).await;
         f.peer.ended(n).await;
     }

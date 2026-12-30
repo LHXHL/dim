@@ -221,7 +221,7 @@ async fn ordered_cancel(order: Order) {
     for n in 1..=4 {
         peer.ok(
             "session/prompt",
-            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
+            compaction_prompt(id, n, if n == 4 { 160 } else { 960 }),
         )
         .await;
         peer.ended(n).await;
