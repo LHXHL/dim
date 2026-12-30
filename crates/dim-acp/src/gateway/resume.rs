@@ -636,9 +636,8 @@ impl Switch {
 
 impl prompts::State {
     pub(super) fn hold_switch_member_approval(&mut self, ready: Box<MemberApprovalReady>) {
-        if let Some(switch) = &mut self.switching {
-            switch.held.output.push_back(Output::MemberApproval(ready));
-        }
+        let switch = self.switching.get_or_insert_default();
+        switch.held.output.push_back(Output::MemberApproval(ready));
     }
 
     pub(super) fn hold_switch(&mut self, method: &str, params: &Value) -> Result<bool, Error> {

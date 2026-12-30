@@ -74,7 +74,8 @@ pub(crate) struct MemberApprovalReady {
     pub(super) stop: CancellationToken,
     pub(super) key: String,
     pub(super) approval: crate::interaction::Approval,
-    pub(super) detail: Result<dim_agent_types::MemberApprovalDetail, Error>,
+    pub(super) detail:
+        Result<dim_agent_types::MemberApprovalDetail, crate::interaction::MemberLookupFailure>,
 }
 
 pub(crate) enum Work {
@@ -656,6 +657,7 @@ struct Interaction {
     branch: String,
     member: Option<MemberInteraction>,
     approval: Option<crate::interaction::Approval>,
+    reopen: bool,
     question: Option<(String, String)>,
 }
 impl Interaction {
@@ -1183,6 +1185,7 @@ impl Gateway {
             token: token.clone(),
             member,
             approval: Some(approval.clone()),
+            reopen: false,
             question: None,
         };
         let withdraw = self.closing.contains_key(&approval.session_id)
@@ -1231,7 +1234,10 @@ impl Gateway {
                     stop: token.stop.clone(),
                     key,
                     approval,
-                    detail,
+                    detail: detail.map_err(|error| crate::interaction::MemberLookupFailure {
+                        error,
+                        previous: None,
+                    }),
                 }));
             }
             Work::Answer {
@@ -1246,7 +1252,10 @@ impl Gateway {
         })
     }
 
-    fn dispatch_member_approval(&mut self, ready: Box<MemberApprovalReady>) -> Result<(), Error> {
+    fn dispatch_member_approval(
+        &mut self,
+        mut ready: Box<MemberApprovalReady>,
+    ) -> Result<(), Error> {
         if ready.stop.is_cancelled() {
             return Ok(());
         }
@@ -1271,12 +1280,16 @@ impl Gateway {
         if session.removal == Some(Removal::Closed) {
             return Ok(());
         }
-        if session.v2.switching.is_some() {
+        if session.v2.switch_pending || session.v2.switching.is_some() {
             session.v2.hold_switch_member_approval(ready);
             return Ok(());
         }
         let (target_session, include_subject) = match &ready.detail {
-            Ok(dim_agent_types::MemberApprovalDetail::Pending { descriptor, .. }) => {
+            Ok(dim_agent_types::MemberApprovalDetail::Pending { descriptor, .. })
+            | Err(crate::interaction::MemberLookupFailure {
+                previous: Some(descriptor),
+                ..
+            }) => {
                 let mut sent = Vec::new();
                 let before = session.v2.subagents.background();
                 let child = session.v2.subagents.ensure_announced(
@@ -1302,27 +1315,31 @@ impl Gateway {
         };
         let (cwd, grantable) = (session.cwd.clone(), session.grantable);
         let (cx, outbox, rpc) = (self.cx.clone(), self.outbox.clone(), self.rpc.clone());
-        let key = ready.key;
-        let approval = ready.approval;
-        let detail = ready.detail;
         self.spawn(async move {
-            Work::Answer {
-                stop: token.stop.clone(),
-                key,
-                method: "approval.respond",
-                args: crate::interaction::approval_with_detail(
-                    cx,
-                    outbox,
-                    &token,
-                    approval,
-                    target_session,
-                    include_subject,
-                    Some(detail),
-                    cwd,
-                    grantable,
-                    rpc,
-                )
-                .await,
+            let result = crate::interaction::approval_with_detail(
+                cx,
+                outbox,
+                &token,
+                &ready.approval,
+                target_session,
+                include_subject,
+                Some(ready.detail.map_err(|failure| failure.error)),
+                cwd,
+                grantable,
+                rpc,
+            )
+            .await;
+            match result.transpose() {
+                Ok(args) => Work::Answer {
+                    stop: token.stop,
+                    key: ready.key,
+                    method: "approval.respond",
+                    args,
+                },
+                Err(failure) => {
+                    ready.detail = Err(failure);
+                    Work::MemberApprovalDetail(ready)
+                }
             }
         });
         Ok(())
@@ -4044,8 +4061,8 @@ impl Gateway {
                 {
                     let session = interaction.session.clone();
                     interaction.token.cancel();
-                    if let Some(approval) = &mut interaction.approval {
-                        approval.retry = None;
+                    if interaction.approval.is_some() {
+                        interaction.reopen = true;
                         self.refused.insert(key, (session.clone(), error.message));
                     } else {
                         self.interactions.remove(&key);
@@ -4501,17 +4518,13 @@ impl Gateway {
     }
 
     fn reopen_interactions(&mut self, id: &str, matches: impl Fn(&Interaction) -> bool) {
-        let mut approvals = Vec::new();
         self.interactions.retain(|_, interaction| {
             if interaction.session != id || !matches(interaction) {
                 return true;
             }
-            approvals.extend(interaction.approval.take());
-            false
+            interaction.reopen = interaction.approval.is_some();
+            interaction.reopen
         });
-        for approval in approvals {
-            self.request_approval(approval);
-        }
         self.questions(id);
     }
 
@@ -5826,15 +5839,11 @@ impl Gateway {
             return;
         };
         let mut approvals = Vec::new();
-        if !self.refused.is_empty() && !self.interactions_paused(id, session) {
-            let pending = self.interactions.extract_if(|key, interaction| {
-                interaction.session == id
+        if !self.interactions_paused(id, session) {
+            let pending = self.interactions.extract_if(|_, interaction| {
+                interaction.reopen
+                    && interaction.session == id
                     && !(session.stopping && interaction.branch == session.projection.branch)
-                    && self.refused.contains_key(key)
-                    && interaction
-                        .approval
-                        .as_ref()
-                        .is_some_and(|a| a.retry.is_none())
             });
             approvals.extend(pending.filter_map(|(_, interaction)| interaction.approval));
         }
@@ -5893,6 +5902,7 @@ impl Gateway {
                     token: token.clone(),
                     member: None,
                     approval: None,
+                    reopen: false,
                     question: Some((call.request_id.clone(), call.call_id.clone())),
                 },
             );
