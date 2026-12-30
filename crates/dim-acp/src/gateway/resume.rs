@@ -94,7 +94,16 @@ impl Pending {
         } else {
             s.tool_updates(
                 &notice.event,
-                prompts::tools::View::Tracked(&notice.branch_id),
+                if self.replay
+                    || !matches!(
+                        notice.event.content,
+                        EventContent::TurnEnd(_) | EventContent::TurnStart(_)
+                    )
+                {
+                    prompts::tools::View::Tracked(&notice.branch_id)
+                } else {
+                    prompts::tools::View::Switching(&notice.branch_id)
+                },
                 images,
             )
         };
@@ -1006,6 +1015,7 @@ impl<'a> Read<'a> {
             .turn
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
+        let mut floor = s.v2.interrupted.remove(branch);
         loop {
             s.v2.tools.begin_snapshot();
             let result = async {
@@ -1021,26 +1031,32 @@ impl<'a> Read<'a> {
                 } else {
                     after
                 };
-                scan(rpc, id, branch, from, state.through, |event| {
-                    s.v2.observe_stop_events(branch, std::slice::from_ref(&event));
+                let start = floor.take().map_or(from, |seq| seq.min(from));
+                reading_previous |= start < from;
+                scan(rpc, id, branch, start, state.through, |event| {
                     reading_previous &= event.sequence < after;
                     let current = event.sequence > after;
-                    s.v2.observe_submission(branch, &event);
-                    let relevant = match &event.content {
-                        EventContent::Compact
-                        | EventContent::Compaction(_)
-                        | EventContent::CompactionSummary(_) => true,
-                        EventContent::CompactionStart(start) => {
-                            current || start.trigger == dim_agent_types::CompactionTrigger::Manual
-                        }
-                        EventContent::StopInterrupt
-                        | EventContent::ToolCall(_)
-                        | EventContent::ToolCompleted(_)
-                        | EventContent::ToolResult(_)
-                        | EventContent::ModelStart(_)
-                        | EventContent::ModelEnd(_) => current,
-                        _ => false,
-                    };
+                    if event.sequence > from {
+                        s.v2.observe_stop_events(branch, std::slice::from_ref(&event));
+                        s.v2.observe_submission(branch, &event);
+                    }
+                    let relevant = event.sequence > from
+                        && match &event.content {
+                            EventContent::Compact
+                            | EventContent::Compaction(_)
+                            | EventContent::CompactionSummary(_) => true,
+                            EventContent::CompactionStart(start) => {
+                                current
+                                    || start.trigger == dim_agent_types::CompactionTrigger::Manual
+                            }
+                            EventContent::StopInterrupt
+                            | EventContent::ToolCall(_)
+                            | EventContent::ToolCompleted(_)
+                            | EventContent::ToolResult(_)
+                            | EventContent::ModelStart(_)
+                            | EventContent::ModelEnd(_) => current,
+                            _ => false,
+                        };
                     if relevant {
                         let _ = s.project_v2(&event, &mut Vec::new());
                     } else {

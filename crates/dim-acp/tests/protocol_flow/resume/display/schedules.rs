@@ -1889,6 +1889,120 @@ async fn empty_pending_snapshot_keeps_a_late_exit_linked() {
 }
 
 #[tokio::test]
+async fn cross_turn_recovery_scans_from_the_interrupted_write() {
+    for (completed, received_end, resume, oversized) in [
+        (true, None, false, false),
+        (true, Some("done"), false, false),
+        (false, None, false, false),
+        (false, Some("done"), false, false),
+        (false, None, true, false),
+        (true, None, true, false),
+        (true, Some("done"), true, false),
+        (false, Some("done"), true, false),
+        (true, Some("failed"), true, false),
+        (false, Some("failed"), true, false),
+        (false, None, false, true),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        let write = step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+        );
+        c.event("main", write.clone());
+        let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.attach("child").await;
+        let initial = drain_updates(&mut h, &mut c).await;
+        assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+        if resume {
+            h.request(
+                3,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+            c.answer("session.attach", json!({"sequence":16})).await;
+            c.directory("main").await;
+        } else {
+            c.event("main", changed("main", 14));
+        }
+        let request = c.call("session.turn.get").await;
+        let mut end = turn("turn", 13, Some("done"));
+        if received_end == Some("failed") {
+            end["data"] = json!({"turn_id":"turn","status":"failed","error":"model failed"});
+        }
+        if received_end.is_some() {
+            c.event("main", end.clone());
+        }
+        c.ok(&request,json!({"branchId":"main","through":16,"turn":{"turnId":"next","sequence":15,"ended":false}}));
+        let scan = c.call("session.history").await;
+        assert_eq!(scan["params"]["after"], 9);
+        let hunks = "@@ -0,0 +1 @@\n+saved\n";
+        let mut events = vec![write];
+        if completed {
+            let mut result = result(11, json!("saved"), false);
+            result["data"]["results"][0]["result"]["structuredContent"] = json!({
+                "fileChange":{"path":"/remote/note","operation":"add","hunks":hunks}});
+            events.push(result);
+        }
+        events.extend([
+            changed("child", 12),
+            end,
+            changed("main", 14),
+            turn("next", 15, None),
+        ]);
+        if oversized {
+            c.reject(&scan, "history_too_large");
+            let retry = c.call("session.history").await;
+            assert_eq!(retry["params"]["after"], 15);
+            c.ok(&retry, page(16, json!([])));
+        } else {
+            c.ok(&scan, page(16, json!(events)));
+        }
+        c.directory("main").await;
+        let mut cards = Vec::new();
+        if resume {
+            loop {
+                let frame = h.frame().await;
+                if frame["id"] == 3 {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    break;
+                }
+                let update = &frame["params"]["update"];
+                if update["toolCallId"] == id {
+                    cards.push(update.clone());
+                }
+            }
+        }
+        cards.extend(
+            drain_updates(&mut h, &mut c)
+                .await
+                .into_iter()
+                .filter(|u| u["toolCallId"] == id),
+        );
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        if completed {
+            assert_eq!(cards[0]["status"], "completed");
+            assert!(
+                cards[0]["content"][1]["patch"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(hunks)
+            );
+        } else if received_end == Some("failed") {
+            assert_eq!(cards[0]["status"], "failed");
+        } else {
+            assert_eq!(cards[0]["status"], "cancelled");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn partial_replay_recovers_complete_cards_after_a_live_handoff() {
     for cancel in [false, true] {
         let (mut h, mut c) = open(false).await;
@@ -1962,6 +2076,23 @@ async fn child_live_resume_and_late_exit_keep_hidden_parent_work_off_screen() {
         assert_eq!(updates[0]["rawInput"]["command"], "build");
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn interrupted_end_survives_a_missed_turn_boundary_on_another_branch() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.attach("child").await;
+    let initial = drain_updates(&mut h, &mut c).await;
+    assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+    c.event("main", turn("next", 15, None));
+    let updates = drain_updates(&mut h, &mut c).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["toolCallId"], id);
+    assert_eq!(updates[0]["status"], "cancelled");
+    h.finish().await;
 }
 
 #[tokio::test]

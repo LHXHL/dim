@@ -18,7 +18,7 @@ pub(in crate::gateway) enum View<'a> {
 #[derive(Clone)]
 enum Origin {
     Approval,
-    Event,
+    Event(u64),
 }
 
 #[derive(Clone)]
@@ -325,6 +325,22 @@ impl Tools {
                 self.records.entry(id).or_insert(r);
             }
         }
+    }
+
+    pub(super) fn interrupted(&self) -> HashMap<String, u64> {
+        let mut floors = HashMap::new();
+        for r in self.records.values().filter(|r| {
+            !matches!(r.history, History::Current) && r.task.is_none() && !terminal(&r.call)
+        }) {
+            let seq = match r.origin {
+                Origin::Event(at) => at,
+                Origin::Approval => r.sequence,
+            }
+            .saturating_sub(1);
+            let floor = floors.entry(r.branch.clone()).or_insert(seq);
+            *floor = seq.min(*floor);
+        }
+        floors
     }
 
     pub(in crate::gateway) fn background(
@@ -675,7 +691,7 @@ impl Tools {
                 call = call.meta(crate::lody::turn_meta_v2(&t.turn_id));
             }
             let r = self.records.entry(id.clone()).or_insert_with(|| {
-                Record::new(branch, &t.turn_id, &call, Origin::Event)
+                Record::new(branch, &t.turn_id, &call, Origin::Event(t.sequence))
             });
             if !terminal(&r.call) && r.task.is_none() {
                 r.task = Some(t.task_id.clone());
@@ -742,7 +758,7 @@ impl Tools {
             let r = self
                 .records
                 .entry(key.clone())
-                .or_insert_with(|| Record::new(branch, turn, &patch, Origin::Event));
+                .or_insert_with(|| Record::new(branch, turn, &patch, Origin::Event(sequence)));
             if terminal(&r.call) {
                 return;
             }
@@ -839,6 +855,26 @@ impl Tools {
             }
         };
         match event {
+            EventContent::TurnStart(d) if matches!(view, View::Tracked(_) | View::Switching(_)) => {
+                for r in self.records.values_mut().filter(|r| {
+                    r.branch == branch
+                        && r.turn != d.turn_id
+                        && r.sequence < sequence
+                        && matches!(r.history, History::Interrupted)
+                        && r.task.is_none()
+                        && !terminal(&r.call)
+                }) {
+                    if matches!(view, View::Switching(_)) {
+                        r.history = History::Ended(Status::Cancelled);
+                    } else {
+                        updates.extend(r.change(
+                            Call::new(r.call.tool_call_id.clone()).status(Status::Cancelled),
+                            false,
+                            turn_ids,
+                        ));
+                    }
+                }
+            }
             EventContent::TurnEnd(d) => {
                 return self.finish_turn(branch, &d.turn_id, &d.outcome, turn_ids);
             }

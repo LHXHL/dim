@@ -123,6 +123,7 @@ pub(super) struct State {
     pub(super) activity: activity::Activity,
     pub(super) live: activity::Live,
     pub(super) compactions: std::collections::BTreeMap<String, v2::CompactionUpdate>,
+    pub(super) interrupted: HashMap<String, u64>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) subagents: subagents::Subagents,
@@ -944,7 +945,10 @@ impl State {
     }
 
     pub(super) fn for_snapshot(&mut self, branch: &str) -> Self {
-        let mut state = Self::default();
+        let mut state = Self {
+            interrupted: self.tools.interrupted(),
+            ..Self::default()
+        };
         let known = self.known_through.entry(branch.into()).or_default();
         state.known_through.insert(branch.into(), known.clone());
         state
