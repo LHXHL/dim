@@ -109,7 +109,7 @@ function isInsideRoot(rootReal, candidate) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-function resolveInsideRoot(rootDir, relativePath) {
+function resolveInsideRoot(rootDir, relativePath, expectedKind = 'any') {
   if (typeof relativePath !== 'string' || relativePath.trim() === '') {
     return { ok: false, reason: 'path must be a non-empty string' };
   }
@@ -128,7 +128,126 @@ function resolveInsideRoot(rootDir, relativePath) {
   if (!isInsideRoot(rootReal, real)) {
     return { ok: false, reason: `symlink escapes plugin root: ${relativePath}` };
   }
+  const stat = lstatSync(real);
+  if (expectedKind === 'file' && !stat.isFile()) {
+    return { ok: false, exists: true, resolved: real, reason: `path is not a file: ${relativePath}` };
+  }
+  if (expectedKind === 'dir' && !stat.isDirectory()) {
+    return { ok: false, exists: true, resolved: real, reason: `path is not a directory: ${relativePath}` };
+  }
   return { ok: true, exists: true, resolved: real };
+}
+
+function stripComments(source) {
+  let out = '';
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inSingle) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (inTemplate) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '`') inTemplate = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inTemplate = true;
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+export function hasRuntimeRutisImport(source) {
+  const clean = stripComments(source);
+  if (/\bimport\s*['"]@arcships\/rutis(?:\/[^'"]*)?['"]/.test(clean)) return true;
+  if (/\b(?:import|require)\s*\(\s*['"]@arcships\/rutis(?:\/[^'"]*)?['"]\s*\)/.test(clean)) return true;
+  const fromPattern = /\bimport\s+([^;'"]*?)\s+from\s+['"]@arcships\/rutis(?:\/[^'"]*)?['"]/g;
+  let match;
+  while ((match = fromPattern.exec(clean)) !== null) {
+    const clause = match[1].trim();
+    if (!clause || /^type\b/.test(clause)) continue;
+    if (clause.startsWith('{') && clause.endsWith('}')) {
+      const specs = clause
+        .slice(1, -1)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (specs.some((spec) => !/^type\b/.test(spec))) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function packageDeclaresRuntimeRutis(pluginDir) {
+  const pkgPath = path.join(pluginDir, 'package.json');
+  if (!existsSync(pkgPath)) return false;
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    return typeof pkg?.dependencies?.['@arcships/rutis'] === 'string';
+  } catch {
+    return false;
+  }
+}
+
+function lockfileHasRuntimeRutis(pluginDir) {
+  const lockPath = path.join(pluginDir, 'package-lock.json');
+  if (!existsSync(lockPath)) return false;
+  try {
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const pkgEntry = lock?.packages?.['node_modules/@arcships/rutis'];
+    if (pkgEntry && typeof pkgEntry === 'object' && pkgEntry.dev !== true) return true;
+    const rootDep = lock?.packages?.['']?.dependencies?.['@arcships/rutis'];
+    if (typeof rootDep === 'string') return true;
+    const v1Entry = lock?.dependencies?.['@arcships/rutis'];
+    if (v1Entry && typeof v1Entry === 'object' && v1Entry.dev !== true) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function validateStrictToolSchema(schema, toolName = 'tool') {
@@ -275,29 +394,56 @@ export function checkManifest(pluginDir) {
     if (!manifest.code || typeof manifest.code !== 'object' || Array.isArray(manifest.code)) {
       errors.push(finding('invalid_code_section', 'dim-plugin.json "code" must be an object'));
     } else {
-      const entry = resolveInsideRoot(pluginDir, manifest.code.entry);
+      const entry = resolveInsideRoot(pluginDir, manifest.code.entry, 'file');
       if (!entry.ok) {
         errors.push(finding('invalid_code_entry', `code.entry ${entry.reason}`));
-      } else if (manifest.dependencies !== 'npm') {
-        const nonNpmLock = NON_NPM_LOCKFILES.find((file) => existsSync(path.join(pluginDir, file)));
-        const source = readFileSync(entry.resolved, 'utf8');
-        const hasRuntimeRutisImport = /^\s*import\s+(?!type\b)[^;\n]*from\s+['"]@arcships\/rutis['"]/m.test(source);
-        if (hasRuntimeRutisImport && !hasPackageLock) {
+      } else {
+        const scriptFiles = collectScanFiles(pluginDir, manifest).filter((f) =>
+          SCRIPT_EXTENSIONS.has(path.extname(f).toLowerCase()),
+        );
+        const rutisImporters = scriptFiles
+          .filter((f) => hasRuntimeRutisImport(readFileSync(f, 'utf8')))
+          .map((f) => path.relative(realpathSync(pluginDir), f).replace(/\\/g, '/'));
+        if (rutisImporters.length > 0) {
+          const nonNpmLock = NON_NPM_LOCKFILES.find((file) => existsSync(path.join(pluginDir, file)));
           const lockHint = nonNpmLock ? ` (${nonNpmLock} detected)` : '';
-          errors.push(
-            finding(
-              'uninstalled_rutis_import',
-              `${manifest.code.entry} imports @arcships/rutis at runtime without "dependencies": "npm" + package-lock.json${lockHint}; declare "dependencies": "npm" with package.json + package-lock.json pinning @arcships/rutis, or use a declarative layer`,
-            ),
-          );
+          if (manifest.dependencies !== 'npm') {
+            errors.push(
+              finding(
+                'uninstalled_rutis_import',
+                `${rutisImporters.join(', ')} imports @arcships/rutis at runtime without "dependencies": "npm"${lockHint}; declare "dependencies": "npm" with package.json + package-lock.json listing @arcships/rutis in dependencies`,
+              ),
+            );
+          } else {
+            if (!packageDeclaresRuntimeRutis(pluginDir)) {
+              errors.push(
+                finding(
+                  'missing_rutis_dependency',
+                  `${rutisImporters.join(', ')} imports @arcships/rutis at runtime, but package.json dependencies does not declare "@arcships/rutis" (note: Git installs run npm ci --omit=dev)`,
+                ),
+              );
+            }
+            if (!lockfileHasRuntimeRutis(pluginDir)) {
+              errors.push(
+                finding(
+                  'missing_rutis_in_lockfile',
+                  `${rutisImporters.join(', ')} imports @arcships/rutis at runtime, but package-lock.json does not lock a non-dev "@arcships/rutis" entry`,
+                ),
+              );
+            }
+          }
         }
       }
     }
   }
 
-  for (const field of ['skills', 'hooks', 'mcp']) {
+  for (const [field, expectedKind] of [
+    ['skills', 'dir'],
+    ['hooks', 'file'],
+    ['mcp', 'file'],
+  ]) {
     if (manifest[field] !== undefined) {
-      const check = resolveInsideRoot(pluginDir, manifest[field]);
+      const check = resolveInsideRoot(pluginDir, manifest[field], expectedKind);
       if (!check.ok) {
         errors.push(finding(`invalid_${field}_path`, `${field} ${check.reason}`));
       }
@@ -363,7 +509,7 @@ export function checkManifest(pluginDir) {
           for (const [serverName, server] of Object.entries(servers)) {
             if (!server || typeof server !== 'object') continue;
             if (typeof server.cwd === 'string') {
-              const cwdCheck = resolveInsideRoot(pluginDir, server.cwd);
+              const cwdCheck = resolveInsideRoot(pluginDir, server.cwd, 'dir');
               if (!cwdCheck.ok) {
                 errors.push(
                   finding(
@@ -390,7 +536,7 @@ export function checkManifest(pluginDir) {
       if (ui.version !== 1) {
         errors.push(finding('invalid_ui_version', `ui.version must be 1, got ${String(ui.version)}`));
       }
-      const uiRoot = resolveInsideRoot(pluginDir, ui.root);
+      const uiRoot = resolveInsideRoot(pluginDir, ui.root, 'dir');
       if (!uiRoot.ok) {
         errors.push(finding('invalid_ui_root', `ui.root ${uiRoot.reason}`));
       }
@@ -413,9 +559,10 @@ export function checkManifest(pluginDir) {
           if (typeof panel.title?.default !== 'string' || panel.title.default.trim() === '') {
             errors.push(finding('invalid_ui_title', `ui panel "${panel.id}" requires non-empty title.default`));
           }
-          if (uiRoot.ok) {
-            const entryPath = path.join(ui.root, String(panel.entry ?? ''));
-            const entryCheck = resolveInsideRoot(pluginDir, entryPath);
+          if (typeof panel.entry !== 'string' || panel.entry.trim() === '') {
+            errors.push(finding('invalid_ui_entry', `ui panel "${panel.id}" is missing required non-empty field "entry"`));
+          } else if (uiRoot.ok) {
+            const entryCheck = resolveInsideRoot(uiRoot.resolved, panel.entry, 'file');
             if (!entryCheck.ok) {
               errors.push(finding('invalid_ui_entry', `ui panel "${panel.id}" entry ${entryCheck.reason}`));
             }
@@ -575,9 +722,11 @@ export function checkLicense(pluginDir) {
   return { ok: errors.length === 0, license: detected, licenseFile: licenseFile ?? null, errors, warnings, notes };
 }
 
-function isAllowedPortPath(relPath) {
+function isAllowedPortPath(relPath, { allowNpmPackageFiles = false } = {}) {
   const normalized = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  return normalized === 'dim-plugin.json' || normalized.startsWith('dim/');
+  if (normalized === 'dim-plugin.json' || normalized.startsWith('dim/')) return true;
+  if (allowNpmPackageFiles && (normalized === 'package.json' || normalized === 'package-lock.json')) return true;
+  return false;
 }
 
 function parsePorcelainZ(buffer) {
@@ -598,16 +747,20 @@ function parsePorcelainZ(buffer) {
   return paths;
 }
 
-export function checkNonInvasiveBoundary(pluginDir, { baseRef = null } = {}) {
+export function checkNonInvasiveBoundary(pluginDir, { baseRef = null, allowNpmPackageFiles = false } = {}) {
   const errors = [];
   const warnings = [];
   const notes = [];
 
-  const inside = spawnSync('git', ['-C', pluginDir, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
-  if (inside.status !== 0 || inside.stdout.trim() !== 'true') {
+  const inside = spawnSync('git', ['-C', pluginDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (inside.status !== 0 || !inside.stdout.trim()) {
     warnings.push(finding('not_a_git_repo', 'Directory is not a Git worktree; skipped non-invasive diff boundary check'));
     return { ok: true, changedPaths: [], violations: [], errors, warnings, notes };
   }
+
+  const repoRoot = realpathSync(inside.stdout.trim());
+  const pluginReal = realpathSync(pluginDir);
+  const pluginPrefix = path.relative(repoRoot, pluginReal).replace(/\\/g, '/');
 
   const changed = new Set();
   if (baseRef) {
@@ -632,19 +785,32 @@ export function checkNonInvasiveBoundary(pluginDir, { baseRef = null } = {}) {
     changed.add(p);
   }
 
+  const toPluginRel = (repoRel) => {
+    const normalized = repoRel.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!pluginPrefix) return normalized;
+    if (normalized.startsWith(`${pluginPrefix}/`)) return normalized.slice(pluginPrefix.length + 1);
+    return null;
+  };
+
   const changedPaths = [...changed].sort();
-  const violations = changedPaths.filter((p) => !isAllowedPortPath(p));
+  const violations = changedPaths.filter((repoRel) => {
+    const pluginRel = toPluginRel(repoRel);
+    return pluginRel === null || !isAllowedPortPath(pluginRel, { allowNpmPackageFiles });
+  });
   if (violations.length > 0) {
+    const allowedSummary = allowNpmPackageFiles
+      ? 'dim-plugin.json, dim/, package.json, and package-lock.json'
+      : 'dim-plugin.json and dim/';
     errors.push(
       finding(
         'non_invasive_boundary_violation',
-        `Non-invasive port boundary violated; only dim-plugin.json and dim/ may be added or modified. Offending path(s): ${violations.join(', ')}`,
+        `Non-invasive port boundary violated; only ${allowedSummary} inside the plugin directory may be added or modified. Offending path(s): ${violations.join(', ')}`,
         { violations },
       ),
     );
   } else {
     notes.push(
-      finding('non_invasive_boundary_ok', `all ${changedPaths.length} changed path(s) stay inside dim-plugin.json and dim/`, {
+      finding('non_invasive_boundary_ok', `all ${changedPaths.length} changed path(s) stay inside allowed additive port files`, {
         changedPaths,
       }),
     );
@@ -1043,7 +1209,10 @@ export function verifyPluginPort(pluginDir, options = {}) {
   const boundaryResult =
     options.allowUpstreamEdits || options.skipGitBoundary
       ? { ok: true, changedPaths: [], violations: [], errors: [], warnings: [], notes: [] }
-      : checkNonInvasiveBoundary(resolvedDir, { baseRef: options.baseRef ?? null });
+      : checkNonInvasiveBoundary(resolvedDir, {
+          baseRef: options.baseRef ?? null,
+          allowNpmPackageFiles: manifestResult.manifest?.dependencies === 'npm',
+        });
   const safetyResult = checkSafetyBaselines(resolvedDir, manifestResult.manifest);
   const upstreamResult =
     options.upstreamUrl || options.ref || options.expectedCommit

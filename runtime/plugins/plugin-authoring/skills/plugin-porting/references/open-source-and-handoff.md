@@ -11,7 +11,7 @@ Verify all four items before writing an adapter or opening a fork:
 3. **Verbatim provenance:** preserve upstream `LICENSE` files, copyright notices, original author attribution, and upstream repository URLs intact. Never strip attribution or imply an unofficial fork is an official upstream release.
 4. **Built-in vs external bar:** standalone external plugins may use any open-source license that permits redistribution when its obligations are met; code merged into Dim's own repository must remain compatible with MIT.
 
-## 2. Four Safety & Disclosure Baselines
+## 2. Safety, Disclosure & Surface Stability Baselines
 
 Every adapted plugin intended for public sharing or catalog listing must satisfy:
 
@@ -43,7 +43,7 @@ dimcode --home "$DIMCODE_HOME" daemon stop && rm -rf "$DIMCODE_HOME"
 
 Never send unverified or bulk automated PRs. Before opening an upstream PR:
 
-- [ ] `git diff` touches zero existing upstream files (`git status --short` shows only `dim-plugin.json` and `dim/`).
+- [ ] `git diff` touches zero upstream source files (`git status --short` shows only `dim-plugin.json` and `dim/`, plus `package.json` / `package-lock.json` only when `"dependencies": "npm"` is declared).
 - [ ] `dimcode plugin check . --json` reports `0 errors, 0 warnings`.
 - [ ] End-to-end smoke test passed in an isolated `DIMCODE_HOME` (never `~/.dimcode`), including `plugin reload` and `plugin disable` cleanup.
 - [ ] Upstream test suite (if present) still passes untouched.
@@ -56,7 +56,7 @@ Never send unverified or bulk automated PRs. Before opening an upstream PR:
 
 Add non-invasive support for [Dim](https://github.com/arcships/dim) (`dimcode`) alongside your existing host integration.
 
-- **Zero changes to existing files:** adds only `dim-plugin.json` and `dim/` at the repository root.
+- **Non-invasive scope:** adds only `dim-plugin.json` and `dim/` at the plugin root (plus `package.json` / `package-lock.json` only if `"dependencies": "npm"` is required), leaving existing source files untouched.
 - **Reuses your core implementation directly:** wraps `<upstream module/skills/mcp>` without altering existing behavior, dependencies, or lockfiles.
 - **Supported Dim clients:** TUI / Web / Desktop (adjust honestly).
 

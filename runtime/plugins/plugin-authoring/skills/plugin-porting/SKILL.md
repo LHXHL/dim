@@ -30,21 +30,21 @@ Never start with 1:1 foreign-API translation. Judge from the **original creator'
 
 | Foreign UI category | Native Dim target |
 | --- | --- |
-| **1. Pseudo-UI** (options, toggles, API keys, status forms) | Drop custom frontend; register declarative `settings` rendered uniformly across clients |
+| **1. Pseudo-UI** (options, toggles, API keys, status forms) | Drop custom frontend; register schema-backed declarative `settings` managed via `dimcode settings` and the in-session `plugin config` tool |
 | **2. Host ergonomic patches** (foreign sidebar, scroll, keybinding fixes) | Do not port as a plugin |
 | **3. Themes / visual skins** (palettes, typography, wallpapers) | Target client theme/skin contracts, not business plugin scripts |
 | **4. New functional surfaces** (interactive panels, DAG editors, custom viewers) | Use declarative `ui` v1 (`placement: "session-panel"`) or MCP Apps; keep state in backend data faces and declare supported clients honestly |
 
 ## Stage 2: Non-Invasive Adaptation & Verification Loop
 
-Confirm the upstream repo is reachable and carries an open-source license permitting modification and redistribution before writing code. Keep every upstream file untouched—add only `dim-plugin.json` and `dim/`. Always isolate Dim state with `DIMCODE_HOME` (never `~/.dimcode`):
+Confirm the upstream repo is reachable and carries an open-source license permitting modification and redistribution before writing code. Keep every upstream source file untouched—add only `dim-plugin.json` and `dim/` for declarative packs, plus root `package.json` and `package-lock.json` only when `"dependencies": "npm"` is required for TypeScript code plugins. Always isolate Dim state with `DIMCODE_HOME` (never `~/.dimcode`):
 
 ```sh
 git ls-remote --exit-code https://github.com/OWNER/REPO.git HEAD
 export DIMCODE_HOME=/tmp/dim-port-dev
 dimcode runtime install node                      # only when dim-plugin.json declares "code"
 dimcode plugin check "$PWD" --json
-git status --short                                # must show only dim-plugin.json and dim/
+git status --short                                # declarative: dim-plugin.json & dim/ only; code+npm: also package.json & package-lock.json
 ```
 
 Expected output from `dimcode plugin check .`:

@@ -12,6 +12,7 @@ import {
   checkSafetyBaselines,
   checkUpstreamRef,
   formatReport,
+  hasRuntimeRutisImport,
   validateStrictToolSchema,
   verifyPluginPort,
 } from './check-plugin-port.mjs';
@@ -124,6 +125,114 @@ test('flags edits outside dim-plugin.json and dim/ unless --allow-upstream-edits
 
   const overridden = verifyPluginPort(dir, { allowUpstreamEdits: true });
   assert.equal(overridden.ok, true, formatReport(overridden));
+});
+
+test('allows package.json/package-lock.json when dependencies is npm and relativizes subdirectory plugin paths', (t) => {
+  const repo = tempDir(t, 'dim-port-subdir-');
+  const pluginDir = path.join(repo, 'packages', 'my-plugin');
+  mkdirSync(path.join(pluginDir, 'src'), { recursive: true });
+  writeFileSync(path.join(pluginDir, 'LICENSE'), MIT_TEXT);
+  writeFileSync(path.join(pluginDir, 'src', 'core.js'), 'export const ok = true\n');
+  runGit(repo, ['init', '-b', 'main']);
+  runGit(repo, ['config', 'user.name', 'Test']);
+  runGit(repo, ['config', 'user.email', 'test@example.com']);
+  runGit(repo, ['add', '.']);
+  runGit(repo, ['commit', '-m', 'upstream monorepo']);
+
+  mkdirSync(path.join(pluginDir, 'dim'), { recursive: true });
+  writeFileSync(
+    path.join(pluginDir, 'dim-plugin.json'),
+    JSON.stringify({
+      name: 'sub-plugin',
+      version: '1.0.0',
+      dependencies: 'npm',
+      code: { entry: 'dim/index.ts', inject: ['partRegistry'] },
+    }),
+  );
+  writeFileSync(
+    path.join(pluginDir, 'dim', 'index.ts'),
+    "import {\n  definePlugin,\n} from '@arcships/rutis'\nexport default definePlugin({ name: 'Sub', inject: ['partRegistry'], apply() {} })\n",
+  );
+  writeFileSync(
+    path.join(pluginDir, 'package.json'),
+    JSON.stringify({ name: 'sub-plugin', version: '1.0.0', license: 'MIT', dependencies: { '@arcships/rutis': '0.26.0' } }),
+  );
+  writeFileSync(
+    path.join(pluginDir, 'package-lock.json'),
+    JSON.stringify({
+      name: 'sub-plugin',
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { '@arcships/rutis': '0.26.0' } },
+        'node_modules/@arcships/rutis': { version: '0.26.0' },
+      },
+    }),
+  );
+
+  const report = verifyPluginPort(pluginDir);
+  assert.equal(report.ok, true, formatReport(report));
+
+  mkdirSync(path.join(repo, 'packages', 'other'), { recursive: true });
+  writeFileSync(path.join(repo, 'packages', 'other', 'touch.js'), 'export const x = 1\n');
+  const outsideEdit = verifyPluginPort(pluginDir);
+  assert.equal(outsideEdit.ok, false);
+  assert.ok(outsideEdit.errors.some((e) => e.code === 'non_invasive_boundary_violation'));
+});
+
+test('validates multiline @arcships/rutis imports against dependencies and lockfile, and rejects missing or directory UI entries', (t) => {
+  assert.equal(
+    hasRuntimeRutisImport("import { x } from './x.js'\nimport type {\n  Plugin,\n} from '@arcships/rutis'\n"),
+    false,
+  );
+  assert.equal(hasRuntimeRutisImport("import { type Plugin, type Context } from '@arcships/rutis'\n"), false);
+  assert.equal(hasRuntimeRutisImport("import {\n  definePlugin,\n} from '@arcships/rutis'\n"), true);
+
+  const dir = tempDir(t, 'dim-port-rutis-');
+  mkdirSync(path.join(dir, 'dim', 'ui', 'subdir'), { recursive: true });
+  writeFileSync(
+    path.join(dir, 'dim', 'index.ts'),
+    "import {\n  definePlugin,\n} from '@arcships/rutis'\nexport default definePlugin({ name: 'X', apply() {} })\n",
+  );
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', license: 'MIT', devDependencies: { '@arcships/rutis': '0.26.0' } }));
+  writeFileSync(
+    path.join(dir, 'package-lock.json'),
+    JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/@arcships/rutis': { version: '0.26.0', dev: true } } }),
+  );
+  writeFileSync(
+    path.join(dir, 'dim-plugin.json'),
+    JSON.stringify({
+      name: 'rutis-no-deps-flag',
+      version: '1.0.0',
+      code: { entry: 'dim/index.ts' },
+      ui: {
+        version: 1,
+        root: 'dim/ui',
+        panels: [
+          { id: 'missing-entry', title: { default: 'Missing' }, placement: 'session-panel', requires: [], methods: [] },
+          { id: 'dir-entry', title: { default: 'Dir' }, entry: 'subdir', placement: 'session-panel', requires: [], methods: [] },
+        ],
+      },
+    }),
+  );
+
+  const noDepsFlag = checkManifest(dir);
+  assert.equal(noDepsFlag.ok, false);
+  assert.ok(noDepsFlag.errors.some((e) => e.code === 'uninstalled_rutis_import'));
+  assert.equal(noDepsFlag.errors.filter((e) => e.code === 'invalid_ui_entry').length, 2);
+
+  writeFileSync(
+    path.join(dir, 'dim-plugin.json'),
+    JSON.stringify({
+      name: 'rutis-dev-only',
+      version: '1.0.0',
+      dependencies: 'npm',
+      code: { entry: 'dim/index.ts' },
+    }),
+  );
+  const devOnly = checkManifest(dir);
+  assert.equal(devOnly.ok, false);
+  assert.ok(devOnly.errors.some((e) => e.code === 'missing_rutis_dependency'));
+  assert.ok(devOnly.errors.some((e) => e.code === 'missing_rutis_in_lockfile'));
 });
 
 test('detects multi-host repos, missing npm lockfiles, runtime rutis imports, MCP cwd escapes, and UI errors', (t) => {

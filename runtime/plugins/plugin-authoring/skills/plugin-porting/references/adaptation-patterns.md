@@ -1,6 +1,6 @@
 # Adaptation Patterns & Real Failure Modes
 
-Every pattern below preserves a **zero-invasive single-repo multi-host layout**: upstream files stay unchanged (`git status --short` lists only `dim-plugin.json` and `dim/`), so the same additive commit serves both a maintained fork and a clean upstream PR.
+Every pattern below preserves a **zero-invasive single-repo multi-host layout**: upstream source files stay unchanged (`git status --short` lists only `dim-plugin.json` and `dim/` for declarative packs, plus root `package.json` and `package-lock.json` when `"dependencies": "npm"` is required), so the same additive commit serves both a maintained fork and a clean upstream PR.
 
 ```text
 upstream-repo/
@@ -79,7 +79,7 @@ if (!resolved.workspace) return { content: `path escapes workspace: ${rawPath}`,
 Dim's Git installer supports `"dependencies": "npm"` only when both `package.json` and `package-lock.json` exist at the plugin root.
 
 - **Declarative packs (`skills`, `hooks`, `mcp` with zero extra runtime packages):** require no `"dependencies"` field and no lockfile changes, so non-npm repos stay 100% untouched.
-- **Executable TypeScript `"code"` plugins:** Dim's supported public contract is `import { definePlugin } from '@arcships/rutis'` pinned to the exact version in [../../plugin-authoring/SKILL.md](../../plugin-authoring/SKILL.md), with `"dependencies": "npm"`, `package.json`, and `package-lock.json`. If an upstream non-npm repo refuses adding `package-lock.json` beside `pnpm-lock.yaml` or `bun.lock`, either stay on a declarative layer or host the thin Dim wrapper in a dedicated repository rather than hardcoding private internal runtime symbols (which bypass version checks and break silently on runtime upgrades).
+- **Executable TypeScript `"code"` plugins:** Dim's supported public contract is `import { definePlugin } from '@arcships/rutis'` pinned to the exact version in [../../plugin-authoring/SKILL.md](../../plugin-authoring/SKILL.md), declared in `package.json` `dependencies` (not `devDependencies`, because Git installs run `npm ci --ignore-scripts --omit=dev`), locked in `package-lock.json`, and enabled via `"dependencies": "npm"`. If an upstream non-npm repo refuses adding `package.json` / `package-lock.json` beside `pnpm-lock.yaml` or `bun.lock`, either stay on a declarative layer or host the thin Dim wrapper in a dedicated repository rather than hardcoding private internal runtime symbols (which bypass version checks and break silently on runtime upgrades).
 
 ## Pattern 4: Third-Party npm Dependencies + Declarative MCP Server
 
