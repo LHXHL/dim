@@ -1942,6 +1942,9 @@ async fn cross_turn_recovery_scans_from_the_interrupted_write() {
             c.event("main", end.clone());
         }
         c.ok(&request,json!({"branchId":"main","through":16,"turn":{"turnId":"next","sequence":15,"ended":false}}));
+        let retry = c.call("session.history").await;
+        assert_eq!(retry["params"]["after"], 15);
+        c.ok(&retry, page(16, json!([])));
         let scan = c.call("session.history").await;
         assert_eq!(scan["params"]["after"], 9);
         let hunks = "@@ -0,0 +1 @@\n+saved\n";
@@ -1960,11 +1963,8 @@ async fn cross_turn_recovery_scans_from_the_interrupted_write() {
         ]);
         if oversized {
             c.reject(&scan, "history_too_large");
-            let retry = c.call("session.history").await;
-            assert_eq!(retry["params"]["after"], 15);
-            c.ok(&retry, page(16, json!([])));
         } else {
-            c.ok(&scan, page(16, json!(events)));
+            c.ok(&scan, page(15, json!(events)));
         }
         c.directory("main").await;
         let mut cards = Vec::new();
@@ -2159,7 +2159,7 @@ async fn reconnect_defers_a_new_turn_until_the_target_history_arrives() {
         &tree,
         json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":16,"state":"open"}]}),
     );
-    recovered_write(&mut h, &mut c, &id, write, false).await;
+    recovered_write(&mut h, &mut c, &id, write, Recovery::Switch).await;
     h.finish().await;
 }
 
@@ -2294,17 +2294,29 @@ async fn updates_until(h: &mut Harness, done: impl Fn(&Value) -> bool) -> Vec<Va
     }
 }
 
-async fn interrupted_write() -> (Harness, Controls, Value, Value) {
+async fn interrupted_write(pair: bool) -> (Harness, Controls, Value, Value) {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("turn", 9, None));
     h.state("running").await;
-    let write = step(
+    let mut write = step(
         10,
         "tool-call",
         json!({"calls":[{"id":"a","name":"write","input":{}}]}),
     );
+    if pair {
+        write["data"]["calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c","name":"write","input":{}}));
+    }
     c.event("main", write.clone());
     let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    if pair {
+        assert_eq!(
+            update(&mut h, "tool_call_update").await["toolCallId"],
+            json!(["main", "request", "c"]).to_string()
+        );
+    }
     c.frames.send(json!("fixture")).unwrap();
     assert_eq!(c.next_method().await, "reconnected");
     c.attach("child").await;
@@ -2313,19 +2325,28 @@ async fn interrupted_write() -> (Harness, Controls, Value, Value) {
     (h, c, id, write)
 }
 
+enum Recovery {
+    Switch,
+    Resume,
+    Reconnect,
+}
+
 async fn recovered_write(
     h: &mut Harness,
     c: &mut Controls,
     id: &Value,
     write: Value,
-    resume: bool,
+    recovery: Recovery,
 ) {
-    c.answer(
-        "session.turn.get",
-        json!({"branchId":"main","through":16,
+    if matches!(recovery, Recovery::Switch) {
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":16,
         "turn":{"turnId":"next","sequence":15,"ended":false}}),
-    )
-    .await;
+        )
+        .await;
+        c.answer("session.history", page(16, json!([]))).await;
+    }
     let scan = c.call("session.history").await;
     assert_eq!(scan["params"]["after"], 9);
     let hunks = "@@ -0,0 +1 @@\n+saved\n";
@@ -2335,7 +2356,11 @@ async fn recovered_write(
     c.ok(
         &scan,
         page(
-            16,
+            if matches!(recovery, Recovery::Switch) {
+                15
+            } else {
+                16
+            },
             json!([
                 write,
                 changed("child", 11),
@@ -2346,9 +2371,11 @@ async fn recovered_write(
             ]),
         ),
     );
-    c.directory("main").await;
+    if matches!(recovery, Recovery::Switch) {
+        c.directory("main").await;
+    }
     let mut updates = updates_until(h, |u| u["toolCallId"] == *id).await;
-    if resume {
+    if matches!(recovery, Recovery::Resume) {
         updates.extend(updates_until(h, |u| u["state"] == "running").await);
         let reply = h.frame().await;
         assert_eq!(reply["id"], 4, "{reply}");
@@ -2369,7 +2396,7 @@ async fn recovered_write(
 #[tokio::test]
 async fn failed_resume_waits_for_the_pending_switch_before_settling_the_write() {
     for cancel in [false, true] {
-        let (mut h, mut c, id, write) = interrupted_write().await;
+        let (mut h, mut c, id, write) = interrupted_write(false).await;
         h.request(
             3,
             "session/resume",
@@ -2390,7 +2417,7 @@ async fn failed_resume_waits_for_the_pending_switch_before_settling_the_write() 
             );
         }
         assert!(h.answer(3).await["error"].is_object());
-        recovered_write(&mut h, &mut c, &id, write, false).await;
+        recovered_write(&mut h, &mut c, &id, write, Recovery::Switch).await;
         h.finish().await;
     }
 }
@@ -2398,7 +2425,7 @@ async fn failed_resume_waits_for_the_pending_switch_before_settling_the_write() 
 #[tokio::test]
 async fn unavailable_older_history_releases_prompts_and_retries_on_resume() {
     for resume in [true, false] {
-        let (mut h, mut c, id, write) = interrupted_write().await;
+        let (mut h, mut c, id, write) = interrupted_write(false).await;
         c.event("main", changed("main", 13));
         c.answer(
             "session.turn.get",
@@ -2406,14 +2433,14 @@ async fn unavailable_older_history_releases_prompts_and_retries_on_resume() {
         "turn":{"turnId":"next","sequence":15,"ended":false}}),
         )
         .await;
+        let retry = c.call("session.history").await;
+        assert_eq!(retry["params"]["after"], 15);
+        c.ok(&retry, page(16, json!([])));
         let old = c.call("session.history").await;
         assert_eq!(old["params"]["after"], 9);
         h.unkeyed(3, "queued").await;
         c.event("main", turn("next", 15, None));
         c.reject(&old, "storage_failed");
-        let retry = c.call("session.history").await;
-        assert_eq!(retry["params"]["after"], 15);
-        c.ok(&retry, page(16, json!([])));
         c.directory("main").await;
         let updates = updates_until(&mut h, |u| u["state"] == "running").await;
         assert!(updates.iter().all(|u| u["toolCallId"] != id), "{updates:?}");
@@ -2447,7 +2474,18 @@ async fn unavailable_older_history_releases_prompts_and_retries_on_resume() {
             assert_eq!(gap["params"]["after"], 16);
             c.ok(&gap, page(16, json!([])));
         }
-        recovered_write(&mut h, &mut c, &id, write, resume).await;
+        recovered_write(
+            &mut h,
+            &mut c,
+            &id,
+            write,
+            if resume {
+                Recovery::Resume
+            } else {
+                Recovery::Reconnect
+            },
+        )
+        .await;
         h.finish().await;
     }
 }
@@ -2556,6 +2594,276 @@ async fn partial_child_replay_restores_the_parent_before_held_state() {
         let idle = update(&mut h, "state_update").await;
         assert_eq!(idle["state"], "idle");
         assert_eq!(idle["background"], running["background"]);
+        h.finish().await;
+    }
+}
+
+async fn switch_with_old_page(partial: bool) -> (Harness, Controls, Value) {
+    let (mut h, mut c, id, write) = interrupted_write(partial).await;
+    c.event("main", changed("main", 14));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":16,
+        "turn":{"turnId":"next","sequence":15,"ended":false}}),
+    )
+    .await;
+    c.answer("session.history", page(16, json!([]))).await;
+    if partial {
+        c.answer(
+            "session.history",
+            json!({"through":15,"nextAfter":12,"done":false,
+            "events":[write,result(11,json!("saved"),false),step(12,"tool-call",
+            json!({"calls":[{"id":"b","name":"read","input":{"path":"other"}}]}))]}),
+        )
+        .await;
+    }
+    let failed = c.call("session.history").await;
+    assert_eq!(failed["params"]["after"], if partial { 12 } else { 9 });
+    c.reject(&failed, "storage_failed");
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let cards: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
+        .collect();
+    assert_eq!(cards.len(), usize::from(partial), "{updates:?}");
+    if partial {
+        assert_eq!(cards[0]["toolCallId"], id);
+        assert_eq!(cards[0]["status"], "completed");
+        assert_eq!(cards[0]["content"][0]["content"]["text"], "saved");
+    }
+    (h, c, id)
+}
+
+#[tokio::test]
+async fn interrupted_lookup_keeps_only_known_outcomes_from_a_partial_page() {
+    let (mut h, mut c, _) = switch_with_old_page(true).await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":16})).await;
+    c.directory("main").await;
+    let scan = c.call("session.history").await;
+    assert_eq!(scan["params"]["after"], 9);
+    let mut done = result(13, json!("retried"), false);
+    done["data"]["results"][0]["call_id"] = json!("c");
+    c.ok(
+        &scan,
+        page(
+            16,
+            json!([
+                result(11, json!("saved"), false),
+                step(
+                    12,
+                    "tool-call",
+                    json!({"calls":[{"id":"b","name":"read","input":{"path":"other"}}]})
+                ),
+                done
+            ]),
+        ),
+    );
+    let card = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        card["toolCallId"],
+        json!(["main", "request", "c"]).to_string()
+    );
+    assert_eq!(card["status"], "completed");
+    assert_eq!(card["content"][0]["content"]["text"], "retried");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 4);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_lookup_preserves_live_resume_messages_and_turn_end() {
+    enum Lookup {
+        None,
+        Unavailable,
+        Recovered,
+    }
+    for end in [false, true] {
+        let mut baseline = None;
+        for lookup in [Lookup::None, Lookup::Unavailable, Lookup::Recovered] {
+            let retry = !matches!(lookup, Lookup::None);
+            let (mut h, mut c, id) = if retry {
+                switch_with_old_page(false).await
+            } else {
+                let (mut h, c) = open(false).await;
+                c.event("main", turn("next", 15, None));
+                h.state("running").await;
+                (h, c, Value::Null)
+            };
+            h.request(
+                4,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+            c.answer("session.attach", json!({"sequence":16})).await;
+            let tree = c.call("session.branches").await;
+            let messages = [
+                message("remote", 17),
+                terminal("remote", 18, "applied"),
+                terminal("remote", 19, "consumed"),
+            ];
+            for event in &messages {
+                c.event("main", event.clone());
+            }
+            if end {
+                c.event("main", turn("next", 20, Some("done")));
+            }
+            h.barrier(&mut c, 5).await;
+            c.ok(&tree,json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":19}]}));
+            if retry {
+                let old = c.call("session.history").await;
+                assert_eq!(old["params"]["after"], 9);
+                assert_eq!(old["params"]["through"], 16);
+                if matches!(lookup, Lookup::Unavailable) {
+                    c.reject(&old, "storage_failed");
+                } else {
+                    c.ok(&old, page(16, json!([result(11, json!("saved"), false)])));
+                }
+            }
+            let mut updates = Vec::new();
+            loop {
+                let frame = h.frame().await;
+                if frame["id"] == 4 {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    break;
+                }
+                updates.push(frame["params"]["update"].clone());
+            }
+            if matches!(lookup, Lookup::Recovered) {
+                assert_eq!(
+                    updates
+                        .iter()
+                        .filter(|u| u["toolCallId"] == id && u["status"] == "completed")
+                        .count(),
+                    1,
+                    "{updates:?}"
+                );
+                updates.retain(|u| u["toolCallId"] != id);
+            }
+            assert_eq!(
+                updates
+                    .iter()
+                    .filter(|u| u["messageId"] == "remote" && u.get("content").is_some())
+                    .count(),
+                1,
+                "{updates:?}"
+            );
+            assert_eq!(
+                updates.last().unwrap()["state"],
+                if end { "idle" } else { "running" },
+                "{updates:?}"
+            );
+            if let Some(expected) = &baseline {
+                assert_eq!(&updates, expected);
+            } else {
+                baseline = Some(updates);
+            }
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_lookup_runs_after_the_last_reconnect_page() {
+    let (mut h, mut c, id) = switch_with_old_page(false).await;
+    c.frames.send(json!("again")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":18})).await;
+    c.directory("main").await;
+    let first = c.call("session.history").await;
+    assert_eq!(first["params"]["after"], 16);
+    c.ok(
+        &first,
+        json!({"through":18,"nextAfter":17,"done":false,"events":[message("new",17)]}),
+    );
+    let last = c.call("session.history").await;
+    assert_eq!(last["params"]["after"], 17);
+    assert_eq!(last["params"]["through"], 18);
+    c.ok(&last, page(18, json!([terminal("new", 18, "applied")])));
+    let old = c.call("session.history").await;
+    assert_eq!(old["params"]["after"], 9);
+    c.ok(&old, page(17, json!([result(11, json!("saved"), false)])));
+    let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let mut cards = updates.iter().filter(|u| u["toolCallId"] == id);
+    assert_eq!(cards.next().unwrap()["status"], "completed");
+    assert!(cards.next().is_none(), "{updates:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_lookup_drops_stale_results_during_live_resume() {
+    enum Race {
+        Terminal,
+        Switch,
+        Disconnect,
+    }
+    for race in [Race::Terminal, Race::Switch, Race::Disconnect] {
+        let (mut h, mut c, id) = switch_with_old_page(false).await;
+        h.request(
+            4,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":16})).await;
+        c.directory("main").await;
+        let old = c.call("session.history").await;
+        assert_eq!(old["params"]["after"], 9);
+        if matches!(race, Race::Disconnect) {
+            c.frames.send(json!("lost")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+        } else {
+            c.event(
+                "main",
+                if matches!(race, Race::Switch) {
+                    changed("child", 17)
+                } else {
+                    result(17, json!("live"), true)
+                },
+            );
+            h.barrier(&mut c, 5).await;
+            c.ok(&old, page(16, json!([result(11, json!("stale"), false)])));
+        }
+        let mut updates = Vec::new();
+        loop {
+            let frame = h.frame().await;
+            if frame["id"] == 4 {
+                assert_eq!(
+                    frame["result"].is_object(),
+                    matches!(race, Race::Terminal),
+                    "{frame}"
+                );
+                break;
+            }
+            updates.push(frame["params"]["update"].clone());
+        }
+        if !matches!(race, Race::Terminal) {
+            if matches!(race, Race::Switch) {
+                c.switched("child").await;
+            } else {
+                c.attach("child").await;
+            }
+            c.event("child", turn("child-turn", 9, None));
+            updates.extend(updates_until(&mut h, |u| u["state"] == "running").await);
+            assert!(updates.iter().all(|u| u["toolCallId"] != id), "{updates:?}");
+            c.event("main", result(18, json!("live"), true));
+            updates.extend(updates_until(&mut h, |u| u["toolCallId"] == id).await);
+        }
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+        assert_eq!(cards.len(), 1, "{updates:?}");
+        assert_eq!(cards[0]["status"], "failed", "{updates:?}");
+        assert_eq!(cards[0]["content"][0]["content"]["text"], "live");
         h.finish().await;
     }
 }

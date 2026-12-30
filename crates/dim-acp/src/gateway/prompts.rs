@@ -123,7 +123,7 @@ pub(super) struct State {
     pub(super) activity: activity::Activity,
     pub(super) live: activity::Live,
     pub(super) compactions: std::collections::BTreeMap<String, v2::CompactionUpdate>,
-    pub(super) interrupted: HashMap<String, u64>,
+    pub(super) interrupted: tools::Interrupted,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) subagents: subagents::Subagents,

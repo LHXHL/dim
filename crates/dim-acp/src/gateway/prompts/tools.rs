@@ -71,6 +71,77 @@ pub(in crate::gateway) struct Tools {
     exits: HashMap<(String, String), (Status, ToolResult)>,
 }
 
+#[derive(Default)]
+pub(crate) struct Interrupted {
+    calls: BTreeMap<String, Record>,
+    incomplete: bool,
+}
+
+impl Interrupted {
+    pub(in crate::gateway) fn retries_only(&mut self) {
+        self.calls
+            .retain(|_, r| matches!(r.history, History::Unread(_)));
+    }
+
+    pub(in crate::gateway) async fn lookup(
+        &mut self,
+        rpc: &Rpc,
+        id: &str,
+        branch: &str,
+        through: u64,
+        turn_ids: bool,
+    ) -> Result<(), Error> {
+        self.calls.retain(|_, r| r.branch == branch);
+        let Some(after) = self
+            .calls
+            .values()
+            .map(|r| {
+                match r.origin {
+                    Origin::Event(at) => at,
+                    Origin::Approval => r.sequence,
+                }
+                .saturating_sub(1)
+            })
+            .min()
+            .filter(|&at| at < through)
+        else {
+            return Ok(());
+        };
+        let mut tools = Tools {
+            records: std::mem::take(&mut self.calls),
+            ..Tools::default()
+        };
+        let result = resume::step(resume::scan(rpc, id, branch, after, through, |event| {
+            if matches!(
+                event.content,
+                EventContent::ToolResult(_)
+                    | EventContent::ExecStarted(_)
+                    | EventContent::ExecEnded(_)
+            ) {
+                tools.event(
+                    branch,
+                    "",
+                    &event.content,
+                    event.sequence,
+                    View::Tracked(branch),
+                    &mut Vec::new(),
+                    turn_ids,
+                );
+            }
+            false
+        }))
+        .await;
+        if let Err(error) = result {
+            if !degradable(&error) {
+                return Err(error);
+            }
+            self.incomplete = !resume::history_too_large(&error);
+        }
+        self.calls = tools.records;
+        Ok(())
+    }
+}
+
 fn describe(
     id: String,
     cwd: &Path,
@@ -329,20 +400,18 @@ impl Tools {
         }
     }
 
-    pub(super) fn interrupted(&self) -> HashMap<String, u64> {
-        let mut floors = HashMap::new();
-        for r in self.records.values().filter(|r| {
-            !matches!(r.history, History::Current) && r.task.is_none() && !terminal(&r.call)
-        }) {
-            let seq = match r.origin {
-                Origin::Event(at) => at,
-                Origin::Approval => r.sequence,
-            }
-            .saturating_sub(1);
-            let floor = floors.entry(r.branch.clone()).or_insert(seq);
-            *floor = seq.min(*floor);
+    pub(super) fn interrupted(&self) -> Interrupted {
+        Interrupted {
+            calls: self
+                .records
+                .iter()
+                .filter(|(_, r)| {
+                    !matches!(r.history, History::Current) && r.task.is_none() && !terminal(&r.call)
+                })
+                .map(|(id, r)| (id.clone(), r.clone()))
+                .collect(),
+            incomplete: false,
         }
-        floors
     }
 
     pub(in crate::gateway) fn background(
@@ -447,28 +516,36 @@ impl Tools {
         current
     }
 
-    pub(in crate::gateway) fn retry_history(&self, branch: &str) -> bool {
-        self.records.values().any(|r| {
-            r.branch == branch && matches!(r.history, History::Unread(_)) && !terminal(&r.call)
-        })
-    }
-
-    pub(in crate::gateway) fn adopt(&mut self, branch: &str, mut snapshot: Self, skipped: bool) {
-        self.sent_approvals();
-        for (id, r) in &mut self.records {
-            if r.branch != branch || terminal(&r.call) {
+    pub(in crate::gateway) fn recover(&mut self, recovered: Interrupted) {
+        for (id, found) in recovered.calls {
+            let Some(r) = self
+                .records
+                .get_mut(&id)
+                .filter(|r| r.task.is_none() && !terminal(&r.call))
+            else {
+                continue;
+            };
+            if terminal(&found.call) {
+                r.before_history = None;
+                r.call = found.call;
+                r.sequence = found.sequence;
                 continue;
             }
-            if r.task.is_none() {
-                r.history = match (&r.history, skipped) {
-                    (History::Ended(status), true) => History::Unread(Some(status.clone())),
-                    (History::Interrupted | History::Superseded, true) => History::Unread(None),
-                    (History::Unread(end), false) => {
-                        end.clone().map_or(History::Interrupted, History::Ended)
-                    }
-                    _ => continue,
-                };
-            } else {
+            r.history = match (&r.history, recovered.incomplete) {
+                (History::Ended(status), true) => History::Unread(Some(status.clone())),
+                (History::Interrupted | History::Superseded, true) => History::Unread(None),
+                (History::Unread(end), false) => {
+                    end.clone().map_or(History::Interrupted, History::Ended)
+                }
+                _ => continue,
+            };
+        }
+    }
+
+    pub(in crate::gateway) fn adopt(&mut self, branch: &str, mut snapshot: Self) {
+        self.sent_approvals();
+        for (id, r) in &mut self.records {
+            if r.branch == branch && r.task.is_some() && !terminal(&r.call) {
                 snapshot.match_exit(r);
                 if snapshot.exec_through.is_some_and(|cut| r.sequence <= cut)
                     && snapshot
@@ -621,6 +698,7 @@ impl Tools {
             let visible = shown.card(id);
             if r.task.is_none() && !terminal(&r.call) {
                 let status = match &r.history {
+                    History::Unread(_) if exit != resume::Exit::Close => continue,
                     _ if matches!(
                         exit,
                         resume::Exit::Switch | resume::Exit::Live | resume::Exit::PendingSwitch
@@ -632,7 +710,6 @@ impl Tools {
                     History::Unread(Some(status)) if exit == resume::Exit::Close => {
                         Some(status.clone())
                     }
-                    History::Unread(_) if exit != resume::Exit::Close => continue,
                     History::Superseded => Some(Status::Cancelled),
                     _ if exit == resume::Exit::Close => Some(Status::Cancelled),
                     History::Interrupted

@@ -369,7 +369,12 @@ enum Reconnect {
 
 pub(crate) enum SyncResult {
     Attached(Box<Attached>, String, u64, Vec<PendingQuestions>),
-    History(VecDeque<Event>, u64, Option<u64>),
+    History(
+        VecDeque<Event>,
+        u64,
+        Option<u64>,
+        prompts::tools::Interrupted,
+    ),
     Live,
     Snapshot(Snapshot),
 }
@@ -731,7 +736,7 @@ pub(crate) struct Ready {
 }
 
 enum ResumeState {
-    Live(Option<(Box<Config>, u64)>),
+    Live(Option<(Box<Config>, u64)>, prompts::tools::Interrupted),
     Snapshot(Snapshot),
 }
 
@@ -777,13 +782,16 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt_tools(&mut self, session: &mut Session) {
-        let branch = &session.projection.branch;
-        self.v2.tools.adopt(
-            branch,
-            std::mem::take(&mut session.v2.tools),
-            session.v2.interrupted.contains_key(branch),
-        );
+    fn adopt_tools(&mut self, session: &mut Session, replay: bool) {
+        self.v2
+            .tools
+            .recover(std::mem::take(&mut session.v2.interrupted));
+        if !replay {
+            self.v2.tools.adopt(
+                &session.projection.branch,
+                std::mem::take(&mut session.v2.tools),
+            );
+        }
     }
 
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
@@ -834,7 +842,14 @@ impl Session {
     }
 }
 
-async fn step<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+pub(super) fn history_too_large(error: &Error) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|d| d["nativeAppError"] == "history_too_large")
+}
+
+pub(super) async fn step<T>(future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .map_err(|_| Error::new(-32001, "Session resume timed out"))?
@@ -1014,7 +1029,7 @@ impl<'a> Read<'a> {
         Ok((updates, questions))
     }
 
-    async fn current(&mut self, rpc: &Rpc, s: &mut Session) -> Result<(), Error> {
+    async fn current(&mut self, rpc: &Rpc, s: &mut Session) -> Result<u64, Error> {
         let state: TurnRead = step(rpc.typed("session.turn.get", encode_native(&*self)?)).await?;
         if state.branch_id != self.branch_id {
             return Err(Error::internal_error());
@@ -1031,14 +1046,7 @@ impl<'a> Read<'a> {
             .turn
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
-        let mut floor = s.v2.interrupted.remove(branch);
-        let oversized = |error: &Error| {
-            error
-                .data
-                .as_ref()
-                .is_some_and(|d| d["nativeAppError"] == "history_too_large")
-        };
-        loop {
+        let from = loop {
             s.v2.tools.begin_snapshot();
             let result = async {
                 let from = if reading_previous {
@@ -1053,32 +1061,26 @@ impl<'a> Read<'a> {
                 } else {
                     after
                 };
-                let mut start = floor.take().map_or(from, |seq| seq.min(from));
-                let mut skipped = None;
-                let mut visit = |event: Event| {
+                scan(rpc, id, branch, from, state.through, |event| {
+                    s.v2.observe_stop_events(branch, std::slice::from_ref(&event));
                     reading_previous &= event.sequence < after;
                     let current = event.sequence > after;
-                    if event.sequence > from {
-                        s.v2.observe_stop_events(branch, std::slice::from_ref(&event));
-                        s.v2.observe_submission(branch, &event);
-                    }
-                    let relevant = event.sequence > from
-                        && match &event.content {
-                            EventContent::Compact
-                            | EventContent::Compaction(_)
-                            | EventContent::CompactionSummary(_) => true,
-                            EventContent::CompactionStart(start) => {
-                                current
-                                    || start.trigger == dim_agent_types::CompactionTrigger::Manual
-                            }
-                            EventContent::StopInterrupt
-                            | EventContent::ToolCall(_)
-                            | EventContent::ToolCompleted(_)
-                            | EventContent::ToolResult(_)
-                            | EventContent::ModelStart(_)
-                            | EventContent::ModelEnd(_) => current,
-                            _ => false,
-                        };
+                    s.v2.observe_submission(branch, &event);
+                    let relevant = match &event.content {
+                        EventContent::Compact
+                        | EventContent::Compaction(_)
+                        | EventContent::CompactionSummary(_) => true,
+                        EventContent::CompactionStart(start) => {
+                            current || start.trigger == dim_agent_types::CompactionTrigger::Manual
+                        }
+                        EventContent::StopInterrupt
+                        | EventContent::ToolCall(_)
+                        | EventContent::ToolCompleted(_)
+                        | EventContent::ToolResult(_)
+                        | EventContent::ModelStart(_)
+                        | EventContent::ModelEnd(_) => current,
+                        _ => false,
+                    };
                     if relevant {
                         let _ = s.project_v2(&event, &mut Vec::new());
                     } else {
@@ -1093,50 +1095,27 @@ impl<'a> Read<'a> {
                         );
                     }
                     false
-                };
-                if start < from {
-                    let extra = step(async {
-                        while start < from {
-                            let (events, _, next) =
-                                catch_up(rpc, id, branch, start, Some(state.through)).await?;
-                            for event in events {
-                                visit(event);
-                            }
-                            start = next.unwrap_or(state.through);
-                        }
-                        Ok(())
-                    })
-                    .await;
-                    if let Err(error) = extra {
-                        if !degradable(&error) {
-                            return Err(error);
-                        }
-                        if !oversized(&error) {
-                            skipped = Some(start);
-                        }
-                        start = from;
-                    }
-                }
-                scan(rpc, id, branch, start, state.through, visit).await?;
-                if let Some(start) = skipped {
-                    s.v2.interrupted.insert(branch.into(), start);
-                }
-                Ok(())
+                })
+                .await
+                .map(|()| from)
             }
             .await;
-            let Err(error) = result else { break };
-            if !reading_previous || !oversized(&error) {
+            let error = match result {
+                Ok(from) => break from,
+                Err(error) => error,
+            };
+            if !reading_previous || !history_too_large(&error) {
                 return Err(error);
             }
             s.v2.activity = Default::default();
             s.v2.tools = Default::default();
             reading_previous = false;
-        }
+        };
         s.v2.retire_consumed(branch, after);
         if let Some(active) = state.output {
             s.projection.active_output(&active);
         }
-        Ok(())
+        Ok(from)
     }
 }
 
@@ -1392,7 +1371,7 @@ async fn prepare(
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
     active: Option<ActiveResume>,
-    receipts: prompts::State,
+    mut receipts: prompts::State,
     goals: bool,
     turn_ids: bool,
     reads: &LiveReads,
@@ -1436,8 +1415,13 @@ async fn prepare(
     let active_goal = active_match.as_ref().is_some_and(|entry| entry.goal);
     let active_tool_live = active_match.as_ref().is_some_and(|entry| entry.tool_live);
     let active_questions = active_match.as_ref().is_some_and(|entry| entry.questions);
-    let live =
-        replay.is_none() && delivered.is_some() && !receipts.interrupted.contains_key(branch);
+    let live = replay.is_none() && delivered.is_some();
+    if live {
+        receipts
+            .interrupted
+            .lookup(rpc, id, branch, delivered.unwrap_or(0), turn_ids)
+            .await?;
+    }
     let configuring = !args.config_options.is_empty();
     if live && !configuring {
         if active_tool_live {
@@ -1449,7 +1433,7 @@ async fn prepare(
             None
         };
         return Ok(Box::new(Ready {
-            state: ResumeState::Live(None),
+            state: ResumeState::Live(None, receipts.interrupted),
             attached,
             goal,
         }));
@@ -1491,7 +1475,7 @@ async fn prepare(
             None
         };
         return Ok(Box::new(Ready {
-            state: ResumeState::Live(Some((Box::new(config), cut))),
+            state: ResumeState::Live(Some((Box::new(config), cut)), receipts.interrupted),
             attached,
             goal,
         }));
@@ -1658,14 +1642,19 @@ async fn snapshot(
     });
     let mut read = Read::new(id, branch);
     let replaying = replay.is_some();
-    let (states, replayed_children) = if let Some(replay) = replay {
-        let result = replay.history(rpc, id, &mut session).await?;
+    let (states, replayed_children, from) = if let Some(replay) = replay {
+        let (states, children) = replay.history(rpc, id, &mut session).await?;
         read.through = Some(session.projection.through);
-        result
+        (states, children, 0)
     } else {
-        read.current(rpc, &mut session).await?;
-        (Vec::new(), HashMap::new())
+        let from = read.current(rpc, &mut session).await?;
+        (Vec::new(), HashMap::new(), from)
     };
+    session
+        .v2
+        .interrupted
+        .lookup(rpc, id, branch, from, turn_ids)
+        .await?;
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
     session.model_through = cut;
@@ -2461,7 +2450,17 @@ impl Gateway {
                     Some(Reconnect::History(through)) => {
                         let (events, through, next) =
                             step(catch_up(&rpc, &id, &current, after, through)).await?;
-                        Ok(SyncResult::History(events, through, next))
+                        let recovered = if next.is_none() {
+                            let mut recovered = receipts.interrupted;
+                            recovered.retries_only();
+                            recovered
+                                .lookup(&rpc, &id, &current, after, turn_ids)
+                                .await?;
+                            recovered
+                        } else {
+                            Default::default()
+                        };
+                        Ok(SyncResult::History(events, through, next, recovered))
                     }
                     None => {
                         let branch = match branch {
@@ -2622,7 +2621,7 @@ impl Gateway {
                     return Ok(());
                 }
                 Ok(SyncResult::Live) => {}
-                Ok(SyncResult::History(mut events, through, next)) => {
+                Ok(SyncResult::History(mut events, through, next, recovered)) => {
                     let branch = s.projection.branch.clone();
                     while let Some(event) = events.pop_front() {
                         self.project_event(EventNotice {
@@ -2642,7 +2641,7 @@ impl Gateway {
                             self.wait_for_delivery(
                                 id,
                                 token,
-                                SyncResult::History(events, through, next),
+                                SyncResult::History(events, through, next, recovered),
                             );
                             return Ok(());
                         }
@@ -2657,17 +2656,12 @@ impl Gateway {
                         self.sync(id, None, false);
                         return Ok(());
                     }
+                    s.v2.tools.recover(recovered);
                     for update in s.v2.tools.release() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
                     for update in s.retire_compactions() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
-                    }
-                    if s.v2.tools.retry_history(&branch)
-                        && !s.v2.switching.as_ref().is_some_and(Switch::closed)
-                    {
-                        self.begin_switch(id, Some(branch));
-                        return Ok(());
                     }
                     if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
                         self.update_configured(&id).await?;
@@ -2746,7 +2740,7 @@ impl Gateway {
                         for event in &held_compactions {
                             old.extend(s.activity_v2(event, &mut images));
                         }
-                        s.adopt_tools(&mut session);
+                        s.adopt_tools(&mut session, false);
                         old.extend(if moved {
                             s.switch_v2()
                         } else {
@@ -3427,7 +3421,7 @@ impl Gateway {
                 .drain()
                 .map(|(child, title)| (child, (None, title)))
                 .collect(),
-            ResumeState::Live(_) => HashMap::new(),
+            ResumeState::Live(..) => HashMap::new(),
         };
         let mut markers_sent = HashSet::new();
         let replay = pending.replay;
@@ -3472,7 +3466,7 @@ impl Gateway {
         let mut moved_idle = Vec::new();
         let mut resets = Vec::new();
         let updates = match state {
-            ResumeState::Live(config) => {
+            ResumeState::Live(config, recovered) => {
                 let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
                     return pending.reply.respond_with_error(self.missing(id));
                 };
@@ -3486,6 +3480,7 @@ impl Gateway {
                 s.usage_pending = None;
                 s.usage_again = false;
                 s.title_revision = None;
+                s.v2.tools.recover(recovered);
                 s.reconcile_v2(Exit::Live)
             }
             ResumeState::Snapshot(Snapshot {
@@ -3524,9 +3519,7 @@ impl Gateway {
                         );
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
-                    if !replay {
-                        previous.adopt_tools(&mut session);
-                    }
+                    previous.adopt_tools(&mut session, replay);
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
