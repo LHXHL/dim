@@ -504,10 +504,7 @@ async fn a_manual_cut_before_a_switch_keeps_usage_available() {
     let (agent, session) =
         route_session(driver, selection(OFFICIAL_MODEL, true, OFFICIAL_WINDOW)).await;
     for text in ["x".repeat(600), "y".repeat(600)] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     session
@@ -695,10 +692,7 @@ async fn a_v5_usage_result_restores_and_compacts_under_v6() {
     )
     .await;
     for text in ["x".repeat(600), "y".repeat(600)] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     let before = usage(&session).await;

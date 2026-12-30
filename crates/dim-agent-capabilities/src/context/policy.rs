@@ -79,8 +79,6 @@ fn rising_chain(
 
 const RETAINED_SHARE: f64 = 0.25;
 
-const PINNED_SHARE: f64 = 0.1;
-
 const BOUND_SHARE: f64 = 0.5;
 
 const DIGEST_SHARE: f64 = 0.05;
@@ -216,12 +214,6 @@ struct CutOrder {
     events: Vec<OrderEvent>,
 }
 
-struct CutWindow {
-    cut_position: Option<TimelinePosition>,
-    events: Vec<Arc<AgentEvent>>,
-    tool_results: Vec<(TimelinePosition, Arc<AgentEvent>)>,
-}
-
 pub(crate) struct View {
     request: Arc<ModelRequest>,
     prefix_len: usize,
@@ -232,6 +224,7 @@ pub(crate) struct View {
     pub prepared: Arc<ModelRequest>,
     adopted: Option<(u64, String)>,
     reused_compaction: Option<ContextCompactionData>,
+    operator_id: Option<String>,
 }
 
 pub(crate) struct Compacted {
@@ -307,11 +300,7 @@ enum StepOutcome {
 }
 
 struct Pass<'a> {
-    view: &'a View,
-    model: &'a dyn ContextModel,
-    turn: Option<(&'a str, Option<&'a CarriedPins>)>,
-    recovery: bool,
-    budget: f64,
+    rule: &'a Retention<'a>,
     history: &'a [HistoryEntry],
     offset: usize,
     cuts: &'a [CompactionCut],
@@ -320,57 +309,51 @@ struct Pass<'a> {
 impl Pass<'_> {
     fn compose(
         &self,
-        window: &CutWindow,
         retain_from: String,
         strategy_messages: Vec<Message>,
     ) -> Result<Composed, &'static str> {
-        let within = self.cuts.iter().any(|cut| cut.within_limit);
         let cut = self
             .cuts
             .iter()
             .find(|cut| cut.retain_from == retain_from)
             .ok_or_else(|| {
-                if window.events.iter().any(|event| event.id == retain_from) {
+                if self
+                    .history
+                    .iter()
+                    .any(|entry| entry.event_id == retain_from)
+                {
                     "Compaction cut separates a tool call from its results or context."
                 } else {
                     "Compaction cut is outside the fixed context history."
                 }
             })?;
-        if !(cut.within_limit || (!within && (self.recovery || cut.entry < self.history.len()))) {
+        if !cut.within_limit {
             return Err("Compaction cut lies inside the retained tail.");
         }
-        let pinned = pinned_inputs(
-            self.view,
-            Some(window),
-            self.turn,
-            &retain_from,
-            self.model,
-            self.budget,
-        );
-        let digest = digest_entries(self.view, window, self.model, self.budget);
-        let message = digest
-            .as_ref()
-            .map(|digest| digest_message(&digest.entries, digest.dropped));
-        let parts =
-            (!pinned.messages.is_empty() || message.is_some()).then_some(ReplacementParts {
-                strategy: strategy_messages.len() as u64,
-                digest: message.is_some() as u64,
-            });
-        let mut replacement = strategy_messages;
-        replacement.extend(message);
-        replacement.extend(pinned.messages);
         let kept = self.offset + cut.entry;
-        let baseline = self.view.history[kept - 1].baseline.clone();
+        let Retained {
+            messages,
+            ids,
+            digest,
+        } = self.rule.retained(kept);
+        let parts = (!messages.is_empty()).then_some(ReplacementParts {
+            strategy: strategy_messages.len() as u64,
+            digest: (messages.len() - ids.len()) as u64,
+        });
+        let mut replacement = strategy_messages;
+        replacement.extend(messages);
+        let baseline = self.rule.view.history[kept - 1].baseline.clone();
         let tokens = self
+            .rule
             .view
-            .compacted(self.model, kept, &replacement, &baseline)
+            .compacted(self.rule.model, kept, &replacement, &ids, &baseline)
             .1;
         Ok(Composed {
             retain_from,
             replacement,
             parts,
             digest,
-            ids: pinned.ids,
+            ids: (!ids.is_empty()).then_some(ids),
             baseline,
             kept,
             tokens,
@@ -452,6 +435,15 @@ impl ContextPolicy {
         reusable: Vec<Arc<AgentEvent>>,
     ) -> Result<View, HostError> {
         let prefix_len = context.messages_len(&history);
+        let operator_id = request.operator_message().and_then(|index| {
+            let first = prefix_len - history.len();
+            if index >= first {
+                return history.get(index - first)?.input_id.clone();
+            }
+            let (ids, replacement) = saved_pins(context.compaction()?)?;
+            ids.get(index.checked_sub(replacement.len().checked_sub(ids.len())?)?)
+                .cloned()
+        });
         let mut reused = None;
         let mut reused_compaction = None;
         for event in reusable.iter().rev() {
@@ -486,6 +478,11 @@ impl ContextPolicy {
                     &request,
                     prefix_len,
                     &checkpoint.replacement,
+                    operator_id.as_deref(),
+                    reused_compaction
+                        .as_ref()
+                        .and_then(saved_pins)
+                        .map_or(&[], |(ids, _)| ids),
                     &checkpoint.context_baseline,
                     &history,
                 );
@@ -507,6 +504,7 @@ impl ContextPolicy {
             prepared,
             adopted,
             reused_compaction,
+            operator_id,
         })
     }
 
@@ -701,250 +699,6 @@ impl ContextPolicy {
             start.as_ref().map(|(at, through)| (at, *through)),
             model,
         ))
-    }
-
-    async fn cut_window(
-        &self,
-        view: &View,
-        turn_id: &str,
-        cut: &str,
-    ) -> Result<CutWindow, HostError> {
-        let branches = view.context.branches.clone();
-        let reply = self
-            .timeline
-            .query(chain_by_id(cut, view.through, QuerySelect::Events))
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        let QueryOutput::Events { events } = reply.result else {
-            unreachable!("event selection returns events")
-        };
-        let cut_position = events.first().map(|row| row.position.clone());
-        let mut events: Vec<(TimelinePosition, Arc<AgentEvent>)> = events
-            .into_iter()
-            .map(|row| (row.position, row.event))
-            .collect();
-        let reply = self
-            .timeline
-            .query(newest_chain(
-                Some("context/compaction"),
-                view.through,
-                Some(QueryFilter::In {
-                    value: QueryOperand::Field {
-                        path: "data.status".into(),
-                    },
-                    values: vec!["completed".into()],
-                }),
-                QuerySelect::Fields {
-                    fields: vec!["data.retain_from".into()],
-                },
-            ))
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("field selection returns rows")
-        };
-        let previous = match rows.into_iter().next() {
-            Some(row) => {
-                let [
-                    QueryValue::Value {
-                        value: serde_json::Value::String(id),
-                    },
-                ] = row.values.as_slice()
-                else {
-                    unreachable!("completed compaction has retain_from")
-                };
-                Some(self.cut_position(id, view.through).await?.ok_or_else(|| {
-                    HostError::failed("Compaction cut is outside the branch chain")
-                })?)
-            }
-            None => None,
-        };
-        let turn = if turn_id.is_empty() {
-            None
-        } else {
-            let reply = self
-                .timeline
-                .query(newest_chain(
-                    Some("turn/start"),
-                    view.through,
-                    Some(QueryFilter::In {
-                        value: QueryOperand::Field {
-                            path: "data.turn_id".into(),
-                        },
-                        values: vec![turn_id.into()],
-                    }),
-                    QuerySelect::Fields {
-                        fields: vec!["position".into()],
-                    },
-                ))
-                .await
-                .map_err(|error| HostError::failed(error.to_string()))?;
-            let QueryOutput::Rows { rows } = reply.result else {
-                unreachable!("field selection returns rows")
-            };
-            rows.into_iter().next().map(|row| {
-                let [QueryValue::Value { value }] = row.values.as_slice() else {
-                    unreachable!("event has a position")
-                };
-                serde_json::from_value::<TimelinePosition>(value.clone())
-                    .expect("position follows the query contract")
-            })
-        };
-        let end = cut_position.as_ref().map(|at| QueryFilter::Or {
-            conditions: vec![
-                QueryFilter::In {
-                    value: QueryOperand::Field {
-                        path: "position.branch_id".into(),
-                    },
-                    values: branches
-                        .iter()
-                        .take_while(|branch| *branch != &at.branch_id)
-                        .cloned()
-                        .map(Into::into)
-                        .collect(),
-                },
-                QueryFilter::And {
-                    conditions: vec![
-                        QueryFilter::In {
-                            value: QueryOperand::Field {
-                                path: "position.branch_id".into(),
-                            },
-                            values: vec![at.branch_id.clone().into()],
-                        },
-                        QueryFilter::Compare {
-                            left: QueryOperand::Field {
-                                path: "position.sequence".into(),
-                            },
-                            comparison: dim_agent_runtime::QueryComparison::Le,
-                            right: QueryOperand::Value {
-                                value: at.sequence.into(),
-                            },
-                        },
-                    ],
-                },
-            ],
-        });
-        if let (Some(turn), Some(end)) = (turn, &end) {
-            let mut query = rising_chain(
-                Some(turn),
-                view.through,
-                &["turn/start", "input/message", "input/consumed"],
-                QuerySelect::Events,
-                QueryPage {
-                    limit: WINDOW_PAGE_EVENTS,
-                    after: None,
-                },
-            );
-            query.query.filter = Some(QueryFilter::And {
-                conditions: vec![query.query.filter.take().unwrap(), end.clone()],
-            });
-            loop {
-                let reply = self
-                    .timeline
-                    .query(query.clone())
-                    .await
-                    .map_err(|error| HostError::failed(error.to_string()))?;
-                let QueryOutput::Events { events: page } = reply.result else {
-                    unreachable!("event selection returns events")
-                };
-                events.extend(page.into_iter().map(|row| (row.position, row.event)));
-                query.page.as_mut().unwrap().after = reply.next;
-                if query.page.as_ref().unwrap().after.is_none() {
-                    break;
-                }
-            }
-            self.supply_inputs(&mut events, view.through).await?;
-        }
-        let mut tool_results = Vec::new();
-        let mut query = rising_chain(
-            previous,
-            view.through,
-            &["step/tool-result"],
-            QuerySelect::Events,
-            QueryPage {
-                limit: WINDOW_PAGE_EVENTS,
-                after: None,
-            },
-        );
-        if let Some(end) = end {
-            query.query.filter = Some(QueryFilter::And {
-                conditions: vec![query.query.filter.take().unwrap(), end],
-            });
-        }
-        loop {
-            let reply = self
-                .timeline
-                .query(query.clone())
-                .await
-                .map_err(|error| HostError::failed(error.to_string()))?;
-            let QueryOutput::Events { events: page } = reply.result else {
-                unreachable!("event selection returns events")
-            };
-            tool_results.extend(page.into_iter().map(|row| (row.position, row.event)));
-            query.page.as_mut().unwrap().after = reply.next;
-            if query.page.as_ref().unwrap().after.is_none() {
-                break;
-            }
-        }
-        events.sort_by_key(|(position, _)| {
-            let rank = branches
-                .iter()
-                .position(|branch| branch == &position.branch_id);
-            (rank, position.sequence)
-        });
-        events.dedup_by(|(_, left), (_, right)| left.id == right.id);
-        Ok(CutWindow {
-            cut_position,
-            events: events.into_iter().map(|(_, event)| event).collect(),
-            tool_results,
-        })
-    }
-
-    async fn supply_inputs(
-        &self,
-        events: &mut Vec<(TimelinePosition, Arc<AgentEvent>)>,
-        through: u64,
-    ) -> Result<(), HostError> {
-        let present: std::collections::HashSet<_> =
-            events.iter().map(|(_, event)| event.id.as_str()).collect();
-        let consumed: Vec<serde_json::Value> = events
-            .iter()
-            .filter_map(|(_, event)| match &event.kind {
-                EventKind::InputConsumed(data) if !present.contains(data.input_id.as_str()) => {
-                    Some(data.input_id.clone().into())
-                }
-                _ => None,
-            })
-            .collect();
-        let Some(limit) = NonZeroU64::new(consumed.len() as u64) else {
-            return Ok(());
-        };
-        let reply = self
-            .timeline
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Chain,
-                include_publishing: false,
-                from: None,
-                through: Some(through),
-                query: QuerySpec {
-                    filter: Some(QueryFilter::In {
-                        value: QueryOperand::Field { path: "id".into() },
-                        values: consumed,
-                    }),
-                    select: QuerySelect::Events,
-                    group_by: vec![],
-                    pick: None,
-                    order_by: vec![],
-                },
-                page: Some(QueryPage { limit, after: None }),
-            })
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        let QueryOutput::Events { events: supplied } = reply.result else {
-            unreachable!("event selection returns events")
-        };
-        events.extend(supplied.into_iter().map(|row| (row.position, row.event)));
-        Ok(())
     }
 
     fn record_budget(
@@ -1386,10 +1140,7 @@ impl ContextPolicy {
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> Result<Compacted, HostError> {
         let started = Instant::now();
-        let turn_id = step.turn_id.as_deref();
         let order = self.cut_order(view, model.as_ref()).await?;
-        let carried = turn_id.and_then(|turn| carried_pins(view, turn));
-        let turn = turn_id.map(|turn| (turn, carried.as_ref()));
         let manual = step.trigger == CompactionTrigger::Manual;
         let budget = crate::context::summary_strategy::shaping_budget(
             step.trigger,
@@ -1397,10 +1148,10 @@ impl ContextPolicy {
             model.as_ref(),
             &view.prepared,
         );
-        let rule = Retention::new(view, model.as_ref(), turn, manual, &order);
-        let replacement_size = self.strategy.replacement_size(model.as_ref(), budget);
+        let rule = Retention::new(self, view, model.as_ref(), manual, &order, budget).await?;
+        let replacement_size = rule.summary_estimate;
         let mut cuts = legal_cuts(&order, &view.history);
-        let limit = rule.limit(&view.history, &cuts, replacement_size, budget);
+        let limit = rule.limit(&view.history, &cuts, replacement_size);
         if let Some(limit) = limit {
             for cut in &mut cuts[..=limit] {
                 cut.within_limit = true;
@@ -1506,9 +1257,9 @@ impl ContextPolicy {
                 }
             };
         if step.trigger == CompactionTrigger::Threshold
-            && first_input
-                .cut()
-                .is_some_and(|cut| !self.shrinks(view, model.as_ref(), turn, cut, budget))
+            && first_input.cut().is_some_and(|cut| {
+                rule.planned(cut.entry, replacement_size) >= model.count_tokens(&view.prepared)
+            })
         {
             let outcome = ContextCompactionResult::Skipped {
                 reason: "nothing_to_compact".into(),
@@ -1533,11 +1284,7 @@ impl ContextPolicy {
         let first = self
             .pass(
                 &Pass {
-                    view,
-                    model: model.as_ref(),
-                    turn,
-                    recovery: step.provider_budget.is_some(),
-                    budget,
+                    rule: &rule,
                     history: &view.history,
                     offset: 0,
                     cuts: &cuts,
@@ -1553,17 +1300,7 @@ impl ContextPolicy {
                 diagnostics,
             } => {
                 let redo = (composed.tokens > BOUND_SHARE * budget)
-                    .then(|| {
-                        replanned(
-                            view,
-                            model.as_ref(),
-                            turn,
-                            manual,
-                            &composed,
-                            &order,
-                            budget,
-                        )
-                    })
+                    .then(|| replanned(&rule, &composed))
                     .flatten();
                 match redo {
                     None => completed(composed, diagnostics, limit_from),
@@ -1572,11 +1309,7 @@ impl ContextPolicy {
                         let second = self
                             .pass(
                                 &Pass {
-                                    view,
-                                    model: model.as_ref(),
-                                    turn: turn_id.map(|turn| (turn, Some(&redo.carried))),
-                                    recovery: step.provider_budget.is_some(),
-                                    budget,
+                                    rule: &rule,
                                     history: &redo.history,
                                     offset: composed.kept,
                                     cuts: &redo.cuts,
@@ -1662,55 +1395,6 @@ impl ContextPolicy {
         self.commit(step, view, model, start, outcome).await
     }
 
-    fn shrinks(
-        &self,
-        view: &View,
-        model: &dyn ContextModel,
-        turn: Option<(&str, Option<&CarriedPins>)>,
-        cut: &CompactionCut,
-        budget: f64,
-    ) -> bool {
-        let count =
-            |messages: Vec<Message>| model.count_tokens(&ModelRequest::new("", "", messages));
-        let empty = count(Vec::new());
-        let dropped = count(
-            view.history[..cut.entry]
-                .iter()
-                .map(|entry| entry.message.as_ref().clone())
-                .collect(),
-        ) - empty;
-        let pinned =
-            count(pinned_inputs(view, None, turn, &cut.retain_from, model, budget).messages)
-                - empty;
-        let previous = view.checkpoint.as_ref().map_or(0., |checkpoint| {
-            let len = checkpoint.replacement.len();
-            let strategy = checkpoint
-                .replacement_parts
-                .map_or(len, |parts| parts.strategy as usize)
-                .min(len);
-            count(
-                checkpoint.replacement[..strategy]
-                    .iter()
-                    .cloned()
-                    .chain(
-                        checkpoint
-                            .context_baseline
-                            .iter()
-                            .map(|entry| (*entry.message).clone()),
-                    )
-                    .collect(),
-            ) - empty
-        });
-        let replayed = count(
-            view.history[cut.entry - 1]
-                .baseline
-                .iter()
-                .map(|entry| (*entry.message).clone())
-                .collect(),
-        ) - empty;
-        dropped - pinned + previous - replayed > self.strategy.replacement_size(model, budget)
-    }
-
     async fn commit(
         &self,
         step: CompactionStep,
@@ -1739,6 +1423,7 @@ impl ContextPolicy {
         let ContextCompactionResult::Completed {
             retain_from,
             replacement,
+            pinned_inputs,
             context_baseline,
             ..
         } = &data.outcome
@@ -1750,8 +1435,13 @@ impl ContextPolicy {
         };
         let request = match self.kept_entry(view, retain_from).await {
             Ok(kept) => {
-                let (request, tokens) =
-                    view.compacted(model.as_ref(), kept, replacement, context_baseline);
+                let (request, tokens) = view.compacted(
+                    model.as_ref(),
+                    kept,
+                    replacement,
+                    pinned_inputs.as_deref().unwrap_or_default(),
+                    context_baseline,
+                );
                 view.check_compacted(model.as_ref(), tokens)
                     .map(|()| (request, tokens))
                     .map_err(HostError::failed)
@@ -1803,40 +1493,30 @@ impl ContextPolicy {
                 retain_from,
                 replacement,
                 diagnostics,
-            }) => {
-                let turn_id = pass.turn.map_or("", |(turn_id, _)| turn_id);
-                let window = match self.cut_window(pass.view, turn_id, &retain_from).await {
-                    Ok(window) => window,
-                    Err(error) => {
-                        return StepOutcome::Failed {
-                            retain_from: Some(retain_from),
-                            estimated_output_tokens: None,
-                            error: error.to_string(),
-                            diagnostics: Some(diagnostics),
-                        };
-                    }
-                };
-                match pass.compose(&window, retain_from.clone(), replacement) {
-                    Ok(composed) => match pass.view.check_compacted(pass.model, composed.tokens) {
-                        Ok(()) => StepOutcome::Completed {
-                            composed,
-                            diagnostics,
-                        },
-                        Err(error) => StepOutcome::Failed {
-                            retain_from: Some(retain_from),
-                            estimated_output_tokens: Some(composed.tokens),
-                            error: error.into(),
-                            diagnostics: Some(diagnostics),
-                        },
+            }) => match pass.compose(retain_from.clone(), replacement) {
+                Ok(composed) => match pass
+                    .rule
+                    .view
+                    .check_compacted(pass.rule.model, composed.tokens)
+                {
+                    Ok(()) => StepOutcome::Completed {
+                        composed,
+                        diagnostics,
                     },
                     Err(error) => StepOutcome::Failed {
                         retain_from: Some(retain_from),
-                        estimated_output_tokens: None,
+                        estimated_output_tokens: Some(composed.tokens),
                         error: error.into(),
                         diagnostics: Some(diagnostics),
                     },
-                }
-            }
+                },
+                Err(error) => StepOutcome::Failed {
+                    retain_from: Some(retain_from),
+                    estimated_output_tokens: None,
+                    error: error.into(),
+                    diagnostics: Some(diagnostics),
+                },
+            },
             Ok(StrategyOutcome::Skipped {
                 reason,
                 diagnostics,
@@ -1897,12 +1577,15 @@ impl View {
         model: &dyn ContextModel,
         kept: usize,
         replacement: &[Message],
+        ids: &[String],
         baseline: &[ContextBaselineEntry],
     ) -> (Arc<ModelRequest>, f64) {
         let request = project(
             &self.request,
             self.prefix_len,
             replacement,
+            self.operator_id.as_deref(),
+            ids,
             baseline,
             &self.history[kept..],
         );
@@ -1927,6 +1610,8 @@ fn project(
     request: &Arc<ModelRequest>,
     prefix_len: usize,
     replacement: &[Message],
+    operator_id: Option<&str>,
+    ids: &[String],
     baseline: &[ContextBaselineEntry],
     kept: &[HistoryEntry],
 ) -> Arc<ModelRequest> {
@@ -1937,8 +1622,9 @@ fn project(
             if index >= kept_from {
                 Some(replacement.len() + baseline.len() + (index - kept_from))
             } else {
-                let source = request.messages.get(index)?;
-                replacement.iter().rposition(|pin| pin == source.as_ref())
+                let id = operator_id?;
+                let position = ids.iter().rposition(|pin| pin == id)?;
+                Some(replacement.len().checked_sub(ids.len())? + position)
             }
         });
         metadata.turn_input = Some(TurnInput::from(operator));
@@ -1954,344 +1640,11 @@ fn project(
     Arc::new(result)
 }
 
-#[derive(Clone)]
-struct Pin {
-    id: Option<String>,
-    messages: Vec<Message>,
-}
-
-#[derive(Default)]
-struct Pinned {
-    messages: Vec<Message>,
-    ids: Option<Vec<String>>,
-}
-
-struct CarriedPins {
-    pins: Vec<Pin>,
-    from: String,
-}
-
-impl CarriedPins {
-    fn new(
-        retain_from: &str,
-        replacement: &[Message],
-        parts: Option<&ReplacementParts>,
-        ids: Option<&[String]>,
-    ) -> Self {
-        let pinned = parts.map_or(&[][..], |parts| {
-            let from = ((parts.strategy + parts.digest) as usize).min(replacement.len());
-            &replacement[from..]
-        });
-        let ids = ids.filter(|ids| ids.len() == pinned.len());
-        let pins = group_pins(pinned, ids);
-        Self {
-            pins,
-            from: retain_from.to_owned(),
-        }
-    }
-}
-
-fn group_pins(messages: &[Message], ids: Option<&[String]>) -> Vec<Pin> {
-    let mut pins: Vec<Pin> = Vec::new();
-    for (index, message) in messages.iter().enumerate() {
-        let id = ids.map(|ids| ids[index].clone());
-        match pins.last_mut() {
-            Some(last) if id.is_some() && last.id == id => last.messages.push(message.clone()),
-            _ => pins.push(Pin {
-                id,
-                messages: vec![message.clone()],
-            }),
-        }
-    }
-    pins
-}
-
-fn digest_entries(
-    view: &View,
-    window: &CutWindow,
-    model: &dyn ContextModel,
-    budget: f64,
-) -> Option<DigestEntries> {
-    let previous = view
-        .reused_compaction
-        .as_ref()
-        .or_else(|| view.context.compaction());
-    {
-        let (mut entries, mut dropped) = match previous {
-            Some(data) => {
-                let ContextCompactionResult::Completed { digest_entries, .. } = &data.outcome
-                else {
-                    unreachable!("matched a completed compaction")
-                };
-                (
-                    digest_entries
-                        .as_ref()
-                        .map(|digest| digest.entries.clone())
-                        .unwrap_or_default(),
-                    digest_entries.as_ref().is_some_and(|digest| digest.dropped),
-                )
-            }
-            None => (Vec::new(), false),
-        };
-        let rank = |branch: &str| view.context.branches.iter().position(|name| name == branch);
-        let cut = window
-            .cut_position
-            .as_ref()
-            .map(|cut| (rank(&cut.branch_id), cut.sequence));
-        for (position, event) in &window.tool_results {
-            let after_cut =
-                cut.is_none_or(|cut| (rank(&position.branch_id), position.sequence) >= cut);
-            if after_cut {
-                continue;
-            }
-            let EventKind::ToolResult(data) = &event.kind else {
-                continue;
-            };
-            for result in &data.results {
-                for effect in result.result.effects.iter().flatten() {
-                    let entry = effect.shortened();
-                    let key = digest_key(&entry);
-                    if let Some(index) = entries
-                        .iter()
-                        .position(|existing| digest_key(existing) == key)
-                    {
-                        entries.remove(index);
-                    }
-                    entries.push(entry);
-                }
-            }
-        }
-        let empty = model.count_tokens(&ModelRequest::new("", "", Vec::new()));
-        let count = |entries: &[ToolEffect], dropped: bool| {
-            model.count_tokens(&ModelRequest::new(
-                "",
-                "",
-                vec![digest_message(entries, dropped)],
-            )) - empty
-        };
-        let limit = DIGEST_SHARE * budget;
-        if (dropped || !entries.is_empty()) && count(&entries, dropped) > limit {
-            dropped = true;
-            let fits = |kept: usize| count(&entries[kept..], true) <= limit;
-            let (mut low, mut high) = (0, entries.len());
-            if fits(high) {
-                while high - low > 1 {
-                    let middle = low + (high - low) / 2;
-                    if fits(middle) {
-                        high = middle;
-                    } else {
-                        low = middle;
-                    }
-                }
-            }
-            entries = entries.split_off(high);
-        }
-        (dropped || !entries.is_empty()).then_some(DigestEntries { entries, dropped })
-    }
-}
-
 fn digest_key(effect: &ToolEffect) -> (u8, &str) {
     match effect {
         ToolEffect::FileWritten { path } => (0, path),
         ToolEffect::CommandRun { command, .. } => (1, command),
     }
-}
-
-fn carried_pins(view: &View, turn_id: &str) -> Option<CarriedPins> {
-    let data = view
-        .reused_compaction
-        .as_ref()
-        .or_else(|| view.context.compaction())
-        .filter(|data| data.turn_id.as_deref() == Some(turn_id))?;
-    let ContextCompactionResult::Completed {
-        retain_from,
-        replacement,
-        replacement_parts,
-        pinned_inputs,
-        ..
-    } = &data.outcome
-    else {
-        unreachable!("matched a completed compaction")
-    };
-    Some(CarriedPins::new(
-        retain_from,
-        replacement,
-        replacement_parts.as_ref(),
-        pinned_inputs.as_deref(),
-    ))
-}
-
-fn pinned_inputs(
-    view: &View,
-    window: Option<&CutWindow>,
-    turn: Option<(&str, Option<&CarriedPins>)>,
-    retain_from: &str,
-    model: &dyn ContextModel,
-    budget: f64,
-) -> Pinned {
-    let Some((turn_id, carried)) = turn else {
-        return Pinned::default();
-    };
-    let Some(window) = window else {
-        return Pinned::default();
-    };
-    let events = &window.events;
-    let Some(cut) = events.iter().position(|event| event.id == retain_from) else {
-        return Pinned::default();
-    };
-    let start = events[..cut].iter().rposition(
-        |event| matches!(&event.kind, EventKind::TurnStart(data) if data.turn_id == turn_id),
-    );
-    let carried_from =
-        carried.and_then(|carried| events.iter().position(|event| event.id == carried.from));
-    let from = match (carried_from, start) {
-        (Some(carried), Some(start)) => carried.max(start + 1),
-        (Some(carried), None) => carried,
-        (None, Some(start)) => start + 1,
-        (None, None) => return Pinned::default(),
-    };
-    let messages: HashMap<&str, &InputMessageData> = events[..cut]
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::InputMessage(data) => Some((event.id.as_str(), data)),
-            _ => None,
-        })
-        .collect();
-    let checkpointed = view
-        .context
-        .full()
-        .and_then(|context| context.checkpoint.as_ref())
-        .map(|checkpoint| checkpoint.state.inputs.as_slice())
-        .unwrap_or_default();
-    let carried_ids: std::collections::HashSet<&str> = carried
-        .into_iter()
-        .flat_map(|carried| carried.pins.iter().filter_map(|pin| pin.id.as_deref()))
-        .collect();
-    let mut pins = carried
-        .map(|carried| carried.pins.clone())
-        .unwrap_or_default();
-    for event in &events[from.min(cut)..cut] {
-        let EventKind::InputConsumed(data) = &event.kind else {
-            continue;
-        };
-        if carried_ids.contains(data.input_id.as_str()) {
-            continue;
-        }
-        let input = messages.get(data.input_id.as_str()).copied().or_else(|| {
-            checkpointed
-                .iter()
-                .find(|(id, _)| id == &data.input_id)
-                .map(|(_, input)| input)
-        });
-        let Some(input) = input else {
-            continue;
-        };
-        let mut rendered = Vec::new();
-        for block in &input.blocks {
-            if let InputBlock::Raw {
-                text, key: None, ..
-            } = block
-            {
-                rendered.push(Message::text(Role::User, text));
-            }
-        }
-        if let Some(user) = &input.user {
-            rendered.push(user_message(user));
-        }
-        if !rendered.is_empty() {
-            pins.push(Pin {
-                id: Some(data.input_id.clone()),
-                messages: rendered,
-            });
-        }
-    }
-    if pins.is_empty() {
-        return Pinned::default();
-    }
-    let count = |messages: &[Message]| {
-        model.count_tokens(&ModelRequest::new("", "", messages.to_vec()))
-            - model.count_tokens(&ModelRequest::new("", "", Vec::new()))
-    };
-    let limit = PINNED_SHARE * budget;
-    let total: f64 = pins.iter().map(|pin| count(&pin.messages)).sum();
-    let share = if total <= limit {
-        limit
-    } else {
-        limit / pins.len() as f64
-    };
-    let mut messages = Vec::new();
-    let mut ids = Vec::new();
-    for pin in pins {
-        if count(&pin.messages) <= share {
-            ids.extend(std::iter::repeat_n(pin.id.clone(), pin.messages.len()));
-            messages.extend(pin.messages);
-        } else {
-            let text = pin_text(&pin.messages);
-            messages.push(truncate_pin(pin.id.as_deref(), &text, share, model));
-            ids.push(pin.id);
-        }
-    }
-    Pinned {
-        messages,
-        ids: ids.into_iter().collect(),
-    }
-}
-
-fn pin_text(messages: &[Message]) -> String {
-    let text = messages
-        .iter()
-        .map(|message| match &message.content {
-            MessageContent::Text(text) => text.clone(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    MessagePart::Text { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    match text.rfind("\n[input ") {
-        Some(index) if text[index + 1..].ends_with(']') && !text[index + 1..].contains('\n') => {
-            text[..index].to_owned()
-        }
-        _ => text,
-    }
-}
-
-fn truncate_pin(id: Option<&str>, text: &str, share: f64, model: &dyn ContextModel) -> Message {
-    let build = |keep: usize| {
-        let body = truncate_middle(text, keep);
-        Message::text(
-            Role::User,
-            match id {
-                Some(id) => format!("{body}\n[input {id}]"),
-                None => body,
-            },
-        )
-    };
-    let count = |message: &Message| {
-        model.count_tokens(&ModelRequest::new("", "", vec![message.clone()]))
-            - model.count_tokens(&ModelRequest::new("", "", Vec::new()))
-    };
-    if count(&build(0)) > share {
-        return match id {
-            Some(id) => Message::text(Role::User, format!("[input {id}]")),
-            None => build(0),
-        };
-    }
-    let (mut low, mut high) = (0, text.len());
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if count(&build(middle)) <= share {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    build(low)
 }
 
 fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn ContextModel) -> bool {
@@ -2349,73 +1702,223 @@ fn cut_window<'a>(
     history.get(last)
 }
 
+struct Pin {
+    entry: usize,
+    id: String,
+    message: Message,
+}
+
+#[derive(Default)]
+struct Retained {
+    messages: Vec<Message>,
+    ids: Vec<String>,
+    digest: Option<DigestEntries>,
+}
+
+fn operator_message(user: &UserInput) -> Option<Message> {
+    let content: Vec<_> = user
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match block {
+            ContentBlock::Text { text }
+                if text.is_empty() || markup::runtime_context(index, text) =>
+            {
+                None
+            }
+            _ => Some(block.clone()),
+        })
+        .collect();
+    (!content.is_empty()).then(|| user_message(&UserInput { content }))
+}
+
+fn message_text(message: &Message) -> String {
+    match &message.content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Text { text, .. } => Some(text.as_str()),
+                MessagePart::Image { .. } if message.role == Role::User => Some("[image]"),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+fn saved_pins(data: &ContextCompactionData) -> Option<(&[String], &[Message])> {
+    let ContextCompactionResult::Completed {
+        replacement,
+        pinned_inputs: Some(ids),
+        ..
+    } = &data.outcome
+    else {
+        return None;
+    };
+    Some((ids, replacement))
+}
+
+fn prior_pins(view: &View) -> impl Iterator<Item = (&str, &Message)> {
+    view.reused_compaction
+        .as_ref()
+        .or_else(|| view.context.compaction())
+        .and_then(saved_pins)
+        .into_iter()
+        .flat_map(|(ids, replacement)| {
+            let offset = replacement.len().saturating_sub(ids.len());
+            ids.iter().map(String::as_str).zip(&replacement[offset..])
+        })
+}
+
 struct Retention<'a> {
     view: &'a View,
     model: &'a dyn ContextModel,
-    turn: Option<(&'a str, Option<&'a CarriedPins>)>,
     manual: bool,
     order: &'a CutOrder,
+    budget: f64,
     empty: f64,
-    frame: f64,
+    summary_estimate: f64,
+    pins: Vec<Pin>,
+    effects: Vec<(usize, ToolEffect)>,
 }
 
 impl<'a> Retention<'a> {
-    fn new(
+    async fn new(
+        policy: &ContextPolicy,
         view: &'a View,
         model: &'a dyn ContextModel,
-        turn: Option<(&'a str, Option<&'a CarriedPins>)>,
         manual: bool,
         order: &'a CutOrder,
-    ) -> Self {
+        budget: f64,
+    ) -> Result<Self, HostError> {
         let empty = model.count_tokens(&ModelRequest::new("", "", Vec::new()));
-        let mut frame = (*view.request).clone();
-        frame.messages = view
-            .request
-            .messages
-            .get(view.prefix_len..)
-            .unwrap_or_default()
-            .to_vec();
-        Self {
+        let mut ids = Vec::new();
+        for (id, message) in prior_pins(view) {
+            if message.role == Role::User {
+                ids.push(id);
+            }
+        }
+        let mut tools = HashMap::new();
+        for (index, entry) in view.history.iter().enumerate() {
+            if entry.operator
+                && let Some(id) = entry.input_id.as_deref()
+            {
+                ids.push(id);
+            }
+            if entry.message.role == Role::ToolResult && !entry.tool_context {
+                tools.insert(entry.event_id.as_str(), index + 1);
+                ids.push(&entry.event_id);
+            }
+        }
+        let mut inputs = HashMap::new();
+        let mut effects = Vec::new();
+        ids.dedup();
+        for chunk in ids.chunks(WINDOW_PAGE_EVENTS.get() as usize) {
+            let query = TimelineQuery {
+                scope: TimelineQueryScope::Chain,
+                include_publishing: false,
+                from: None,
+                through: Some(view.through),
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field { path: "id".into() },
+                        values: chunk.iter().map(|id| (*id).into()).collect(),
+                    }),
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: WINDOW_PAGE_EVENTS,
+                    after: None,
+                }),
+            };
+            let reply = policy
+                .timeline
+                .query(query)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?;
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("event selection returns events")
+            };
+            for row in events {
+                match &row.event.kind {
+                    EventKind::InputMessage(input) => {
+                        if let Some(message) = input.user.as_ref().and_then(operator_message) {
+                            inputs.insert(row.event.id.clone(), message);
+                        }
+                    }
+                    EventKind::ToolResult(data) if tools.contains_key(row.event.id.as_str()) => {
+                        for result in &data.results {
+                            for effect in result.result.effects.iter().flatten() {
+                                effects.push((tools[row.event.id.as_str()], effect.shortened()));
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+        }
+        effects.sort_by_key(|(entry, _)| *entry);
+        let latest = view
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| {
+                if entry.message.role != Role::Assistant || entry.tool_context {
+                    return None;
+                }
+                let text = message_text(&entry.message);
+                (!text.is_empty()).then(|| Pin {
+                    entry: index + 1,
+                    id: entry.event_id.clone(),
+                    message: Message::text(Role::Assistant, text),
+                })
+            });
+        let mut pins = Vec::new();
+        for (id, message) in prior_pins(view) {
+            let saved = match message.role {
+                Role::User => inputs.remove(id),
+                Role::Assistant if latest.is_none() => Some(message.clone()),
+                _ => None,
+            };
+            if let Some(message) = saved {
+                pins.push(Pin {
+                    entry: 0,
+                    id: id.into(),
+                    message,
+                });
+            }
+        }
+        for (index, entry) in view.history.iter().enumerate() {
+            if entry.operator
+                && let Some(id) = &entry.input_id
+                && let Some(message) = inputs.remove(id)
+            {
+                pins.push(Pin {
+                    entry: index + 1,
+                    id: id.clone(),
+                    message,
+                });
+            }
+        }
+        if let Some(reply) = latest {
+            let at = pins.partition_point(|pin| pin.entry < reply.entry);
+            pins.insert(at, reply);
+        }
+        Ok(Self {
             view,
             model,
-            turn,
             manual,
             order,
+            budget,
             empty,
-            frame: model.count_tokens(&frame),
-        }
-    }
-
-    fn resident(
-        &self,
-        history: &[HistoryEntry],
-        cut: &CompactionCut,
-        replacement_size: f64,
-        budget: f64,
-    ) -> f64 {
-        let count = |messages: Vec<Message>| {
-            self.model
-                .count_tokens(&ModelRequest::new("", "", messages))
-        };
-        let baseline = count(
-            history[cut.entry - 1]
-                .baseline
-                .iter()
-                .map(|entry| entry.message.as_ref().clone())
-                .collect(),
-        ) - self.empty;
-        let pins = count(
-            pinned_inputs(
-                self.view,
-                None,
-                self.turn,
-                &cut.retain_from,
-                self.model,
-                budget,
-            )
-            .messages,
-        ) - self.empty;
-        self.frame + baseline + pins + DIGEST_SHARE * budget + replacement_size
+            summary_estimate: policy.strategy.replacement_size(model, budget),
+            pins,
+            effects,
+        })
     }
 
     fn tokens(&self, messages: &[Message]) -> f64 {
@@ -2424,18 +1927,175 @@ impl<'a> Retention<'a> {
             - self.empty
     }
 
+    fn cost(&self, message: &Message) -> f64 {
+        match self.model.contribution_counter() {
+            Some(counter) => counter.estimate(counter.message(message)),
+            None => self.tokens(std::slice::from_ref(message)),
+        }
+    }
+
+    fn truncate(&self, pin: &Pin, share: f64) -> Option<Message> {
+        let text = message_text(&pin.message);
+        let kind = if pin.message.role == Role::User {
+            "input"
+        } else {
+            "event"
+        };
+        let handle = format!("[{kind} {}]", pin.id);
+        let text = if pin.entry == 0 && pin.message.role == Role::Assistant {
+            text.strip_suffix(&format!("\n{handle}")).unwrap_or(&text)
+        } else {
+            &text
+        };
+        let build = |keep| {
+            Message::text(
+                pin.message.role,
+                format!("{}\n{handle}", truncate_middle(text, keep)),
+            )
+        };
+        if self.cost(&build(0)) > share {
+            return None;
+        }
+        let (mut low, mut high) = (0, text.len());
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            if self.cost(&build(middle)) <= share {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        Some(build(low))
+    }
+
+    fn retained(&self, kept: usize) -> Retained {
+        let mut result = Retained::default();
+        result.digest = self.digest(kept);
+        let digest = result
+            .digest
+            .as_ref()
+            .map(|digest| digest_message(&digest.entries, digest.dropped));
+        let frame = self
+            .view
+            .compacted(
+                self.model,
+                self.view.history.len(),
+                digest.as_slice(),
+                &[],
+                &self.view.history[kept - 1].baseline,
+            )
+            .1;
+        let limit = (RETAINED_SHARE * self.budget)
+            .min(32_000.)
+            .min(input_budget(self.model) - frame - self.summary_estimate);
+        let mut remaining = limit;
+        let pins = &self.pins[..self.pins.partition_point(|p| p.entry <= kept)];
+        let next = self.view.history[kept - 1]
+            .baseline
+            .first()
+            .map(|b| &b.message)
+            .or_else(|| self.view.history.get(kept).map(|e| &e.message))
+            .or_else(|| self.view.request.messages.get(self.view.prefix_len));
+        for pin in pins.iter().rev() {
+            let reply = pin.message.role == Role::Assistant;
+            if reply
+                && result.messages.is_empty()
+                && next.is_some_and(|m| m.role == Role::Assistant)
+            {
+                continue;
+            }
+            let cost = self.cost(&pin.message);
+            let share = if reply && result.messages.is_empty() && pins.len() > 1 {
+                let user = self.cost(&pins[pins.len() - 2].message);
+                remaining - user.min(limit / 2.)
+            } else {
+                remaining
+            };
+            let message = if cost <= share {
+                pin.message.clone()
+            } else {
+                let Some(message) = self.truncate(pin, share) else {
+                    if reply {
+                        continue;
+                    }
+                    break;
+                };
+                message
+            };
+            remaining -= self.cost(&message);
+            result.ids.push(pin.id.clone());
+            result.messages.push(message);
+            if remaining <= 0. {
+                break;
+            }
+        }
+        result.ids.reverse();
+        result.messages.reverse();
+        if let Some(digest) = digest {
+            result.messages.insert(0, digest);
+        }
+        result
+    }
+
+    fn digest(&self, kept: usize) -> Option<DigestEntries> {
+        let previous = self
+            .view
+            .reused_compaction
+            .as_ref()
+            .or_else(|| self.view.context.compaction());
+        let prior = match previous.map(|data| &data.outcome) {
+            Some(ContextCompactionResult::Completed { digest_entries, .. }) => {
+                digest_entries.as_ref()
+            }
+            _ => None,
+        };
+        let mut entries = prior.map(|d| d.entries.clone()).unwrap_or_default();
+        let mut dropped = prior.is_some_and(|d| d.dropped);
+        for (_, effect) in self.effects.iter().take_while(|(entry, _)| *entry <= kept) {
+            entries.retain(|existing| digest_key(existing) != digest_key(effect));
+            entries.push(effect.clone());
+        }
+        let limit = DIGEST_SHARE * self.budget;
+        let count =
+            |entries: &[ToolEffect], dropped| self.tokens(&[digest_message(entries, dropped)]);
+        if (dropped || !entries.is_empty()) && count(&entries, dropped) > limit {
+            dropped = true;
+            let (mut low, mut high) = (0, entries.len());
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if count(&entries[middle..], true) <= limit {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            entries = entries.split_off(low);
+        }
+        (dropped || !entries.is_empty()).then_some(DigestEntries { entries, dropped })
+    }
+
+    fn planned(&self, kept: usize, replacement_size: f64) -> f64 {
+        let retained = self.retained(kept);
+        self.view
+            .compacted(
+                self.model,
+                kept,
+                &retained.messages,
+                &retained.ids,
+                &self.view.history[kept - 1].baseline,
+            )
+            .1
+            + replacement_size
+    }
+
     fn limit(
         &self,
         history: &[HistoryEntry],
         cuts: &[CompactionCut],
         replacement_size: f64,
-        budget: f64,
     ) -> Option<usize> {
         let tail = tail_tokens(history, self.empty, self.model);
-        let fits = cuts.iter().position(|cut| {
-            let resident_tokens = self.resident(history, cut, replacement_size, budget);
-            tail[cut.entry] <= (RETAINED_SHARE * budget).min(BOUND_SHARE * budget - resident_tokens)
-        });
+        let offset = self.view.history.len() - history.len();
         let latest_turn = self
             .manual
             .then(|| {
@@ -2443,7 +2103,16 @@ impl<'a> Retention<'a> {
                 cuts.iter().position(|cut| cut.retain_from == start.id)
             })
             .flatten();
-        fits.max(latest_turn)
+        cuts.iter()
+            .enumerate()
+            .skip(latest_turn.unwrap_or_default())
+            .find_map(|(i, cut)| {
+                (tail[cut.entry] <= RETAINED_SHARE * self.budget
+                    && self.planned(offset + cut.entry, replacement_size)
+                        <= BOUND_SHARE * self.budget)
+                    .then_some(i)
+            })
+            .or_else(|| cuts.len().checked_sub(1))
     }
 }
 
@@ -2451,43 +2120,16 @@ struct Replan {
     history: Vec<HistoryEntry>,
     cuts: Vec<CompactionCut>,
     limit: usize,
-    carried: CarriedPins,
 }
 
-fn replanned(
-    view: &View,
-    model: &dyn ContextModel,
-    turn: Option<(&str, Option<&CarriedPins>)>,
-    manual: bool,
-    first: &Composed,
-    order: &CutOrder,
-    budget: f64,
-) -> Option<Replan> {
-    let carried = CarriedPins::new(
-        &first.retain_from,
-        &first.replacement,
-        first.parts.as_ref(),
-        first.ids.as_deref(),
-    );
-    let rule = Retention::new(
-        view,
-        model,
-        turn.map(|(turn, _)| (turn, Some(&carried))),
-        manual,
-        order,
-    );
-    let history = &view.history[first.kept..];
-    let mut cuts = legal_cuts(order, history);
+fn replanned(rule: &Retention<'_>, first: &Composed) -> Option<Replan> {
+    let history = &rule.view.history[first.kept..];
+    let mut cuts = legal_cuts(rule.order, history);
     let strategy = first
         .parts
         .map_or(first.replacement.len(), |parts| parts.strategy as usize)
         .min(first.replacement.len());
-    let limit = rule.limit(
-        history,
-        &cuts,
-        rule.tokens(&first.replacement[..strategy]),
-        budget,
-    )?;
+    let limit = rule.limit(history, &cuts, rule.tokens(&first.replacement[..strategy]))?;
     if cuts[limit].entry == 0 {
         return None;
     }
@@ -2498,7 +2140,6 @@ fn replanned(
         history: history.to_vec(),
         cuts,
         limit,
-        carried,
     })
 }
 

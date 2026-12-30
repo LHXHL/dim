@@ -23,6 +23,17 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn transcript_input(text: impl Into<String>) -> InputMessageData {
+    InputMessageData {
+        blocks: vec![dim_agent_capabilities::context::block::raw(
+            text.into(),
+            None,
+        )],
+        mode: Some(InputMode::Queue),
+        ..Default::default()
+    }
+}
+
 const FLOW_GUARD: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Default)]
@@ -723,7 +734,7 @@ impl DynPlugin for RewriteBaseline {
 #[tokio::test]
 async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
     let context_input = || InputMessageData {
-        user: InputMessageData::text("x".repeat(1_200), None).user,
+        user: InputMessageData::text("x".repeat(2_000), None).user,
         blocks: vec![dim_agent_capabilities::context::block::raw(
             "<dim-state source=\"host/selection\">selected text</dim-state>".into(),
             Some("selection".into()),
@@ -805,7 +816,7 @@ async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
         .unwrap();
     assert_eq!(budget.baseline_source, BaselineSource::FullEstimate);
     assert_eq!(
-        budget.estimated_input_tokens, 1321.,
+        budget.estimated_input_tokens, 2121.,
         "budget is measured before the hook rewrites the committed baseline"
     );
     agent.close().await.unwrap();
@@ -2226,7 +2237,7 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
         ..Context::default()
     };
     let agent = MinimalHost::start(&builder_with_context(
-        Arc::new(EchoModel),
+        pinning::one_tool_call(),
         HistoryRenderer::default(),
         context,
     ))
@@ -2235,7 +2246,7 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
     let session = agent
         .create_session(
             SessionConfig {
-                tools: Some(vec!["echo".into()]),
+                tools: Some(vec!["wait".into()]),
                 permission_policy: dim_agent_runtime::PermissionPolicy {
                     preset: dim_agent_runtime::PermissionPreset::FullAccess,
                     ..Default::default()
@@ -2246,7 +2257,7 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
         )
         .await
         .unwrap();
-    let command = format!("tool:echo {{\"text\":\"{}\"}}", "y".repeat(600));
+    let command = "use the tool".to_owned();
     session
         .submit(command, InputMode::Queue, "main")
         .await
@@ -2270,6 +2281,13 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
             _ => None,
         })
         .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::ToolCall(_)))
+            .count(),
+        1
+    );
     assert_eq!(completed.len(), 1, "the long turn compacted inside itself");
     let last_call = events
         .iter()
@@ -2409,7 +2427,7 @@ async fn a_completed_compaction_keeps_its_replacement_in_the_prefix_check() {
         threshold: Some(450.),
         ..Context::default()
     };
-    let long = "x".repeat(1_200);
+    let long = "x".repeat(2_000);
     let summary = summary_message("short");
 
     let agent = MinimalHost::start(&builder_with_prepare(

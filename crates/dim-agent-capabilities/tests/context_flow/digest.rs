@@ -307,7 +307,7 @@ async fn the_digest_message_and_its_record_hold_the_declared_effects() {
     turn(
         &script,
         &session,
-        &"x".repeat(6_000),
+        &"x".repeat(13_000),
         vec![
             Step::Calls(vec![(
                 "declare",
@@ -353,7 +353,7 @@ async fn the_digest_message_and_its_record_hold_the_declared_effects() {
         ]
     );
     assert!(!entries.dropped);
-    assert_eq!(replacement.len(), 2, "the summary, then the digest");
+    assert_eq!(replacement.len(), 3, "summary, digest and original input");
     let digest = digest_message(&entries.entries, entries.dropped);
     assert_eq!(replacement[1], digest);
     let rendered = text(&replacement[1]);
@@ -400,7 +400,7 @@ async fn a_later_compaction_rolls_the_digest_forward_from_the_record() {
     turn(
         &script,
         &session,
-        &"x".repeat(6_000),
+        &"x".repeat(13_000),
         vec![
             Step::Calls(vec![(
                 "declare",
@@ -422,7 +422,7 @@ async fn a_later_compaction_rolls_the_digest_forward_from_the_record() {
     turn(
         &script,
         &session,
-        &"y".repeat(6_000),
+        &"y".repeat(13_000),
         vec![
             Step::Calls(vec![(
                 "declare",
@@ -800,16 +800,22 @@ async fn a_compaction_without_declarations_carries_no_digest() {
     turn(
         &script,
         &session,
-        &"x".repeat(6_000),
+        &"x".repeat(13_000),
         vec![Step::Calls(vec![("plain", json!({}))]), Step::Says("done")],
     )
     .await;
     turn(&script, &session, "next", vec![Step::Says("ok")]).await;
     let (command, events) = compact_now(&session).await;
     let (parts, entries, replacement) = parts(&completed(&events, command));
-    assert_eq!(parts, None, "one part, the strategy's messages");
+    assert_eq!(
+        parts,
+        Some(ReplacementParts {
+            strategy: 1,
+            digest: 0
+        })
+    );
     assert_eq!(entries, None, "no digest_entries without a digest");
-    assert_eq!(replacement.len(), 1);
+    assert_eq!(replacement.len(), 2);
     assert!(!text(&replacement[0]).contains("<dim-digest>"));
     agent.close().await.unwrap();
 }
@@ -822,7 +828,7 @@ async fn the_digest_escapes_every_line_terminator_and_has_no_blank_line() {
     turn(
         &script,
         &session,
-        &"x".repeat(6_000),
+        &"x".repeat(13_000),
         vec![
             Step::Calls(vec![(
                 "declare",

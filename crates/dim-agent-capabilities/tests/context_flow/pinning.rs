@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::context::block as context_block;
 use dim_agent_capabilities::history::summary_message;
 use dim_agent_runtime::testing::chain_events;
 
@@ -443,7 +444,7 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_compaction_with_no_running_turn_pins_nothing() {
+async fn an_idle_compaction_keeps_earlier_requests_and_the_complete_latest_turn() {
     let agent = MinimalHost::start(&configured(Arc::new(EchoModel), Context::default()))
         .await
         .unwrap();
@@ -481,12 +482,34 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
     let events = chain_events(&session, "main", ..).await.unwrap();
     let (data, replacement, parts) = completed(&events);
     assert_eq!(data.command, Some(command));
-    assert_eq!(replacement, vec![summary_message("short")]);
-    assert_eq!(parts, None, "no pinned inputs, so no parts field");
+    assert_eq!(replacement.len(), 2);
+    assert_eq!(replacement[0], summary_message("short"));
+    assert_eq!(
+        parts,
+        Some(ReplacementParts {
+            strategy: 1,
+            digest: 0
+        })
+    );
+    let pin = text(&replacement[1..]);
+    assert!(pin.contains("xxx") && pin.contains("[input "));
+    let projected = super::manual_compaction::projected(&session, "main").await;
+    assert_eq!(&projected[..2], replacement);
+    assert_eq!(projected[2], Message::text(Role::User, "second"));
+    assert_eq!(projected[3].role, Role::Assistant);
+    assert_eq!(projected.len(), 4);
     agent.close().await.unwrap();
 }
 
 const MARKED: &str = "MARKED-INPUT-0001";
+
+pub(super) fn one_tool_call() -> Arc<dyn ModelDriver> {
+    Arc::new(WaitCycles {
+        cycles: 1,
+        calls: AtomicUsize::new(0),
+        text: "y".repeat(1_000),
+    })
+}
 
 struct WaitCycles {
     cycles: usize,
@@ -692,7 +715,7 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
     let (agent, session) = cycles_session(8, Some(1_300.), HistoryRenderer::default()).await;
     session
         .submit(
-            format!("{MARKED} {}", "m".repeat(260)),
+            format!("{MARKED} {}", "m".repeat(800)),
             InputMode::Queue,
             "main",
         )
@@ -725,7 +748,7 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
     assert_eq!(second.len(), 3, "{second:?}");
     assert_eq!(second[0], summary_message("short"));
     let carried = serde_json::to_string(&second[1]).unwrap();
-    let steer = serde_json::to_string(&second[2]).unwrap();
+
     assert!(
         carried.contains(MARKED),
         "the carried pin keeps its head: {carried}"
@@ -734,14 +757,10 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         carried.contains(&format!("[input {}]", ids[0])),
         "the carried pin names its own input: {carried}"
     );
-    assert!(
-        steer.contains("STEER-MARKER"),
-        "the steer keeps its head: {steer}"
-    );
-    assert!(
-        steer.contains(&format!("[input {}]", ids[1])),
-        "the steer names its own input: {steer}"
-    );
+    assert_eq!(second[2], Message::text(Role::User, steer()));
+    assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ContextCompaction(ContextCompactionData {
+        outcome: ContextCompactionResult::Completed { replacement, pinned_inputs: Some(pins), .. }, ..
+    }) if replacement == second && pins == &ids)));
     agent.close().await.unwrap();
 }
 
@@ -777,7 +796,7 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
         )
         .await
         .unwrap();
-    let input = format!("PINHEAD{}", "q".repeat(340));
+    let input = format!("PINHEAD{}PINEND", "q".repeat(700));
     session
         .submit(input.clone(), InputMode::Queue, "main")
         .await
@@ -801,6 +820,237 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
     assert!(
         rendered.contains("[input "),
         "the truncated pin keeps a handle to its input: {rendered}"
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_compaction_keeps_only_operator_blocks_and_the_latest_reply_in_order() {
+    let context = Context {
+        window: 32_000.,
+        output: 16_000.,
+        threshold: Some(12_800.),
+        ..Context::default()
+    };
+    let agent = MinimalHost::start(&configured(Arc::new(EchoModel), context))
+        .await
+        .unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let typed = "<dim-skill>typed</dim-skill>";
+    let mut input = InputMessageData::text(typed, Some(InputMode::Queue));
+    for tag in ["dim-skill", "dim-hooks", "dim-thread"] {
+        input
+            .user
+            .as_mut()
+            .unwrap()
+            .content
+            .push(ContentBlock::Text {
+                text: format!("<{tag}>injected</{tag}>"),
+            });
+    }
+    session.input(input, "main").await.unwrap();
+    session.idle("main").await.unwrap();
+    session
+        .submit("start".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    for n in 1..=3 {
+        let mut input = InputMessageData::text(format!("step {n}"), Some(InputMode::Queue));
+        input.blocks = [
+            "notification",
+            "agent-report",
+            "shell-input",
+            "goal",
+            "scheduler",
+            "hooks",
+        ]
+        .map(|tag| context_block::raw(format!("<dim-{tag}>injected</dim-{tag}>"), None))
+        .into();
+        input
+            .blocks
+            .push(context_block::raw("r".repeat(13_000), None));
+        session.input(input, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let all = replacements(&events);
+        assert_eq!(all.len(), n);
+        let after = all.last().unwrap();
+        let mut expected = vec![
+            Message::text(Role::User, typed),
+            Message::text(Role::User, "start"),
+        ];
+        expected.extend((1..n).map(|i| Message::text(Role::User, format!("step {i}"))));
+        let last = if n == 1 {
+            "start".into()
+        } else {
+            format!("step {}", n - 1)
+        };
+        expected.push(Message::text(Role::Assistant, format!("Echo: {last}")));
+        expected.push(Message::text(Role::User, format!("step {n}")));
+        assert_eq!(&after[1..], expected);
+        let projected = super::manual_compaction::projected(&session, "main").await;
+        let context = HistoryRenderer::default()
+            .replay_context(
+                session.line_of("main").unwrap().timeline(),
+                session.sequence("main").unwrap(),
+            )
+            .await
+            .unwrap();
+        let history = project_context_history(&context).unwrap();
+        let replay = dim_agent_capabilities::history::context_messages(&context, &history);
+        assert_eq!(
+            serde_json::to_vec(&replay).unwrap(),
+            serde_json::to_vec(&projected).unwrap()
+        );
+        assert_eq!(&projected[..after.len()], after);
+        assert!(!text(&projected).contains("injected"));
+        assert_eq!(text(&projected).matches(typed).count(), 1);
+        assert!(
+            !projected
+                .windows(2)
+                .any(|pair| pair.iter().all(|m| m.role == Role::Assistant))
+        );
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn planning_counts_cross_turn_inputs_at_both_window_sizes() {
+    for (window, output, limit) in [(32_000., 16_000., 4_000.), (272_000., 128_000., 32_000.)] {
+        let context = Context {
+            window,
+            output,
+            threshold: Some(window),
+            ..Context::default()
+        };
+        let agent = MinimalHost::start(&configured(Arc::new(EchoModel), context))
+            .await
+            .unwrap();
+        let session = agent
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
+        let long = format!("begin{}end", "字".repeat(limit as usize / 2));
+        for input in [
+            &long,
+            &"tail".repeat((context.compaction_budget() * 0.027) as usize),
+        ] {
+            session
+                .submit(input.clone(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+        }
+        let command = session
+            .line("main")
+            .unwrap()
+            .service::<AgentLoop>()
+            .unwrap()
+            .compact()
+            .unwrap();
+        let events = until(&session, |events| {
+            events.iter().any(|e|
+            matches!(&e.kind, EventKind::ContextCompaction(d) if d.command == Some(command)))
+        })
+        .await;
+        let (data, replacement, parts) = completed(&events);
+        let ContextCompactionResult::Completed { diagnostics, .. } = &data.outcome else {
+            unreachable!()
+        };
+        assert_eq!(diagnostics.model_call_count, 1);
+        assert!(diagnostics.estimated_output_tokens.unwrap() <= context.compaction_budget() / 2.);
+        let parts = parts.unwrap();
+        let kept = &replacement[(parts.strategy + parts.digest) as usize..];
+        let tokens = context.count_tokens(&ModelRequest::new("", "", kept.to_vec())) - 2.;
+        assert!(tokens <= limit && tokens > limit - 16., "{tokens}");
+        let pin = text(kept);
+        assert!(
+            pin.contains("begin")
+                && pin.contains("end")
+                && pin.contains(&format!("[input {}]", queued(&events, &long)))
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_compacted_image_from_an_earlier_turn_is_not_the_current_input() {
+    let driver = Arc::new(WaitCycles {
+        cycles: 3,
+        calls: AtomicUsize::new(3),
+        text: "output".repeat(160),
+    });
+    let agent = MinimalHost::start(&configured(
+        driver.clone(),
+        Context {
+            threshold: Some(2_800.),
+            ..Context::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["wait".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let mut original = InputMessageData::text("image", Some(InputMode::Queue));
+    original
+        .user
+        .as_mut()
+        .unwrap()
+        .content
+        .push(ContentBlock::Image {
+            source: ImageSource {
+                file_id: None,
+                source_type: ImageSourceType::Base64,
+                media_type: "image/gif".into(),
+                data: Some("R0lGODlhAQABAIAAAAUEBA==".into()),
+                url: None,
+            },
+        });
+    session.input(original, "main").await.unwrap();
+    session.idle("main").await.unwrap();
+    driver.calls.store(0, Ordering::SeqCst);
+    session
+        .input(
+            InputMessageData {
+                blocks: vec![context_block::raw("background update".into(), None)],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (_, replacement, _) = completed(&events);
+    assert!(replacement.iter().any(|message| matches!(&message.content,
+        MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image {..})))));
+    let next = events
+        .iter()
+        .skip_while(|e| !matches!(&e.kind, EventKind::ContextCompaction(_)))
+        .find_map(|e| match &e.kind {
+            EventKind::ContextPrepare(data) => Some(&data.request),
+            _ => None,
+        })
+        .expect("a later step rebuilds from the compaction");
+    assert_eq!(
+        next.metadata.as_ref().unwrap().turn_input,
+        Some(TurnInput::Background)
     );
     agent.close().await.unwrap();
 }

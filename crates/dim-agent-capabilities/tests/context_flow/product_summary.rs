@@ -873,10 +873,7 @@ impl ModelDriver for Truncating {
 
 async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<AgentEvent>> {
     for text in [cjk(1_500), "next".into(), "third".into()] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     let command = session
@@ -969,7 +966,7 @@ async fn a_completed_compaction_reports_its_usage_and_cost() {
     let recorder = Arc::new(Recorder::default());
     let (agent, session) = product_session(recorder.clone(), OUTPUT).await;
     session
-        .submit(cjk(1_500), InputMode::Queue, "main")
+        .input(transcript_input(cjk(1_500)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -1686,12 +1683,12 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         serde_json::json!({"effects": [{"kind": "fileWritten", "path": "/work/a.rs"}]}),
     )]);
     session
-        .submit(cjk(9_000), InputMode::Queue, "main")
+        .input(transcript_input(cjk(9_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
     session
-        .submit(cjk(9_000), InputMode::Queue, "main")
+        .input(transcript_input(cjk(9_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -1724,7 +1721,7 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
     let seen = recorder.requests.lock().unwrap().len();
 
     session
-        .submit(cjk(9_000), InputMode::Queue, "main")
+        .input(transcript_input(cjk(9_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -2360,10 +2357,7 @@ async fn invariance_session(
     )
     .await;
     for seed in &setup.seeds {
-        session
-            .submit(seed.clone(), InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(seed), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     if let Some(window) = window {

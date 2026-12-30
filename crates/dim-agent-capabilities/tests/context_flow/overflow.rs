@@ -606,7 +606,7 @@ async fn a_provider_rejection_compacts_once_and_the_turn_continues() {
         let turn = fed.feed(step(8_000)).await.clone();
         assert_eq!(turn.ended, Some("completed"), "{turn:?}");
     }
-    let overflow = fed.feed(step(8_000)).await.clone();
+    let overflow = fed.feed(step(3_500)).await.clone();
     assert_eq!(
         overflow.start,
         Some(CompactionTrigger::ProviderOutputBudgetExhausted),

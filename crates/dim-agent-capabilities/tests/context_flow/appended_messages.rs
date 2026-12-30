@@ -1661,7 +1661,7 @@ async fn a_declared_bookkeeping_field_survives_a_manual_compaction() {
     .await;
     let mut fed = Fed::new(session);
     for index in 0..3 {
-        fed.feed(text(index)).await;
+        fed.feed_input(transcript_input(text(index))).await;
     }
     assert_provider_delta(&fed.turns, 2);
     let command = fed

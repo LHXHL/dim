@@ -123,7 +123,7 @@ async fn seeded(
     .await;
     for text in texts {
         session
-            .submit((*text).into(), InputMode::Queue, "main")
+            .input(transcript_input(*text), "main")
             .await
             .unwrap();
         session.idle("main").await.unwrap();

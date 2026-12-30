@@ -879,6 +879,7 @@ impl StreamedContext {
         timeline: &Timeline,
         through: u64,
         turn_id: &str,
+        turn_start: u64,
     ) -> dim_agent_runtime::Result<Option<usize>> {
         let Some(EventKind::ContextCompaction(data)) =
             self.compaction.as_deref().map(|event| &event.kind)
@@ -928,7 +929,35 @@ impl StreamedContext {
                 timeline.query(query).await?.result,
                 QueryOutput::Exists { exists: true }
             ) {
-                return Ok(Some(end - 1));
+                let consumed = TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    include_publishing: false,
+                    from: Some(TimelinePosition {
+                        branch_id: timeline.branch_id().into(),
+                        sequence: turn_start,
+                    }),
+                    through: Some(through),
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::And {
+                            conditions: [("kind", "input/consumed"), ("data.input_id", &group[0])]
+                                .map(|(path, value)| QueryFilter::In {
+                                    value: QueryOperand::Field { path: path.into() },
+                                    values: vec![value.into()],
+                                })
+                                .into(),
+                        }),
+                        select: QuerySelect::Exists,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: None,
+                };
+                return Ok(matches!(
+                    timeline.query(consumed).await?.result,
+                    QueryOutput::Exists { exists: true }
+                )
+                .then_some(end - 1));
             }
             end -= group.len();
         }

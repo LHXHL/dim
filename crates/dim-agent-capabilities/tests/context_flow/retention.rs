@@ -25,8 +25,8 @@ async fn compact_after_small_turns(
     session
         .input(
             InputMessageData {
-                blocks: vec![block],
-                ..InputMessageData::text("x".repeat(1_200), Some(InputMode::Queue))
+                blocks: vec![block, context_block::raw("x".repeat(2_400), None)],
+                ..Default::default()
             },
             "main",
         )
@@ -165,15 +165,22 @@ async fn retention_keeps_the_longest_tail_the_bound_allows() {
     );
 
     let (_, plain) =
-        compact_after_small_turns(context_block::raw(block.clone(), None), Some(1_400.)).await;
+        compact_after_small_turns(context_block::raw(block.clone(), None), Some(950.)).await;
     let (events, keyed) = compact_after_small_turns(
         context_block::raw(block.clone(), Some("state".into())),
-        Some(1_400.),
+        Some(950.),
     )
     .await;
     assert!(keyed < plain, "keyed {keyed}, plain {plain}");
     let request = first_call_after_compaction(&events);
-    assert_eq!(*request.messages[1], Message::text(Role::User, &block));
+    assert_eq!(
+        request
+            .messages
+            .iter()
+            .filter(|m| ***m == Message::text(Role::User, &block))
+            .count(),
+        1
+    );
     assert!(
         kept_tokens(&request) <= 0.5 * (4096. - 64.),
         "{:?}",
@@ -266,7 +273,7 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
         project_context_history(&context).unwrap().len()
     );
     let request = first_call_after_compaction(&events);
-    assert_eq!(request.messages.len(), 3, "{:?}", request.messages);
+    assert_eq!(request.messages.len(), 4, "{:?}", request.messages);
     assert!(
         serde_json::to_string(&request.messages[0])
             .unwrap()
@@ -276,7 +283,7 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
         serde_json::to_string(&request.messages[1])
             .unwrap()
             .contains("[input "),
-        "the running turn's input is pinned"
+        "the older excerpt retains its handle"
     );
     assert!(
         !serde_json::to_string(&request.messages[1])
@@ -285,8 +292,12 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
         "a keyed block is replayed from the baseline, never pinned"
     );
     assert_eq!(
-        *request.messages[2],
+        *request.messages[3],
         Message::text(Role::User, "k".repeat(900))
+    );
+    assert_eq!(
+        *request.messages[2],
+        Message::text(Role::User, "z".repeat(800))
     );
     agent.close().await.unwrap();
 }
@@ -475,7 +486,13 @@ async fn automatic_compaction_waits_for_a_quarter_of_the_budget_of_new_history()
             .count()
     };
     session
-        .submit("x".repeat(1_500), InputMode::Queue, "main")
+        .input(
+            InputMessageData {
+                user: InputMessageData::text("x".repeat(400), None).user,
+                ..transcript_input("r".repeat(1_500))
+            },
+            "main",
+        )
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -537,10 +554,10 @@ async fn compact_marked(
     session
         .input(
             InputMessageData {
-                blocks: vec![context_block::raw(
-                    "k".repeat(block),
-                    keyed.then(|| "state".to_owned()),
-                )],
+                blocks: vec![
+                    context_block::raw("r".repeat(2_000), None),
+                    context_block::raw("k".repeat(block), keyed.then(|| "state".to_owned())),
+                ],
                 ..InputMessageData::text("x".repeat(200), Some(InputMode::Queue))
             },
             "main",
@@ -714,7 +731,7 @@ async fn a_child_branch_regrows_from_its_own_history() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    for text in ["p".repeat(1_500), "q".repeat(1_500)] {
+    for text in ["p".repeat(1_500), "q".repeat(450)] {
         session
             .submit(text, InputMode::Queue, "main")
             .await
