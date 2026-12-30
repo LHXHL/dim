@@ -233,10 +233,8 @@ async fn fork_keeps_replayed_root_turns_after_switching_to_an_idle_child() {
     server.join().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_versions() {
+async fn nested_default() -> (Fixture, Client, String) {
     let mut f = Fixture::start().await;
-    let cwd = f.store.0.canonicalize().unwrap();
     let mut native = Client::new_version(&f.server, false, 3).await;
     let id = &f.id;
     assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
@@ -281,7 +279,59 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
             .await,
     );
     session.idle(&child).await.unwrap();
+    (f, native, child)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_v2_prompt_after_a_nested_fork_keeps_the_conversation_and_streams_once() {
+    use crate::fork::{conversation, last_request};
+
+    let (f, mut native, child) = nested_default().await;
+    let mut peer = Peer::connect(&f.server).await;
+    peer.initialize().await;
+    let forked = peer
+        .ok("session/fork", json!({"sessionId":f.id,"cwd":f.store.0}))
+        .await;
+    let id = forked["sessionId"].as_str().unwrap();
+    let copy = f.server.agent().unwrap().get_session(id).unwrap();
+    assert!(copy.sequence("main").unwrap() > f.session().sequence(&child).unwrap());
+
+    let response = peer.ok("session/prompt", prompt(id, "continue")).await;
+    peer.ended(1).await;
+    let updates = &peer.updates;
+    let states: Vec<_> = updates.iter().filter_map(|u| u["state"].as_str()).collect();
+    assert_eq!(states, ["running", "idle"], "{updates:?}");
+    assert_eq!(updates.last().unwrap()["stopReason"], "end_turn");
+    let messages: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .collect();
+    assert_eq!(messages.len(), 1, "{updates:?}");
+    assert_eq!(messages[0]["messageId"], response["messageId"]);
+    assert_eq!(messages[0]["content"][0]["text"], "continue");
+    let text: String = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert_eq!(text, "Echo: continue");
+
+    turn_on(&mut native, &f.id, &child, "continue").await;
+    let source_events = branch_events(&f.session(), &child, ..).await.unwrap();
+    let copy_events = branch_events(&copy, "main", ..).await.unwrap();
+    assert_eq!(
+        conversation(&last_request(&copy_events)),
+        conversation(&last_request(&source_events))
+    );
+    peer.finish().await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_versions() {
+    let (f, mut native, _) = nested_default().await;
+    let cwd = f.store.0.canonicalize().unwrap();
+    let id = &f.id;
     let (mut v1, mut v2, mut replay) = readers(&f).await;
     let turns: Vec<_> = v2
         .updates

@@ -2225,7 +2225,7 @@ fn input_text(event: &AgentEvent) -> Option<&str> {
     })
 }
 
-fn last_request(events: &[Arc<AgentEvent>]) -> Arc<dim_agent_types::ModelRequest> {
+pub(super) fn last_request(events: &[Arc<AgentEvent>]) -> Arc<dim_agent_types::ModelRequest> {
     events
         .iter()
         .rev()
@@ -2237,7 +2237,9 @@ fn last_request(events: &[Arc<AgentEvent>]) -> Arc<dim_agent_types::ModelRequest
         .expect("the line made a request")
 }
 
-fn conversation(request: &dim_agent_types::ModelRequest) -> Vec<dim_agent_types::Message> {
+pub(super) fn conversation(
+    request: &dim_agent_types::ModelRequest,
+) -> Vec<dim_agent_types::Message> {
     request
         .messages
         .iter()
