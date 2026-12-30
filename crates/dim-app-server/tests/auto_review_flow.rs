@@ -2528,11 +2528,18 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
         model_id: "jev-1".into(),
     };
     let direct_provider = MockReviewerProvider::new(
-        vec![ScriptedInvoke::Allow {
-            reason: "沙箱内低风险只读命令",
-            prompt_tokens: 20.0,
-            completion_tokens: 8.0,
-        }],
+        vec![
+            ScriptedInvoke::Allow {
+                reason: "沙箱内低风险只读命令",
+                prompt_tokens: 20.0,
+                completion_tokens: 8.0,
+            },
+            ScriptedInvoke::Allow {
+                reason: "远端目标公开请求",
+                prompt_tokens: 20.0,
+                completion_tokens: 8.0,
+            },
+        ],
         vec![],
     );
     let direct_test = start_host(
@@ -2583,12 +2590,17 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
         Some(SystemPrompt::Text(text)) => text.clone(),
         other => panic!("expected text system prompt, got {other:?}"),
     };
+    let direct_snapshot = request_text(&direct_provider.captured_invokes.lock().unwrap()[0]);
+    assert!(
+        direct_snapshot.contains("sandbox_boundary: New local commands run in a sandbox."),
+        "{direct_snapshot}"
+    );
     for required in [
-        "sandbox_active",
+        "live execution boundary",
         "1. low -> allow",
         "2. medium ->",
         "3. high -> deny",
-        "same language as the latest operator message",
+        "same language as the latest user message",
         "Never mention internal review terms",
     ] {
         assert!(
@@ -2596,6 +2608,40 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
             "Stage 2 prompt missing `{required}`:\n{direct_system}"
         );
     }
+    assert!(
+        !direct_system.contains("operator") && !direct_system.contains("~/.ssh"),
+        "Stage 2 prompt must use user wording and keep platform sandbox paths dynamic:\n{direct_system}"
+    );
+
+    direct_approval
+        .admit(
+            dim_agent_capabilities::permission::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1b".into(),
+                    call_id: "c1b".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com", "env": "remote-box"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: Some("remote-box".into()),
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let remote_snapshot = request_text(&direct_provider.captured_invokes.lock().unwrap()[1]);
+    assert!(
+        remote_snapshot.contains(
+            "sandbox_boundary: Remote target `remote-box`; the local host sandbox does not apply."
+        ),
+        "{remote_snapshot}"
+    );
 
     let escalated_provider = MockReviewerProvider::new(
         vec![ScriptedInvoke::Escalate {
@@ -2671,7 +2717,8 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
         .clone();
     assert!(
         decide_instructions.contains("three tiers")
-            && decide_instructions.contains("sandbox_active"),
+            && decide_instructions.contains("sandbox_boundary")
+            && !decide_instructions.contains("operator"),
         "{decide_instructions}"
     );
     let stage2_system = match escalated_provider.captured_invokes.lock().unwrap()[0]
@@ -2682,8 +2729,10 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
         other => panic!("expected text system prompt, got {other:?}"),
     };
     assert!(
-        stage2_system.contains("same language as the latest operator message")
-            && stage2_system.contains("Never mention internal review terms"),
+        stage2_system.contains("same language as the latest user message")
+            && stage2_system.contains("Never mention internal review terms")
+            && stage2_system.contains("sandbox_boundary")
+            && !stage2_system.contains("operator"),
         "{stage2_system}"
     );
 
