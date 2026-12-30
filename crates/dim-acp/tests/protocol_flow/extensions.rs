@@ -190,6 +190,7 @@ impl ExtServer {
                 c.ok(
                     call,
                     json!({
+                        "permissionPolicy": {"preset": "read-only"},
                         "model": {
                             "providerId": self.selected_provider,
                             "modelId": self.selected_model,
@@ -545,6 +546,39 @@ async fn v2_handshake_declaration_matrix_and_undeclared_isolation() {
     assert_eq!(err["id"], 2);
     assert_eq!(err["error"]["code"], -32601, "{err}");
     drop(c);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_creation_requires_a_successful_preview_with_a_permission_policy() {
+    let server = ExtServer::default();
+    let (mut h, mut c, _) = init_ext(None, false, &server).await;
+    for (id, code) in [(2, -32001), (3, -32603)] {
+        h.request(
+            id,
+            "session/new",
+            json!({"cwd":"/tmp","configOptions":[
+                {"configId":"mode","type":"id","value":"read-only"}
+            ]}),
+        )
+        .await;
+        let (reply, _) = drive_until_reply(&mut h, &mut c, id, &server, |c, call| {
+            if call["method"] != "session.model.preview" {
+                return false;
+            }
+            if id == 2 {
+                c.reject(&call, "preview_failed");
+            } else {
+                c.ok(
+                    &call,
+                    json!({"model":{"providerId":"p1","modelId":"shared"}}),
+                );
+            }
+            true
+        })
+        .await;
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+    }
     h.finish().await;
 }
 

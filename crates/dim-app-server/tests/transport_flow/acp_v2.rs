@@ -982,6 +982,116 @@ async fn explicit_model_bypasses_a_disabled_default_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_model_options_apply_only_mode_on_create_resume_and_fork() {
+    let home = temp_dir("dim-acp-fixed-");
+    let cwd = home.path().canonicalize().unwrap();
+    let mut config = ServerConfig::default();
+    let models = super::agent_models::configured_models();
+    config.session_defaults.model.provider_id = models.default_model().provider_id.clone();
+    config.session_defaults.model.model_id = models.default_model().model_id.clone();
+    config.model_catalog = Some(models);
+    config.target_home = Some(cwd.join("native"));
+    config.session_defaults.permission_policy.preset =
+        dim_agent_types::PermissionPreset::WorkspaceWrite;
+    config.session_defaults.permission_policy.disallowed_tools = vec!["write".into()];
+    let server = launch(Arc::new(MockTools), config).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let features = native.features.as_array().unwrap();
+    assert!(!features.contains(&json!("provider.models.query")));
+    for method in [
+        "session.model.preview",
+        "session.permission.get",
+        "session.permission.update",
+    ] {
+        assert!(features.contains(&json!(method)), "{method}");
+    }
+    let args = json!({"cwd":cwd});
+    let defaults = native.rpc("session.model.preview", args.clone()).await;
+    assert_eq!(
+        defaults["result"]["permissionPolicy"]["preset"], "workspace-write",
+        "{defaults}"
+    );
+
+    let mut peer = Peer::connect(&server).await;
+    let init = peer.initialize().await;
+    assert_eq!(
+        init["capabilities"]["session"]["options"],
+        json!({}),
+        "{init}"
+    );
+    let preview = peer.ok("session/options", args.clone()).await;
+    assert_eq!(preview["configOptions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        option(&preview, "mode")["currentValue"],
+        defaults["result"]["permissionPolicy"]["preset"]
+    );
+    let mode = json!({"configId":"mode","type":"id","value":"read-only"});
+    peer.error(
+        "session/new",
+        json!({"cwd":cwd,"configOptions":[mode,mode]}),
+        -32602,
+    )
+    .await;
+    assert_eq!(
+        peer.ok("session/list", json!({})).await["sessions"],
+        json!([])
+    );
+
+    let opened = peer.ok("session/new", args).await;
+    assert_eq!(preview["configOptions"], opened["configOptions"]);
+    let options = json!([
+        {"configId":"model","type":"id","value":"missing/model"},
+        {"configId":"effort","type":"id","value":"high"}, mode
+    ]);
+    let id = &opened["sessionId"];
+    let original = native
+        .rpc(
+            "session.permission.get",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(
+        original["result"]["policy"],
+        defaults["result"]["permissionPolicy"]
+    );
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    for method in ["session/new", "session/fork", "session/resume"] {
+        let mut params = json!({"cwd":cwd,"configOptions":options});
+        if method != "session/new" {
+            params["sessionId"] = id.clone();
+        }
+        let result = peer.ok(method, params).await;
+        assert_eq!(result["configOptions"].as_array().unwrap().len(), 1);
+        assert_eq!(option(&result, "mode")["currentValue"], "read-only");
+        let target = if method == "session/resume" {
+            id
+        } else {
+            &result["sessionId"]
+        };
+        let policy = native
+            .rpc(
+                "session.permission.get",
+                json!({"sessionId":target,"branchId":"main"}),
+            )
+            .await;
+        assert_eq!(
+            policy["result"]["policy"]["preset"], "read-only",
+            "{method}: {policy}"
+        );
+        assert_eq!(
+            policy["result"]["policy"]["disallowedTools"],
+            json!(["write"])
+        );
+        if method == "session/new" {
+            assert_eq!(policy["result"]["version"], original["result"]["version"]);
+        }
+    }
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initial_mode_preserves_default_tool_rules() {
     let home = temp_dir("dim-acp-mode-");
     let mut config = ServerConfig::default();

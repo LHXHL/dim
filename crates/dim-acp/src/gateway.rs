@@ -936,13 +936,8 @@ impl Gateway {
     }
 
     fn options_supported(&self) -> bool {
-        [
-            "session.model.preview",
-            "provider.models.query",
-            "session.model.update",
-        ]
-        .iter()
-        .all(|method| self.rpc.supports(method))
+        self.rpc.supports("session.model.preview")
+            && (Config::mode_supported(&self.rpc) || Config::catalog_supported(&self.rpc))
     }
 
     fn initialize_v2(&self, session_title: bool) -> v2::InitializeResponse {
