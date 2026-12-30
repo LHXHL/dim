@@ -6679,6 +6679,15 @@ async fn a_gateway_replays_a_large_image_after_a_large_text_to_a_reading_peer() 
 
 #[tokio::test]
 async fn a_gateway_rejects_a_root_page_that_lands_after_the_default_moved() {
+    stale_root_page(true).await;
+}
+
+#[tokio::test]
+async fn a_gateway_rejects_a_root_page_that_lands_after_a_reload_of_the_same_branch() {
+    stale_root_page(false).await;
+}
+
+async fn stale_root_page(move_default: bool) {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let endpoint = home.path().join("daemon.sock");
     let cwd = home.path().to_str().unwrap().to_owned();
@@ -6713,7 +6722,7 @@ async fn a_gateway_rejects_a_root_page_that_lands_after_the_default_moved() {
                     match method.as_str() {
                         "session.attach" => {
                             loads += 1;
-                            let result = if loads == 1 {
+                            let result = if loads == 1 || !move_default {
                                 json!({"sequence":10,"cwd":daemon_cwd,"defaultBranch":{"branchId":"main","sequence":10}})
                             } else {
                                 json!({"sequence":8,"cwd":daemon_cwd,"defaultBranch":{"branchId":"child","sequence":8}})
@@ -6721,7 +6730,7 @@ async fn a_gateway_rejects_a_root_page_that_lands_after_the_default_moved() {
                             send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":result})).await;
                         }
                         "session.branches" => {
-                            let result = if loads == 1 {
+                            let result = if loads == 1 || !move_default {
                                 json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":10}]})
                             } else {
                                 json!({"defaultBranchId":"child","branches":[
@@ -6800,10 +6809,12 @@ async fn a_gateway_rejects_a_root_page_that_lands_after_the_default_moved() {
         updates.is_empty(),
         "the stale root page emits no update: {updates:?}"
     );
-    send(&mut write,json!({"jsonrpc":"2.0","id":5,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":6,"through":13}})).await;
-    let page = reply(&mut read, 5).await;
-    assert!(page["error"].is_null(), "{page}");
-    assert_eq!(page["result"]["complete"], json!(true), "{page}");
+    if move_default {
+        send(&mut write,json!({"jsonrpc":"2.0","id":5,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":6,"through":13}})).await;
+        let page = reply(&mut read, 5).await;
+        assert!(page["error"].is_null(), "{page}");
+        assert_eq!(page["result"]["complete"], json!(true), "{page}");
+    }
     drop(read);
     let _ = write.shutdown().await;
     stop.send(()).unwrap();
@@ -7100,3 +7111,143 @@ async fn a_gateway_retries_the_last_unresolved_body_at_the_snapshot_edge() {
 async fn a_gateway_retries_the_second_last_unresolved_body() {
     unresolved_child_body(23).await;
 }
+
+#[tokio::test]
+async fn paged_calls_and_inputs_follow_the_requested_snapshot_on_root_and_child() {
+    for branch in ["main", "child"] {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let cwd = home.path().to_str().unwrap().to_owned();
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon_cwd = cwd.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let hello = frame(&mut read).await;
+            send(&mut write, hello_reply(&hello, DISPLAY_FEATURES)).await;
+            let directory = json!({"defaultBranchId":branch,"branches":[
+                {"branchId":"main","state":"open","head":9},
+                {"branchId":"child","parentBranchId":"main","branchPoint":0,"state":"open","head":9}
+            ]});
+            let items = vec![
+                item(
+                    1,
+                    "queued",
+                    "input",
+                    "message",
+                    json!({"mode":"queue","user":{"content":[{"type":"text","text":"queued body"}]}}),
+                ),
+                item(2, "start", "turn", "start", json!({"turn_id":"t"})),
+                item(
+                    3,
+                    "use",
+                    "step",
+                    "tool-use",
+                    json!({"turn_id":"t","request_id":"r","call":{"id":"a","name":"read","input":{"path":"one"}}}),
+                ),
+                item(
+                    4,
+                    "batch",
+                    "step",
+                    "tool-call",
+                    json!({"turn_id":"t","request_id":"r","calls":[
+                        {"id":"a","name":"read","input":{"path":"one"}},
+                        {"id":"b","name":"read","input":{"path":"two"}}
+                    ]}),
+                ),
+                item(
+                    5,
+                    "progress",
+                    "step",
+                    "tool-start",
+                    json!({"turn_id":"t","request_id":"r","call_event_id":"batch","call_id":"a"}),
+                ),
+                item(
+                    6,
+                    "result",
+                    "step",
+                    "tool-result",
+                    json!({"turn_id":"t","request_id":"r","call_event_id":"batch","results":[{"call_id":"a","result":{"content":"done"}}]}),
+                ),
+                item(
+                    7,
+                    "consumed",
+                    "input",
+                    "consumed",
+                    json!({"input_id":"queued"}),
+                ),
+                item(
+                    8,
+                    "answer",
+                    "step",
+                    "text",
+                    json!({"turn_id":"t","request_id":"next","delta":"answer"}),
+                ),
+                item(
+                    9,
+                    "tail",
+                    "step",
+                    "text",
+                    json!({"turn_id":"t","request_id":"next","delta":"tail"}),
+                ),
+            ];
+            serve_capped_chain(
+                &mut read,
+                &mut write,
+                &daemon_cwd,
+                5,
+                vec![(branch, items)],
+                directory,
+                branch,
+                9,
+            )
+            .await;
+        });
+        let (mut write, mut read, frames, loaded, stop, server) =
+            load_chain(endpoint, cwd, server).await;
+        assert!(loaded["error"].is_null(), "{loaded}");
+        let call_id = json!([branch, "r", "a"]).to_string();
+        let updates = |frames: &[Value]| {
+            frames
+                .iter()
+                .map(|f| &f["params"]["update"])
+                .filter(|u| u["toolCallId"] == call_id)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let initial = updates(&frames);
+        assert_eq!(initial[0]["name"], "read", "{initial:?}");
+        assert_eq!(initial[0]["rawInput"]["path"], "one");
+        assert_eq!(initial.last().unwrap()["status"], "completed");
+        assert_eq!(update_text(&frames, "user_message_chunk"), ["queued body"]);
+        for id in [3, 4] {
+            send(&mut write, scroll_request(id, 9, 9, 3)).await;
+            let retry = scroll_frames(&mut read, id).await;
+            assert_eq!(update_text(&retry, "user_message_chunk"), ["queued body"]);
+            assert_eq!(
+                updates(&retry),
+                [initial[0].clone(), initial.last().unwrap().clone()]
+            );
+        }
+        send(&mut write, scroll_request(5, 6, 9, 5)).await;
+        let older = scroll_frames(&mut read, 5).await;
+        assert!(updates(&older).is_empty(), "{older:?}");
+        assert!(
+            older
+                .iter()
+                .any(|f| f["params"]["update"]["rawInput"]["path"] == "two")
+        );
+        send(&mut write,json!({"jsonrpc":"2.0","id":6,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"through":5}})).await;
+        let before_result = scroll_frames(&mut read, 6).await;
+        assert_eq!(updates(&before_result)[0]["name"], "read");
+        drop(read);
+        let _ = write.shutdown().await;
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[path = "branch_inheritance/history_edges.rs"]
+mod history_edges;

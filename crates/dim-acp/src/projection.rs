@@ -260,6 +260,7 @@ pub(crate) fn notification(session: &str, update: acp::SessionUpdate) -> Value {
 
 #[derive(Default)]
 struct ToolFields {
+    placeholder: bool,
     content: Option<Vec<acp::ToolCallContent>>,
     raw_output: Option<Value>,
     lody: Option<Value>,
@@ -601,6 +602,8 @@ pub(crate) fn approval_presentation(
 }
 
 struct Call {
+    placeholder: bool,
+    mcp: Option<McpToolIdentity>,
     name: String,
     input: Value,
 }
@@ -701,6 +704,19 @@ impl Projection {
         messages.updates.pop().expect("task update")
     }
 
+    pub(crate) fn tool_header(&self, id: &acp::ToolCallId) -> Option<(acp::ToolCall, bool)> {
+        let call = self.calls.get(&*id.0)?;
+        let view = presentation(&self.cwd, &call.name, &call.input, call.mcp.as_ref());
+        Some((
+            acp::ToolCall::new(id.clone(), view.title)
+                .name(call.name.clone())
+                .kind(view.kind)
+                .locations(view.locations)
+                .raw_input(call.input.clone()),
+            call.placeholder,
+        ))
+    }
+
     fn tool(
         &mut self,
         id: String,
@@ -717,6 +733,8 @@ impl Projection {
             .insert(
                 id.clone(),
                 Call {
+                    placeholder: fields.placeholder,
+                    mcp: tool.mcp.cloned(),
                     name: tool.name.to_owned(),
                     input: input.clone(),
                 },
@@ -912,7 +930,10 @@ impl Projection {
                             ToolIdentity::new(&call.call_id, None),
                             Value::Null,
                             acp::ToolCallStatus::Pending,
-                            ToolFields::default(),
+                            ToolFields {
+                                placeholder: true,
+                                ..ToolFields::default()
+                            },
                             &mut messages,
                         );
                     }

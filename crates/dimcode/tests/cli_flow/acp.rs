@@ -5,6 +5,8 @@ use dim_agent_capabilities::permission::approval::DecideError;
 use std::{net::Shutdown, os::fd::OwnedFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "acp/history_v1.rs"]
+mod history_v1;
 #[path = "acp/protocol.rs"]
 mod protocol;
 #[path = "acp/usage.rs"]
@@ -9241,7 +9243,7 @@ fn acp_load_gives_a_message_the_same_id_on_replay_and_live_streaming() {
 }
 
 #[test]
-fn acp_load_keeps_an_orphan_result_without_reading_original_arguments() {
+fn acp_load_keeps_an_orphan_result_when_earlier_history_has_no_call() {
     let home = Home::new();
     let cwd = home.0.clone();
     let daemon=home.daemon(move |wire| {
@@ -9251,6 +9253,10 @@ fn acp_load_keeps_an_orphan_result_without_reading_original_arguments() {
         let mut events:Vec<_>=(900..999).map(|sequence|event(sequence,&format!("text-{sequence}"),"step","text",json!({"turn_id":"turn","request_id":format!("r-{sequence}"),"delta":"text"}))).collect();
         events.push(event(999,"result","step","tool-result",json!({"turn_id":"turn","request_id":"old-request","results":[{"call_id":"old-call","result":{"content":"saved result"}}]})));
         wire.reply(&history,json!({"events":events,"through":1000,"nextBefore":900,"nextAfter":999,"done":true}));
+        let older=wire.read("session.history");
+        assert_eq!(older["params"]["before"],900);
+        assert_eq!(older["params"]["through"],1000);
+        wire.reply(&older,json!({"events":[],"through":1000,"nextBefore":null,"nextAfter":899,"done":true}));
         let methods=wire.read("session.methods");
         wire.reply(&methods,json!({"methods":[{"name":"session.tool.get","mutating":false}]}));
         wire.2=true;
