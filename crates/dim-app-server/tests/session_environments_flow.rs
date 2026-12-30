@@ -18621,7 +18621,7 @@ mod decoupled_and_on_demand_wake {
             )
             .await;
         assert!(detached.get("error").is_none(), "{detached}");
-        release.notify_waiters();
+        release.notify_one();
 
         let idle_detach = client
             .rpc(
@@ -19178,7 +19178,7 @@ mod decoupled_and_on_demand_wake {
         fail_guard.unregister();
 
         let wake_calls = Arc::new(AtomicUsize::new(0));
-        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_cancel = CancellationToken::new();
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let coalesce_backend = Arc::new(CoalescingWakeBackend {
@@ -19208,47 +19208,29 @@ mod decoupled_and_on_demand_wake {
         let entered_wait = entered.notified();
         tokio::pin!(entered_wait);
         entered_wait.as_mut().enable();
-        let root_a = server.root().clone();
-        let root_b = server.root().clone();
-        let task_a = tokio::spawn(async move {
-            dim_agent_capabilities::environment::wake_env_service(
-                &root_a,
-                &short_req,
-                &CancellationToken::new(),
-            )
-            .await
-        });
-        tokio::time::timeout(WAIT_TIMEOUT, entered_wait)
-            .await
-            .expect("first wake entered");
-        let task_b = tokio::spawn(async move {
-            dim_agent_capabilities::environment::wake_env_service(
-                &root_b,
-                &long_req,
-                &CancellationToken::new(),
-            )
-            .await
-        });
-        let res_a = task_a.await.unwrap();
-        assert!(
-            matches!(
-                res_a,
-                Err(
-                    dim_agent_capabilities::environment::EnvironmentWakeError::Timeout {
-                        ref target,
-                        service: EnvService::HostPlatform,
-                    }
-                ) if target == "worker-a"
-            ),
-            "short-timeout caller must time out on its own budget: {res_a:?}"
+        let entered_wait = tokio::time::timeout(WAIT_TIMEOUT, entered_wait);
+        let expected_timeout = Err(
+            dim_agent_capabilities::environment::EnvironmentWakeError::Timeout {
+                target: "worker-a".into(),
+                service: EnvService::HostPlatform,
+            },
         );
-        assert!(
-            !observed_cancel.load(Ordering::SeqCst),
-            "short-timeout caller must not cancel a coalesced wake while longer waiters remain"
-        );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        release.notify_waiters();
-        let res_b = task_b.await.unwrap();
+        let short = async {
+            let res_a = envs.wake_service(short_req, CancellationToken::new()).await;
+            assert_eq!(
+                res_a, expected_timeout,
+                "short-timeout caller must time out on its own budget: {res_a:?}"
+            );
+            assert!(
+                !observed_cancel.is_cancelled(),
+                "short-timeout caller must not cancel a coalesced wake while longer waiters remain"
+            );
+            entered_wait.await.expect("first wake entered");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release.notify_one();
+        };
+        let long = envs.wake_service(long_req, CancellationToken::new());
+        let ((), res_b) = tokio::join!(biased; short, long);
         assert_eq!(
             res_b.unwrap(),
             dim_agent_capabilities::environment::EnvironmentWakeReply::Ready,
@@ -19273,43 +19255,41 @@ mod decoupled_and_on_demand_wake {
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let lone_entered = entered.notified();
-        tokio::pin!(lone_entered);
-        lone_entered.as_mut().enable();
         let lone_short_req = dim_agent_capabilities::environment::EnvironmentWakeRequest {
             target: "worker-a".into(),
             service: EnvService::HostPlatform,
             timeout_ms: Some(120),
         };
-        let lone_root = server.root().clone();
-        let lone_task = tokio::spawn(async move {
-            dim_agent_capabilities::environment::wake_env_service(
-                &lone_root,
-                &lone_short_req,
-                &CancellationToken::new(),
-            )
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            loop {
+                let cancel = CancellationToken::new();
+                let wake = dim_agent_capabilities::environment::wake_env_service(
+                    server.root(),
+                    &lone_short_req,
+                    &cancel,
+                );
+                tokio::pin!(wake);
+                let (started, lone_res) = tokio::select! {
+                    biased;
+                    () = entered.notified() => (true, wake.await),
+                    result = &mut wake => (wake_calls.load(Ordering::SeqCst) > 1, result),
+                };
+                assert_eq!(
+                    lone_res, expected_timeout,
+                    "lone short-timeout caller must time out: {lone_res:?}"
+                );
+                if started {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("lone short wake entered");
+        tokio::time::timeout(WAIT_TIMEOUT, observed_cancel.cancelled())
             .await
-        });
-        tokio::time::timeout(WAIT_TIMEOUT, lone_entered)
-            .await
-            .expect("lone short wake entered");
-        let lone_res = lone_task.await.unwrap();
-        assert!(
-            matches!(
-                lone_res,
-                Err(
-                    dim_agent_capabilities::environment::EnvironmentWakeError::Timeout {
-                        ref target,
-                        service: EnvService::HostPlatform,
-                    }
-                ) if target == "worker-a"
-            ),
-            "lone short-timeout caller must time out: {lone_res:?}"
-        );
-        assert!(
-            observed_cancel.load(Ordering::SeqCst),
-            "lone short-timeout caller must cancel the backend wake when no waiters remain"
-        );
+            .expect(
+                "lone short-timeout caller must cancel the backend wake when no waiters remain",
+            );
 
         coalesce_guard.unregister();
         coalesce_backend.cleanup().await;
@@ -19324,7 +19304,7 @@ mod decoupled_and_on_demand_wake {
         root: Ctx,
         home_dir: PathBuf,
         wake_calls: Arc<AtomicUsize>,
-        observed_cancel: Arc<AtomicBool>,
+        observed_cancel: CancellationToken,
         entered: Arc<Notify>,
         release: Arc<Notify>,
         mounted: Mutex<Option<FiberView>>,
@@ -19358,7 +19338,7 @@ mod decoupled_and_on_demand_wake {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        self.observed_cancel.store(true, Ordering::SeqCst);
+                        self.observed_cancel.cancel();
                         return Err(ExecutionProviderError::Cancelled {
                             target: request.target,
                         });
@@ -19798,7 +19778,7 @@ mod decoupled_and_on_demand_wake {
             "stalled teardown must still be blocked until released"
         );
 
-        release_teardown.notify_waiters();
+        release_teardown.notify_one();
         tokio::time::timeout(WAIT_TIMEOUT, wait_done)
             .await
             .expect("owned background rollback must complete once unblocked");
@@ -19863,7 +19843,7 @@ mod decoupled_and_on_demand_wake {
         tokio::time::timeout(WAIT_TIMEOUT, wait_fast_teardown)
             .await
             .expect("fast teardown entered");
-        fast_release_teardown.notify_waiters();
+        fast_release_teardown.notify_one();
         tokio::time::timeout(WAIT_TIMEOUT, fast_server.join())
             .await
             .expect("fast shutdown completes promptly")
@@ -19925,7 +19905,7 @@ mod decoupled_and_on_demand_wake {
         tokio::time::timeout(WAIT_TIMEOUT, wait_fail_teardown)
             .await
             .expect("fail teardown entered");
-        fail_release_teardown.notify_waiters();
+        fail_release_teardown.notify_one();
         let fail_join_err = tokio::time::timeout(WAIT_TIMEOUT, fail_server.join())
             .await
             .expect("failed rollback shutdown completes promptly")
