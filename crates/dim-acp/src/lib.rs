@@ -143,14 +143,10 @@ enum Protocols {
 
 impl Protocols {
     fn native_features(self) -> &'static [&'static str] {
-        #[cfg(feature = "testing")]
-        if matches!(self, Self::V1WithV2) {
-            return &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ];
-        }
-        &[dim_agent_types::USAGE_SOURCE_FEATURE]
+        &[
+            dim_agent_types::USAGE_SOURCE_FEATURE,
+            dim_agent_types::TOOL_LIVE_FEATURE,
+        ]
     }
 
     fn router(self, v1: Side) -> agent_client_protocol::AgentProtocolRouter {
@@ -256,7 +252,7 @@ impl Side {
             .connect_with(client, async move |cx| {
                 let native = self
                     .rpc
-                    .subscribe(self.protocol)
+                    .subscribe()
                     .inspect_err(|error| self.outbox.fail(error))?;
                 gateway::Gateway::new(
                     self.rpc,

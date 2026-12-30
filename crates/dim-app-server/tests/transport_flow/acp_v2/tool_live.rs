@@ -190,6 +190,23 @@ impl LivePeer {
         Self::from_peer(Peer::connect(server).await).await
     }
 
+    async fn v1(peer: Peer) -> Self {
+        let mut live = LivePeer {
+            peer,
+            requests: Vec::new(),
+            cancels: Vec::new(),
+        };
+        let init = live
+            .ok(
+                "initialize",
+                json!({"protocolVersion":1,
+            "clientCapabilities":{"elicitation":{"form":{}}}}),
+            )
+            .await;
+        assert_eq!(init["protocolVersion"], 1);
+        live
+    }
+
     async fn from_peer(mut peer: Peer) -> Self {
         let init = peer
             .ok(
@@ -753,6 +770,21 @@ async fn mid_batch_attach_fast_resume_and_reconnect_show_only_open_questions() {
         let _ = within("read ended notice", native.notice("session.notice")).await;
     }
 
+    let (peer, _) = mount_gateway(server.unix_path.as_ref().unwrap(), false).await;
+    let mut v1 = LivePeer::v1(peer).await;
+    let load = json!({"sessionId":sid,"cwd":store.0,"mcpServers":[]});
+    v1.ok("session/load", load.clone()).await;
+    let open = v1.wait_request("elicitation/create", |_| true).await;
+    assert_eq!(
+        open["params"]["toolCallId"],
+        json!(["main", request_id, "q-2"]).to_string()
+    );
+    v1.ok("session/load", load).await;
+    v1.barrier().await;
+    assert!(v1.requests.is_empty(), "{:?}", v1.requests);
+    assert!(v1.cancels.is_empty());
+    v1.finish().await;
+
     let mut mid = LivePeer::connect(&server).await;
     mid.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
         .await;
@@ -1124,11 +1156,6 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
 }
 
 pub(super) async fn mount_gateway(endpoint: &std::path::Path, dual: bool) -> (Peer, Vec<String>) {
-    let features: &[&str] = if dual {
-        &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE]
-    } else {
-        &[USAGE_SOURCE_FEATURE]
-    };
     let native = dim_client::Client::connect_with_features(
         &dim_client::ConnectionConfig {
             endpoint: endpoint.to_owned(),
@@ -1141,7 +1168,7 @@ pub(super) async fn mount_gateway(endpoint: &std::path::Path, dual: bool) -> (Pe
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        features,
+        &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE],
     )
     .await
     .unwrap();
@@ -1248,19 +1275,7 @@ async fn reconnect_across_turns(v2: bool) {
             .await;
         live
     } else {
-        let mut live = LivePeer {
-            peer,
-            requests: Vec::new(),
-            cancels: Vec::new(),
-        };
-        let init = live
-            .ok(
-                "initialize",
-                json!({"protocolVersion":1,
-            "clientCapabilities":{"elicitation":{"form":{}}}}),
-            )
-            .await;
-        assert_eq!(init["protocolVersion"], 1);
+        let mut live = LivePeer::v1(peer).await;
         live.ok(
             "session/load",
             json!({"sessionId":sid,"cwd":store.0,"mcpServers":[]}),
@@ -1342,8 +1357,8 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
     let (mut v1_only, only_features) = mount_gateway(endpoint, false).await;
     let (mut v1_dual, dual_features) = mount_gateway(endpoint, true).await;
     assert!(
-        !only_features.iter().any(|f| f == TOOL_LIVE_FEATURE),
-        "v1-only must not negotiate session.tool.live: {only_features:?}"
+        only_features.iter().any(|f| f == TOOL_LIVE_FEATURE),
+        "v1-only must negotiate session.tool.live: {only_features:?}"
     );
     assert!(
         dual_features.iter().any(|f| f == TOOL_LIVE_FEATURE),
@@ -2293,6 +2308,148 @@ async fn exclusive_tool_gates_following_question_across_acp_v2_reconnect() {
     );
     reconnected_while_denied_gated.finish().await;
 
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_question_waits_for_exclusive_tool() {
+    v1_question_after_admission(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_question_waits_for_approval() {
+    v1_question_after_admission(true).await;
+}
+
+async fn v1_question_after_admission(approval: bool) {
+    let store = Store::new();
+    let outside = temp_dir("acp-v1-outside-");
+    let exclusive = Arc::new(GatedExclusiveTools {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let (tools, first, allowed): (Arc<dyn ToolDriver>, _, _) = if approval {
+        (ControlledTools::new(), "write_a", json!(["ask_user"]))
+    } else {
+        (
+            exclusive.clone(),
+            "slow_exclusive",
+            json!(["slow_exclusive", "ask_user"]),
+        )
+    };
+    let model = Arc::new(TurnBatchesModel::new(vec![vec![
+        ToolCall {
+            id: "first".into(),
+            name: first.into(),
+            input: if approval {
+                serde_json::from_value(json!({"path":outside.path().join("a.txt")})).unwrap()
+            } else {
+                Default::default()
+            },
+        },
+        question_call("q", "Proceed?"),
+    ]]));
+    let server = launch_inner_with_model(
+        tools,
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":store.0,"interactive":true,"tools":[first,"ask_user"],
+                "permissionPolicy":{"preset":"workspace-write","allowedTools":allowed}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":sid})).await);
+    let (peer, _) = mount_gateway(server.unix_path.as_ref().unwrap(), false).await;
+    let mut peer = LivePeer::v1(peer).await;
+    peer.ok(
+        "session/load",
+        json!({"sessionId":sid,"cwd":store.0,"mcpServers":[]}),
+    )
+    .await;
+    let prompt = peer
+        .peer
+        .send(
+            "session/prompt",
+            json!({
+                "sessionId":sid,"prompt":[{"type":"text","text":"go"}]
+            }),
+        )
+        .await;
+    let permission = if approval {
+        Some(
+            peer.wait_request("session/request_permission", |_| true)
+                .await,
+        )
+    } else {
+        within("exclusive entered", exclusive.entered.notified()).await;
+        None
+    };
+    let before = read_live_snapshot(&mut native, sid, "main").await;
+    assert!(before.waiting.is_empty());
+    let request = before.batch.unwrap().request_id;
+    let tool_id = json!(["main", request, "q"]).to_string();
+    while !peer.peer.updates.iter().any(|u| u["toolCallId"] == tool_id) {
+        let frame = peer.read_frame().await;
+        peer.record(frame);
+    }
+    peer.barrier().await;
+    assert!(
+        peer.requests.is_empty(),
+        "premature form: {:?}",
+        peer.requests
+    );
+    if let Some(permission) = permission {
+        peer.respond(
+            &permission,
+            json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
+        )
+        .await;
+    } else {
+        exclusive.release.notify_one();
+    }
+    let form = peer.wait_request("elicitation/create", |_| true).await;
+    assert_eq!(form["params"]["toolCallId"], tool_id);
+    let live = read_live_snapshot(&mut native, sid, "main").await;
+    assert_eq!(live.waiting.len(), 1);
+    assert_eq!(live.waiting[0].request_id, request);
+    assert_eq!(live.waiting[0].call_id, "q");
+    peer.respond(&form, json!({"action":"accept","content":{"q0":"Yes"}}))
+        .await;
+    let reply = within("prompt reply", peer.peer.reply(prompt)).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    within("accepted answer", async {
+        loop {
+            let n = native.notice("session.event").await;
+            let event = &n["params"]["event"];
+            if event["name"] == "tool-result" {
+                let result = &event["data"]["results"][1];
+                assert_eq!(result["call_id"], "q");
+                assert_eq!(
+                    result["result"]["structuredContent"]["answers"][0]["selected"][0],
+                    "Yes"
+                );
+                break;
+            }
+        }
+    })
+    .await;
+    peer.barrier().await;
+    assert!(peer.requests.is_empty());
+    assert!(peer.states().is_empty());
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();

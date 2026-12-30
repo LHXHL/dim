@@ -1,4 +1,4 @@
-use agent_client_protocol::{Error, schema::ProtocolVersion};
+use agent_client_protocol::Error;
 use dim_agent_types::ToolLiveSnapshot;
 use dim_client::{Client, Message};
 use serde::de::DeserializeOwned;
@@ -34,7 +34,7 @@ enum Delivery {
     Waiting(oneshot::Sender<()>),
     Active {
         tx: mpsc::Sender<Native>,
-        live: Option<LiveQueue>,
+        live: LiveQueue,
     },
     Closed,
 }
@@ -106,7 +106,7 @@ impl NativeReceiver {
         let (mut reliable, mut live) = {
             let state = self.state.read().unwrap();
             let count = match &state.delivery {
-                Delivery::Active { live: Some(q), .. } => q.order.len(),
+                Delivery::Active { live, .. } => live.order.len(),
                 _ => 0,
             };
             (self.reliable.len(), count)
@@ -149,7 +149,7 @@ fn is_tool_live_notice(method: &str, params: &Value) -> bool {
 impl Delivery {
     fn live(&mut self) -> Option<&mut LiveQueue> {
         match self {
-            Self::Active { live, .. } => live.as_mut(),
+            Self::Active { live, .. } => Some(live),
             _ => None,
         }
     }
@@ -291,7 +291,7 @@ impl Rpc {
             .is_ok_and(|state| matches!(state.delivery, Delivery::Waiting(_)))
     }
 
-    pub(crate) fn subscribe(&self, protocol: ProtocolVersion) -> Result<NativeReceiver, Error> {
+    pub(crate) fn subscribe(&self) -> Result<NativeReceiver, Error> {
         let mut state = self.state.write().map_err(|_| unavailable())?;
         if !matches!(state.delivery, Delivery::Waiting(_)) {
             return Err(unavailable());
@@ -300,10 +300,10 @@ impl Rpc {
         let wake = Arc::new(Notify::new());
         state.delivery = Delivery::Active {
             tx: notices,
-            live: (protocol == ProtocolVersion::V2).then(|| LiveQueue {
+            live: LiveQueue {
                 wake: wake.clone(),
                 ..Default::default()
-            }),
+            },
         };
         Ok(NativeReceiver {
             reliable: events,
@@ -563,40 +563,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_drops_tool_live_notices_before_enqueueing_while_v2_delivers_them() {
-        let notice = |delivery: &mut Delivery| {
-            delivery.notice(
+    fn live_bursts_leave_the_reliable_queue_available_for_both_protocols() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut delivery = Delivery::Active {
+            tx,
+            live: LiveQueue::default(),
+        };
+        for revision in 1..=512 {
+            assert!(delivery.notice(
                 "session.notice".into(),
                 json!({
                     "sessionId": "session",
                     "source": dim_agent_types::TOOL_LIVE_NOTICE_SOURCE,
                     "kind": dim_agent_types::TOOL_LIVE_NOTICE_KIND,
-                    "data": {"branchId": "main", "revision": 1, "waiting": [], "batch": null},
+                    "data": {"branchId": "main", "revision": revision, "waiting": [], "batch": null},
                 }),
-            )
-        };
-        let (tx, mut rx) = mpsc::channel(1);
-        let mut v1 = Delivery::Active { tx, live: None };
-        for _ in 0..4 {
-            assert!(notice(&mut v1));
+            ));
         }
         assert!(rx.try_recv().is_err());
-
-        let (tx, mut rx) = mpsc::channel(1);
-        let mut v2 = Delivery::Active {
-            tx,
-            live: Some(LiveQueue::default()),
-        };
-        assert!(notice(&mut v2));
-        assert!(notice(&mut v2));
-        assert!(v2.notice("session.model.progress".into(), json!({})));
+        assert!(delivery.notice("session.model.progress".into(), json!({})));
         assert!(
             matches!(rx.try_recv(), Ok(Native::Notice { method, .. }) if method == "session.model.progress")
         );
         assert!(matches!(
-            v2.live().unwrap().pop(),
-            Some(Native::ToolLive { .. })
+            delivery.live().unwrap().pop(),
+            Some(Native::ToolLive { snapshot, .. }) if snapshot.revision == 512
         ));
-        assert!(v2.live().unwrap().pop().is_none());
+        assert!(delivery.live().unwrap().pop().is_none());
     }
 }
