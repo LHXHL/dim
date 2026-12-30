@@ -2404,14 +2404,10 @@ async fn steer_submitted_while_previous_turn_is_stopping_is_disarmed_not_started
     server.join().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn compaction_finishing_before_pending_stop_still_releases_queued_followup() {
-    use super::branch_context::{CompactionGate, launch_context};
-    use dim_app_server::storage::timeline_testing::hold_publication;
-    let gate = Arc::new(CompactionGate::default());
-    let server = launch_context(Some(gate.clone())).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let mut stopper = Client::new_version(&server, false, 3).await;
+async fn session_with_history(
+    server: &RunningServer,
+    client: &mut Client,
+) -> dim_agent_runtime::Session {
     let created = client
         .rpc(
             "session.create",
@@ -2424,7 +2420,6 @@ async fn compaction_finishing_before_pending_stop_still_releases_queued_followup
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap();
     let session = server.agent().unwrap().get_session(id).unwrap();
-    let line = session.line("main").unwrap();
     for _ in 0..3 {
         assert_ok(
             &client
@@ -2441,6 +2436,147 @@ async fn compaction_finishing_before_pending_stop_still_releases_queued_followup
         );
         session.idle("main").await.unwrap();
     }
+    session
+}
+
+async fn stop_before_delivery(
+    line: &dim_agent_runtime::Line,
+    hold: dim_app_server::storage::timeline_testing::HeldPublication,
+) {
+    let context = line.context();
+    let second = context.stop("second stop".into());
+    tokio::pin!(second);
+    assert!(futures_util::poll!(&mut second).is_pending());
+    hold.release();
+    second.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_stop_does_not_cover_a_later_compaction() {
+    use super::branch_context::{CompactionGate, launch_context};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let server = launch_context(Some(Arc::new(CompactionGate::default()))).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    let session = session_with_history(&server, &mut client).await;
+    let id = session.id();
+    let line = session.line("main").unwrap();
+    let branch = json!({"sessionId": id, "branchId": "main"});
+    let mut hold = hold_publication(id, "main", "stop/interrupt");
+    let first = peer.send("session.stop", branch.clone()).await;
+    settled("first interrupt held", hold.arrived()).await;
+    let through = line.timeline().committed();
+    let compact = client.send("session.context.compact", branch).await;
+    wait_committed_kind(&line, through + 1, "context/compact").await;
+    stop_before_delivery(&line, hold).await;
+    assert_ok(&peer.response(first).await);
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+            .count(),
+        2
+    );
+    let result = client.response(compact).await;
+    assert_eq!(
+        result["error"]["data"]["appError"], "compaction_cancelled",
+        "{result}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_stop_is_shared_unless_a_new_input_drives_a_turn() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let store = super::deletion::Store::new();
+    let tools = super::collaboration::GateTools::new(Arc::new(tokio::sync::Semaphore::new(0)));
+    let (server, agent) = launch_with_agent(Arc::new(tools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut peer = Client::new_version(&server, false, 3).await;
+    for mode in [None, Some("append"), Some("queue"), Some("steer")] {
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(), "tools": ["hold"],
+                    "permissionPolicy": {"allowedTools": ["hold"]},
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let session = agent.get_session(id).unwrap();
+        let line = session.line("main").unwrap();
+        let mut hold = hold_publication(id, "main", "stop/interrupt");
+        let first = peer
+            .send("session.stop", json!({"sessionId": id, "branchId": "main"}))
+            .await;
+        settled("first interrupt held", hold.arrived()).await;
+        let submit = if let Some(mode) = mode {
+            let through = line.timeline().committed();
+            let submit = client
+                .send(
+                    "session.submit",
+                    json!({
+                        "sessionId": id, "branchId": "main", "mode": mode, "text": "tool:hold {}",
+                    }),
+                )
+                .await;
+            wait_committed_kind(&line, through + 1, "input/message").await;
+            Some(submit)
+        } else {
+            None
+        };
+        stop_before_delivery(&line, hold).await;
+        assert_ok(&peer.response(first).await);
+        if let Some(submit) = submit {
+            assert_ok(&client.response(submit).await);
+        }
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        let drives = matches!(mode, Some("queue" | "steer"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+                .count(),
+            if drives { 2 } else { 1 },
+            "{mode:?}"
+        );
+        if drives {
+            assert!(
+                events.iter().any(|event| matches!(
+                    &event.kind,
+                    EventKind::TurnEnd(data)
+                        if matches!(data.outcome, dim_agent_types::TurnOutcome::Cancelled { .. })
+                )),
+                "{mode:?}"
+            );
+        } else {
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            );
+        }
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_finishing_before_pending_stop_still_releases_queued_followup() {
+    use super::branch_context::{CompactionGate, launch_context};
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let gate = Arc::new(CompactionGate::default());
+    let server = launch_context(Some(gate.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let session = session_with_history(&server, &mut client).await;
+    let id = session.id();
+    let line = session.line("main").unwrap();
     let turns_before = branch_events(&session, "main", ..)
         .await
         .unwrap()
