@@ -23,7 +23,8 @@ async fn readers(f: &Fixture) -> (Peer, Peer, Peer) {
     let cwd = f.store.0.canonicalize().unwrap();
     let id = &f.id;
     let (v2, replay) = v2_readers(&f.server, id, &cwd).await;
-    let (mut v1, _) = tool_live::mount_v1(&f.server, false).await;
+    let endpoint = f.server.unix_path.as_ref().unwrap();
+    let (mut v1, _) = tool_live::mount_gateway(endpoint, false).await;
     v1.ok(
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}}),
