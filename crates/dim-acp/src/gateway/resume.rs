@@ -367,12 +367,32 @@ pub(crate) enum SyncResult {
 #[derive(Default)]
 pub(super) struct Shown {
     pub(super) messages: HashSet<String>,
+    compactions: HashMap<String, v2::CompactionStatus>,
 }
 
 impl Shown {
     fn duplicate(&mut self, update: &Update) -> bool {
-        matches!(update, Update::UserMessage(m) if m.content.is_value()
-            && !self.messages.insert(m.message_id.to_string()))
+        match update {
+            Update::UserMessage(m) if m.content.is_value() => {
+                !self.messages.insert(m.message_id.to_string())
+            }
+            Update::CompactionUpdate(c) => {
+                let Some(status) = c.status.value() else {
+                    return false;
+                };
+                let id = c.compaction_id.0.as_ref();
+                if self
+                    .compactions
+                    .get(id)
+                    .is_some_and(|last| last == status || *last != v2::CompactionStatus::InProgress)
+                {
+                    return true;
+                }
+                self.compactions.insert(id.to_owned(), status.clone());
+                false
+            }
+            _ => false,
+        }
     }
 }
 

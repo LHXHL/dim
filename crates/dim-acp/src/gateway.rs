@@ -5914,6 +5914,7 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2 {
             if session.config_delivery != resume::ConfigDelivery::Live
                 || session.v2.switching.is_some()
+                || session.v2.switch_pending
             {
                 return Ok(());
             }

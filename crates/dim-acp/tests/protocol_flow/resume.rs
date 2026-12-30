@@ -9488,3 +9488,84 @@ async fn turn_metadata_during_failed_resume_preserves_the_live_image_read() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn aborted_replay_delivers_one_compaction_outcome() {
+    for cancel in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        let start = update(&mut h, "compaction_update").await;
+        h.state("running").await;
+        let first = begin(&mut h, &mut c, 3).await;
+        let completed = compacted(11, 10, "completed");
+        c.event("main", completed.clone());
+        c.ok(&first, page(11, json!([compacting(10), completed])));
+        let verify = c.call("session.branches").await;
+        assert_eq!(update(&mut h, "compaction_update").await, start);
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], start["compactionId"]);
+        assert_eq!(end["status"], "completed");
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&verify, "fixture_error");
+        }
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], if cancel { -32800 } else { -32001 });
+        assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn aborted_replay_compares_commands_after_the_branch_switch() {
+    let (mut h, mut c, cwd, models) = open_quota_session().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    let attach = c.call("session.attach").await;
+    c.event("main", changed("child", 9));
+    c.event("main", configured_event(10, "plain", "beta"));
+    c.reject(&attach, "fixture_error");
+    let response = h.frame().await;
+    assert_eq!(response["id"], 3);
+    assert!(response["error"].is_object(), "{response}");
+    let child = json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}});
+    c.answer("session.model.get", child.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":3,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(3, json!([]))).await;
+    c.answer("session.model.get", child).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("child").await;
+    loop {
+        let frame = h.frame().await;
+        let u = &frame["params"]["update"];
+        assert_ne!(u["sessionUpdate"], "available_commands_update", "{u}");
+        if u["sessionUpdate"] == "notice" {
+            check_reload_warning(u);
+            break;
+        }
+    }
+    c.event("child", configured_event(4, "plain", "beta"));
+    update(&mut h, "config_option_update").await;
+    let changed = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&changed).contains(&"usage"));
+    h.finish().await;
+}

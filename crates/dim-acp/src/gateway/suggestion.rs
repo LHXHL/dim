@@ -104,6 +104,7 @@ impl Gateway {
             return Ok(());
         };
         if self.protocol == ProtocolVersion::V2
+            && !matches!(update, Cleared)
             && (session.v2.switching.is_some()
                 || self.resumes.contains_key(id)
                 || session.config_delivery != super::resume::ConfigDelivery::Live)
