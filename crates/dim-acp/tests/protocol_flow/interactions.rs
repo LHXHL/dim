@@ -1801,6 +1801,9 @@ async fn disconnect_during_stop_reissues_permission_only_once_on_reconnect() {
     c.notice("approval.request", approval("call", "confirm", json!({})));
     c.directory("main").await;
     c.answer("session.history", page(10, json!([]))).await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["turnId"], "turn");
+    c.reject(&stop, "service_reloading");
     let retry = h.interaction(PERMISSION).await;
     assert_ne!(retry["id"], request["id"]);
     h.respond(&retry, selected("reject_once")).await;
@@ -1886,6 +1889,7 @@ async fn switch_while_stopping() -> (Harness, Controls, Value, Value, Value) {
     c.event("main", resume::changed("child", 11));
     c.switched("child").await;
     h.state("idle").await;
+    resume::reload_warning(&mut h).await;
     (h, c, stop, form, permission)
 }
 
@@ -1938,8 +1942,12 @@ async fn a_late_stop_error_leaves_settled_requests_on_the_previous_branch_closed
         c.event("main", result(13, "call"));
         c.event("main", turn("turn", 14, Some("cancelled")));
         assert!(updates_until_list(&mut h, &mut c).await.is_empty());
-        h.unkeyed(6, "next").await;
         c.reject(&stop, "connection_busy");
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        h.unkeyed(6, "next").await;
+        h.changed(6).await;
+        h.reload(&mut c, "child", 8).await;
+        h.unkeyed(6, "next").await;
         let submit = c.call("session.submit").await;
         assert_eq!(submit["params"]["branchId"], "child");
         assert!(updates_until_list(&mut h, &mut c).await.is_empty());

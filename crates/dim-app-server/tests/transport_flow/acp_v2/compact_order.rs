@@ -9,6 +9,7 @@ enum Order {
     CancelAfterAcceptance,
     CancelAfterReply,
     StopAfterCompletion,
+    DelayedProgress,
 }
 
 struct Relay {
@@ -16,21 +17,44 @@ struct Relay {
     _dir: tempfile::TempDir,
     held: mpsc::UnboundedReceiver<(&'static str, String)>,
     release: mpsc::UnboundedSender<String>,
+    hold_read: Arc<AtomicBool>,
+    resume_read: mpsc::UnboundedSender<String>,
+    buffer: mpsc::UnboundedSender<(bool, oneshot::Sender<()>)>,
     forward: tokio::task::JoinHandle<()>,
 }
 
 fn intercept(
     line: String,
     starts: &mut usize,
+    buffer: &mut Option<Vec<String>>,
     order: Order,
     send: &mpsc::UnboundedSender<(&'static str, String)>,
 ) -> Option<String> {
     let frame: Value = serde_json::from_str(&line).unwrap();
     let event = &frame["params"]["event"];
+    if order == Order::DelayedProgress
+        && matches!(
+            frame["method"].as_str(),
+            Some("session.event" | "session.display")
+        )
+    {
+        if frame["params"]["branchId"] != "main" {
+            return Some(line);
+        }
+        if let Some(queue) = buffer {
+            queue.push(line);
+            return None;
+        }
+        if event["name"] == "compaction-start" && *starts == 0 {
+            *starts += 1;
+            send.send(("first", String::new())).unwrap();
+        }
+    }
     let wait = match frame["result"]["outcome"].as_str() {
         Some("withdrawn") => Some("withdraw"),
         _ => match frame["result"]["status"].as_str() {
             Some("completed") => Some("reply"),
+            _ if order == Order::DelayedProgress => None,
             _ if frame["params"]["item"]["name"] == "compaction" => Some("end"),
             _ if order == Order::CancelAfterReply && *starts == 1 && event["name"] == "compact" => {
                 Some("accepted")
@@ -66,6 +90,10 @@ impl Relay {
         let (stops, stop) = mpsc::unbounded_channel();
         let (send, held) = mpsc::unbounded_channel();
         let (release, mut released) = mpsc::unbounded_channel::<String>();
+        let hold_read = Arc::new(AtomicBool::new(false));
+        let armed = hold_read.clone();
+        let (resume_read, mut resumed) = mpsc::unbounded_channel::<String>();
+        let (buffer, mut control) = mpsc::unbounded_channel::<(bool, oneshot::Sender<()>)>();
         let forward = tokio::spawn(async move {
             let (mut client, _) = listener.accept().await.unwrap();
             let mut native = UnixStream::connect(server).await.unwrap();
@@ -73,8 +101,22 @@ impl Relay {
             let (reader, mut upstream) = native.split();
             let requests = async {
                 let mut lines = BufReader::new(requests).lines();
-                while let Some(line) = lines.next_line().await.unwrap() {
+                loop {
+                    let line = tokio::select! {
+                        Some(line) = resumed.recv() => line,
+                        result = lines.next_line() => {
+                            let Some(line) = result.unwrap() else { break };
+                            line
+                        }
+                    };
                     let request: Value = serde_json::from_str(&line).unwrap();
+                    if request["method"] == "session.turn.get"
+                        && request["params"]["branchId"] == "main"
+                        && armed.swap(false, Ordering::SeqCst)
+                    {
+                        send.send(("read", line)).unwrap();
+                        continue;
+                    }
                     if request["method"] == "session.stop"
                         && request["params"].get("submissionId").is_none()
                     {
@@ -93,12 +135,26 @@ impl Relay {
             let mut lines = BufReader::new(reader).lines();
             let responses = async {
                 let mut starts = 0;
+                let mut queue = None::<Vec<String>>;
                 loop {
                     let line = tokio::select! {
+                        Some((hold, ack)) = control.recv() => {
+                            if hold {
+                                queue = Some(Vec::new());
+                            } else {
+                                for item in queue.take().unwrap() {
+                                    writer.write_all(format!("{item}\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                            ack.send(()).unwrap();
+                            continue;
+                        }
                         Some(line) = released.recv() => line,
                         result = lines.next_line() => {
                             let Some(line) = result.unwrap() else { break };
-                            let Some(line) = intercept(line, &mut starts, order, &send) else {
+                            let Some(line) =
+                                intercept(line, &mut starts, &mut queue, order, &send)
+                            else {
                                 continue;
                             };
                             line
@@ -122,10 +178,19 @@ impl Relay {
                 stop,
                 held,
                 release,
+                hold_read,
+                resume_read,
+                buffer,
                 forward,
             },
             peer,
         )
+    }
+
+    async fn buffer_main(&self, hold: bool) {
+        let (ack, ready) = oneshot::channel();
+        self.buffer.send((hold, ack)).unwrap();
+        ready.await.unwrap();
     }
 
     async fn pair(&mut self, left: &str, right: &str) -> (String, String) {
@@ -194,6 +259,7 @@ async fn ordered_cancel(order: Order) {
     let target = json!({"sessionId":id,"branchId":"main"});
     let mut delayed_stop = None;
     match order {
+        Order::DelayedProgress => unreachable!(),
         Order::CancelAfterAcceptance | Order::StopAfterCompletion => {
             relay.release.send(end).unwrap();
             peer.ok("session/list", json!({})).await;
@@ -321,4 +387,192 @@ async fn a_stop_in_transit_does_not_change_two_successful_compactions() {
     )
     .await
     .unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Successor {
+    Compaction,
+    Turn,
+    SharedClose,
+}
+
+async fn delayed_progress(successor: Successor) {
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(false)));
+    let gate = Arc::new(CompactionGate {
+        model: Some(model.clone()),
+        ..Default::default()
+    });
+    let server = launch_context(Some(gate.clone())).await;
+    let (mut relay, mut peer) = Relay::connect(&server, Order::DelayedProgress).await;
+    peer.initialize().await;
+    let home = temp_dir("acp-compact-");
+    let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    for n in 1..=4 {
+        peer.ok(
+            "session/prompt",
+            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
+        )
+        .await;
+        peer.ended(n).await;
+    }
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let mut other = Client::new_version(&server, false, 3).await;
+    let target = json!({"sessionId":id,"branchId":"main"});
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":id})).await);
+    let branch = other
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main",
+        "at":session.sequence("main").unwrap(),"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    peer.updates.clear();
+    peer.ok("session/prompt", prompt(id, "/compact")).await;
+    settled("first compaction", gate.ready.notified()).await;
+    relay.next("first").await;
+    let closing = successor == Successor::SharedClose;
+    let pending = if closing {
+        None
+    } else {
+        let msg = peer.send("session/prompt", prompt(id, "queued")).await;
+        let old = relay.next("input").await;
+        let edit = other
+            .rpc(
+                "session.input.update",
+                json!({"sessionId":id,"branchId":"main","inputId":old,
+            "user":{"content":[{"type":"text","text":"edited"}]}}),
+            )
+            .await;
+        assert_eq!(edit["result"]["status"], "updated");
+        relay.next("input").await;
+        relay.next("deleted").await;
+        peer.ok("session/list", json!({})).await;
+        peer.notify("session/cancel", json!({"sessionId":id})).await;
+        let (withdraw, _) = relay.pair("withdraw", "deleted").await;
+        let (read, release) = dim_acp::lookup_gate::install(format!("snapshot:{id}"));
+        assert_ok(
+            &other
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId":id,"branchId":child}),
+                )
+                .await,
+        );
+        settled("child snapshot", read).await.unwrap();
+        relay.hold_read.store(true, Ordering::SeqCst);
+        assert_ok(
+            &other
+                .rpc("session.branch_set_default", target.clone())
+                .await,
+        );
+        let root = settled("main read", relay.next("read")).await;
+        peer.ok("session/list", json!({})).await;
+        Some((msg, withdraw, root, release))
+    };
+    relay.buffer_main(true).await;
+    gate.proceed.notify_one();
+    let reply = relay.next("reply").await;
+    let from = session.sequence("main").unwrap();
+    let mut turn = None;
+    let mut compact = None;
+    if successor == Successor::Compaction {
+        compact = Some(other.send("session.context.compact", target.clone()).await);
+        settled("second compaction", gate.ready.notified()).await;
+    } else {
+        model.1.store(true, Ordering::SeqCst);
+        assert_ok(
+            &other
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":"other"}),
+                )
+                .await,
+        );
+        turn = Some(settled("other model call", calls.recv()).await.unwrap());
+    }
+    if let Some((msg, withdraw, root, release)) = pending {
+        let (back, finish) = dim_acp::lookup_gate::install(format!("switched:{id}"));
+        relay.resume_read.send(root).unwrap();
+        settled("root snapshot", back).await.unwrap();
+        finish.send(()).unwrap();
+        release.send(()).unwrap();
+        relay.release.send(withdraw).unwrap();
+        assert_eq!(peer.reply(msg).await["error"]["code"], -32800);
+        peer.ok("session/list", json!({})).await;
+    } else {
+        let (read, release) = dim_acp::lookup_gate::install(format!("ownership:{id}"));
+        let close = peer.send("session/close", json!({"sessionId":id})).await;
+        settled("shared close saw the other turn", read)
+            .await
+            .unwrap();
+        peer.notify("session/cancel", json!({"sessionId":id})).await;
+        peer.ok("session/list", json!({})).await;
+        release.send(()).unwrap();
+        assert_eq!(peer.reply(close).await["result"], json!({}));
+    }
+    assert!(relay.stop.try_recv().is_err(), "sent an unscoped stop");
+    relay.buffer_main(false).await;
+    relay.release.send(reply).unwrap();
+    if !closing {
+        peer.wait_update(|u| {
+            u["sessionUpdate"] == "compaction_update" && u["status"] == "completed"
+        })
+        .await;
+        peer.ok("session/list", json!({})).await;
+        peer.updates.clear();
+    }
+    if let Some(turn) = turn {
+        turn.send(Ok(())).expect("other turn is still running");
+        session.idle("main").await.unwrap();
+        if !closing {
+            peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+        }
+    }
+    if let Some(compact) = compact {
+        gate.proceed.notify_one();
+        assert_eq!(
+            other.response(compact).await["result"]["status"],
+            "completed"
+        );
+        peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    }
+    let events = branch_events(&session, "main", from + 1..).await.unwrap();
+    if successor != Successor::Compaction {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::TurnEnd(end)
+            if matches!(end.outcome, dim_agent_types::TurnOutcome::Completed { .. })))
+        );
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    assert!(relay.stop.try_recv().is_err());
+    peer.finish().await;
+    relay.forward.await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_refresh_spares_successor_compaction() {
+    delayed_progress(Successor::Compaction).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_refresh_spares_successor_turn() {
+    delayed_progress(Successor::Turn).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_shared_close_spares_successor_turn() {
+    delayed_progress(Successor::SharedClose).await;
 }

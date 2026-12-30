@@ -209,6 +209,10 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
                 }
                 listed = !items.is_empty();
             }
+            "notice" if matches!(group, 3 | 4) => {
+                assert_eq!(u["severity"], "warning");
+                assert!(u["title"].as_str().unwrap().contains("Reload this session"));
+            }
             "notice" => {
                 assert_eq!(u["severity"], "warning");
                 assert_eq!(u["description"], warnings.pop().unwrap());
@@ -317,11 +321,16 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
             read(&mut h).await["params"]["update"]["stopReason"],
             "error"
         );
+        reload_warning(&mut h).await;
     }
 
     match group {
         0 | 2 | 6 => {
             let receipt = if group == 0 {
+                h.prompt(7, "key").await;
+                c.unseen().await;
+                h.changed(7).await;
+                h.reload(&mut c, "child", 8).await;
                 h.prompt(7, "key").await;
                 c.unseen().await;
                 let submit = c.call("session.submit").await;
@@ -598,6 +607,7 @@ async fn file_result_during_recovery(tracked: bool, image: bool) {
         c.event("main", changed("child", 11));
         c.switched("child").await;
         h.state("idle").await;
+        reload_warning(&mut h).await;
         c.frames.send(json!("fixture")).unwrap();
         assert_eq!(c.next_method().await, "reconnected");
         c.answer("session.attach", json!({"sequence":8})).await;
@@ -691,6 +701,7 @@ async fn missed_handoff(failed: bool, during_gap: bool) {
     c.event("main", changed("child", 11));
     c.switched("child").await;
     update(&mut h, "state_update").await;
+    reload_warning(&mut h).await;
     c.frames.send(json!("fixture")).unwrap();
     assert_eq!(c.next_method().await, "reconnected");
     c.answer("session.attach", json!({"sequence":8})).await;
@@ -1230,6 +1241,7 @@ async fn exit_before_batch(failed: bool, during_gap: bool) {
     c.event("main", changed("child", 11));
     c.switched("child").await;
     update(&mut h, "state_update").await;
+    reload_warning(&mut h).await;
     c.frames.send(json!("fixture")).unwrap();
     assert_eq!(c.next_method().await, "reconnected");
     c.answer("session.attach", json!({"sequence":15})).await;

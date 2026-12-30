@@ -316,7 +316,7 @@ async fn failed_close_or_cancel_on_another_branch_preserves_the_command_result()
             f.c.reject(&request, "busy");
             assert_eq!(f.h.answer(20).await["error"]["code"], -32001);
         } else {
-            let retry = redirect_during_compaction(&mut f.h, &mut f.c).await;
+            let retry = reload_during_compaction(&mut f.h, &mut f.c).await;
             f.c.reject(&retry, "input_blocked");
             assert!(f.h.answer(4).await["error"].is_object());
             f.h.cancel().await;
@@ -387,7 +387,7 @@ async fn a_late_summary_does_not_block_named_stops_or_another_branch() {
     c.ok(&stop, json!({"stopped":false}));
     c.event("main", turn("earlier", 10, Some("done")));
     h.state("idle").await;
-    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    let retry = reload_during_compaction(&mut h, &mut c).await;
     c.reject(&retry, "input_blocked");
     assert!(h.answer(4).await["error"].is_object());
     c.event("other", compacting(11));
@@ -561,5 +561,53 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         c.event("main", compacted(14, 10, "completed"));
         h.state("idle").await;
         h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn ownership_disconnect_does_not_resend_an_unscoped_compaction_stop() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    h.cancel().await;
+    let first = c.call("session.stop").await;
+    assert_eq!(
+        first["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.frames.send(json!("fixture")).unwrap();
+    c.attach("main").await;
+    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    assert!(collect_stops(&mut h, &mut c, 3).await.is_empty());
+    h.cancel().await;
+    assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
+    h.finish().await;
+}
+#[tokio::test]
+async fn ownership_shared_close_preserves_an_earlier_stop_only_for_the_same_compaction() {
+    for successor in [false, true] {
+        let mut f = Withdrawal::begin().await;
+        f.h.request(20, "session/close", json!({"sessionId":"session"}))
+            .await;
+        f.h.barrier(&mut f.c, 21).await;
+        if successor {
+            f.end();
+            f.c.event("main", turn("other", 17, None));
+            f.h.barrier(&mut f.c, 22).await;
+        }
+        f.release().await;
+        if !successor {
+            let stop = f.c.call("session.stop").await;
+            assert_eq!(
+                stop["params"],
+                json!({"sessionId":"session","branchId":"main"})
+            );
+            f.c.ok(&stop, json!({}));
+        }
+        f.c.directory("main").await;
+        f.c.clients(2).await;
+        assert_eq!(f.c.next_method().await, "session.detach");
+        assert!(f.h.answer(20).await["result"].is_object());
+        f.h.finish().await;
     }
 }

@@ -672,6 +672,7 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
         );
     }
     h.state("requires_action").await;
+    resume::reload_warning(&mut h).await;
     let child_form = h.frame().await;
     assert_eq!(child_form["method"], FORM, "{child_form}");
     assert_eq!(
@@ -1328,6 +1329,7 @@ async fn live_read_withdraws_before_switch_directory_verification() {
         &verify,
         json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":12,"state":"open"}]}),
     );
+    resume::reload_warning(&mut h).await;
     expect_no_frames(&mut h, &mut c, 15).await;
     h.finish().await;
 }
@@ -1440,6 +1442,7 @@ async fn finish_child_switch(mut h: Harness, mut c: Controls, read: Value) {
             break;
         }
     }
+    resume::reload_warning(&mut h).await;
     expect_no_frames(&mut h, &mut c, 17).await;
     h.finish().await;
 }
