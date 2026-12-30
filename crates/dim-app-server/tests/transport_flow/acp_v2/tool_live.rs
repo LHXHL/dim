@@ -1748,3 +1748,320 @@ async fn gated_admission_never_flashes_denied_and_delivers_side_branch_form_once
     server.shutdown();
     server.join().await.unwrap();
 }
+
+struct GatedExclusiveTools {
+    entered: Notify,
+    release: Notify,
+}
+
+impl ToolDriver for GatedExclusiveTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut def = dim_agent_capabilities::tool_registry::definition(
+            "slow_exclusive",
+            "Gated exclusive tool",
+            json!({"type": "object"}),
+        );
+        def.risk = Some("read".into());
+        vec![def]
+    }
+
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Exclusive
+    }
+
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                _ = self.release.notified() => Ok(ToolResult::text("exclusive done")),
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_tool_gates_following_question_across_acp_v2_reconnect() {
+    let store = Store::new();
+    let hook_home = temp_dir("acp-v2-exclusive-question-home-");
+    let platform = HostPlatform::from_facts(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "test",
+            reason: "test".into(),
+        })
+        .unwrap()
+        .with_home(hook_home.path()),
+    )
+    .unwrap();
+    let hook_sources = Arc::new(GatedHookSources::default());
+    let gate_deny = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_entered = Arc::new(Notify::new());
+    let hook_release = Arc::new(Notify::new());
+    {
+        let gate_deny = gate_deny.clone();
+        let hook_entered = hook_entered.clone();
+        let hook_release = hook_release.clone();
+        hook_sources
+            .callbacks
+            .lock()
+            .unwrap()
+            .push(HookCallbackRegistration {
+                id: 1,
+                plugin: "test-acp-exclusive-question-guard".into(),
+                event: CallbackHookEvent::PreToolUse,
+                matcher: Some("ask_user".into()),
+                timeout_ms: Some(10_000),
+                on_failure: OnFailure::Block,
+                lifetime: CancellationToken::new(),
+                callback: Arc::new(move |_event, _cancelled| {
+                    let gate_deny = gate_deny.clone();
+                    let hook_entered = hook_entered.clone();
+                    let hook_release = hook_release.clone();
+                    Box::pin(async move {
+                        if gate_deny.load(std::sync::atomic::Ordering::SeqCst) {
+                            hook_entered.notify_one();
+                            hook_release.notified().await;
+                            Ok(HookCallbackReply {
+                                decision: Some(HookCallbackDecision::Deny),
+                                reason: Some("blocked by PreToolUse".into()),
+                                ..HookCallbackReply::default()
+                            })
+                        } else {
+                            Ok(HookCallbackReply::default())
+                        }
+                    })
+                }),
+            });
+    }
+    let tools = Arc::new(GatedExclusiveTools {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let model = Arc::new(TurnBatchesModel::new(vec![
+        vec![
+            ToolCall {
+                id: "ex-1".into(),
+                name: "slow_exclusive".into(),
+                input: Default::default(),
+            },
+            question_call("q-eligible", "Proceed after exclusive?"),
+        ],
+        vec![
+            ToolCall {
+                id: "ex-2".into(),
+                name: "slow_exclusive".into(),
+                input: Default::default(),
+            },
+            question_call("q-denied", "Never open after exclusive?"),
+        ],
+    ]));
+    let sources_for_builder = hook_sources.clone();
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        move |builder| {
+            builder
+                .process_value(Arc::new(platform))
+                .session_value(Arc::new(HookSources::new(sources_for_builder)));
+            dim_agent_capabilities::hooks::install(builder);
+            dim_agent_questions::install(builder);
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["slow_exclusive", "ask_user"]),
+        json!(["slow_exclusive", "ask_user"]),
+    )
+    .await;
+
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    peer.peer.updates.clear();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 1"}]}),
+    )
+    .await;
+    within("slow_exclusive entered turn 1", tools.entered.notified()).await;
+    within("turn 1 pending body published", async {
+        loop {
+            let pending = native
+                .rpc(
+                    "session.question.pending",
+                    json!({"sessionId": sid, "branchId": "main"}),
+                )
+                .await;
+            if pending["result"]["batches"]
+                .as_array()
+                .is_some_and(|batches| !batches.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    peer.barrier().await;
+    assert_eq!(peer.states(), ["running"], "{:?}", peer.peer.updates);
+    assert!(
+        peer.requests.is_empty(),
+        "question behind gated exclusive tool must not open before eligible: {:?}",
+        peer.requests
+    );
+
+    let mut reconnected_while_gated = LivePeer::connect(&server).await;
+    reconnected_while_gated
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(
+        reconnected_while_gated.states(),
+        ["running"],
+        "{:?}",
+        reconnected_while_gated.peer.updates
+    );
+    reconnected_while_gated.barrier().await;
+    assert!(
+        reconnected_while_gated.requests.is_empty(),
+        "reconnecting while exclusive tool runs must not open queued question: {:?}",
+        reconnected_while_gated.requests
+    );
+    reconnected_while_gated.finish().await;
+
+    tools.release.notify_one();
+    let form = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-eligible\""))
+        })
+        .await;
+    peer.wait_state("requires_action").await;
+
+    let mut reconnected_when_eligible = LivePeer::connect(&server).await;
+    reconnected_when_eligible
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(
+        reconnected_when_eligible.states(),
+        ["requires_action"],
+        "{:?}",
+        reconnected_when_eligible.peer.updates
+    );
+    let reconnected_form = reconnected_when_eligible
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-eligible\""))
+        })
+        .await;
+    reconnected_when_eligible.barrier().await;
+    assert!(
+        reconnected_when_eligible.requests.is_empty(),
+        "reconnecting once eligible must emit exactly one form: {:?}",
+        reconnected_when_eligible.requests
+    );
+
+    reconnected_when_eligible
+        .respond(
+            &reconnected_form,
+            json!({"action": "accept", "content": {"q0": "Yes"}}),
+        )
+        .await;
+    peer.wait_cancel(&form["id"]).await;
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    reconnected_when_eligible.wait_state("idle").await;
+    reconnected_when_eligible.finish().await;
+
+    gate_deny.store(true, std::sync::atomic::Ordering::SeqCst);
+    peer.peer.updates.clear();
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 2"}]}),
+    )
+    .await;
+    within("slow_exclusive entered turn 2", tools.entered.notified()).await;
+    within("PreToolUse entered turn 2", hook_entered.notified()).await;
+    peer.barrier().await;
+    assert_eq!(peer.states(), ["running"], "{:?}", peer.peer.updates);
+    assert!(peer.requests.is_empty());
+
+    tools.release.notify_one();
+    within("ex-2 ended while q-denied still gated", async {
+        loop {
+            let live = read_live_snapshot(&mut native, &sid, "main").await;
+            let ex2_ended = live.batch.as_ref().is_some_and(|batch| {
+                batch
+                    .calls
+                    .iter()
+                    .any(|call| call.call_id == "ex-2" && call.phase == ToolLivePhase::Ended)
+            });
+            if ex2_ended {
+                assert!(live.waiting.is_empty());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let mut reconnected_while_denied_gated = LivePeer::connect(&server).await;
+    reconnected_while_denied_gated
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    reconnected_while_denied_gated.barrier().await;
+    assert!(
+        reconnected_while_denied_gated.requests.is_empty(),
+        "reconnecting while denied question is gated must not emit form: {:?}",
+        reconnected_while_denied_gated.requests
+    );
+    assert!(
+        !reconnected_while_denied_gated
+            .states()
+            .contains(&"requires_action"),
+        "{:?}",
+        reconnected_while_denied_gated.peer.updates
+    );
+
+    hook_release.notify_one();
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    peer.barrier().await;
+    assert!(
+        peer.requests.is_empty(),
+        "denied question after exclusive tool must never flash a form: {:?}",
+        peer.requests
+    );
+    assert!(
+        !peer.states().contains(&"requires_action"),
+        "denied question after exclusive tool must never flash requires_action: {:?}",
+        peer.peer.updates
+    );
+    reconnected_while_denied_gated.wait_state("idle").await;
+    reconnected_while_denied_gated.barrier().await;
+    assert!(reconnected_while_denied_gated.requests.is_empty());
+    assert!(
+        !reconnected_while_denied_gated
+            .states()
+            .contains(&"requires_action")
+    );
+    reconnected_while_denied_gated.finish().await;
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
