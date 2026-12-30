@@ -1731,6 +1731,7 @@ fn cut_window<'a>(
 }
 
 struct Pin {
+    source: Option<Message>,
     entry: usize,
     id: String,
     message: Message,
@@ -1841,6 +1842,7 @@ impl<'a> Retention<'a> {
                 }
                 let text = message_text(&entry.message);
                 (!text.is_empty()).then(|| Pin {
+                    source: None,
                     entry: index + 1,
                     id: entry.event_id.clone(),
                     message: Message::text(Role::Assistant, text),
@@ -1908,7 +1910,16 @@ impl<'a> Retention<'a> {
                 match &row.event.kind {
                     EventKind::InputMessage(input) => {
                         if let Some(message) = input.user.as_ref().and_then(operator_message) {
-                            inputs.insert(row.event.id.clone(), message);
+                            let source = input.blocks.first().and_then(|block| {
+                                input.submission_id.as_ref()?;
+                                let InputBlock::Raw { text, .. } = block;
+                                matches!(
+                                    markup::element(text),
+                                    Some("dim-scheduler" | "dim-workflow")
+                                )
+                                .then(|| Message::text(Role::User, text))
+                            });
+                            inputs.insert(row.event.id.clone(), (message, source));
                         }
                     }
                     EventKind::ToolResult(data) if tools.contains_key(row.event.id.as_str()) => {
@@ -1957,30 +1968,72 @@ impl<'a> Retention<'a> {
             }
         }
         effects.sort_by_key(|(entry, _, _)| *entry);
+        let active_start = if let Some(turn) = &step.turn_id
+            && inputs.values().any(|(_, source)| source.is_some())
+        {
+            let query = newest_chain(
+                Some("turn/start"),
+                view.through,
+                Some(QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.turn_id".into(),
+                    },
+                    values: vec![turn.as_str().into()],
+                }),
+                QuerySelect::Events,
+            );
+            let QueryOutput::Events { events } = policy
+                .timeline
+                .query(query)
+                .await
+                .map_err(|e| HostError::failed(e.to_string()))?
+                .result
+            else {
+                unreachable!("turn start")
+            };
+            events.first().map(|row| row.position.clone())
+        } else {
+            None
+        };
+        let same_turn = step.turn_id.is_some()
+            && view
+                .reused_compaction
+                .as_ref()
+                .or_else(|| view.context.compaction())
+                .is_some_and(|data| data.turn_id == step.turn_id);
         let mut pins = Vec::new();
         for (id, message) in prior_pins(view) {
             let saved = match message.role {
-                Role::User => inputs.remove(id),
-                Role::Assistant if latest.is_none() => Some(message.clone()),
+                Role::User => inputs
+                    .remove(id)
+                    .filter(|(_, source)| source.is_none() || same_turn),
+                Role::Assistant if latest.is_none() => Some((message.clone(), None)),
                 _ => None,
             };
-            if let Some(message) = saved {
+            if let Some((message, source)) = saved {
                 pins.push(Pin {
                     entry: 0,
                     id: id.into(),
                     message,
+                    source,
                 });
             }
         }
         for (index, entry) in view.history.iter().enumerate() {
             if entry.operator
                 && let Some(id) = &entry.input_id
-                && let Some(message) = inputs.remove(id)
+                && let Some((message, source)) = inputs.remove(id)
+                && (source.is_none()
+                    || active_start.as_ref().is_some_and(|start| {
+                        start.branch_id == entry.position.branch_id
+                            && start.sequence <= entry.position.sequence
+                    }))
             {
                 pins.push(Pin {
                     entry: index + 1,
                     id: id.clone(),
                     message,
+                    source,
                 });
             }
         }
@@ -2075,11 +2128,17 @@ impl<'a> Retention<'a> {
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
             let cost = self.cost(&pin.message);
+            let source = pin.source.as_ref().map_or(0., |source| self.cost(source));
             let share = if reply && ids.is_empty() && pins.len() > 1 {
-                let user = self.cost(&pins[pins.len() - 2].message);
+                let previous = &pins[pins.len() - 2];
+                let user = self.cost(&previous.message)
+                    + previous
+                        .source
+                        .as_ref()
+                        .map_or(0., |source| self.cost(source));
                 remaining - user
             } else {
-                remaining
+                remaining - source
             };
             let message = if cost <= share {
                 pin.message.clone()
@@ -2095,6 +2154,11 @@ impl<'a> Retention<'a> {
             remaining -= self.cost(&message);
             ids.push(pin.id.clone());
             messages.push(message);
+            if let Some(marker) = &pin.source {
+                remaining -= source;
+                ids.push(pin.id.clone());
+                messages.push(marker.clone());
+            }
             if remaining <= 0. {
                 break;
             }

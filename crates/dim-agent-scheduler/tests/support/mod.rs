@@ -153,6 +153,15 @@ async fn start_impl(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
+    serve_scheduler(home, builder, defaults, publication_hold).await
+}
+
+pub async fn serve_scheduler(
+    home: &Path,
+    mut builder: AgentBuilder,
+    defaults: SessionConfig,
+    publication_hold: Option<Arc<dim_app_server::PublicationHold>>,
+) -> RunningServer {
     let holds = Arc::new(dim_agent_scheduler::testing::Holds::default());
     HOLDS.lock().unwrap().push((home.to_owned(), holds.clone()));
     dim_agent_scheduler::install_with_testing(
