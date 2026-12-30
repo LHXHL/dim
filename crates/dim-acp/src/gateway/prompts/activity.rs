@@ -749,11 +749,6 @@ impl Session {
         } else {
             view
         };
-        if let tools::View::Switching(branch) = view
-            && let EventContent::TurnEnd(end) = &event.content
-        {
-            self.v2.tools.hold_end(branch, &end.turn_id, &end.outcome);
-        }
         let before = self.background();
         let mut updates = self.v2.tools.event(
             &self.projection.branch,

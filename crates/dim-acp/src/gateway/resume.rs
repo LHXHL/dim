@@ -426,7 +426,6 @@ pub(super) struct Delivery {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Exit {
     Partial,
-    PendingSwitch,
     Replay,
     Switch,
     Live,
@@ -3085,12 +3084,7 @@ impl Gateway {
         }
         let (requests, member_approvals) = self.drain_held(id, held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
-            let exit = if s.v2.switch_pending {
-                Exit::PendingSwitch
-            } else {
-                Exit::Partial
-            };
-            for update in s.reconcile_v2(exit) {
+            for update in s.reconcile_v2(Exit::Partial) {
                 s.publish_update(&self.cx, &self.outbox, Encoded::new(id, update)?)?;
             }
             if partial

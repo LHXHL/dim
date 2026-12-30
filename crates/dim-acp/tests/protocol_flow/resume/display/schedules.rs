@@ -1478,7 +1478,7 @@ async fn switch_back_waits_for_write_history_before_closing_the_turn() {
 }
 
 #[tokio::test]
-async fn second_disconnect_keeps_the_turn_end_until_the_new_branch_is_ready() {
+async fn owning_history_survives_a_second_disconnect_and_a_third_branch() {
     let (mut h, mut c) = open(false).await;
     let id = open_command(&mut h, &c).await;
     c.frames.send(json!("fixture")).unwrap();
@@ -1498,6 +1498,32 @@ async fn second_disconnect_keeps_the_turn_end_until_the_new_branch_is_ready() {
     c.frames.send(json!("replacement")).unwrap();
     assert_eq!(c.next_method().await, "reconnected");
     c.attach("third").await;
+    c.event("third", turn("other", 9, None));
+    let third = updates_until(&mut h, |u| u["state"] == "running").await;
+    assert!(third.iter().all(|u| u["toolCallId"] != id), "{third:?}");
+    c.event("main", changed("main", 15));
+    let read = c.call("session.turn.get").await;
+    c.ok(
+        &read,
+        json!({"branchId":"main","through":15,
+        "turn":{"turnId":"turn","sequence":13,"ended":true}}),
+    );
+    c.answer("session.history", json!({"turnStart":9})).await;
+    let scan = lookup_page(&mut c, 15).await;
+    let before = drain_updates(&mut h, &mut c).await;
+    assert!(before.iter().all(|u| u["toolCallId"] != id), "{before:?}");
+    c.ok(
+        &scan,
+        page(
+            15,
+            json!([
+                command_call(),
+                turn("turn", 13, Some("done")),
+                changed("main", 15)
+            ]),
+        ),
+    );
+    c.directory("main").await;
     let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
     updates.extend(drain_updates(&mut h, &mut c).await);
     let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
@@ -2104,7 +2130,7 @@ async fn child_live_resume_and_late_exit_keep_hidden_parent_work_off_screen() {
 }
 
 #[tokio::test]
-async fn interrupted_end_survives_a_missed_turn_boundary_on_another_branch() {
+async fn owning_history_defers_a_missed_turn_boundary_through_child_replay_until_close() {
     let (mut h, mut c) = open(false).await;
     let id = open_command(&mut h, &c).await;
     c.frames.send(json!("fixture")).unwrap();
@@ -2114,9 +2140,13 @@ async fn interrupted_end_survives_a_missed_turn_boundary_on_another_branch() {
     assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
     c.event("main", turn("next", 15, None));
     let updates = drain_updates(&mut h, &mut c).await;
-    assert_eq!(updates.len(), 1, "{updates:?}");
-    assert_eq!(updates[0]["toolCallId"], id);
-    assert_eq!(updates[0]["status"], "cancelled");
+    assert!(updates.iter().all(|u| u["toolCallId"] != id), "{updates:?}");
+    h.reload(&mut c, "child", 8).await;
+    close_externally(&c);
+    let updates = drain_updates(&mut h, &mut c).await;
+    let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+    assert_eq!(cards.len(), 1, "{updates:?}");
+    assert_eq!(cards[0]["status"], "cancelled");
     h.finish().await;
 }
 
@@ -3183,6 +3213,99 @@ async fn stale_attach_cursor_uses_the_directory_for_interrupted_calls() {
         assert!(h.answer(4).await["result"].is_object());
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn owning_history_waits_for_main_after_a_buffered_end() {
+    for during_switch in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        let write = step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+        );
+        c.event("main", write.clone());
+        let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.answer("session.attach", json!({"sequence":12})).await;
+        c.directory("child").await;
+        let read = c.call("session.turn.get").await;
+        let end = turn("turn", 13, Some("done"));
+        if during_switch {
+            c.event("main", end.clone());
+        }
+        c.ok(&read, json!({"branchId":"child","through":8,"turn":null}));
+        c.answer("session.history", page(8, json!([]))).await;
+        c.directory("child").await;
+        let mut prior = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+        if !during_switch {
+            c.event("main", end.clone());
+        }
+        prior.extend(drain_updates(&mut h, &mut c).await);
+        assert!(prior.iter().all(|u| u["toolCallId"] != id), "{prior:?}");
+        c.event("main", changed("main", 14));
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":14,
+                "turn":{"turnId":"turn","sequence":13,"ended":true}}),
+        )
+        .await;
+        c.answer("session.history", json!({"turnStart":9})).await;
+        let scan = lookup_page(&mut c, 14).await;
+        assert_eq!(scan["params"]["after"], 9);
+        assert!(
+            drain_updates(&mut h, &mut c)
+                .await
+                .iter()
+                .all(|u| u["toolCallId"] != id)
+        );
+        let mut saved = result(11, json!("saved"), false);
+        let hunks = "@@ -0,0 +1 @@\n+saved\n";
+        saved["data"]["results"][0]["result"]["structuredContent"] =
+            json!({"fileChange":{"path":"/remote/note","operation":"add","hunks":hunks}});
+        c.ok(
+            &scan,
+            page(
+                14,
+                json!([write, saved, changed("child", 12), end, changed("main", 14)]),
+            ),
+        );
+        c.directory("main").await;
+        let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        let mut cards = updates.iter().filter(|u| u["toolCallId"] == id);
+        let done = cards.next().unwrap();
+        assert_eq!(done["status"], "completed");
+        assert!(
+            done["content"][1]["patch"]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(hunks)
+        );
+        assert!(cards.next().is_none(), "{updates:?}");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn owning_history_keeps_uninterrupted_off_branch_ends_immediate() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    c.event("main", turn("turn", 12, Some("done")));
+    assert_eq!(
+        drain_updates(&mut h, &mut c).await,
+        [json!({
+            "sessionUpdate":"tool_call_update","toolCallId":id,"status":"cancelled"
+        })]
+    );
+    h.finish().await;
 }
 
 async fn refresh_compaction(after_replay: bool, outcome: Option<&str>) {
