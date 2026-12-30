@@ -243,6 +243,7 @@ const V2_REQUIRED_FEATURES: &[&str] = &[
     "session.history.latestTurn",
     "session.input.acrossBranches",
     "session.stop.turnId",
+    "session.stop.submissionId",
     dim_agent_types::TOOL_LIVE_FEATURE,
     "session.submit.requireDefault",
     "session.branches",
@@ -2461,7 +2462,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         session.removal = Some(Removal::Requested);
-                        session.v2.close();
+                        session.v2.close(&session.projection);
                         for (queued, reply) in session.v2.after_fork.drain(..) {
                             let error = if reply.cancellation().is_cancelled() {
                                 Error::request_cancelled()
