@@ -1762,6 +1762,12 @@ impl Encoded {
         Self::build(id, update, false)
     }
 
+    fn open(id: &str, record: prompts::tools::Record, ancestor: bool) -> Result<Self, Error> {
+        let mut data = Self::new(id, Update::ToolCallUpdate(record.call.clone()))?;
+        data.open = Some((Box::new(record), ancestor));
+        Ok(data)
+    }
+
     fn child(id: &str, update: Update) -> Result<Self, Error> {
         Self::build(id, update, true)
     }
@@ -2183,9 +2189,9 @@ impl Replay {
             publisher.flush(id, &s.projection, &mut queue, true).await?;
             let ancestor = index != chain.current();
             for record in s.v2.tools.finish_replay() {
-                let mut data = Encoded::new(id, Update::ToolCallUpdate(record.call.clone()))?;
-                data.open = Some((Box::new(record), ancestor));
-                publisher.send(id, data, None).await?;
+                publisher
+                    .send(id, Encoded::open(id, record, ancestor)?, None)
+                    .await?;
             }
             if ancestor {
                 for update in s.cancel_active_compactions("Cancelled: branch ended") {
@@ -3052,8 +3058,20 @@ impl Gateway {
         Ok(())
     }
 
-    async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
+    async fn release_held(&mut self, id: &str, mut held: Held) -> Result<(), Error> {
         let partial = held.replayed.is_some();
+        if let Some(shown) = &mut held.replayed
+            && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+        {
+            for record in s.v2.tools.missing_background(shown) {
+                Encoded::open(id, record, false)?.publish(
+                    &self.cx,
+                    &self.outbox,
+                    Some(s),
+                    Some(shown),
+                )?;
+            }
+        }
         let (requests, member_approvals) = self.drain_held(id, held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             let exit = if s.v2.switch_pending {

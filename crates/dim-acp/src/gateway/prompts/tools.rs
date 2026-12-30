@@ -367,6 +367,21 @@ impl Tools {
             .collect()
     }
 
+    pub(in crate::gateway) fn missing_background(&self, shown: &resume::Shown) -> Vec<Record> {
+        self.records
+            .iter()
+            .filter(|(id, r)| {
+                r.task.is_some()
+                    && !r.exited
+                    && !r.deferred
+                    && !terminal(&r.call)
+                    && shown.card(id).is_none()
+                    && shown.listed(&r.call)
+            })
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
     pub(in crate::gateway) fn begin_replay(&mut self) {
         self.replay = true;
     }
@@ -640,8 +655,6 @@ impl Tools {
             if r.deferred || (r.exited && !terminal(&r.call)) {
                 continue;
             }
-            let listed = matches!(exit, resume::Exit::Partial | resume::Exit::PendingSwitch)
-                && shown.listed(&r.call);
             if !terminal(&r.call)
                 && (exit == resume::Exit::Live && (current || visible.is_some())
                     || exit == resume::Exit::Switch && current && turn == Some(&r.turn))
@@ -654,7 +667,6 @@ impl Tools {
                     updates.push(Update::ToolCallUpdate(patch));
                 }
             } else if (current && (!terminal(&r.call) || exit == resume::Exit::Close))
-                || listed
                 || terminal(&r.call) && shown.tools.contains_key(id)
             {
                 updates.push(Update::ToolCallUpdate(r.call.clone()));

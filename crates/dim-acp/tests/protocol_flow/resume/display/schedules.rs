@@ -2509,3 +2509,53 @@ async fn hidden_tool_image_restores_the_card_when_the_read_finishes() {
     assert!(drain_updates(&mut h, &mut c).await.is_empty());
     h.finish().await;
 }
+
+#[tokio::test]
+async fn partial_child_replay_restores_the_parent_before_held_state() {
+    for cancel in [false, true] {
+        let (mut h, mut c, id) = detached_command(false).await;
+        c.event("main", changed("child", 14));
+        c.switched("child").await;
+        reload_warning(&mut h).await;
+        h.request(3, "session/resume", replay()).await;
+        c.answer("session.attach", json!({})).await;
+        c.answer(
+            "session.branches",
+            json!({"defaultBranchId":"child","branches":[
+                {"branchId":"main","state":"open","head":14},
+                {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":8}
+            ]}),
+        )
+        .await;
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer(
+            "session.history",
+            json!({"through":8,"nextAfter":2,"done":false,
+            "events":[message("early",1),terminal("early",2,"applied")]}),
+        )
+        .await;
+        update(&mut h, "user_message").await;
+        let tail = c.call("session.history").await;
+        c.event("child", turn("next", 9, None));
+        h.barrier(&mut c, 4).await;
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&tail, "storage_failed");
+        }
+        assert!(h.answer(3).await["error"].is_object());
+        let card = update(&mut h, "tool_call_update").await;
+        assert_eq!(card["toolCallId"], id);
+        assert_eq!(card["status"], "in_progress");
+        assert_eq!(card["rawInput"]["command"], "build");
+        let running = update(&mut h, "state_update").await;
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["background"][0]["toolCallId"], id);
+        c.event("child", turn("next", 10, Some("done")));
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["background"], running["background"]);
+        h.finish().await;
+    }
+}
