@@ -1,5 +1,5 @@
 {
   "name": "plugin-authoring",
-  "description": "A Skill that teaches the agent to write and install a TypeScript Dim plugin",
+  "description": "Skills for authoring, porting, validating, and debugging Dim plugins",
   "skills": "skills"
 }
