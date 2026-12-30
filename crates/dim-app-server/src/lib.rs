@@ -103,6 +103,7 @@ pub struct ServerConfig {
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
     pub mcp_disable_local_stdio: bool,
+    pub mcp_max_inline_text_bytes: usize,
     pub code_mode: Option<dim_codemode::CodeModeConfig>,
     pub peer_id: Option<String>,
     pub expose_env: Option<String>,
@@ -165,6 +166,7 @@ impl Default for ServerConfig {
             plugin_files: None,
             plugin_tools: true,
             mcp_disable_local_stdio: false,
+            mcp_max_inline_text_bytes: mcp::DEFAULT_MAX_INLINE_TEXT_BYTES,
             code_mode: None,
             peer_id: None,
             expose_env: None,
@@ -860,6 +862,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if config.idle_unload_after.is_zero() {
         return Err(ServerError::Configuration(
             "the idle unload grace period must be positive".into(),
+        ));
+    }
+    if config.mcp_max_inline_text_bytes == 0 {
+        return Err(ServerError::Configuration(
+            "mcp_max_inline_text_bytes must be positive".into(),
         ));
     }
     if let Some(code_mode) = &config.code_mode {
@@ -1635,13 +1642,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         let mcp_platform_home = platform_home.clone();
+        let mcp_max_inline_text_bytes = config.mcp_max_inline_text_bytes;
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
                     mcp::McpPlugin::new(names, home_root)?
-                        .with_platform_home(mcp_platform_home.clone()),
+                        .with_platform_home(mcp_platform_home.clone())
+                        .with_max_inline_text_bytes(mcp_max_inline_text_bytes),
                 ))
             },
         )?);

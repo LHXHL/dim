@@ -1070,7 +1070,9 @@ impl McpServer {
             .call_result_inner(name, arguments, origin, cancel)
             .await
             .map_err(ViewFailure::error)?;
-        if let Some(structured) = &answer.structured_content {
+        if let Some(structured) = &answer.structured_content
+            && !content_contains_structured(&answer.content, structured)
+        {
             answer.content.push(ToolContentBlock::Text {
                 text: serde_json::Value::Object(structured.clone()).to_string(),
             });
@@ -1634,6 +1636,20 @@ impl McpServer {
         task.await
             .map_err(|_| refused(McpServerError::RequestFailed))?
     }
+}
+
+fn content_contains_structured(blocks: &[ToolContentBlock], structured: &JsonObject) -> bool {
+    blocks.iter().any(|block| match block {
+        ToolContentBlock::Text { text } => {
+            let trimmed = text.trim();
+            trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && serde_json::from_str::<JsonObject>(trimmed)
+                    .ok()
+                    .is_some_and(|object| object == *structured)
+        }
+        ToolContentBlock::Image { .. } => false,
+    })
 }
 
 fn http_configuration(
