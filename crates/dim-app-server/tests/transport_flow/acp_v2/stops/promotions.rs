@@ -532,6 +532,50 @@ async fn shared_close_stops_both_promotions_before_detaching() {
     promoted_pair(Action::Close).await;
 }
 
+#[tokio::test]
+async fn shared_close_stops_three_promotions_with_replies_in_reverse_order() {
+    let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
+    let from = f.session().sequence("main").unwrap();
+    let mut ids = Vec::new();
+    let mut promoted = Vec::new();
+    for text in [
+        "cancelled-prompt-a",
+        "cancelled-prompt-b",
+        "cancelled-prompt-c",
+    ] {
+        let (sid, mid) = queue_and_promote(&mut f, &mut relay, &mut other, text).await;
+        ids.push(sid);
+        promoted.push(mid);
+    }
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    for (i, first) in ids.iter().enumerate() {
+        let mut batch = Vec::new();
+        for _ in &ids[i..] {
+            batch.push(relay.next("session.stop").await);
+        }
+        for sid in ids[i..].iter().rev() {
+            let index = batch
+                .iter()
+                .position(|(frame, _)| frame["params"]["submissionId"] == *sid)
+                .unwrap();
+            let outcome = if sid == first { "turnStopped" } else { "none" };
+            answer_stop(&mut relay, batch.remove(index), sid, outcome).await;
+        }
+    }
+    assert!(f.peer.reply(close).await["result"].is_object());
+    gate.proceed.notify_one();
+    settled("compaction complete", f.session().idle("main"))
+        .await
+        .unwrap();
+    check_other_turn(&mut f, &mut other, from, false, &promoted).await;
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reversed_request_cancellations_stop_both_promotions() {
     promoted_pair(Action::Requests).await;
