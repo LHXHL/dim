@@ -79,6 +79,12 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    LiveRead(
+        String,
+        u64,
+        dim_agent_types::ToolLiveSnapshot,
+        tokio::sync::oneshot::Sender<()>,
+    ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
@@ -237,6 +243,7 @@ const V2_REQUIRED_FEATURES: &[&str] = &[
     "session.history.latestTurn",
     "session.input.acrossBranches",
     "session.stop.turnId",
+    "session.stop.submissionId",
     dim_agent_types::TOOL_LIVE_FEATURE,
     "session.submit.requireDefault",
     "session.branches",
@@ -270,7 +277,6 @@ pub(crate) struct Prepared {
     title_revision: u64,
     title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
-    live: prompts::Live,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
@@ -423,6 +429,12 @@ enum Preparation {
     Load,
     Resume,
 }
+struct LiveReads {
+    incoming: mpsc::Sender<Incoming>,
+    generation: u64,
+    token: u64,
+}
+
 struct Loading {
     preparation: u64,
     mcp_added: bool,
@@ -1082,6 +1094,14 @@ impl Gateway {
         }
     }
 
+    fn live_reads(&self, token: u64) -> LiveReads {
+        LiveReads {
+            incoming: self.incoming.clone(),
+            generation: self.rpc.generation(),
+            token,
+        }
+    }
+
     fn spawn(&self, future: impl Future<Output = Work> + Send + 'static) {
         self.spawn_generation(self.rpc.generation(), future);
     }
@@ -1489,7 +1509,8 @@ impl Gateway {
                 previous,
             }),
         );
-        self.spawn(async move {
+        let reads = self.live_reads(preparation);
+        self.spawn_generation(reads.generation, async move {
             let result = async {
                 let (attached, directory) = attach_history(
                     &rpc,
@@ -1499,8 +1520,16 @@ impl Gateway {
                     route_admission,
                 )
                 .await?;
-                let prepared =
-                    read_history(&rpc, &id, attached, directory, None, goals, v2).await?;
+                let prepared = read_history(
+                    &rpc,
+                    &id,
+                    attached,
+                    directory,
+                    None,
+                    goals,
+                    v2.then_some(&reads),
+                )
+                .await?;
                 mcp.ensure(&id).await?;
                 Ok(prepared)
             }
@@ -2433,7 +2462,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         session.removal = Some(Removal::Requested);
-                        session.v2.close();
+                        session.v2.close(&session.projection);
                         for (queued, reply) in session.v2.after_fork.drain(..) {
                             let error = if reply.cancellation().is_cancelled() {
                                 Error::request_cancelled()
@@ -3098,6 +3127,12 @@ impl Gateway {
         }
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
+            Work::LiveRead(id, token, snapshot, ack) => {
+                if self.current_live_read(&id, token) {
+                    self.apply_tool_live(&id, snapshot)?;
+                }
+                let _ = ack.send(());
+            }
             Work::Switched(id, token, result) => return self.switched(id, token, result).await,
             Work::MemberApprovalDetail(ready) => return self.dispatch_member_approval(ready),
             Work::Resumed(id, token, result) => return self.finish_resume(id, token, result).await,
@@ -3617,11 +3652,7 @@ impl Gateway {
                                 self.title(&id, title, title_revision, title_source).await?;
                             }
                         }
-                        let mut live = prepared.live;
-                        for snapshot in loading.live.into_snapshots() {
-                            live.accept(snapshot);
-                        }
-                        self.apply_live_set(&id, live);
+                        self.apply_live_set(&id, loading.live);
                         for (method, params) in loading.buffered {
                             self.notice(method, params).await?;
                         }
@@ -4675,10 +4706,6 @@ impl Gateway {
     async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
         let id = params.get("sessionId").and_then(Value::as_str);
         if let Some(Slot::Loading(loading)) = id.and_then(|id| self.sessions.get_mut(id)) {
-            if self.protocol == ProtocolVersion::V2 && rpc::is_tool_live_notice(&method, &params) {
-                loading.live.accept(decode_native(params["data"].clone())?);
-                return Ok(());
-            }
             if loading.buffered.len() >= 256 {
                 return Err(Error::new(-32001, "Native replay buffer overflow"));
             }
@@ -4740,9 +4767,7 @@ impl Gateway {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && s.v2.hold_switch(&method, &params)?
             {
-                if !rpc::is_tool_live_notice(&method, &params) {
-                    self.questions(id);
-                }
+                self.questions(id);
                 return Ok(());
             }
         }
@@ -4896,12 +4921,6 @@ impl Gateway {
                         title.title_source,
                     )
                     .await?;
-                } else if self.protocol == ProtocolVersion::V2
-                    && notice.source == dim_agent_types::TOOL_LIVE_NOTICE_SOURCE
-                    && notice.kind == dim_agent_types::TOOL_LIVE_NOTICE_KIND
-                {
-                    let snapshot: dim_agent_types::ToolLiveSnapshot = decode_native(notice.data)?;
-                    self.apply_tool_live(&notice.session_id, snapshot)?;
                 }
             }
             _ => {}
@@ -5177,7 +5196,7 @@ impl Gateway {
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
                     let prepared =
-                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, false)
+                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, None)
                             .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
@@ -5713,62 +5732,60 @@ impl Gateway {
         });
     }
 
-    fn apply_live_set(&mut self, id: &str, live: prompts::Live) -> bool {
+    fn apply_live_set(&mut self, id: &str, live: prompts::Live) {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
-            return false;
+            return;
         };
-        let mut changed = Vec::new();
+        let mut changed = false;
         for snapshot in live.into_snapshots() {
-            let branch = snapshot.branch_id.clone();
-            if session.adopt_tool_live(snapshot) {
-                changed.push(branch);
+            changed |= session.adopt_tool_live(snapshot);
+        }
+        if changed {
+            self.revoke_withdrawn(id);
+        }
+    }
+
+    fn revoke_withdrawn(&mut self, id: &str) {
+        let (session, held) = match self.sessions.get_mut(id) {
+            Some(Slot::Ready(s)) => (&mut **s, self.resumes.get(id).map(|p| &p.held.live)),
+            Some(Slot::Loading(loading)) => {
+                let Some(previous) = loading.previous.as_deref_mut() else {
+                    return;
+                };
+                (previous, Some(&loading.live))
             }
-        }
-        if changed.is_empty() {
-            return false;
-        }
-        if self.protocol == ProtocolVersion::V2
-            && session
+            None => return,
+        };
+        if self.protocol != ProtocolVersion::V2
+            || !session
                 .config
                 .methods
                 .contains(dim_agent_types::TOOL_LIVE_FEATURE)
         {
-            let mut withdrawn = Vec::new();
-            self.interactions.retain(|_, interaction| {
-                if interaction.session == id
-                    && changed.iter().any(|branch| branch == &interaction.branch)
-                    && let Some((request_id, call_id)) = &interaction.question
-                    && !session
-                        .v2
-                        .live
-                        .waiting_contains(&interaction.branch, request_id, call_id)
-                {
-                    interaction.token.cancel();
-                    withdrawn.push((
-                        interaction.branch.clone(),
-                        request_id.clone(),
-                        call_id.clone(),
-                    ));
-                    return false;
-                }
-                true
-            });
-            for (branch, request_id, call_id) in withdrawn {
-                let call = session
-                    .questions
-                    .calls()
-                    .find(|call| {
-                        call.branch_id == branch
-                            && call.request_id == request_id
-                            && call.call_id == call_id
-                    })
-                    .cloned();
-                if let Some(call) = call {
-                    session.questions.remove(&call);
-                }
-            }
+            return;
         }
-        true
+        let held = held.or_else(|| session.v2.switching.as_ref().map(|sw| &sw.held.live));
+        self.interactions.retain(|_, interaction| {
+            let Some((request, call)) = &interaction.question else {
+                return true;
+            };
+            let branch = &interaction.branch;
+            if interaction.session != id
+                || session.v2.live.waiting_status(held, branch, request, call) != Some(false)
+            {
+                return true;
+            }
+            interaction.token.cancel();
+            let pending = session
+                .questions
+                .calls()
+                .find(|q| &q.branch_id == branch && &q.request_id == request && &q.call_id == call)
+                .cloned();
+            if let Some(pending) = pending {
+                session.questions.remove(&pending);
+            }
+            false
+        });
     }
 
     fn apply_tool_live(
@@ -5776,13 +5793,26 @@ impl Gateway {
         id: &str,
         snapshot: dim_agent_types::ToolLiveSnapshot,
     ) -> Result<(), Error> {
-        let mut live = prompts::Live::default();
-        live.accept(snapshot);
-        if !self.apply_live_set(id, live) {
-            return Ok(());
+        let held = match (self.resumes.get_mut(id), self.sessions.get_mut(id)) {
+            (Some(pending), _) => &mut pending.held.live,
+            (_, Some(Slot::Loading(loading))) => &mut loading.live,
+            (_, Some(Slot::Ready(session))) => match &mut session.v2.switching {
+                Some(switch) if switch.closed() => return Ok(()),
+                Some(switch) => &mut switch.held.live,
+                None => {
+                    if session.adopt_tool_live(snapshot) {
+                        self.revoke_withdrawn(id);
+                        self.interaction_state(id)?;
+                        self.questions(id);
+                    }
+                    return Ok(());
+                }
+            },
+            (_, None) => return Ok(()),
+        };
+        if held.accept(snapshot).is_some() {
+            self.revoke_withdrawn(id);
         }
-        self.interaction_state(id)?;
-        self.questions(id);
         Ok(())
     }
 
@@ -5808,18 +5838,11 @@ impl Gateway {
                 .config
                 .methods
                 .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        let held = session.v2.switching.as_ref().map(|sw| &sw.held.live);
         let calls: Vec<_> = session
             .questions
             .calls()
-            .filter(|call| {
-                !live_questions
-                    || session.v2.live.is_waiting(call)
-                        && !session
-                            .v2
-                            .switching
-                            .as_ref()
-                            .is_some_and(|sw| sw.held.live.withdraws(&session.v2.live, call))
-            })
+            .filter(|call| !live_questions || session.v2.live.is_waiting(call, held))
             .cloned()
             .collect();
         for call in calls {
@@ -6168,7 +6191,7 @@ impl Gateway {
     pub(crate) async fn run(
         mut self,
         mut incoming: mpsc::Receiver<Incoming>,
-        mut native: mpsc::Receiver<Native>,
+        mut native: rpc::NativeReceiver,
     ) -> Result<(), Error> {
         let cx = self.cx.clone();
         let stop = self.stop.clone();
@@ -6204,8 +6227,7 @@ impl Gateway {
                         }
                         Some(Incoming::Notification(notification)) => self.cancel(notification)?,
                         Some(Incoming::Work(generation, work)) => {
-                            for _ in 0..native.len() {
-                                let Ok(message) = native.try_recv() else { break };
+                            for message in native.pending() {
                                 self.handle_native(Some(message)).await?;
                             }
                             self.work(generation, *work).await?;
@@ -6239,6 +6261,9 @@ impl Gateway {
     async fn handle_native(&mut self, message: Option<Native>) -> Result<(), Error> {
         match message {
             Some(Native::Notice { method, params }) => self.notice(method, params).await?,
+            Some(Native::ToolLive { session, snapshot }) => {
+                self.apply_tool_live(&session, snapshot)?
+            }
             Some(Native::Lost)
                 if self.provider_routes_used || self.pending_provider_routes != 0 =>
             {
@@ -6760,7 +6785,7 @@ async fn read_history(
     directory: Option<dim_client::wire::BranchDirectory>,
     ancestor_deadline: Option<tokio::time::Instant>,
     goals: bool,
-    v2: bool,
+    live_reads: Option<&LiveReads>,
 ) -> Result<Prepared, Error> {
     let grantable = attached
         .origin
@@ -7030,7 +7055,7 @@ async fn read_history(
     let output = turn.output;
     let turn = turn.turn.filter(|t| !t.ended);
     let goal = if goals && config.methods.contains("session.goal.get") {
-        if v2 {
+        if live_reads.is_some() {
             read_goal_optional(rpc, id, &conversation, through).await
         } else {
             read_goal(rpc, id, &conversation, through).await.ok()
@@ -7038,15 +7063,16 @@ async fn read_history(
     } else {
         None
     };
-    let mut live = prompts::Live::default();
-    if v2 && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE) {
+    if let Some(reads) = live_reads
+        && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE)
+    {
         resume::read_open_live(
             rpc,
             id,
             Some(&conversation),
             directory.as_ref(),
             config.methods.contains("session.question.pending"),
-            &mut live,
+            reads,
         )
         .await?;
     }
@@ -7065,7 +7091,6 @@ async fn read_history(
         title_revision: attached.title_revision,
         title_source: attached.title_source,
         questions,
-        live,
         tasks,
         delegations,
         inputs,
