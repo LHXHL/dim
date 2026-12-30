@@ -19798,7 +19798,7 @@ mod decoupled_and_on_demand_wake {
             "stalled teardown must still be blocked until released"
         );
 
-        release_teardown.notify_waiters();
+        release_teardown.notify_one();
         tokio::time::timeout(WAIT_TIMEOUT, wait_done)
             .await
             .expect("owned background rollback must complete once unblocked");
@@ -19863,7 +19863,7 @@ mod decoupled_and_on_demand_wake {
         tokio::time::timeout(WAIT_TIMEOUT, wait_fast_teardown)
             .await
             .expect("fast teardown entered");
-        fast_release_teardown.notify_waiters();
+        fast_release_teardown.notify_one();
         tokio::time::timeout(WAIT_TIMEOUT, fast_server.join())
             .await
             .expect("fast shutdown completes promptly")
@@ -19925,7 +19925,7 @@ mod decoupled_and_on_demand_wake {
         tokio::time::timeout(WAIT_TIMEOUT, wait_fail_teardown)
             .await
             .expect("fail teardown entered");
-        fail_release_teardown.notify_waiters();
+        fail_release_teardown.notify_one();
         let fail_join_err = tokio::time::timeout(WAIT_TIMEOUT, fail_server.join())
             .await
             .expect("failed rollback shutdown completes promptly")
