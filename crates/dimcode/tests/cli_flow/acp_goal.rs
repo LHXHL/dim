@@ -126,6 +126,17 @@ impl Model {
                         };
                         data
                     };
+                    if data.starts_with('{') {
+                        http_reply(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &data,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
                     http_reply(
                         &mut stream,
                         "200 OK",
@@ -1919,14 +1930,21 @@ fn recovery_cannot_claim_a_replacement_goals_continuation() {
     recovery_gap(true);
 }
 
-fn recovery_gap(replaced: bool) {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let mut host = real(&home, false);
-    let id = open(&mut host, &home);
-    let mut c = observer(&home, &model, &id);
-    let proxy = Home::new();
-    let listener = listen(&proxy);
+fn fail(request: oneshot::Sender<String>, message: &str) {
+    request
+        .send(json!({"error":{"type":"invalid_request_error","message":message}}).to_string())
+        .unwrap();
+}
+
+fn reconnect_proxy(
+    home: &Home,
+    proxy: &Home,
+) -> (
+    Receiver<UnixStream>,
+    mpsc::SyncSender<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = listen(proxy);
     let endpoint = home.0.join("rust/daemon.sock");
     let (tx, rx) = mpsc::sync_channel(1);
     let (go, ready) = mpsc::sync_channel(0);
@@ -1938,6 +1956,143 @@ fn recovery_gap(replaced: bool) {
         ready.recv_timeout(PATIENCE).unwrap();
         bridge(stream, &endpoint);
     });
+    (rx, go, daemon)
+}
+
+enum AfterGoal {
+    AppendNotes,
+    AppendAfterStop,
+    SuccessfulTurn,
+    FailedTurn,
+}
+
+fn recover_goal_outcome(after: AfterGoal) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let running = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    let success = matches!(after, AfterGoal::FailedTurn);
+    if success {
+        native(&model, &mut c, "session.goal.pause", &id, json!({}));
+        answer(running, "At Venus");
+    } else if matches!(after, AfterGoal::AppendAfterStop) {
+        native(&model, &mut c, "session.stop", &id, json!({}));
+        drop(running);
+    } else {
+        fail(running, "Orbit refused");
+    }
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    wait_status(&mut host, 0, "paused");
+    let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(
+        turn["turn"]["outcome"]["status"],
+        match after {
+            AfterGoal::FailedTurn => "completed",
+            AfterGoal::AppendAfterStop => "cancelled",
+            _ => "failed",
+        },
+        "{turn}"
+    );
+    let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert_eq!(goal["goal"]["status"]["kind"], "paused", "{goal}");
+    match after {
+        AfterGoal::AppendNotes | AfterGoal::AppendAfterStop => {
+            for i in 0..18 {
+                native(
+                    &model,
+                    &mut c,
+                    "session.submit",
+                    &id,
+                    json!({"mode":"append","text":format!("Note {i}")}),
+                );
+            }
+        }
+        AfterGoal::SuccessfulTurn | AfterGoal::FailedTurn => {
+            host.send(
+                3,
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"Other turn"}]}),
+            );
+            let other = model.next("Other turn");
+            if success {
+                fail(other, "Other client error");
+                let reply = host.response(3);
+                assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+            } else {
+                answer(other, "All done");
+                expect_stop(&mut host, 3, "end_turn");
+            }
+        }
+    }
+    let page = native(
+        &model,
+        &mut c,
+        "session.history.display",
+        &id,
+        json!({"tail":true,"transcript":true,"entries":16,"limit":128}),
+    );
+    let in_page = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["sequence"] == turn["turn"]["sequence"]);
+    assert_eq!(
+        in_page,
+        matches!(after, AfterGoal::SuccessfulTurn | AfterGoal::FailedTurn)
+    );
+    go.send(()).unwrap();
+    let reply = response_within(&mut b, 3, PATIENCE);
+    close(b);
+    daemon.join().unwrap();
+    close(host);
+    if success {
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    } else if matches!(after, AfterGoal::AppendAfterStop) {
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    } else {
+        assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+    }
+}
+
+#[test]
+fn recovered_goal_outcome_reports_failure_outside_replay() {
+    recover_goal_outcome(AfterGoal::AppendNotes);
+}
+
+#[test]
+fn recovered_goal_outcome_keeps_failure_across_another_clients_success() {
+    recover_goal_outcome(AfterGoal::SuccessfulTurn);
+}
+
+#[test]
+fn recovered_goal_outcome_ignores_another_clients_failure() {
+    recover_goal_outcome(AfterGoal::FailedTurn);
+}
+
+#[test]
+fn recovered_goal_outcome_reports_cancellation_outside_replay() {
+    recover_goal_outcome(AfterGoal::AppendAfterStop);
+}
+
+fn recovery_gap(replaced: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     let first = model.next("Reach Venus");
