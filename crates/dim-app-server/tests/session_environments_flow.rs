@@ -19178,7 +19178,7 @@ mod decoupled_and_on_demand_wake {
         fail_guard.unregister();
 
         let wake_calls = Arc::new(AtomicUsize::new(0));
-        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_cancel = CancellationToken::new();
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let coalesce_backend = Arc::new(CoalescingWakeBackend {
@@ -19243,7 +19243,7 @@ mod decoupled_and_on_demand_wake {
             "short-timeout caller must time out on its own budget: {res_a:?}"
         );
         assert!(
-            !observed_cancel.load(Ordering::SeqCst),
+            !observed_cancel.is_cancelled(),
             "short-timeout caller must not cancel a coalesced wake while longer waiters remain"
         );
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -19306,10 +19306,11 @@ mod decoupled_and_on_demand_wake {
             ),
             "lone short-timeout caller must time out: {lone_res:?}"
         );
-        assert!(
-            observed_cancel.load(Ordering::SeqCst),
-            "lone short-timeout caller must cancel the backend wake when no waiters remain"
-        );
+        tokio::time::timeout(WAIT_TIMEOUT, observed_cancel.cancelled())
+            .await
+            .expect(
+                "lone short-timeout caller must cancel the backend wake when no waiters remain",
+            );
 
         coalesce_guard.unregister();
         coalesce_backend.cleanup().await;
@@ -19324,7 +19325,7 @@ mod decoupled_and_on_demand_wake {
         root: Ctx,
         home_dir: PathBuf,
         wake_calls: Arc<AtomicUsize>,
-        observed_cancel: Arc<AtomicBool>,
+        observed_cancel: CancellationToken,
         entered: Arc<Notify>,
         release: Arc<Notify>,
         mounted: Mutex<Option<FiberView>>,
@@ -19358,7 +19359,7 @@ mod decoupled_and_on_demand_wake {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        self.observed_cancel.store(true, Ordering::SeqCst);
+                        self.observed_cancel.cancel();
                         return Err(ExecutionProviderError::Cancelled {
                             target: request.target,
                         });
