@@ -41,7 +41,7 @@ dimcode plugin list
 
 ## Package Pinning (`package.json`)
 
-Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`). Add `dimcode` (or `dimcode-alpha` on alpha) and `typescript` to `devDependencies` so `import type ... from 'dimcode/plugin'`, local `$schema` validation, and `npx tsc --noEmit` resolve locally (`dimcode plugin init` also generates `tsconfig.json`):
+Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`). Add the aliased alpha package (`"dimcode": "npm:dimcode-alpha@alpha"`) and `typescript` to `devDependencies` so `import type ... from 'dimcode/plugin'`, local `$schema` validation, and `npx tsc --noEmit` resolve locally (`dimcode plugin init` also generates `tsconfig.json`):
 
 ```json
 {
@@ -53,7 +53,7 @@ Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`). A
     "@arcships/rutis": "0.26.0"
   },
   "devDependencies": {
-    "dimcode": "*",
+    "dimcode": "npm:dimcode-alpha@alpha",
     "typescript": "^5.9.3"
   }
 }

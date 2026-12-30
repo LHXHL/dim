@@ -20,7 +20,7 @@ Check `ProcessServices`, `SessionServices`, and `BranchServices` in `dimcode/bra
 export DIMCODE_HOME=/tmp/dim-tool-dev   # isolated home; never touch ~/.dimcode
 dimcode runtime install node
 dimcode plugin init ./echo-tool --template tool
-cd ./echo-tool && npm install && npm install -D dimcode typescript
+cd ./echo-tool && npm install && npm install -D dimcode@npm:dimcode-alpha@alpha typescript
 npx tsc --noEmit && dimcode plugin check .
 ```
 

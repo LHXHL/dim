@@ -49,7 +49,7 @@ JSON output (`dimcode plugin slots --json`):
 
 ```sh
 dimcode plugin init ./my-slot --template slot --slot <SlotName>
-cd ./my-slot && npm install && npm install -D dimcode typescript
+cd ./my-slot && npm install && npm install -D dimcode@npm:dimcode-alpha@alpha typescript
 ```
 
 Provide every service listed in `requiredProvides`:
