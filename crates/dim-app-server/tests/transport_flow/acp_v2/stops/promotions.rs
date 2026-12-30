@@ -216,20 +216,53 @@ async fn cancel_before_binding(complete: bool) {
 
 #[tokio::test]
 async fn close_timeout_keeps_a_late_promotion_out_of_the_model() {
-    promotion_after_timeout(false).await;
+    promotion_after_timeout(false, ReceiptTiming::BeforeStopReply).await;
 }
 
 #[tokio::test]
 async fn cancel_then_close_timeout_keeps_a_late_promotion_out_of_the_model() {
-    promotion_after_timeout(true).await;
+    promotion_after_timeout(true, ReceiptTiming::BeforeStopReply).await;
 }
 
-async fn promotion_after_timeout(cancel: bool) {
+#[tokio::test]
+async fn close_timeout_retries_an_unbound_submission_with_receipt_before_deletion() {
+    promotion_after_timeout(false, ReceiptTiming::BeforeDeletion).await;
+}
+
+#[tokio::test]
+async fn close_timeout_retries_an_unbound_submission_with_receipt_after_deletion() {
+    promotion_after_timeout(false, ReceiptTiming::AfterDeletion).await;
+}
+
+#[tokio::test]
+async fn cancel_then_close_timeout_retries_an_unbound_submission_with_receipt_before_deletion() {
+    promotion_after_timeout(true, ReceiptTiming::BeforeDeletion).await;
+}
+
+#[tokio::test]
+async fn cancel_then_close_timeout_retries_an_unbound_submission_with_receipt_after_deletion() {
+    promotion_after_timeout(true, ReceiptTiming::AfterDeletion).await;
+}
+
+enum ReceiptTiming {
+    BeforeStopReply,
+    BeforeDeletion,
+    AfterDeletion,
+}
+
+async fn deliver_receipt(f: &mut Fixture, relay: &OrderedRelay) {
+    relay.hold_receipt.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+}
+
+async fn promotion_after_timeout(cancel: bool, timing: ReceiptTiming) {
     let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
     let session = f.session();
     let from = session.sequence("main").unwrap();
     let (a, opener) = queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt-a").await;
+    let bound = matches!(timing, ReceiptTiming::BeforeStopReply);
     relay.hold_receipt.store(true, Ordering::SeqCst);
+    relay.delay_until_lookup.store(!bound, Ordering::SeqCst);
     let (req, b, mid) = queue(&mut f, &mut relay, "cancelled-prompt-b").await;
     f.peer.ok("session/list", json!({})).await;
     if cancel {
@@ -242,6 +275,13 @@ async fn promotion_after_timeout(cancel: bool) {
         .send("session/close", json!({"sessionId":f.id}))
         .await;
     f.peer.ok("session/list", json!({})).await;
+    let early = if bound {
+        None
+    } else {
+        let stop = relay.next("session.stop").await;
+        assert_eq!(stop.0["params"]["submissionId"], a);
+        Some(stop)
+    };
     assert!(relay.calls.try_recv().is_err());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(15)).await;
@@ -256,25 +296,39 @@ async fn promotion_after_timeout(cancel: bool) {
         "submission_unknown"
     );
     assert_eq!(f.peer.reply(close).await["error"]["code"], -32001);
-    let mut first = relay.next("session.stop").await;
+    let mut first = match early {
+        Some(stop) => stop,
+        None => relay.next("session.stop").await,
+    };
     let mut second = relay.next("session.stop").await;
     if first.0["params"]["submissionId"] == b {
         std::mem::swap(&mut first, &mut second);
     }
-    relay.hold_receipt.store(false, Ordering::SeqCst);
-    f.peer.ok("session/list", json!({})).await;
+    if bound {
+        deliver_receipt(&mut f, &relay).await;
+    }
     answer_stop(&mut relay, second, &b, "none").await;
     f.peer.ok("session/list", json!({})).await;
-    relay.delay_until_lookup.store(false, Ordering::SeqCst);
-    f.peer.ok("session/list", json!({})).await;
-    answer_stop(&mut relay, first, &a, "turnStopped").await;
-    let retry = relay.next("session.stop").await;
-    answer_stop(&mut relay, retry, &b, "turnStopped").await;
-    let compact = if cancel {
+    let mut compact = if cancel && !bound {
         Some(relay.next("session.stop").await)
     } else {
         None
     };
+    if matches!(timing, ReceiptTiming::BeforeDeletion) {
+        deliver_receipt(&mut f, &relay).await;
+    }
+    relay.delay_until_lookup.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    answer_stop(&mut relay, first, &a, "turnStopped").await;
+    let retry = relay.next("session.stop").await;
+    if matches!(timing, ReceiptTiming::AfterDeletion) {
+        deliver_receipt(&mut f, &relay).await;
+    }
+    answer_stop(&mut relay, retry, &b, "turnStopped").await;
+    if cancel && compact.is_none() {
+        compact = Some(relay.next("session.stop").await);
+    }
     gate.proceed.notify_one();
     settled("natural completion", session.idle("main"))
         .await
@@ -284,6 +338,7 @@ async fn promotion_after_timeout(cancel: bool) {
     }
     f.peer.ended(1).await;
     check_other_turn(&mut f, &mut other, from, true, &[opener, promoted]).await;
+    f.peer.ok("session/list", json!({})).await;
     assert!(relay.calls.try_recv().is_err());
     drop(other);
     f.finish().await;

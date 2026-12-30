@@ -952,8 +952,9 @@ impl State {
         let p = self.pending.remove(i);
         if res.is_err() {
             if unknown {
-                self.submissions
-                    .retain(|r| r.token != p.token || r.stop.blocking() || r.phase.bound());
+                self.submissions.retain(|r| {
+                    r.token != p.token || !matches!(r.stop, SubmissionStop::Idle) || r.phase.bound()
+                });
             } else {
                 self.finish_submission(p.token);
             }
@@ -1897,7 +1898,6 @@ impl Gateway {
                         Ok(Delivery::Found(receipt)) => receipt.state.as_ref(),
                         _ => None,
                     };
-                    let keep = r.phase.bound() || v.pending.iter().any(|p| p.token == token);
                     result = match result {
                         Ok(Delivery::Removed(_)) => {
                             let stopped = v.submissions.remove(row);
@@ -1912,7 +1912,7 @@ impl Gateway {
                             v.submissions.remove(row);
                             Ok(Delivery::Removed(None))
                         }
-                        Ok(Delivery::Missing | Delivery::Found(_)) if keep => {
+                        Ok(Delivery::Missing | Delivery::Found(_)) => {
                             let progressed = matches!(
                                 r.stop,
                                 SubmissionStop::InFlight { progress: true, .. }
@@ -1932,11 +1932,7 @@ impl Gateway {
                             result
                         }
                         other => {
-                            if keep {
-                                r.stop = SubmissionStop::Idle;
-                            } else {
-                                v.submissions.remove(row);
-                            }
+                            r.stop = SubmissionStop::Idle;
                             Ok(other.unwrap_or_else(|e| Delivery::FailedWithdrawal(e, true)))
                         }
                     };

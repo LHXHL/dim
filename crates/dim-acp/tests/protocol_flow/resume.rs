@@ -2429,6 +2429,50 @@ async fn cancellation_backs_off_each_failed_lookup_after_an_unconfirmed_stop() {
 }
 
 #[tokio::test]
+async fn close_deadline_retries_an_unbound_submission_first_seen_in_replay() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compact_command(9));
+    c.event("main", compacting(10));
+    h.state("running").await;
+    c.event("main", message("opener", 11));
+    c.event("main", terminal("opener", 12, "applied"));
+    h.prompt(3, "delayed").await;
+    c.unseen().await;
+    let submit = c.call("session.submit").await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 5).await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    check_close_deadline(&mut h, &mut c).await;
+    c.ok(&stop, stop_none());
+    h.barrier(&mut c, 8).await;
+    let history = reconnect_read(&mut c, "fixture", 15).await;
+    assert_eq!(history["params"]["after"], 12);
+    c.ok(
+        &history,
+        page(
+            15,
+            json!([
+                input(&submit, "delayed", 13),
+                terminal("delayed", 14, "applied"),
+                terminal("opener", 15, "deleted")
+            ]),
+        ),
+    );
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], stop["params"]);
+    c.event("main", terminal("delayed", 16, "deleted"));
+    c.ok(&retry, turn_stopped(16));
+    h.barrier(&mut c, 9).await;
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn close_deadline_preserves_an_unkeyed_stop_after_a_failed_lookup() {
     let (mut h, mut c) = open(false).await;
     c.event("main", message("opener", 9));
