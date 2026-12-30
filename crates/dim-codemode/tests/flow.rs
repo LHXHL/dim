@@ -4257,14 +4257,14 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
     let expected_all = concat!(
         "<dim-state source=\"dim/codemode/core-tools\">\n",
         "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):\n",
-        "- exec({command: string, title: string, cwd?: string, env?: string, runInBackground?: boolean, timeoutMs?: number})\n",
-        "- read({path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
-        "- edit({path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
-        "- write({path: string, content: string, env?: string})\n",
-        "- grep({pattern: string, \"-A\"?: number, \"-B\"?: number, \"-C\"?: number, \"-n\"?: boolean, afterContext?: number, beforeContext?: number, context?: number, env?: string, glob?: string, include?: string, limit?: integer, lineNumbers?: boolean, literal?: boolean, matchesPerFile?: integer, multiline?: boolean, outputMode?: \"content\" | \"files\", output_mode?: \"content\" | \"files\", path?: string, timeoutMs?: number})\n",
-        "- glob({pattern: string, env?: string, limit?: integer, path?: string})\n",
-        "- wait({taskId?: string, timeoutMs?: integer})\n",
-        "- exec_stop({taskId: string})\n",
+        "- tools.call(\"exec\", {command: string, title: string, cwd?: string, env?: string, runInBackground?: boolean, timeoutMs?: number})\n",
+        "- tools.call(\"read\", {path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
+        "- tools.call(\"edit\", {path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
+        "- tools.call(\"write\", {path: string, content: string, env?: string})\n",
+        "- tools.call(\"grep\", {pattern: string, \"-A\"?: number, \"-B\"?: number, \"-C\"?: number, \"-n\"?: boolean, afterContext?: number, beforeContext?: number, context?: number, env?: string, glob?: string, include?: string, limit?: integer, lineNumbers?: boolean, literal?: boolean, matchesPerFile?: integer, multiline?: boolean, outputMode?: \"content\" | \"files\", output_mode?: \"content\" | \"files\", path?: string, timeoutMs?: number})\n",
+        "- tools.call(\"glob\", {pattern: string, env?: string, limit?: integer, path?: string})\n",
+        "- tools.call(\"wait\", {taskId?: string, timeoutMs?: integer})\n",
+        "- tools.call(\"exec_stop\", {taskId: string})\n",
         "</dim-state>",
     );
 
@@ -4316,10 +4316,10 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
     let expected_filtered = concat!(
         "<dim-state source=\"dim/codemode/core-tools\">\n",
         "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):\n",
-        "- read({path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
-        "- edit({path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
-        "- wait({taskId?: string, timeoutMs?: integer})\n",
-        "- exec_stop({taskId: string})\n",
+        "- tools.call(\"read\", {path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
+        "- tools.call(\"edit\", {path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
+        "- tools.call(\"wait\", {taskId?: string, timeoutMs?: integer})\n",
+        "- tools.call(\"exec_stop\", {taskId: string})\n",
         "</dim-state>",
     );
     let filtered_blocks =
@@ -4649,8 +4649,8 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         if blocks.len() >= 2 {
             assert_eq!(blocks.len(), 2);
             assert!(!blocks[1].1);
-            assert!(blocks[1].0.contains("- read("));
-            assert!(!blocks[1].0.contains("- exec("));
+            assert!(blocks[1].0.contains("- tools.call(\"read\", "));
+            assert!(!blocks[1].0.contains("- tools.call(\"exec\", "));
             break;
         }
         assert!(tokio::time::Instant::now() < deadline);
@@ -4701,9 +4701,9 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         if blocks.len() >= 4 {
             assert_eq!(blocks.len(), 4);
             assert!(!blocks[3].1);
-            assert!(blocks[3].0.contains("- read("));
-            assert!(blocks[3].0.contains("- write("));
-            assert!(!blocks[3].0.contains("- exec("));
+            assert!(blocks[3].0.contains("- tools.call(\"read\", "));
+            assert!(blocks[3].0.contains("- tools.call(\"write\", "));
+            assert!(!blocks[3].0.contains("- tools.call(\"exec\", "));
             break;
         }
         assert!(tokio::time::Instant::now() < deadline);
@@ -4735,8 +4735,8 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         if blocks.len() >= 6 {
             assert_eq!(blocks.len(), 6);
             assert!(!blocks[5].1);
-            assert!(blocks[5].0.contains("- read("));
-            assert!(blocks[5].0.contains("- write("));
+            assert!(blocks[5].0.contains("- tools.call(\"read\", "));
+            assert!(blocks[5].0.contains("- tools.call(\"write\", "));
             break;
         }
         assert!(tokio::time::Instant::now() < deadline);
@@ -4931,7 +4931,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         "child cut before parent entered codemode must emit core-tools on open"
     );
     assert!(!late_child_blocks[0].1);
-    assert!(late_child_blocks[0].0.contains("- read("));
+    assert!(late_child_blocks[0].0.contains("- tools.call(\"read\", "));
 
     let seed_fork = |fork_id: &str, config: SessionConfig, prior_block: String| {
         let store = store.clone();
@@ -5057,8 +5057,16 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         core_tools_state_blocks(&branch_events(&fork_filtered, "main", ..).await.unwrap());
     assert_eq!(fork_filtered_blocks.len(), 2);
     assert!(!fork_filtered_blocks[1].1);
-    assert!(fork_filtered_blocks[1].0.contains("- read("));
-    assert!(!fork_filtered_blocks[1].0.contains("- write("));
+    assert!(
+        fork_filtered_blocks[1]
+            .0
+            .contains("- tools.call(\"read\", ")
+    );
+    assert!(
+        !fork_filtered_blocks[1]
+            .0
+            .contains("- tools.call(\"write\", ")
+    );
 
     for open in [
         session,
@@ -5571,6 +5579,103 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     );
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
+    let direct_variable_arg = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const script = \"hello\";\nawait tools.write({ path: \"/tmp/a.txt\", content: script });",
+    )
+    .await;
+    let msg = text(&direct_variable_arg);
+    assert_eq!(direct_variable_arg.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:2:"), "{msg}");
+    assert!(
+        msg.contains(r#"  2 | await tools.write({ path: "/tmp/a.txt", content: script });"#),
+        "{msg}"
+    );
+
+    let direct_multiline_variable_arg = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const script = \"hello\";\nawait tools.write({\n  path: \"/tmp/a.txt\",\n  content: script.trim(),\n});",
+    )
+    .await;
+    let msg = text(&direct_multiline_variable_arg);
+    assert_eq!(direct_multiline_variable_arg.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+
+    let direct_bracket_variable_arg = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const script = \"hello\";\n    tools[\"write\"]({ path: \"/tmp/a.txt\", content: script });",
+    )
+    .await;
+    let msg = text(&direct_bracket_variable_arg);
+    assert_eq!(direct_bracket_variable_arg.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+
+    let after_regex_quote = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const quote = /\"/g;\nawait tools.read({path: 'a.txt'});",
+    )
+    .await;
+    let msg = text(&after_regex_quote);
+    assert_eq!(after_regex_quote.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("read", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:2:13)"), "{msg}");
+
+    let after_replace_and_division = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const n = (\"abcd\".length + 2) / \"x/y\".length;\nconst cleaned = \"a\\\"b\".replace(/\"/g, '');\nif (/[\"')/]/gi.test(cleaned)) /'/g.test(String(n));\nawait tools.write({path: 'a.txt', content: cleaned.replace(/'/g, '')});",
+    )
+    .await;
+    let msg = text(&after_replace_and_division);
+    assert_eq!(after_replace_and_division.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+
+    let after_unicode_ident_division = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const 件数 = 24, path = 'a/b';\nconst rate = 件数 / path.split(\"/\").length;\nawait tools.write({path:'out.txt', content:String(rate)});",
+    )
+    .await;
+    let msg = text(&after_unicode_ident_division);
+    assert_eq!(after_unicode_ident_division.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("write", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:3:"), "{msg}");
+
     let unrelated_call = run_one(
         &fixture,
         vec!["run_js"],
@@ -5581,6 +5686,73 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert_eq!(unrelated_call.is_error, Some(true));
     assert!(msg.contains("TypeError: not a function"), "{msg}");
     assert!(!msg.contains("tools.call("), "{msg}");
+
+    let unrelated_call_after_lazy_tools = run_one(
+        &fixture,
+        vec!["run_js"],
+        r#"const lazy = () => tools.exec_stop({taskId: "t1"}); const s = "tools.write({})"; const bad = null; bad();"#,
+    )
+    .await;
+    let msg = text(&unrelated_call_after_lazy_tools);
+    assert_eq!(unrelated_call_after_lazy_tools.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+
+    let previous_line_without_col = run_one(
+        &fixture,
+        vec!["run_js"],
+        "const err = new TypeError(\"not a function\"); err.stack = \"    at program.js:1\\n\"; throw err;\ntools.write({});",
+    )
+    .await;
+    let msg = text(&previous_line_without_col);
+    assert_eq!(previous_line_without_col.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+
+    let private_field_tools = run_one(
+        &fixture,
+        vec!["run_js"],
+        "class Box { #tools = { write: 1 }; run() { return this.#tools.write({}); } }\nreturn new Box().run();",
+    )
+    .await;
+    let msg = text(&private_field_tools);
+    assert_eq!(private_field_tools.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+
+    let mut dense_real_prefix =
+        String::from("await tools.call(\"echo\", { text: \"done\" });\nif (false) {\n");
+    for _ in 0..4096 {
+        dense_real_prefix.push_str("  tools.write({});\n");
+    }
+    dense_real_prefix.push_str("}\n");
+
+    let mut dense_late_unrelated = dense_real_prefix.clone();
+    dense_late_unrelated.push_str("const bad = null;\nbad();");
+    let dense_unrelated_res =
+        run_one(&fixture, vec!["run_js", "echo"], &dense_late_unrelated).await;
+    let msg = text(&dense_unrelated_res);
+    assert_eq!(dense_unrelated_res.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+    assert!(msg.contains("(program.js:4101:"), "{msg}");
+    assert!(
+        msg.contains("Some child calls may have completed; check their effects before retrying."),
+        "{msg}"
+    );
+
+    let mut dense_late_direct = dense_real_prefix;
+    dense_late_direct.push_str("const target = \"out.txt\";\nawait tools.read({ path: target });");
+    let dense_direct_res = run_one(&fixture, vec!["run_js", "echo"], &dense_late_direct).await;
+    let msg = text(&dense_direct_res);
+    assert_eq!(dense_direct_res.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("read", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:4101:"), "{msg}");
 
     let return_tools = run_one(&fixture, vec!["run_js", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
@@ -5864,9 +6036,13 @@ async fn background_exec_and_wait_complete_in_codemode_without_manual_polling() 
     assert!(
         initial_blocks[0]
             .0
-            .contains("wait({taskId?: string, timeoutMs?: integer})")
+            .contains("- tools.call(\"wait\", {taskId?: string, timeoutMs?: integer})")
     );
-    assert!(initial_blocks[0].0.contains("exec_stop({taskId: string})"));
+    assert!(
+        initial_blocks[0]
+            .0
+            .contains("- tools.call(\"exec_stop\", {taskId: string})")
+    );
 
     let code = r#"
         const builtins = tools.list({ type: "builtin" }).tools.map(t => t.name);
