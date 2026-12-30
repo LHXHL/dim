@@ -1129,47 +1129,66 @@ async fn cancelling_queued_prompt_during_manual_compaction_keeps_compaction_runn
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusal_after_disconnect_blocks_only_the_live_connection() {
     let mut f = Fixture::start().await;
+    let mut original = None;
+    for _ in 0..3 {
+        let mut relay = OrderedRelay::connect(&mut f).await;
+        let req = f.send("lost").await;
+        let (submit, held) = relay.next("session.submit").await;
+        let sid = &submit["params"]["submissionId"];
+        assert_eq!(original.get_or_insert_with(|| sid.clone()), sid);
+        f.peer
+            .notify("session/cancel", json!({"sessionId":f.id}))
+            .await;
+        f.peer.ok("session/list", json!({})).await;
+        assert!(relay.calls.try_recv().is_err());
+        relay.forward.abort();
+        assert!(relay.forward.await.unwrap_err().is_cancelled());
+        drop(held);
+        let mut relay = OrderedRelay::listen(&f, relay._dir, relay.listener);
+        let (stop, send) = relay.next("session.stop").await;
+        assert_eq!(&stop["params"]["submissionId"], sid);
+        send.send(()).unwrap();
+        assert_eq!(
+            relay.response_for(&stop["id"]).await["result"]["outcome"],
+            "refused"
+        );
+        assert_eq!(
+            f.peer.reply(req).await["error"]["data"]["code"],
+            "submission_unknown"
+        );
+        let retry = f.send("lost").await;
+        let (same, send) = relay.next("session.submit").await;
+        assert_eq!(&same["params"]["submissionId"], sid);
+        send.send(()).unwrap();
+        assert_eq!(
+            f.peer.reply(retry).await["error"]["data"]["nativeAppError"],
+            "submission_cancelled"
+        );
+        assert!(f.inputs("main", 0).await.is_empty());
+        assert!(f.calls.try_recv().is_err());
+        f = f.cold_restart().await;
+        relay.forward.await.unwrap();
+    }
     let mut relay = OrderedRelay::connect(&mut f).await;
-    let req = f.send("lost").await;
-    let (submit, held) = relay.next("session.submit").await;
-    let sid = &submit["params"]["submissionId"];
-    f.peer
-        .notify("session/cancel", json!({"sessionId":f.id}))
-        .await;
-    f.peer.ok("session/list", json!({})).await;
-    assert!(relay.calls.try_recv().is_err());
-    relay.forward.abort();
-    assert!(relay.forward.await.unwrap_err().is_cancelled());
-    drop(held);
-    let mut relay = OrderedRelay::listen(&f, relay._dir, relay.listener);
-    let (stop, send) = relay.next("session.stop").await;
-    assert_eq!(&stop["params"]["submissionId"], sid);
-    send.send(()).unwrap();
-    assert_eq!(
-        relay.response_for(&stop["id"]).await["result"]["outcome"],
-        "refused"
-    );
-    assert_eq!(
-        f.peer.reply(req).await["error"]["data"]["code"],
-        "submission_unknown"
-    );
     let retry = f.send("lost").await;
-    let (same, send) = relay.next("session.submit").await;
-    assert_eq!(&same["params"]["submissionId"], sid);
+    let (submit, send) = relay.next("session.submit").await;
+    assert_eq!(submit["params"]["submissionId"], original.unwrap());
     send.send(()).unwrap();
-    assert_eq!(
-        f.peer.reply(retry).await["error"]["data"]["nativeAppError"],
-        "submission_cancelled"
-    );
-    assert!(f.inputs("main", 0).await.is_empty());
-    assert!(f.calls.try_recv().is_err());
-    let mut f = f.cold_restart().await;
-    relay.forward.await.unwrap();
-    let retry = f.send("lost").await;
     let mid = f.peer.accepted(retry).await;
     f.call().await.send(Ok(())).unwrap();
     f.peer.ended(1).await;
+    assert_eq!(f.inputs("main", 1).await, [mid.clone()]);
+    f = f.cold_restart().await;
+    relay.forward.await.unwrap();
+    let retry = f.send("lost").await;
+    assert_eq!(f.peer.accepted(retry).await, mid);
     assert_eq!(f.inputs("main", 1).await, [mid]);
+    assert!(f.calls.try_recv().is_err());
+    let fresh = f.send("fresh").await;
+    f.peer.accepted(fresh).await;
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended(1).await;
+    assert_eq!(f.inputs("main", 2).await.len(), 2);
     f.finish().await;
 }
 
@@ -1380,6 +1399,57 @@ async fn close_timeout_refuses_the_submit_still_in_checks() {
     assert!(f.peer.reply(close).await["result"].is_object());
     f.finish().await;
     relay.forward.await.unwrap();
+}
+
+#[tokio::test]
+async fn same_key_retries_join_after_repeated_withdrawals_and_reconnect() {
+    let mut f = Fixture::start().await;
+    let hold = f.hold().await;
+    let mut deleted = Vec::new();
+    for expected in 2..=4 {
+        let req = f.send("one-key").await;
+        let current = f.inputs("main", expected).await;
+        assert_eq!(current.len(), expected);
+        let mid = current.last().unwrap().clone();
+        assert!(!deleted.contains(&mid));
+        f.peer
+            .notify("$/cancel_request", json!({"requestId":req}))
+            .await;
+        assert_eq!(f.peer.reply(req).await["error"]["code"], -32800);
+        deleted.push(mid);
+        if expected == 3 {
+            f.reconnect().await;
+        }
+    }
+    let req = f.send("one-key").await;
+    let joined = f.send("one-key").await;
+    let written = f.inputs("main", 5).await;
+    f.peer.ok("session/list", json!({})).await;
+    hold.send(Ok(())).unwrap();
+    let mid = f.peer.accepted(req).await;
+    assert_eq!(f.peer.accepted(joined).await, mid);
+    assert_eq!(written.last(), Some(&mid));
+    assert!(!deleted.contains(&mid));
+    f.call().await.send(Ok(())).unwrap();
+    settled("joined turn complete", f.session().idle("main"))
+        .await
+        .unwrap();
+    f.peer.ended_after_message(&mid).await;
+    let mut f = f.cold_restart().await;
+    let retry = f.send("one-key").await;
+    assert_eq!(f.peer.accepted(retry).await, mid);
+    assert_eq!(f.inputs("main", 5).await, written);
+    assert!(f.calls.try_recv().is_err());
+    let fresh = f.send("fresh").await;
+    let latest = f.peer.accepted(fresh).await;
+    assert_ne!(latest, mid);
+    f.call().await.send(Ok(())).unwrap();
+    settled("fresh turn complete", f.session().idle("main"))
+        .await
+        .unwrap();
+    f.peer.ended_after_message(&latest).await;
+    assert_eq!(f.inputs("main", 6).await.len(), 6);
+    f.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
