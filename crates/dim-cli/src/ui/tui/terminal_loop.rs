@@ -20,26 +20,19 @@ pub(super) fn run_terminal(
     };
     i18n::set(i18n::interface_locale(&surroundings.home));
     let synchronized = !crate::ui::terminal::in_tmux();
-    let notify_terminal = crate::ui::notify::Terminal::from_env();
-    let mut status = Reporter::from_env();
     let mut screen = Screen::new(terminal.size(), synchronized);
-    let mut full = None;
-    let mut leader_full = None;
     if surroundings.fullscreen {
         if terminal.set_fullscreen(true).is_err() {
             return terminal.lost();
         }
-        full = Some(FullScreen::new(terminal.size(), synchronized));
     } else if let Some((row, column)) = terminal.cursor_position() {
         screen.set_origin(if column == 0 { row } else { row + 1 });
     }
     let background = terminal
         .background_report()
         .and_then(detect::parse_background_report);
-    let program_status = terminal.program_status();
     let env = detect::env_from_process();
-    let mut progress = ProgressBar::from_env(&env, program_status);
-    let mut title = WindowTitle::from_env(program_status, Instant::now());
+    let progress = ProgressBar::from_env(&env, terminal.program_status());
     let (default_id, detected) = Theme::detect(&env, true, background.as_deref());
     let saved = crate::ui::theme_panel::saved_theme_id(&surroundings.home);
     let theme = match &saved {
@@ -60,7 +53,7 @@ pub(super) fn run_terminal(
         surroundings.home.clone(),
         cwd_key,
     );
-    app.fullscreen = full.is_some();
+    app.fullscreen = surroundings.fullscreen;
     app.initial = surroundings.initial;
     if let Some(drafts) = surroundings.draft {
         if surroundings.resume.is_some() {
@@ -86,6 +79,26 @@ pub(super) fn run_terminal(
         active: saved.unwrap_or_else(|| default_id.to_owned()),
     });
     app.devices = Some(devices);
+    run_loop(app, terminal, screen, progress, theme, update, synchronized)
+}
+
+pub(super) fn run_loop(
+    mut app: App,
+    mut terminal: Terminal,
+    mut screen: Screen,
+    mut progress: ProgressBar,
+    theme: Theme,
+    update: tokio::sync::oneshot::Sender<UpdateRequest>,
+    synchronized: bool,
+) -> i32 {
+    let notify_terminal = crate::ui::notify::Terminal::from_env();
+    let mut status = Reporter::from_env();
+    let mut full = app
+        .fullscreen
+        .then(|| FullScreen::new(terminal.size(), synchronized));
+    let mut leader_full = None;
+    let program_status = terminal.program_status();
+    let mut title = WindowTitle::from_env(program_status, Instant::now());
     let mut drafts = HashMap::<_, DeviceDraft>::new();
     if std::env::var_os("DIMCODE_TERMINAL_PICK").is_some()
         && app.target.as_ref().is_some_and(|t| t.address.is_some())
@@ -94,10 +107,12 @@ pub(super) fn run_terminal(
     }
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
+    let mut wheel_deadline = None;
     let mut resize: Option<PendingResize> = None;
     let code = loop {
         for update in app.host.drain() {
             app.apply(update);
+            wheel_deadline = None;
             dirty = true;
         }
         let switch_blocked = app.switch_would_strand_drafts();
@@ -284,11 +299,14 @@ pub(super) fn run_terminal(
             app.host.shutdown();
             return code;
         }
-        let now = Instant::now();
+        let now = terminal.now();
         let current = terminal.size();
         let laid_out = match &mut full {
             Some(full) => {
-                dirty |= full.resize(current);
+                if full.resize(current) {
+                    wheel_deadline = None;
+                    dirty = true;
+                }
                 (full.layout_cols(), current.1)
             }
             None => screen.size(),
@@ -321,6 +339,7 @@ pub(super) fn run_terminal(
         {
             resize = None;
             let size = terminal.size();
+            wheel_deadline = None;
             full.relayout(size.0);
             let frame = app.frame(size);
             let bytes = full.render(&frame, size, &app.palette, &app);
@@ -330,7 +349,7 @@ pub(super) fn run_terminal(
                 return code;
             }
             dirty = false;
-            last_frame = Some(Instant::now());
+            last_frame = Some(terminal.now());
         } else if settled || reflow {
             resize = None;
             let size = terminal.size();
@@ -351,14 +370,26 @@ pub(super) fn run_terminal(
                     return code;
                 }
                 dirty = false;
-                last_frame = Some(Instant::now());
+                last_frame = Some(terminal.now());
             } else {
                 dirty = true;
             }
         }
         let due = last_frame.is_none_or(|at| now.duration_since(at) >= FRAME_INTERVAL)
             && !terminal.writing();
-        if dirty && due && resize.is_none() {
+        let draw = dirty && due && resize.is_none();
+        let deadline = wheel_deadline.take();
+        let ready = match deadline {
+            Some(end) if now >= end => Some(Wait::Timeout),
+            Some(_) if draw => Some(terminal.next_event(Duration::ZERO)),
+            _ => None,
+        };
+        let scrolling = matches!(
+            (&ready, &full),
+            (Some(Wait::Event(InputEvent::Mouse(event))), Some(full))
+                if full.transcript_wheel(*event)
+        );
+        if draw && !scrolling {
             let size = current;
             let frame = app.frame(size);
             let bytes = match &mut full {
@@ -371,7 +402,7 @@ pub(super) fn run_terminal(
                 return code;
             }
             dirty = false;
-            last_frame = Some(Instant::now());
+            last_frame = Some(terminal.now());
             if let Some(full) = &mut full
                 && !app.shows_member()
                 && let Some(jump) = app.jump.take()
@@ -399,7 +430,9 @@ pub(super) fn run_terminal(
                 Duration::from_millis(500).saturating_sub(now.duration_since(excerpt.at))
             })
             .fold(wait, Duration::min);
-        let next = if app.initial.is_some() && last_frame.is_some() {
+        let next = if let Some(next) = ready {
+            next
+        } else if app.initial.is_some() && last_frame.is_some() {
             Wait::Event(InputEvent::Submit)
         } else {
             terminal.next_event(wait)
@@ -448,7 +481,16 @@ pub(super) fn run_terminal(
                 dirty |= full.resize(terminal.size());
                 match full.mouse(event, &app) {
                     MouseOutcome::Ignored => {}
-                    MouseOutcome::Redraw => dirty = true,
+                    MouseOutcome::Redraw => {
+                        if full.transcript_wheel(event) {
+                            wheel_deadline = Some(deadline.unwrap_or_else(|| {
+                                let now = terminal.now();
+                                let due = last_frame.map(|at| at + FRAME_INTERVAL);
+                                due.filter(|at| *at > now).unwrap_or(now + FRAME_INTERVAL)
+                            }));
+                        }
+                        dirty = true;
+                    }
                     MouseOutcome::Earlier => {
                         if app.keyboard_free() && !app.shows_member() {
                             app.show_earlier(false);
@@ -456,7 +498,7 @@ pub(super) fn run_terminal(
                         dirty = true;
                     }
                     MouseOutcome::Overlay(rows) => {
-                        app.scroll_overlay(rows * 3);
+                        app.scroll_overlay(rows);
                         dirty = true;
                     }
                     MouseOutcome::OverlayPick { row, id } => {

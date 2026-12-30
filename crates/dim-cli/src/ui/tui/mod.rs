@@ -606,12 +606,7 @@ impl App {
 
     fn scroll_overlay(&mut self, rows: isize) {
         let code = if rows > 0 { KeyCode::Down } else { KeyCode::Up };
-        for _ in 0..rows.unsigned_abs() {
-            let _ = self.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-                code,
-                Modifiers::NONE,
-            )));
-        }
+        self.handle(InputEvent::Key(KeyEvent::new(code, Modifiers::NONE)));
     }
 
     fn pick_overlay(&mut self, row: usize, id: &str) {

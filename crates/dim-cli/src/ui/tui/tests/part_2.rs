@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn fullscreen_wheel_moves_the_dialog_selection_one_item_at_a_time() {
+    use crate::ui::terminal::{MouseEvent, MouseKind};
+
+    let (mut app, _home) = status_app("local", "fixture-model", None);
+    app.fullscreen = true;
+    app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+        session_id: "s1".into(),
+        tasks: ["first", "second", "third", "fourth"]
+            .map(|name| {
+                let mut task = finished(background_task(name, name), TaskOutcome::Completed);
+                task.finished.as_mut().unwrap().text = format!("output-{name}");
+                task
+            })
+            .into(),
+        ..ViewSnapshot::default()
+    })));
+    app.run_command("tasks", "");
+    let size = (90, 32);
+    let mut screen = FullScreen::new(size, true);
+    screen.render(&app.frame(size), size, &app.palette, &app);
+    for (kind, expected) in [
+        (MouseKind::WheelDown, "second"),
+        (MouseKind::WheelUp, "first"),
+    ] {
+        let event = MouseEvent {
+            kind,
+            column: 1,
+            row: 2,
+        };
+        let MouseOutcome::Overlay(rows) = screen.mouse(event, &app) else {
+            panic!("the dialog owns the wheel");
+        };
+        app.scroll_overlay(rows);
+        app.handle(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            Modifiers::NONE,
+        )));
+        let text = app.frame(size).overlay.unwrap().rows.join("\n");
+        assert!(text.contains(&format!("output-{expected}")), "{text}");
+        app.handle(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            Modifiers::NONE,
+        )));
+    }
+}
+
+#[test]
 pub(super) fn fullscreen_list_clicks_keep_the_pointed_identity_across_redraws() {
     use crate::ui::terminal::{MouseEvent, MouseKind};
 
@@ -2886,5 +2933,299 @@ pub(super) fn permissions_focus_tracks_hints_and_survives_policy_updates_and_sub
                 )));
             }
         }
+    }
+}
+
+mod fullscreen_wheel {
+    use super::*;
+    use crate::ui::render::testterm::Emu;
+
+    const SIZE: (u16, u16) = (90, 24);
+    const UP: &str = "\x1b[<64;5;5M";
+    const DOWN: &str = "\x1b[<65;5;5M";
+    const IDLE: Duration = Duration::from_millis(20);
+
+    fn frames(app: App, input: &[(Duration, &str)]) -> Vec<Vec<String>> {
+        scripted_frames(app, SIZE, Duration::from_micros(1050), input)
+    }
+
+    fn scripted_frames(
+        app: App,
+        size: (u16, u16),
+        event_cost: Duration,
+        input: &[(Duration, &str)],
+    ) -> Vec<Vec<String>> {
+        let reads = input
+            .iter()
+            .map(|(delay, bytes)| (*delay, bytes.as_bytes().to_vec()))
+            .chain([(IDLE, Vec::new())]);
+        let (terminal, writes) = Terminal::scripted(size, event_cost, reads);
+        let (update, _) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            run_loop(
+                app,
+                terminal,
+                Screen::new(size, true),
+                ProgressBar::from_env(&Default::default(), false),
+                test_theme(),
+                update,
+                true,
+            ),
+            crate::ui::terminal::EXIT_TERMINAL_LOST
+        );
+        let mut emu = Emu::new(size.0.into(), size.1.into());
+        let mut frames = Vec::new();
+        for bytes in writes {
+            let before = emu.sync_blocks;
+            emu.feed(&bytes);
+            if emu.sync_blocks > before {
+                frames.push(emu.rows_text());
+            }
+        }
+        frames
+    }
+
+    fn transcript(input: &[(Duration, &str)]) -> Vec<Vec<String>> {
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        app.fullscreen = true;
+        app.composer.push_history("old draft");
+        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            rows: window_rows(3 * HISTORY_WINDOW),
+            focus: "main".into(),
+            history_complete: true,
+            ..ViewSnapshot::default()
+        })));
+        app.awaiting_window = true;
+        assert!(app.arm_window());
+        assert_eq!(app.history_floor, 2 * HISTORY_WINDOW);
+        frames(app, input)
+    }
+
+    fn tasks(selected: usize, input: &[(Duration, &str)]) -> Vec<Vec<String>> {
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        app.fullscreen = true;
+        let snapshot = ViewSnapshot {
+            session_id: "s1".into(),
+            tasks: (0..50)
+                .map(|i| {
+                    let mut task = finished(
+                        background_task(&i.to_string(), &format!("task-{i:02}")),
+                        TaskOutcome::Completed,
+                    );
+                    task.finished.as_mut().unwrap().text = (0..60)
+                        .map(|n| format!("output-{i:02} line {n:02}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    task
+                })
+                .collect(),
+            ..ViewSnapshot::default()
+        };
+        let panel = TasksPanel::new(&snapshot, Some(&selected.to_string()));
+        app.apply(Update::Snapshot(Box::new(snapshot)));
+        app.prompt = Some(Prompt::Tasks(panel));
+        frames(app, input)
+    }
+
+    #[test]
+    fn closing_the_menu_routes_the_next_wheel_to_the_transcript() {
+        let frames = transcript(&[(IDLE, "/"), (IDLE, &format!("\x1b{UP}"))]);
+        let scrolled = transcript(&[(IDLE, UP)]);
+        assert_ne!(scrolled.first(), scrolled.last());
+        assert_eq!(frames.last(), scrolled.last());
+    }
+
+    #[test]
+    fn opening_the_menu_routes_the_next_wheel_to_its_selection() {
+        let frames = transcript(&[(IDLE, &format!("\x10{DOWN}"))]);
+        let separate = transcript(&[(IDLE, "\x10"), (IDLE, DOWN)]);
+        assert_eq!(separate.len(), 3);
+        assert_eq!(frames, separate);
+    }
+
+    #[test]
+    fn clicking_the_last_row_after_scrolling_opens_the_new_task() {
+        let first = tasks(0, &[]).pop().unwrap();
+        let (row, line) = first
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, text)| text.contains("task-"))
+            .unwrap();
+        let (prefix, id) = line.split_once("task-").unwrap();
+        let selected = id[..2].parse::<usize>().unwrap();
+        let x = display_width(prefix) + 1;
+        let y = row + 1;
+        let bytes = format!("{DOWN}\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+        let frames = tasks(selected, &[(IDLE, &bytes)]);
+        let text = frames.last().unwrap().join("\n");
+        assert!(
+            text.contains(&format!("output-{:02}", selected + 1)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_long_dialog_clamps_before_the_next_reversal() {
+        let top = [(IDLE, "\r"), (IDLE, "\x1b[H")];
+        let mut separate = top.to_vec();
+        separate.push((IDLE, DOWN));
+        let expected = tasks(0, &separate);
+        assert!(expected.last().unwrap().join("\n").contains("line 01"));
+        let together = format!("{UP}{DOWN}");
+        assert_eq!(
+            tasks(0, &[top[0], top[1], (IDLE, &together)]).last(),
+            expected.last()
+        );
+    }
+
+    fn page_then(next: &str) {
+        let home = (IDLE, "\x1b[H");
+        let separate = transcript(&[home, (IDLE, UP), (IDLE, next)]);
+        let frames = transcript(&[home, (IDLE, &format!("{UP}{next}"))]);
+        assert_eq!(frames.last(), separate.last());
+    }
+
+    #[test]
+    fn end_after_paging_follows_the_bottom() {
+        page_then("\x1b[F");
+    }
+
+    #[test]
+    fn reversing_after_paging_moves_down_one_row() {
+        page_then(DOWN);
+    }
+
+    #[test]
+    fn a_second_up_after_paging_does_not_skip_a_page() {
+        page_then(UP);
+    }
+
+    #[test]
+    fn ready_reports_share_one_frame_until_a_key() {
+        let reports = UP.repeat(3);
+        let scrolled = transcript(&[(IDLE, &reports)]);
+        assert_eq!(scrolled.len(), 2);
+        assert_eq!(scrolled[0][..8], scrolled[1][3..11]);
+        let mixed = transcript(&[(IDLE, &format!("{reports}\x1b[F{UP}"))]);
+        assert_eq!(&mixed[..2], &scrolled);
+        assert_eq!(mixed.last(), transcript(&[(IDLE, UP)]).last());
+    }
+
+    #[test]
+    fn continuous_input_yields_at_the_frame_deadline() {
+        let frames = transcript(&[(Duration::ZERO, &UP.repeat(12))]);
+        assert_eq!(frames.len(), 4);
+        for pair in frames.windows(2) {
+            assert_eq!(pair[0][..8], pair[1][4..12]);
+        }
+    }
+
+    fn numbered(prefix: &str, count: usize, separator: &str) -> String {
+        (1..=count)
+            .map(|n| format!("{prefix}-{n}"))
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
+
+    fn markdown_frames(body: &str, input: &[(Duration, &str)]) -> Vec<Vec<String>> {
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        app.fullscreen = true;
+        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            rows: vec![
+                row_with(
+                    "start",
+                    &numbered("intro", 15, "\n\n"),
+                    RowKind::AssistantMessage,
+                    None,
+                ),
+                row_with("u1", "alpha", RowKind::UserMessage, None),
+                row_with("a1", body, RowKind::AssistantMessage, None),
+                row_with("u2", "beta", RowKind::UserMessage, None),
+                row_with(
+                    "a2",
+                    &numbered("B", 8, "\n\n"),
+                    RowKind::AssistantMessage,
+                    None,
+                ),
+            ],
+            focus: "main".into(),
+            history_complete: true,
+            ..ViewSnapshot::default()
+        })));
+        app.frame((80, 16));
+        let block = app
+            .history
+            .iter()
+            .position(|b| matches!(b, Block::Assistant(text) if text == body))
+            .unwrap();
+        assert_ne!(app.estimate(block, 80), app.rows(block, 80).len());
+        scripted_frames(app, (80, 16), Duration::ZERO, input)
+    }
+
+    #[test]
+    fn scrolling_from_the_bottom_into_a_fence_preserves_each_row() {
+        let code = format!("~~~\n{}\n~~~", numbered("A", 60, "\n"));
+        let separate = markdown_frames(&code, &[(IDLE, UP); 16]);
+        assert_eq!(separate.len(), 17);
+        assert!(separate[0][0].contains("B-4"), "{:?}", separate[0]);
+        for (count, label) in [
+            (9, "[Copy]"),
+            (10, "A-60"),
+            (11, "A-59"),
+            (12, "A-58"),
+            (16, "A-54"),
+        ] {
+            let together = markdown_frames(&code, &[(IDLE, &UP.repeat(count))]);
+            assert_eq!(together.len(), 2);
+            assert!(separate[count][0].contains(label), "{}", separate[count][0]);
+            assert_eq!(together[1], separate[count], "{count} wheel reports");
+        }
+        let split = markdown_frames(&code, &[(IDLE, UP), (IDLE, &UP.repeat(15))]);
+        assert_eq!(split.len(), 3);
+        assert_eq!(split.last(), separate.last());
+    }
+
+    fn check_markdown_scroll(body: &str) {
+        let home = (IDLE, "\x1b[H");
+        let mut steps = vec![home];
+        steps.extend([(IDLE, DOWN); 120]);
+        let down = markdown_frames(body, &steps);
+        let distance = down.len() - 2;
+        assert!((30..120).contains(&distance));
+        assert_eq!(down.last(), down.first());
+        for count in [distance - 5, distance] {
+            let together = markdown_frames(body, &[home, (IDLE, &DOWN.repeat(count))]);
+            assert_eq!(together.len(), 3);
+            assert_eq!(together[2], down[count + 1], "{count} wheel reports");
+        }
+
+        let up = markdown_frames(body, &[(IDLE, UP); 18]);
+        assert_eq!(up.len(), 19);
+        assert_eq!(
+            markdown_frames(body, &[(IDLE, &UP.repeat(18))]).last(),
+            up.last()
+        );
+    }
+
+    #[test]
+    fn wheel_bursts_cross_unmeasured_code_in_both_directions() {
+        check_markdown_scroll(&format!("~~~\n{}\n~~~", numbered("code", 24, "\n")));
+    }
+
+    #[test]
+    fn wheel_bursts_cross_wrapped_words_in_both_directions() {
+        check_markdown_scroll(&numbered("long-paragraph-word", 60, " "));
+    }
+
+    #[test]
+    fn wheel_bursts_cross_unmeasured_tables_in_both_directions() {
+        let rows = (1..=20)
+            .map(|n| format!("| item | {n} |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_markdown_scroll(&format!("| name | value |\n| --- | --- |\n{rows}"));
     }
 }

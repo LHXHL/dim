@@ -18,13 +18,6 @@ const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
 const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 const ERASE_LINE: &[u8] = b"\x1b[2K";
 pub const MIN_VIEW_ROWS: usize = 3;
-const WHEEL_NOTCH_ROWS: isize = 3;
-const WHEEL_BURST_WINDOW: Duration = Duration::from_millis(6);
-const WHEEL_TRACKPAD_BURST_RUN: usize = 4;
-const WHEEL_STREAK_GAP: Duration = Duration::from_millis(150);
-const WHEEL_MAX_NOTCH_MULTIPLIER: f64 = 3.0;
-const WHEEL_MAX_TRACKPAD_MULTIPLIER: f64 = 6.0;
-const WHEEL_STREAK_SAMPLE_COUNT: usize = 3;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 const WORD_SEPARATORS: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~";
 const SCROLLBAR_TRACK: &str = "│";
@@ -175,52 +168,6 @@ enum FocusStop {
     Tool(usize),
 }
 
-#[derive(Debug, Default)]
-struct Wheel {
-    last: Option<Instant>,
-    burst_run: usize,
-    trackpad_mode: bool,
-    last_sample: Option<Instant>,
-    gap_samples_ms: std::collections::VecDeque<f64>,
-}
-
-impl Wheel {
-    fn rows(&mut self, now: Instant) -> isize {
-        let burst = self
-            .last
-            .is_some_and(|last| now.duration_since(last) < WHEEL_BURST_WINDOW);
-        self.burst_run = if burst { self.burst_run + 1 } else { 0 };
-        self.trackpad_mode |= self.burst_run >= WHEEL_TRACKPAD_BURST_RUN;
-        self.last = Some(now);
-        let (base, max) = if self.trackpad_mode {
-            (1, WHEEL_MAX_TRACKPAD_MULTIPLIER)
-        } else {
-            (WHEEL_NOTCH_ROWS, WHEEL_MAX_NOTCH_MULTIPLIER)
-        };
-        if burst {
-            return base;
-        }
-        let gap = self.last_sample.map(|at| now.duration_since(at));
-        self.last_sample = Some(now);
-        match gap {
-            Some(gap) if gap <= WHEEL_STREAK_GAP => {
-                if self.gap_samples_ms.len() == WHEEL_STREAK_SAMPLE_COUNT {
-                    self.gap_samples_ms.pop_front();
-                }
-                self.gap_samples_ms.push_back(gap.as_secs_f64() * 1000.0);
-            }
-            _ => {
-                self.gap_samples_ms.clear();
-                return base;
-            }
-        }
-        let average = self.gap_samples_ms.iter().sum::<f64>() / self.gap_samples_ms.len() as f64;
-        let rate = 100.0 / average.max(1.0);
-        let factor = (1.0 + 0.8 * ((rate / 3.0).exp() - 1.0)).min(max);
-        (base as f64 * factor).round() as isize
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Selection {
     anchor: (usize, usize),
@@ -272,7 +219,6 @@ pub struct FullScreen {
     pinned: Option<Anchor>,
     floor: usize,
     view_rows: usize,
-    wheel: Wheel,
     overlay_area: Option<Rect>,
     overlay_press: Option<(usize, String)>,
     selection: Option<Selection>,
@@ -313,7 +259,6 @@ impl FullScreen {
             pinned: None,
             floor: 0,
             view_rows: 0,
-            wheel: Wheel::default(),
             overlay_area: None,
             overlay_press: None,
             selection: None,
@@ -860,7 +805,24 @@ impl FullScreen {
         changed
     }
 
+    pub fn transcript_wheel(&self, event: MouseEvent) -> bool {
+        matches!(event.kind, MouseKind::WheelUp | MouseKind::WheelDown)
+            && self.overlay_area.is_none()
+            && usize::from(event.row) < self.view_rows
+            && usize::from(event.column) < content_width(self.size.0.into())
+    }
+
     pub fn mouse(&mut self, event: MouseEvent, doc: &dyn Document) -> MouseOutcome {
+        self.mouse_at(event, doc, Instant::now())
+    }
+
+    fn mouse_at(&mut self, event: MouseEvent, doc: &dyn Document, now: Instant) -> MouseOutcome {
+        let row = event.row as usize;
+        let column = event.column as usize;
+        if event.kind == MouseKind::Move && self.pointer == Some((column, row)) {
+            self.thumb_drag = None;
+            return MouseOutcome::Ignored;
+        }
         self.sync(doc);
         if matches!(
             event.kind,
@@ -868,8 +830,6 @@ impl FullScreen {
         ) {
             self.cancel_click();
         }
-        let row = event.row as usize;
-        let column = event.column as usize;
         self.pointer = Some((column, row));
         if let Some(start) = self.thumb_drag {
             match event.kind {
@@ -929,19 +889,18 @@ impl FullScreen {
                     MouseOutcome::Ignored
                 }
             }
-            MouseKind::WheelUp => {
+            MouseKind::WheelUp | MouseKind::WheelDown => {
                 self.press = None;
-                if row < self.view_rows && self.at_top() {
+                let top = self.top();
+                let blocks = self.blocks_between(top.saturating_sub(1), top + self.view_rows + 1);
+                if self.measured[blocks].contains(&false) {
+                    self.load(doc);
+                }
+                let up = event.kind == MouseKind::WheelUp;
+                if up && row < self.view_rows && self.at_top() {
                     return MouseOutcome::Earlier;
                 }
-                let rows = self.wheel.rows(Instant::now());
-                self.scroll(-rows);
-                MouseOutcome::Redraw
-            }
-            MouseKind::WheelDown => {
-                self.press = None;
-                let rows = self.wheel.rows(Instant::now());
-                self.scroll(rows);
+                self.scroll(if up { -1 } else { 1 });
                 MouseOutcome::Redraw
             }
             MouseKind::Press if self.grab_thumb(column, row) => {
@@ -983,7 +942,6 @@ impl FullScreen {
                     };
                 };
                 let panel = matches!(spot, MouseOutcome::Thought { .. });
-                let now = Instant::now();
                 let count = match &self.clicks {
                     Some(clicks)
                         if now.duration_since(clicks.when) < MULTI_CLICK
@@ -3643,7 +3601,7 @@ mod tests {
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert!(emu.row(1).starts_with("row 0"), "{:?}", emu.rows_text());
         for _ in 0..10 {
-            screen.scroll(WHEEL_NOTCH_ROWS);
+            screen.scroll(3);
             draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         }
         assert!(emu.row(1).starts_with("row 10"), "{:?}", emu.rows_text());
@@ -3897,20 +3855,49 @@ mod tests {
         assert_eq!(emu.rows_text(), expected);
     }
 
+    fn wheel_steps(down: usize, gap_ms: u64, reverse: bool) {
+        let (mut screen, mut emu) = setup();
+        let mut doc = Doc::new();
+        doc.say(&["row"; 256]);
+        draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
+        screen.scroll_to_top();
+        let mut now = Instant::now();
+        let mut step = |kind, gap, expected| {
+            now += Duration::from_millis(gap);
+            let event = MouseEvent {
+                kind,
+                column: 2,
+                row: 1,
+            };
+            assert_eq!(screen.mouse_at(event, &doc, now), MouseOutcome::Redraw);
+            assert_eq!(screen.top(), expected, "{kind:?} after {gap}ms");
+        };
+        for row in 1..=down {
+            step(MouseKind::WheelDown, gap_ms, row);
+        }
+        if reverse {
+            step(MouseKind::WheelUp, 35, down - 1);
+        }
+    }
+
     #[test]
-    fn the_wheel_speeds_up_with_the_streak_and_a_trackpad_goes_fine() {
-        let mut wheel = Wheel::default();
-        let t = Instant::now();
-        let at = |ms: u64| t + Duration::from_millis(ms);
-        assert_eq!(wheel.rows(at(0)), WHEEL_NOTCH_ROWS);
-        assert_eq!(wheel.rows(at(1)), WHEEL_NOTCH_ROWS);
-        assert_eq!(wheel.rows(at(200)), WHEEL_NOTCH_ROWS);
-        let spin: Vec<isize> = (1..=4).map(|i| wheel.rows(at(200 + 20 * i))).collect();
-        assert_eq!(spin, [9, 9, 9, 9]);
-        assert_eq!(wheel.rows(at(1_000)), WHEEL_NOTCH_ROWS);
-        let rows: Vec<isize> = (0..6).map(|i| wheel.rows(at(2_000 + 2 * i))).collect();
-        assert_eq!(rows, [3, 3, 3, 3, 1, 1]);
-        assert_eq!(wheel.rows(at(3_000)), 1);
+    fn fullscreen_wheel_slow_reports_move_twelve_rows() {
+        wheel_steps(12, 120, false);
+    }
+
+    #[test]
+    fn fullscreen_wheel_fast_reports_move_twenty_rows() {
+        wheel_steps(20, 35, false);
+    }
+
+    #[test]
+    fn fullscreen_wheel_reverses_by_one_row() {
+        wheel_steps(10, 10, true);
+    }
+
+    #[test]
+    fn fullscreen_wheel_three_simultaneous_reports_move_three_rows() {
+        wheel_steps(3, 0, false);
     }
 
     #[test]
@@ -4131,6 +4118,15 @@ mod tests {
             MouseOutcome::Ignored
         );
         assert_eq!(screen.top(), 0);
+        screen.mouse(at(MouseKind::Press, bar, 1), &doc);
+        assert_eq!(
+            screen.mouse(at(MouseKind::Move, bar, 1), &doc),
+            MouseOutcome::Ignored
+        );
+        assert_eq!(
+            screen.mouse(at(MouseKind::Drag, bar, 5), &doc),
+            MouseOutcome::Ignored
+        );
         let mut short = Doc::new();
         short.say(&["only"]);
         let (mut screen, mut emu) = setup();
