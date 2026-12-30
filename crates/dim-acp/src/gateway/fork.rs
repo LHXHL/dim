@@ -99,20 +99,24 @@ pub(super) async fn create(
             None => resume::directory(rpc, session_id).await?,
         };
         let (ancestors, _) = ancestor_segments(&directory, &branch);
+        let inherited = ancestors
+            .into_iter()
+            .filter(|segment| segment.branch_id != ROOT_BRANCH_ID)
+            .map(|segment| (segment.branch_id, Some(segment.cut)));
         let mut found = None;
-        for segment in ancestors {
+        for (parent, through) in inherited.chain([(ROOT_BRANCH_ID.to_owned(), None)]) {
             if let Some(at) = cut(
                 rpc,
                 TurnQuery {
                     session_id,
-                    branch_id: &segment.branch_id,
+                    branch_id: &parent,
                     turn_id,
-                    through: Some(segment.cut),
+                    through,
                 },
             )
             .await?
             {
-                found = Some((segment.branch_id, at));
+                found = Some((parent, at));
                 break;
             }
         }

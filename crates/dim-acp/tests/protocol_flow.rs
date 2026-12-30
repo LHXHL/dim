@@ -52,7 +52,9 @@ enum Daemon {
     CloseCommands,
     ToolRead,
     ResumeConfig,
-    V2Parity,
+    V2Parity {
+        branch_forks: bool,
+    },
     Questions,
     ToolLive,
     ToolLiveHoldDetach,
@@ -140,7 +142,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ResumeConfig
-            | Daemon::V2Parity
+            | Daemon::V2Parity { .. }
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
@@ -162,7 +164,7 @@ async fn greeted(
         Daemon::Script
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
-        | Daemon::V2Parity
+        | Daemon::V2Parity { .. }
         | Daemon::CloseCommands
         | Daemon::ToolRead
         | Daemon::Questions
@@ -173,7 +175,7 @@ async fn greeted(
             features.retain(|name| name.starts_with("session."));
             if matches!(
                 daemon,
-                Daemon::Script | Daemon::V2Parity | Daemon::V2Extensions
+                Daemon::Script | Daemon::V2Parity { .. } | Daemon::V2Extensions
             ) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
@@ -193,7 +195,7 @@ async fn greeted(
             }
             if matches!(
                 daemon,
-                Daemon::ResumeConfig | Daemon::V2Parity | Daemon::V2Extensions
+                Daemon::ResumeConfig | Daemon::V2Parity { .. } | Daemon::V2Extensions
             ) {
                 features.extend([
                     "session.permission.get",
@@ -203,7 +205,10 @@ async fn greeted(
                     "session.model.update",
                 ]);
             }
-            if daemon == Daemon::V2Parity {
+            if let Daemon::V2Parity { branch_forks } = daemon {
+                if branch_forks {
+                    features.push("session.fork.branch");
+                }
                 features.extend([
                     "session.fork",
                     "session.branch_set_default",
@@ -295,7 +300,7 @@ async fn start_with(
             Daemon::Script
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
-                | Daemon::V2Parity
+                | Daemon::V2Parity { .. }
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions

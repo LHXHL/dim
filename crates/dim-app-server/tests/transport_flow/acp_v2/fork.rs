@@ -2,10 +2,8 @@ use super::*;
 use crate::fork::{replace_message, turn_on};
 use std::path::Path;
 
-async fn readers(f: &Fixture) -> (Peer, Peer, Peer) {
-    let cwd = f.store.0.canonicalize().unwrap();
-    let id = &f.id;
-    let mut v2 = Peer::connect(&f.server).await;
+async fn v2_readers(server: &RunningServer, id: &str, cwd: &Path) -> (Peer, Peer) {
+    let mut v2 = Peer::connect(server).await;
     let init = json!({
         "protocolVersion":2,"info":{"name":"test","version":"1"},
         "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}
@@ -16,6 +14,15 @@ async fn readers(f: &Fixture) -> (Peer, Peer, Peer) {
         json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
     )
     .await;
+    let mut replay = Peer::connect(server).await;
+    replay.ok("initialize", init).await;
+    (v2, replay)
+}
+
+async fn readers(f: &Fixture) -> (Peer, Peer, Peer) {
+    let cwd = f.store.0.canonicalize().unwrap();
+    let id = &f.id;
+    let (v2, replay) = v2_readers(&f.server, id, &cwd).await;
     let (mut v1, _) = tool_live::mount_v1(&f.server, false).await;
     v1.ok(
         "initialize",
@@ -27,8 +34,6 @@ async fn readers(f: &Fixture) -> (Peer, Peer, Peer) {
         json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
     )
     .await;
-    let mut replay = Peer::connect(&f.server).await;
-    replay.ok("initialize", init).await;
     (v1, v2, replay)
 }
 
@@ -136,6 +141,96 @@ async fn fork_keeps_each_loaded_conversation_after_an_external_edit() {
     v1.finish().await;
     v2.finish().await;
     f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_keeps_replayed_root_turns_after_switching_to_an_idle_child() {
+    let store = crate::deletion::Store::new();
+    let cwd = store.0.canonicalize().unwrap();
+    let (server, agent) = crate::fork::launch_configured(&store, &cwd).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"permissionPolicy":{"preset":"workspace-write"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let at = turn_on(&mut native, id, "main", "original").await;
+    let (child, _) = replace_message(&mut native, id, "main", at, "edited").await;
+    agent.get_session(id).unwrap().idle(&child).await.unwrap();
+    let target = json!({"sessionId":id,"branchId":child});
+    let latest = native.rpc("session.turn.get", target.clone()).await;
+    let edited = latest["result"]["turn"]["turnId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let policy = native.rpc("session.permission.get", target.clone()).await;
+    assert_ok(&policy);
+    assert_ok(
+        &native
+            .rpc(
+                "session.permission.update",
+                json!({
+                    "sessionId":id,"branchId":child,
+                    "expectedVersion":policy["result"]["version"],"policy":{"preset":"read-only"}
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":id,"branchId":"main"}),
+            )
+            .await,
+    );
+    let (mut v2, mut replay) = v2_readers(&server, id, &cwd).await;
+    assert!(
+        v2.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "user_message" && u["content"][0]["text"] == "original")
+    );
+    let original = v2
+        .updates
+        .iter()
+        .find_map(|u| u["_meta"]["ai.lody/turn_id"].as_str())
+        .unwrap()
+        .to_owned();
+    assert_ne!(original, edited);
+    v2.updates.clear();
+    assert_ok(&native.rpc("session.branch_set_default", target).await);
+    v2.wait_update(|u| {
+        u["sessionUpdate"] == "config_option_update"
+            && option(u, "mode")["currentValue"] == "read-only"
+    })
+    .await;
+    for (turn, text, expected) in [
+        (Some(&original), "original", &original),
+        (Some(&edited), "edited", &edited),
+        (None, "edited", &edited),
+    ] {
+        let mut params = json!({"sessionId":id,"cwd":cwd});
+        if let Some(turn) = turn {
+            params["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":turn}});
+        }
+        let copy = v2.ok("session/fork", params).await;
+        assert_copy(
+            &mut replay,
+            &cwd,
+            copy,
+            &[text],
+            std::slice::from_ref(expected),
+        )
+        .await;
+    }
+    replay.finish().await;
+    v2.finish().await;
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
