@@ -1058,22 +1058,42 @@ impl Connection {
                         hold.release.notified().await;
                     }
                 }
-                let retained = match rpc
-                    .ctx
-                    .get::<dim_agent_capabilities::model_provider::service::ProviderService>(
-                ) {
-                    Some(face) => face
-                        .retain_startup(
-                            dim_agent_capabilities::model_provider::service::RetainStartupRequest {
-                                session_id: session.id().to_owned(),
-                                generation: session.instance().ok().map(|id| id.to_string()),
-                                model: route.model.clone(),
-                            },
+                let retained = async {
+                    let position = rpc
+                        .index
+                        .session_position(&session, version)
+                        .map_err(RpcError::from_session_read)?;
+                    if position.default_branch.branch_id != record.default_branch.branch_id
+                        && let Some(expected) = &params.expected_config
+                    {
+                        crate::agents::check_configuration(
+                            &session,
+                            session.config(),
+                            &position.default_branch,
+                            expected,
+                            RpcError::from_session_read,
                         )
-                        .await
-                        .map_err(port_error),
-                    None => Err(RpcError::reloading()),
-                };
+                        .await?;
+                    }
+                    record.info.sequence = position.sequence;
+                    record.info.running = position.running;
+                    record.default_branch = position.default_branch;
+                    record.turn_id = position.turn_id;
+                    let face = rpc
+                        .ctx
+                        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
+                        .ok_or_else(RpcError::reloading)?;
+                    face.retain_startup(
+                        dim_agent_capabilities::model_provider::service::RetainStartupRequest {
+                            session_id: session.id().to_owned(),
+                            generation: session.instance().ok().map(|id| id.to_string()),
+                            model: route.model.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(port_error)
+                }
+                .await;
                 if let Err(error) = retained {
                     let rollback = crate::agents::configure_prompt(
                         rpc.index.as_ref(),
@@ -1087,11 +1107,6 @@ impl Connection {
                     .await?;
                     configuration_outcome(rollback)?;
                     return Err(error);
-                }
-                record.info.sequence =
-                    rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence();
-                if record.default_branch.branch_id == ROOT_BRANCH_ID {
-                    record.default_branch.sequence = record.info.sequence;
                 }
                 scoped_admission = Some(admission);
             }
