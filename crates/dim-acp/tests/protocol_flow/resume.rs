@@ -2370,6 +2370,30 @@ async fn cancellation_stops_compaction_after_lookup_overtakes_the_promotion_noti
 }
 
 #[tokio::test]
+async fn cancellation_backs_off_each_failed_lookup_after_an_unconfirmed_stop() {
+    let (mut h, mut c) = open(false).await;
+    h.unkeyed(3, "delayed").await;
+    let queued = c.queued("delayed", 9).await;
+    h.barrier(&mut c, 4).await;
+    h.cancel_request(3).await;
+    let stop = c.stop_submission().await;
+    c.ok(&stop, stop_none());
+    let mut read = c.call("session.input_lookup").await;
+    for _ in 0..5 {
+        let start = Instant::now();
+        c.reject(&read, "service_reloading");
+        let retry = c.call("session.input_lookup").await;
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert_eq!(retry["params"], read["params"]);
+        read = retry;
+    }
+    c.event("main", terminal("delayed", 10, "applied"));
+    c.ok(&read, accepted("main", queued, "released"));
+    assert_eq!(h.answer(3).await["result"]["messageId"], "delayed");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn close_deadline_stops_a_promoted_keyed_prompt_already_answered_without_a_receipt() {
     let (mut h, mut c) = open(false).await;
     c.event("main", compact_command(9));

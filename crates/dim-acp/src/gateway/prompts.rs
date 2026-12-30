@@ -2262,7 +2262,10 @@ impl Gateway {
                         p.stage = Stage::Held;
                         if !cancelled
                             || p.withdraw_failed.is_some()
-                            || !v.submissions.iter().any(|r| r.token == token)
+                            || !v.submissions.iter().any(|r| {
+                                r.token == token
+                                    && !matches!(r.stop, SubmissionStop::Unconfirmed { .. })
+                            })
                         {
                             self.retry_read(id.clone(), i);
                         } else {
