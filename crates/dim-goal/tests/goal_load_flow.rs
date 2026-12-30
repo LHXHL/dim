@@ -698,6 +698,11 @@ async fn run_reads_distinguish_queued_steered_replaced_and_cleared_goals() {
         .as_u64()
         .unwrap();
     let old = run(resumed).await.unwrap();
+    for suffix in [".0", "e0"] {
+        let number: serde_json::Value =
+            serde_json::from_str(&format!("{resumed}{suffix}")).unwrap();
+        assert_eq!(env.goal("get", json!({"run":number})).await.unwrap(), old);
+    }
     let direct = env
         .scope()
         .line_call(dim_agent_runtime::LineCall::new(
@@ -947,6 +952,23 @@ async fn run_counts_a_background_wakeup_only_when_it_stops_the_goal() {
                 }
             }
             first.sequence
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn run_queued_during_a_report_does_not_own_the_reporting_turn() {
+    for status in ["completed", "blocked"] {
+        check_stopping_turn(None, async |env| {
+            let first = env.set("A").await;
+            env.turn_start("main", "first");
+            env.consume("main", &first.id);
+            let second = env.goal("set", json!({"objective":"B"})).await.unwrap();
+            env.tool("main", json!({"status":status,"summary":"report"}))
+                .await;
+            env.end_turn("main", "first", "completed");
+            second["sequence"].as_u64().unwrap()
         })
         .await;
     }
