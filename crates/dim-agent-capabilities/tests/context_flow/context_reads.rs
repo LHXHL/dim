@@ -552,7 +552,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         "resume must reuse saved numeric boundaries and growth"
     );
     session
-        .submit("z".repeat(800), InputMode::Queue, "main")
+        .submit("z".repeat(950), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();

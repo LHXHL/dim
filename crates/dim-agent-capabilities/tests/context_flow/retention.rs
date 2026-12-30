@@ -78,7 +78,7 @@ async fn a_cut_on_the_retention_window_boundary_stays_a_legal_cut() {
         .await
         .unwrap();
     session
-        .submit("x".repeat(1_200), InputMode::Queue, "main")
+        .submit("x".repeat(1_350), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -282,8 +282,8 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
     assert!(
         serde_json::to_string(&request.messages[2])
             .unwrap()
-            .contains("[input "),
-        "the older excerpt retains its handle"
+            .contains("[event "),
+        "the preceding reply is shortened before the latest input"
     );
     assert!(
         !serde_json::to_string(&request.messages[2])
@@ -620,7 +620,7 @@ async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
         Context {
             window: 8_192.,
             output: 2_048.,
-            summary: Some(Box::leak("s".repeat(6_000).into_boxed_str())),
+            summary: Some(Box::leak("s".repeat(5_500).into_boxed_str())),
             ..Context::default()
         },
     ))
@@ -721,7 +721,6 @@ async fn a_child_branch_regrows_from_its_own_history() {
         HistoryRenderer::default(),
         Context {
             threshold: Some(3_000.),
-            summary: Some(Box::leak("s".repeat(1_100).into_boxed_str())),
             ..Context::default()
         },
     ))
@@ -731,7 +730,7 @@ async fn a_child_branch_regrows_from_its_own_history() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    for text in ["p".repeat(1_500), "q".repeat(450)] {
+    for text in ["p".repeat(1_500), "q".repeat(100)] {
         session
             .submit(text, InputMode::Queue, "main")
             .await
@@ -775,6 +774,14 @@ async fn a_child_branch_regrows_from_its_own_history() {
         .unwrap();
     session.idle(&child).await.unwrap();
     let child_events = chain_events(&session, &child, ..).await.unwrap();
+    let budget = child_events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextBudget(data) => Some(data.estimated_input_tokens),
+            _ => None,
+        })
+        .expect("the child's preparation");
     let inherited = events
         .iter()
         .filter(|event| matches!(event.kind, EventKind::ContextCompactionStart(_)))
@@ -789,21 +796,13 @@ async fn a_child_branch_regrows_from_its_own_history() {
     assert_eq!(
         starts.len(),
         inherited + 1,
-        "the child compacts on the history it wrote: {starts:?}"
+        "the child compacts on the history it wrote: {starts:?} at {budget}"
     );
     assert_eq!(
         starts.last(),
         Some(&CompactionTrigger::Threshold),
         "at the threshold, without overflow recovery"
     );
-    let budget = child_events
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            EventKind::ContextBudget(data) => Some(data.estimated_input_tokens),
-            _ => None,
-        })
-        .expect("the child's preparation");
     assert!(
         (3_000.0..=4_032.0).contains(&budget),
         "the estimate reaches the threshold within the input budget: {budget}"

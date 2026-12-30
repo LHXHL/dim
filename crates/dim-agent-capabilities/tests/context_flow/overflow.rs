@@ -606,7 +606,7 @@ async fn a_provider_rejection_compacts_once_and_the_turn_continues() {
         let turn = fed.feed(step(8_000)).await.clone();
         assert_eq!(turn.ended, Some("completed"), "{turn:?}");
     }
-    let overflow = fed.feed(step(3_500)).await.clone();
+    let overflow = fed.feed(step(2_300)).await.clone();
     assert_eq!(
         overflow.start,
         Some(CompactionTrigger::ProviderOutputBudgetExhausted),
@@ -739,7 +739,7 @@ async fn a_tool_before_the_rejection_runs_once_and_the_recovery_continues() {
     )
     .await;
     let mut fed = Fed::new(session);
-    let warm = fed.feed(step(8_000)).await.clone();
+    let warm = fed.feed(step(80_000)).await.clone();
     assert_eq!(warm.ended, Some("completed"), "{warm:?}");
     let turn = fed.feed("use the tool".into()).await.clone();
     assert_eq!(

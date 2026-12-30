@@ -899,7 +899,11 @@ async fn packed<const CAP: usize, const OUTPUT: usize>(mut messages: Vec<String>
         panic!("{result:?}")
     };
     assert_eq!(diagnostics.strategy.details["compactedToolPayloadCount"], 0);
-    assert_packing(&provider, &[expected]);
+    let mut passes = vec![expected];
+    if narrow {
+        passes.push("User: tail\n\nAssistant: ok".into());
+    }
+    assert_packing(&provider, &passes);
     agent.close().await.unwrap();
 }
 

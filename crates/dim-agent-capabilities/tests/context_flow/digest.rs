@@ -1112,16 +1112,7 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
     let notice = r#"<dim-notification task="live">completed</dim-notification>"#;
     script.push(vec![Step::Says("ack")]);
     session
-        .input(
-            InputMessageData {
-                blocks: vec![dim_agent_capabilities::context::block::raw(
-                    notice.into(),
-                    None,
-                )],
-                ..Default::default()
-            },
-            "main",
-        )
+        .input(transcript_input(notice), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();

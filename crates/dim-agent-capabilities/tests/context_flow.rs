@@ -531,11 +531,12 @@ async fn provider_budget_recovery_uses_one_fixed_source_and_retries_only_once() 
             })
             .collect();
         assert_eq!(sent.len(), 2);
-        assert_eq!(sent[1].messages.len(), 2, "{:?}", sent[1].messages);
+        assert_eq!(sent[1].messages.len(), 3, "{:?}", sent[1].messages);
         assert_eq!(
             *sent[1].messages[0],
             dim_agent_capabilities::history::summary_message("short")
         );
+        assert_eq!(*sent[1].messages[1], handoff());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             events

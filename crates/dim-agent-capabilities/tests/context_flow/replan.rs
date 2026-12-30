@@ -311,7 +311,7 @@ async fn a_second_summary_that_overshoots_completes_marked() {
         ],
     );
     let (agent, session) = replanned_session(Arc::new(EchoModel), strategy.clone()).await;
-    turns(&session, 6, 400).await;
+    turns(&session, 7, 400).await;
     let (command, events) = compact_now(&session).await;
     let (diagnostics, _) = completed(&events, command);
     assert_eq!(strategy.cuts().len(), 2, "there is no third pass");

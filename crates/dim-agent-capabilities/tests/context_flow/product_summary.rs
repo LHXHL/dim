@@ -871,6 +871,22 @@ impl ModelDriver for Truncating {
     }
 }
 
+async fn manual_summary_session(driver: Arc<dyn ModelDriver>) -> (MinimalHost, Session) {
+    product_session_on(
+        8_000,
+        Arc::new(MockTools),
+        driver,
+        OUTPUT,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await
+}
+
 async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<AgentEvent>> {
     for text in [cjk(1_500), "next".into(), "third".into()] {
         session.input(transcript_input(text), "main").await.unwrap();
@@ -904,7 +920,7 @@ async fn a_summary_cut_off_at_max_tokens_is_retried_in_halves() {
         limit: 3_000,
         transcripts: Default::default(),
     });
-    let (agent, session) = product_session(driver.clone(), OUTPUT).await;
+    let (agent, session) = manual_summary_session(driver.clone()).await;
     let events = compact_first_turn(&session).await;
     let transcripts = driver.transcripts.lock().unwrap().clone();
     let [whole, first, rest @ ..] = transcripts.as_slice() else {
@@ -964,7 +980,7 @@ async fn a_summary_still_cut_off_at_the_smallest_chunk_fails_the_compaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_completed_compaction_reports_its_usage_and_cost() {
     let recorder = Arc::new(Recorder::default());
-    let (agent, session) = product_session(recorder.clone(), OUTPUT).await;
+    let (agent, session) = manual_summary_session(recorder.clone()).await;
     session
         .input(transcript_input(cjk(1_500)), "main")
         .await
@@ -3097,7 +3113,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
 
     for _ in 0..5 {
         session
-            .submit("d".repeat(1_800), InputMode::Queue, "main")
+            .submit("d".repeat(1_750), InputMode::Queue, "main")
             .await
             .unwrap();
         session.idle("main").await.unwrap();
