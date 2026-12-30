@@ -930,6 +930,7 @@ async fn the_fifth_answer_settles_lost_and_an_exhausted_budget_needs_no_lookup()
         )
         .await
         .unwrap();
+    wait_for_process_holds_to_clear(&server).await;
     client
         .rpc("daemon.shutdown", json!({"ifIdle": true}))
         .await
@@ -1649,6 +1650,7 @@ async fn legacy_non_terminal_deliveries_survive_retention_as_written() {
         .rpc("plugin.disable", json!({"name": "Scheduler"}))
         .await
         .unwrap();
+    wait_for_process_holds_to_clear(&server).await;
     client
         .rpc("daemon.shutdown", json!({"ifIdle": true}))
         .await

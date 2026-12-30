@@ -254,7 +254,7 @@ async fn run_child(
     ))
     .catch_unwind()
     .await;
-    let mut result = match outcome {
+    let result = match outcome {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
             if matches!(&error, HostError::Cancelled(reason) if reason == CAPABILITY_RELOADING) {
@@ -283,9 +283,8 @@ async fn run_child(
     if let Some(settled) = disposition {
         draft.tags = Some(vec![settled.tag(&call.id)]);
     }
-    if writer && let Some(fields) = &mut result.structured_content {
+    if writer {
         limit_file_changes(&mut draft, |_, _| true);
-        fields.retain(|key, _| key != "fileChange");
     }
     executor
         .timeline

@@ -1963,18 +1963,7 @@ fn migrate_store_run(
     dest.flush_prepared_statement_cache();
     {
         let _lease = progress.lease(verify_bytes);
-        dest.pragma_update(None, "journal_mode", "WAL")
-            .map_err(error)?;
-        dest.pragma_update(None, "synchronous", "FULL")
-            .map_err(error)?;
-        dest.pragma_update(None, "wal_autocheckpoint", 0)
-            .map_err(error)?;
-        dest.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
-            .map_err(error)?;
-        dest.pragma_update(None, "foreign_keys", true)
-            .map_err(error)?;
-        #[cfg(target_os = "macos")]
-        dest.pragma_update(None, "fullfsync", true).map_err(error)?;
+        configure_migrated_store(&dest)?;
         dest.close().map_err(|(_, failure)| error(failure))?;
     }
 
@@ -2001,6 +1990,71 @@ fn migrate_store_run(
 
     let migrated = finish_cutover(path, &pending, fault, progress)?;
     Ok((migrated, Some(heartbeat)))
+}
+
+fn configure_migrated_store(dest: &Connection) -> Result<()> {
+    dest.pragma_update(None, "journal_mode", "WAL")
+        .map_err(error)?;
+    dest.pragma_update(None, "synchronous", "FULL")
+        .map_err(error)?;
+    dest.pragma_update(None, "wal_autocheckpoint", 0)
+        .map_err(error)?;
+    dest.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)
+        .map_err(error)?;
+    dest.pragma_update(None, "foreign_keys", true)
+        .map_err(error)?;
+    #[cfg(target_os = "macos")]
+    super::sqlite::configure_fullfsync(dest)?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn sqlite_fullfsync_requires_explicit_debug_opt_out() {
+    const SWITCH: &str = "DIM_TEST_DISABLE_SQLITE_FULLFSYNC";
+    const EXPECTED: &str = "DIM_TEST_EXPECT_FULLFSYNC";
+    let Ok(expected) = std::env::var(EXPECTED) else {
+        let test = std::thread::current();
+        for (value, enabled) in [
+            (None, true),
+            (Some("1"), !cfg!(debug_assertions)),
+            (Some("true"), true),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test.name().unwrap()]);
+            child.env_remove(SWITCH);
+            if let Some(value) = value {
+                child.env(SWITCH, value);
+            }
+            let output = child.env(EXPECTED, enabled.to_string()).output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{SWITCH}={value:?}: {output:?}"
+            );
+        }
+        return;
+    };
+
+    let expected = expected.parse::<bool>().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let db = super::sqlite::SqliteStorage::open(directory.path().join("dimcode.sqlite")).unwrap();
+    let settings = |connection: &mut Connection| {
+        let fullfsync = connection
+            .pragma_query_value(None, "fullfsync", |row| row.get::<_, bool>(0))
+            .map_err(error)?;
+        let synchronous = connection
+            .pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))
+            .map_err(error)?;
+        Ok((fullfsync, synchronous))
+    };
+    assert_eq!(db.run(settings).await.unwrap(), (expected, 2));
+    assert_eq!(db.run_copy(settings).await.unwrap().0, expected);
+    db.close().await.unwrap();
+
+    let mut dest = Connection::open(directory.path().join("staging.sqlite")).unwrap();
+    configure_migrated_store(&dest).unwrap();
+    assert_eq!(settings(&mut dest).unwrap(), (expected, 2));
 }
 
 #[cfg(test)]
