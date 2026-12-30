@@ -357,6 +357,19 @@ impl Connection {
         stage: SubmissionRead,
         read: impl Future<Output = Result<T, E>>,
     ) -> Result<T, RpcError> {
+        #[cfg(feature = "testing")]
+        let read = async {
+            if matches!(stage, SubmissionRead::Search | SubmissionRead::Lookup)
+                && let Some(probe) = &rpc.config.submission_probe
+                && probe
+                    .hold_search
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                probe.searching.notify_one();
+                probe.resume.notified().await;
+            }
+            read.await
+        };
         let disconnected = tokio::select! {
             biased;
             _ = self.closed.cancelled() => true,
@@ -409,6 +422,10 @@ impl Connection {
                 .submission_read(rpc, SubmissionRead::Search, search)
                 .await?
             {
+                #[cfg(feature = "testing")]
+                if let Some(probe) = &rpc.config.submission_probe {
+                    probe.matched.notify_one();
+                }
                 let row = self
                     .submission_read(rpc, SubmissionRead::Matched, found.published())
                     .await?;
@@ -704,6 +721,10 @@ impl Connection {
             else {
                 return Ok(Reply::InputLookup(InputLookupResult::Unknown));
             };
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &rpc.config.submission_probe {
+                probe.matched.notify_one();
+            }
             let row = self
                 .submission_read(rpc, SubmissionRead::Lookup, found.published())
                 .await?;
