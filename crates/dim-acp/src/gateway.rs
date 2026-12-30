@@ -4038,55 +4038,42 @@ impl Gateway {
                 method,
                 args,
             } => {
-                if let Some(interaction) = self.interactions.get(&key)
+                if self.interactions.contains_key(&key)
                     && !stop.is_cancelled()
                     && let Some(args) = args
                 {
                     let rpc = self.rpc.clone();
-                    if (method == "approval.respond"
-                        && args.get("grantScope").and_then(Value::as_str) == Some("session"))
-                        || (self.protocol == ProtocolVersion::V2
-                            && method == "session.question.respond")
-                    {
-                        self.spawn_generation(generation, async move {
-                            Work::AnswerResult {
-                                stop,
-                                key,
-                                result: rpc.call(method, args).await,
-                            }
-                        });
-                    } else {
-                        interaction.token.cancel();
-                        self.tasks.spawn(async move {
-                            let _ = rpc.call(method, args).await;
-                        });
-                    }
+                    self.spawn_generation(generation, async move {
+                        Work::AnswerResult {
+                            stop,
+                            key,
+                            result: rpc.call(method, args).await,
+                        }
+                    });
                 }
             }
             Work::AnswerResult { stop, key, result } => {
                 if let Err(error) = result
                     && !stop.is_cancelled()
+                    && crate::interaction::retryable(&error)
+                    && let Some(interaction) = self.interactions.get_mut(&key)
+                    && interaction.token.sent.get() == Some(&true)
                 {
-                    if self
-                        .interactions
-                        .get(&key)
-                        .is_some_and(|interaction| interaction.question.is_some())
+                    let session = interaction.session.clone();
+                    if let Some(Slot::Ready(s)) = self.sessions.get(&session)
+                        && s.stopping
+                        && s.projection.branch == interaction.branch
                     {
-                        if error
-                            .data
-                            .as_ref()
-                            .is_some_and(|data| data["code"] == "native_error")
-                            && let Some(interaction) = self.interactions.remove(&key)
-                        {
-                            interaction.token.cancel();
-                            self.questions(&interaction.session);
-                        }
-                    } else if crate::interaction::retryable(&error)
-                        && let Some(interaction) = self.interactions.get(&key)
-                    {
-                        let session = interaction.session.clone();
+                        return Ok(());
+                    }
+                    interaction.token.cancel();
+                    if let Some(approval) = &mut interaction.approval {
+                        approval.retry = None;
                         self.refused.insert(key, (session.clone(), error.message));
                         self.ask_refused(&session);
+                    } else {
+                        self.interactions.remove(&key);
+                        self.questions(&session);
                     }
                 }
             }

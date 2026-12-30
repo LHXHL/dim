@@ -108,7 +108,13 @@ pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
     let app = data["nativeAppError"].as_str();
     if matches!(
         app,
-        Some("session_closed" | "service_reloading" | "operation_interrupted" | "branch_ended")
+        Some(
+            "session_closed"
+                | "service_reloading"
+                | "operation_interrupted"
+                | "branch_ended"
+                | "question_not_pending"
+        )
     ) || (app == Some("session_grants_failed")
         && error.message != "Session grants storage is unavailable")
     {
