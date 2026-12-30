@@ -2429,6 +2429,40 @@ async fn cancellation_backs_off_each_failed_lookup_after_an_unconfirmed_stop() {
 }
 
 #[tokio::test]
+async fn close_deadline_preserves_an_unkeyed_stop_after_a_failed_lookup() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", message("opener", 9));
+    c.event("main", terminal("opener", 10, "applied"));
+    h.unkeyed(3, "delayed").await;
+    let submit = c.call("session.submit").await;
+    let queued = input(&submit, "queued", 11);
+    c.event("main", queued.clone());
+    h.barrier(&mut c, 5).await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.ok(&stop, stop_none());
+    let read = c.call("session.input_lookup").await;
+    c.reject(&read, "service_reloading");
+    h.barrier(&mut c, 6).await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    check_close_deadline(&mut h, &mut c).await;
+    c.ok(&submit, inserted(&submit, queued));
+    c.event("main", terminal("queued", 12, "applied"));
+    c.event("main", terminal("opener", 13, "deleted"));
+    let retry = c.stop_submission().await;
+    assert_eq!(retry["params"], stop["params"]);
+    c.event("main", terminal("queued", 14, "deleted"));
+    c.ok(&retry, turn_stopped(14));
+    h.barrier(&mut c, 8).await;
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn close_deadline_answers_an_edited_prompt_still_waiting_for_its_receipt_once() {
     let (mut h, mut c) = open(false).await;
     c.event("main", turn("foreign", 9, None));
@@ -2450,6 +2484,15 @@ async fn close_deadline_answers_an_edited_prompt_still_waiting_for_its_receipt_o
         stop["params"]["submissionId"],
         write["params"]["submissionId"]
     );
+    check_close_deadline(&mut h, &mut c).await;
+    c.event("main", terminal("edit", 13, "deleted"));
+    c.ok(&stop, withdrawn(13));
+    c.ok(&write, inserted(&write, queued));
+    h.barrier(&mut c, 8).await;
+    h.finish().await;
+}
+
+async fn check_close_deadline(h: &mut Harness, c: &mut Controls) {
     h.request(7, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     let mut prompt = None;
@@ -2468,11 +2511,6 @@ async fn close_deadline_answers_an_edited_prompt_still_waiting_for_its_receipt_o
         prompt.expect("missing prompt reply at close deadline")["error"]["data"]["code"],
         "submission_unknown"
     );
-    c.event("main", terminal("edit", 13, "deleted"));
-    c.ok(&stop, withdrawn(13));
-    c.ok(&write, inserted(&write, queued));
-    h.barrier(&mut c, 8).await;
-    h.finish().await;
 }
 
 #[tokio::test]

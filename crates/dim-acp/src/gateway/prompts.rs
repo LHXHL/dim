@@ -199,6 +199,13 @@ enum Phase {
 }
 
 impl Phase {
+    fn bound(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued(..) | Self::Released(..) | Self::Consumed(_)
+        )
+    }
+
     fn input(&self) -> Option<&str> {
         match self {
             Self::Queued(id, _) | Self::Released(id, _) => Some(id),
@@ -945,11 +952,8 @@ impl State {
         let p = self.pending.remove(i);
         if res.is_err() {
             if unknown {
-                self.submissions.retain(|r| {
-                    r.token != p.token
-                        || r.stop.blocking()
-                        || matches!(r.phase, Phase::Released(..) | Phase::Consumed(_))
-                });
+                self.submissions
+                    .retain(|r| r.token != p.token || r.stop.blocking() || r.phase.bound());
             } else {
                 self.finish_submission(p.token);
             }
@@ -1893,8 +1897,7 @@ impl Gateway {
                         Ok(Delivery::Found(receipt)) => receipt.state.as_ref(),
                         _ => None,
                     };
-                    let live = v.pending.iter().any(|p| p.token == token);
-                    let released = matches!(r.phase, Phase::Released(..) | Phase::Consumed(_));
+                    let keep = r.phase.bound() || v.pending.iter().any(|p| p.token == token);
                     result = match result {
                         Ok(Delivery::Removed(_)) => {
                             let stopped = v.submissions.remove(row);
@@ -1909,7 +1912,7 @@ impl Gateway {
                             v.submissions.remove(row);
                             Ok(Delivery::Removed(None))
                         }
-                        Ok(Delivery::Missing | Delivery::Found(_)) if released || live => {
+                        Ok(Delivery::Missing | Delivery::Found(_)) if keep => {
                             let progressed = matches!(
                                 r.stop,
                                 SubmissionStop::InFlight { progress: true, .. }
@@ -1929,7 +1932,7 @@ impl Gateway {
                             result
                         }
                         other => {
-                            if released || live {
+                            if keep {
                                 r.stop = SubmissionStop::Idle;
                             } else {
                                 v.submissions.remove(row);

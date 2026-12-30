@@ -215,6 +215,82 @@ async fn cancel_before_binding(complete: bool) {
 }
 
 #[tokio::test]
+async fn close_timeout_keeps_a_late_promotion_out_of_the_model() {
+    promotion_after_timeout(false).await;
+}
+
+#[tokio::test]
+async fn cancel_then_close_timeout_keeps_a_late_promotion_out_of_the_model() {
+    promotion_after_timeout(true).await;
+}
+
+async fn promotion_after_timeout(cancel: bool) {
+    let (mut f, mut relay, mut other, gate) = compacting_fixture().await;
+    let session = f.session();
+    let from = session.sequence("main").unwrap();
+    let (a, opener) = queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt-a").await;
+    relay.hold_receipt.store(true, Ordering::SeqCst);
+    let (req, b, mid) = queue(&mut f, &mut relay, "cancelled-prompt-b").await;
+    f.peer.ok("session/list", json!({})).await;
+    if cancel {
+        f.peer
+            .notify("session/cancel", json!({"sessionId":f.id}))
+            .await;
+    }
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::time::resume();
+    relay.delay_until_lookup.store(true, Ordering::SeqCst);
+    let promoted = promote(&mut other, &f.id, &mid, "cancelled-prompt-b").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    assert_eq!(
+        f.peer.reply(req).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    assert_eq!(f.peer.reply(close).await["error"]["code"], -32001);
+    let mut first = relay.next("session.stop").await;
+    let mut second = relay.next("session.stop").await;
+    if first.0["params"]["submissionId"] == b {
+        std::mem::swap(&mut first, &mut second);
+    }
+    relay.hold_receipt.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+    answer_stop(&mut relay, second, &b, "none").await;
+    f.peer.ok("session/list", json!({})).await;
+    relay.delay_until_lookup.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+    answer_stop(&mut relay, first, &a, "turnStopped").await;
+    let retry = relay.next("session.stop").await;
+    answer_stop(&mut relay, retry, &b, "turnStopped").await;
+    let compact = if cancel {
+        Some(relay.next("session.stop").await)
+    } else {
+        None
+    };
+    gate.proceed.notify_one();
+    settled("natural completion", session.idle("main"))
+        .await
+        .unwrap();
+    if let Some(call) = compact {
+        stop_compaction(&mut relay, &f.id, call).await;
+    }
+    f.peer.ended(1).await;
+    check_other_turn(&mut f, &mut other, from, true, &[opener, promoted]).await;
+    assert!(relay.calls.try_recv().is_err());
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test]
 async fn closing_during_cancel_keeps_both_promotions_out_of_the_next_turn() {
     let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
     let from = f.session().sequence("main").unwrap();

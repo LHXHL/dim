@@ -631,6 +631,7 @@ struct OrderedRelay {
     calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<()>)>,
     responses: mpsc::UnboundedReceiver<Value>,
     delay_until_lookup: Arc<AtomicBool>,
+    hold_receipt: Arc<AtomicBool>,
 }
 
 impl OrderedRelay {
@@ -654,6 +655,8 @@ impl OrderedRelay {
         let (resp_tx, responses) = mpsc::unbounded_channel();
         let delay_until_lookup = Arc::new(AtomicBool::new(false));
         let delay = delay_until_lookup.clone();
+        let hold_receipt = Arc::new(AtomicBool::new(false));
+        let hold = hold_receipt.clone();
         let server = f.server.unix_path.clone().unwrap();
         let accept = listener.clone();
         let forward = tokio::spawn(async move {
@@ -697,8 +700,21 @@ impl OrderedRelay {
             let downstream = async {
                 let mut lines = BufReader::new(responses_in).lines();
                 let mut deferred = Vec::new();
+                let mut held = None;
                 while let Some(line) = lines.next_line().await.unwrap() {
                     let frame: Value = serde_json::from_str(&line).unwrap();
+                    if hold.load(Ordering::SeqCst) {
+                        if frame["result"]["inserted"] == true {
+                            assert!(held.replace(line).is_none());
+                            resp_tx.send(frame).unwrap();
+                            continue;
+                        }
+                    } else if let Some(receipt) = held.take() {
+                        replies
+                            .write_all(format!("{receipt}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
                     if delay.load(Ordering::SeqCst) {
                         if frame.get("id").is_none() {
                             deferred.push(line);
@@ -708,12 +724,14 @@ impl OrderedRelay {
                             && frame["result"]["state"] == "released"
                         {
                             delay.store(false, Ordering::SeqCst);
-                            for notice in deferred.drain(..) {
-                                replies
-                                    .write_all(format!("{notice}\n").as_bytes())
-                                    .await
-                                    .unwrap();
-                            }
+                        }
+                    }
+                    if !delay.load(Ordering::SeqCst) {
+                        for notice in deferred.drain(..) {
+                            replies
+                                .write_all(format!("{notice}\n").as_bytes())
+                                .await
+                                .unwrap();
                         }
                     }
                     if frame.get("id").is_some() {
@@ -741,6 +759,7 @@ impl OrderedRelay {
             calls,
             responses,
             delay_until_lookup,
+            hold_receipt,
         }
     }
 
