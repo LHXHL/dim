@@ -2059,7 +2059,15 @@ impl Replay {
                         .replay_event(id, branch, &event, &mut updates);
                     for update in updates
                         .iter()
-                        .filter(|u| matches!(u, Update::ToolCallUpdate(_)))
+                        .filter(|u| {
+                            matches!(u, Update::ToolCallUpdate(_))
+                                || matches!(u, Update::CompactionUpdate(_))
+                                    && matches!(
+                                        event.content,
+                                        EventContent::Compaction(_)
+                                            | EventContent::CompactionSummary(_)
+                                    )
+                        })
                         .cloned()
                         .chain(
                             images
@@ -2170,11 +2178,16 @@ impl Gateway {
                     return Ok(());
                 };
                 if let Some(seq) = frame.data.fact {
-                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-                        && let Update::ToolCallUpdate(call) = frame.data.notification.update
-                        && s.v2.tools.remember(&call)
-                    {
-                        pending.update(Update::ToolCallUpdate(call), Some(seq))?;
+                    if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+                        match frame.data.notification.update {
+                            Update::ToolCallUpdate(call) if s.v2.tools.remember(&call) => {
+                                pending.update(Update::ToolCallUpdate(call), Some(seq))?;
+                            }
+                            Update::CompactionUpdate(end) => {
+                                s.v2.compactions.insert(end.compaction_id.to_string(), end);
+                            }
+                            _ => {}
+                        }
                     }
                     let _ = frame.ack.send(Ok(None));
                     return self.check_resume_buffer(id).await;

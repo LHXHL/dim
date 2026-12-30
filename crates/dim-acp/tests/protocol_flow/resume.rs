@@ -9617,3 +9617,34 @@ async fn partial_replay_restores_known_compactions() {
         }
     }
 }
+
+#[tokio::test]
+async fn failed_replay_keeps_the_compaction_error_for_a_cancelled_retry() {
+    let (mut h, mut c) = open(true).await;
+    let first = begin(&mut h, &mut c, 3).await;
+    c.ok(
+        &first,
+        page(10, json!([compacting(9), compacted(10, 9, "failed")])),
+    );
+    let verify = c.call("session.branches").await;
+    let start = update(&mut h, "compaction_update").await;
+    let failed = update(&mut h, "compaction_update").await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error"], "compaction failed");
+    c.reject(&verify, "fixture_error");
+    assert!(h.answer(3).await["error"].is_object());
+    let retry = begin(&mut h, &mut c, 4).await;
+    c.ok(
+        &retry,
+        json!({"through":10,"nextAfter":9,"done":false,"events":[compacting(9)]}),
+    );
+    assert_eq!(update(&mut h, "compaction_update").await, start);
+    c.call("session.history").await;
+    h.cancel_request(4).await;
+    assert!(h.answer(4).await["error"].is_object());
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(update(&mut h, "compaction_update").await, failed);
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+}

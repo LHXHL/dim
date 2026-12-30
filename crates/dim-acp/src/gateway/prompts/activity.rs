@@ -104,7 +104,6 @@ pub(in crate::gateway) enum InteractionChange<'a> {
 #[derive(Clone)]
 pub(super) struct ActiveCompaction {
     pub(super) manual: Option<u64>,
-    turn: Option<String>,
 }
 
 #[derive(Default)]
@@ -591,45 +590,35 @@ impl Session {
             .collect()
     }
 
-    pub(in crate::gateway) fn cancel_compaction(
-        &mut self,
-        start: u64,
-        reason: &str,
-        turn: Option<&str>,
-    ) -> Option<Update> {
-        compaction_update(
-            &mut self.v2.compactions,
-            &self.projection.branch,
-            start,
-            v2::CompactionStatus::Cancelled,
-            Some(reason.into()),
-            self.turn_ids.then_some(turn).flatten(),
-        )
+    fn cancel_compaction(&self, start: u64, reason: &str) -> Option<Update> {
+        let active = self
+            .v2
+            .compactions
+            .get(&compaction_id(&self.projection.branch, start))?;
+        (active.status.value() == Some(&v2::CompactionStatus::InProgress)).then(|| {
+            Update::CompactionUpdate(
+                active
+                    .clone()
+                    .status(v2::CompactionStatus::Cancelled)
+                    .error(reason.to_owned()),
+            )
+        })
     }
 
     pub(in crate::gateway) fn cancel_active_compactions(&mut self, reason: &str) -> Vec<Update> {
         std::mem::take(&mut self.v2.activity.compacting)
-            .into_iter()
-            .filter_map(|(start, entry)| {
-                self.cancel_compaction(start, reason, entry.turn.as_deref())
-            })
+            .into_keys()
+            .filter_map(|start| self.cancel_compaction(start, reason))
             .collect()
     }
 
-    pub(in crate::gateway) fn refresh_compactions(&mut self, incoming: &Activity) -> Vec<Update> {
-        let missing: Vec<_> = self
-            .v2
+    pub(in crate::gateway) fn refresh_compactions(&self, incoming: &Activity) -> Vec<Update> {
+        self.v2
             .activity
             .compacting
-            .iter()
-            .filter(|(start, _)| !incoming.compacting.contains_key(start))
-            .map(|(&start, entry)| (start, entry.turn.clone()))
-            .collect();
-        missing
-            .into_iter()
-            .filter_map(|(start, turn)| {
-                self.cancel_compaction(start, "Cancelled: default branch changed", turn.as_deref())
-            })
+            .keys()
+            .filter(|start| !incoming.compacting.contains_key(start))
+            .filter_map(|&start| self.cancel_compaction(start, "Cancelled: default branch changed"))
             .collect()
     }
 
@@ -644,9 +633,8 @@ impl Session {
         }
         let retired: Vec<_> = activity
             .compacting
-            .iter()
-            .filter(|&(&start, _)| start <= through)
-            .map(|(&start, entry)| (start, entry.turn.clone()))
+            .range(..=through)
+            .map(|(&start, _)| start)
             .collect();
         if retired.is_empty() {
             return Vec::new();
@@ -654,9 +642,7 @@ impl Session {
         activity.compacting.retain(|&start, _| start > through);
         let mut updates: Vec<_> = retired
             .into_iter()
-            .filter_map(|(start, turn)| {
-                self.cancel_compaction(start, "Cancelled: App Server restarted", turn.as_deref())
-            })
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: App Server restarted"))
             .collect();
         if self.v2.activity.compacting.is_empty() {
             updates.extend(self.settle_v2(Reason::Cancelled));
@@ -669,17 +655,10 @@ impl Session {
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
-        let mut active: Vec<_> = previous
+        let mut updates: Vec<_> = previous
             .compacting
-            .into_iter()
-            .map(|(start, entry)| (start, entry.turn))
-            .collect();
-        active.sort_unstable_by_key(|(start, _)| *start);
-        let mut updates: Vec<_> = active
-            .into_iter()
-            .filter_map(|(start, turn)| {
-                self.cancel_compaction(start, "Cancelled: default branch changed", turn.as_deref())
-            })
+            .into_keys()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
             .collect();
         if previous.interrupted {
             updates.extend(self.settle_v2(Reason::Cancelled));
@@ -956,13 +935,7 @@ impl Session {
                 });
                 let fresh = activity
                     .compacting
-                    .insert(
-                        event.sequence,
-                        ActiveCompaction {
-                            manual,
-                            turn: data.turn_id.clone(),
-                        },
-                    )
+                    .insert(event.sequence, ActiveCompaction { manual })
                     .is_none();
                 if fresh {
                     updates.extend(compaction_update(
