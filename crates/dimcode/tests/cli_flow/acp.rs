@@ -1,5 +1,6 @@
 use super::*;
 use agent_client_protocol_schema::v1 as acp;
+use dim_agent_capabilities::methods::RpcError;
 use dim_agent_capabilities::permission::approval::DecideError;
 use std::{net::Shutdown, os::fd::OwnedFd};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9425,7 +9426,14 @@ fn acp_load_replaces_an_unreadable_image_and_replays_the_rest() {
             event(1,"input","input","message",json!({"user":{"content":[{"type":"text","text":"before"},{"type":"image","source":source("lost-image")},{"type":"text","text":"after"}]},"mode":"queue"})),
             event(2,"start","turn","start",json!({"turn_id":"turn"})),
             event(3,"consumed","input","consumed",json!({"input_id":"input"})),
-            event(4,"result","step","tool-result",json!({"turn_id":"turn","request_id":"request","results":[{"call_id":"call","result":{"content":[{"type":"text","text":"caption"},{"type":"image","source":source("tool-image")}]}}]}))
+            event(4,"result","step","tool-result",json!({"turn_id":"turn","request_id":"request","results":[
+                {"call_id":"call","result":{"content":[
+                    {"type":"text","text":"caption"},
+                    {"type":"image","source":source("tool-image")},
+                    {"type":"image","source":source("closing-image")},
+                    {"type":"text","text":"after close"}
+                ]}}
+            ]}))
         ],"through":4,"nextAfter":4,"done":true}));
         let lost = wire.read("attachment.read");
         assert_eq!(
@@ -9441,6 +9449,10 @@ fn acp_load_replaces_an_unreadable_image_and_replays_the_rest() {
             );
             wire.reply(&read, json!({"data":data,"eof":data.is_empty()}));
         }
+        let closing = wire.read("attachment.read");
+        assert_eq!(closing["params"], json!({"sessionId":"saved","fileId":"closing-image","offset":0}));
+        wire.notice("session.closed", json!({"sessionId":"saved"}));
+        wire.send(json!({"jsonrpc":"2.0","id":closing["id"],"error":RpcError::closed()}));
         let attach = wire.read("session.attach");
         assert_eq!(attach["params"]["sessionId"], "other");
         wire.reply(&attach, json!({}));
@@ -9459,7 +9471,7 @@ fn acp_load_replaces_an_unreadable_image_and_replays_the_rest() {
         json!({"sessionId":"saved","cwd":cwd,"mcpServers":[]}),
     );
     let loaded = peer.response(2);
-    assert!(loaded.get("error").is_none(), "{loaded}");
+    assert!(loaded["result"].is_object(), "{loaded}");
     let updates: Vec<_> = peer
         .updates
         .iter()
@@ -9495,6 +9507,8 @@ fn acp_load_replaces_an_unreadable_image_and_replays_the_rest() {
         json!({"type":"image","mimeType":"image/png","data":"aW1hZ2U="}),
         "a readable image is sent unchanged, as inline data without its file id"
     );
+    assert_eq!(tool["content"][2]["content"]["text"], UNAVAILABLE_IMAGE);
+    assert_eq!(tool["content"][3]["content"]["text"], "after close");
     peer.send(
         3,
         "session/load",
@@ -9692,8 +9706,10 @@ fn until_eof(mut output: BufReader<std::process::ChildStdout>) -> Vec<Value> {
     }
 }
 
-fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
-    let home = Home::new();
+fn prompt_during_image_read(
+    home: &Home,
+    on_read: impl FnOnce(&mut Wire, &Value) + Send + 'static,
+) -> (Peer, thread::JoinHandle<()>) {
     let cwd = home.0.clone();
     let daemon = home.daemon(move |wire| {
         wire.hello(METHODS);
@@ -9707,13 +9723,7 @@ fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
         );
         let submit = wire.read("session.submit");
         assert_eq!(submit["params"]["sessionId"], "session");
-        let fact = |wire: &mut Wire, value: Value| {
-            wire.notice(
-                "session.event",
-                json!({"sessionId":"session","branchId":"main","event":value}),
-            )
-        };
-        fact(
+        session_event(
             wire,
             event(
                 9,
@@ -9722,11 +9732,12 @@ fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
                 "message",
                 json!({"user":{"content":[
                 {"type":"text","text":"look"},
-                {"type":"image","source":{"type":"file","mediaType":"image/png","fileId":"image"}}
+                {"type":"image","source":{"type":"file","mediaType":"image/png","fileId":"image"}},
+                {"type":"text","text":"after image"}
             ]},"mode":"queue"}),
             ),
         );
-        fact(
+        session_event(
             wire,
             event(
                 10,
@@ -9741,13 +9752,9 @@ fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
             read["params"],
             json!({"sessionId":"session","fileId":"image","offset":0})
         );
-        let Some(error) = reply else {
-            return;
-        };
-        wire.send(json!({"jsonrpc":"2.0","id":read["id"],"error":error}));
-        detached_eof(wire);
+        on_read(wire, &read);
     });
-    let mut peer = Peer::start(&home);
+    let mut peer = Peer::start(home);
     peer.initialize();
     peer.send(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
     peer.response(2);
@@ -9756,6 +9763,58 @@ fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
         "session/prompt",
         json!({"sessionId":"session","prompt":[{"type":"text","text":"look"}]}),
     );
+    (peer, daemon)
+}
+
+#[test]
+fn acp_image_read_errors_keep_the_other_session_usable() {
+    for error in [
+        RpcError::reloading(),
+        RpcError::interrupted(),
+        RpcError::closed(),
+    ] {
+        let home = Home::new();
+        let (mut peer, daemon) = prompt_during_image_read(&home, move |wire, read| {
+            wire.send(json!({"jsonrpc":"2.0","id":read["id"],"error":error}));
+            wire.notice("session.closed", json!({"sessionId":"session"}));
+            attached_session(wire, "other", "test", "model");
+            account_turn_on(wire, "other", 9);
+            detached_eof(wire);
+        });
+        let closed = peer.response(3);
+        assert_eq!(closed["result"]["stopReason"], "cancelled", "{closed}");
+        let chunks: Vec<_> = peer
+            .updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+            .map(|update| update["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(chunks, ["look", UNAVAILABLE_IMAGE, "after image"]);
+        peer.send(
+            4,
+            "session/load",
+            json!({"sessionId":"other","cwd":home.0,"mcpServers":[]}),
+        );
+        let loaded = peer.response(4);
+        assert!(loaded["result"].is_object(), "{loaded}");
+        peer.send(
+            5,
+            "session/prompt",
+            json!({"sessionId":"other","prompt":[{"type":"text","text":"continue"}]}),
+        );
+        let reply = peer.response(5);
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_disconnect_during_image_read_ends_the_connection() {
+    let home = Home::new();
+    let failure = "App Server connection is unavailable";
+    let (peer, daemon) = prompt_during_image_read(&home, |_, _| {});
     let Peer {
         child,
         input,
@@ -9773,7 +9832,7 @@ fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
     };
     assert!(
         !note(&frames) && !note(&updates),
-        "a closed Session, a cancelled read or a lost App Server is not a missing image: {frames:?} {updates:?}"
+        "a lost App Server must not produce an image omission note: {frames:?} {updates:?}"
     );
     let stderr = String::from_utf8_lossy(&failed.stderr).into_owned();
     assert!(
@@ -9782,23 +9841,6 @@ fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
     );
     assert!(stderr.contains(failure), "{stderr}");
     daemon.join().unwrap();
-}
-
-#[test]
-fn acp_image_read_errors_that_are_not_a_lost_file_end_the_connection() {
-    image_read_failure_ends_the_connection(
-        Some(
-            json!({"code":-32000,"message":"session is closed","data":{"appError":"session_closed"}}),
-        ),
-        "session is closed",
-    );
-    image_read_failure_ends_the_connection(
-        Some(
-            json!({"code":-32000,"message":"Server service is reloading; retry","data":{"appError":"service_reloading"}}),
-        ),
-        "Server service is reloading",
-    );
-    image_read_failure_ends_the_connection(None, "App Server connection is unavailable");
 }
 
 #[test]

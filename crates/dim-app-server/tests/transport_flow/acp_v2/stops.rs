@@ -28,6 +28,18 @@ impl Relay {
         let endpoint = dir.path().join("relay");
         let listener = Arc::new(UnixListener::bind(&endpoint).unwrap());
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let relay = Self::listen(server, dir, listener, pause_after_start);
+        let mut peer = Peer::connect_to(endpoint, None).await;
+        peer.initialize().await;
+        (peer, relay)
+    }
+
+    fn listen(
+        server: &RunningServer,
+        dir: tempfile::TempDir,
+        listener: Arc<UnixListener>,
+        pause_after_start: bool,
+    ) -> Self {
         let (send, calls) = mpsc::unbounded_channel();
         let server = server.unix_path.clone().unwrap();
         let accept = listener.clone();
@@ -42,7 +54,12 @@ impl Relay {
                     let frame: Value = serde_json::from_str(&line).unwrap();
                     if matches!(
                         frame["method"].as_str(),
-                        Some("session.input.withdraw" | "session.stop" | "session.context.compact")
+                        Some(
+                            "session.input.withdraw"
+                                | "session.stop"
+                                | "session.context.compact"
+                                | "attachment.read"
+                        )
                     ) {
                         let (resume, wait) = oneshot::channel();
                         send.send((frame, resume)).unwrap();
@@ -77,15 +94,12 @@ impl Relay {
                 _ = notifications => {},
             }
         });
-        let mut peer = Peer::connect_to(endpoint, None).await;
-        peer.initialize().await;
-        let relay = Self {
+        Self {
             _dir: dir,
             listener,
             forward,
             calls,
-        };
-        (peer, relay)
+        }
     }
 
     async fn next(&mut self, method: &str) -> (Value, oneshot::Sender<()>) {
@@ -1596,6 +1610,7 @@ async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
 }
 
 mod promotions;
+mod v1_image;
 use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
 
 async fn before_compaction() -> (Fixture, OrderedRelay, Client, Arc<CompactionGate>) {
