@@ -301,7 +301,7 @@ pub(crate) fn pinned_rutis_version() -> &'static str {
     VERSION.get_or_init(|| {
         let parsed: Value =
             serde_json::from_str(RUNTIME_PACKAGE_JSON).expect("runtime/package.json is valid");
-        parsed["devDependencies"]["@arcships/rutis"]
+        parsed["dependencies"]["@arcships/rutis"]
             .as_str()
             .expect("runtime/package.json pins @arcships/rutis")
             .to_owned()

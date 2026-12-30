@@ -103,7 +103,7 @@ fn is_exact(version: &str) -> bool {
 pub fn check(root: &Path) -> Result<()> {
     let runtime: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("runtime/package.json"))?)?;
-    let expected = runtime["devDependencies"][SDK]
+    let expected = runtime["dependencies"][SDK]
         .as_str()
         .ok_or("runtime/package.json declares no @arcships/rutis version")?;
     if !is_exact(expected) {
@@ -167,7 +167,7 @@ mod tests {
         std::fs::create_dir_all(root.join(SKILL).parent().unwrap()).unwrap();
         std::fs::write(
             root.join("runtime/package.json"),
-            r#"{"devDependencies":{"@arcships/rutis":"0.23.0"}}"#,
+            r#"{"dependencies":{"@arcships/rutis":"0.23.0"}}"#,
         )
         .unwrap();
         std::fs::write(root.join(SKILL), skill).unwrap();
@@ -346,7 +346,7 @@ mod tests {
             );
             std::fs::write(
                 root.join("runtime/package.json"),
-                format!(r#"{{"devDependencies":{{"@arcships/rutis":"{declared}"}}}}"#),
+                format!(r#"{{"dependencies":{{"@arcships/rutis":"{declared}"}}}}"#),
             )
             .unwrap();
             let error = check(&root).unwrap_err().to_string();

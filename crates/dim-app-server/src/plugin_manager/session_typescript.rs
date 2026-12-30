@@ -312,6 +312,7 @@ const NODE_ROW: &str = "session-node";
 const PYTHON_ROW: &str = "py";
 const ISOLATED_NODE_PREFIX: &str = "isolated-node:";
 const ISOLATED_ROW_PREFIX: &str = "iso-node-";
+const HOST_RUTIS_RESOLVER_IMPORT: &str = r#"data:text/javascript,import{createRequire,registerHooks}from"node:module";import{join}from"node:path";import{pathToFileURL}from"node:url";const req=createRequire(pathToFileURL(join(process.cwd(),"package.json")));registerHooks({resolve(s,c,n){try{return n(s,c)}catch(e){if((e?.code==="ERR_MODULE_NOT_FOUND"||e?.code==="MODULE_NOT_FOUND")&&(s==="@arcships/rutis"||s.startsWith("@arcships/rutis/")))return{url:pathToFileURL(req.resolve(s)).href,shortCircuit:true};throw e}}});"#;
 
 const GREETING_TIMEOUT: Duration = Duration::from_secs(30);
 const ISOLATED_CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -709,6 +710,8 @@ impl ForeignRuntime {
             NODE_ROW,
             "nodeRuntime",
             Launcher::new(interpreter)
+                .arg("--import")
+                .arg(HOST_RUTIS_RESOLVER_IMPORT)
                 .arg("--import")
                 .arg("tsx")
                 .arg(js_runtime.join("src/runner.mjs"))
