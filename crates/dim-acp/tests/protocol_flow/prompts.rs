@@ -3346,7 +3346,7 @@ async fn late_cancel_skips_a_missed_release_after_withdrawal_or_reconnect() {
 }
 
 #[tokio::test]
-async fn lost_stop_reply_never_retries_even_on_the_same_turn() {
+async fn lost_turn_stop_retries_once_only_if_the_same_turn_is_still_running() {
     for same in [false, true] {
         let (mut h, mut c) = open(false).await;
         c.event("main", turn("old", 9, None));
@@ -3376,6 +3376,9 @@ async fn lost_stop_reply_never_retries_even_on_the_same_turn() {
         c.ok(&read, page(14, json!(events)));
         if same {
             while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+            let retry = c.call("session.stop").await;
+            assert_eq!(retry["params"], stop["params"]);
+            c.ok(&retry, json!({"stopped":false}));
             assert!(collect_stops(&mut h, &mut c, 20).await.is_empty());
             h.cancel().await;
             let next = c.call("session.stop").await;

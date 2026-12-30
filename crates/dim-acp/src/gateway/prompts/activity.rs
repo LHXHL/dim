@@ -126,7 +126,7 @@ pub(in crate::gateway) struct Activity {
 }
 
 impl Activity {
-    pub(super) fn manual(&self) -> Option<u64> {
+    pub(in crate::gateway) fn manual(&self) -> Option<u64> {
         self.compacting
             .values()
             .filter_map(|active| active.manual)

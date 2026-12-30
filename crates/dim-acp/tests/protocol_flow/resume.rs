@@ -8430,3 +8430,69 @@ async fn v2_fork_catchup_failure_replies_to_queued_requests_and_retries() {
     assert_eq!(model["currentValue"], "plain/beta", "{configured}");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn ownership_cancel_tracks_received_turns_while_the_destination_is_loading() {
+    for moved in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        let read = if moved {
+            c.frames.send(json!("fixture")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+            c.answer("session.attach", json!({"sequence":10})).await;
+            c.directory("child").await;
+            c.call("session.turn.get").await
+        } else {
+            reconnect_read(&mut c, "fixture", 9).await
+        };
+        let branch = if moved { "child" } else { "main" };
+        if !moved {
+            c.event(branch, turn("a", 10, Some("done")));
+            h.barrier(&mut c, 3).await;
+            h.cancel().await;
+            h.barrier(&mut c, 4).await;
+        }
+        c.event(branch, turn("b", 11, None));
+        h.barrier(&mut c, 5).await;
+        h.cancel().await;
+        h.barrier(&mut c, 6).await;
+        if moved {
+            c.ok(&read, json!({"branchId":"child","through":8,"turn":null}));
+            c.answer("session.history", page(8, json!([]))).await;
+            c.directory("child").await;
+        } else {
+            c.ok(&read, page(9, json!([])));
+        }
+        let stop = c.call("session.stop").await;
+        assert_eq!(
+            stop["params"],
+            json!({"sessionId":"session","branchId":branch,"turnId":"b"})
+        );
+        c.ok(&stop, turn_stopped(12));
+        c.event(branch, turn("b", 13, Some("cancelled")));
+        h.state("idle").await;
+        h.state("running").await;
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        h.barrier(&mut c, 7).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_target_cancels_a_released_input_once_without_new_events() {
+    let (mut h, mut c) = open(false).await;
+    let sid = release_before_start(&mut h, &mut c).await;
+    let read = reconnect_read(&mut c, "fixture", 10).await;
+    h.cancel().await;
+    h.barrier(&mut c, 4).await;
+    c.ok(&read, page(10, json!([])));
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"],
+        json!({"sessionId":"session","submissionId":sid})
+    );
+    c.ok(&stop, stop_none());
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}

@@ -28,6 +28,7 @@ pub(super) struct Destination {
     pub(super) branch: Option<String>,
     through: u64,
     pub(super) turn: Option<String>,
+    pub(super) manual: Option<u64>,
 }
 
 impl Destination {
@@ -42,7 +43,19 @@ impl Destination {
         if self.branch.as_ref() == Some(&notice.branch_id) && notice.event.sequence > self.through {
             self.through = notice.event.sequence;
             match &notice.event.content {
-                EventContent::TurnStart(d) => self.turn = Some(d.turn_id.clone()),
+                EventContent::TurnStart(d) => {
+                    self.turn = Some(d.turn_id.clone());
+                    self.manual = None;
+                }
+                EventContent::CompactionStart(d)
+                    if d.trigger == dim_agent_types::CompactionTrigger::Manual =>
+                {
+                    self.manual = Some(d.command.unwrap_or(notice.event.sequence));
+                }
+                EventContent::Compaction(_) | EventContent::CompactionSummary(_) => {
+                    self.manual = None
+                }
+
                 EventContent::TurnEnd(_) => self.turn = None,
                 _ => {}
             }
@@ -559,7 +572,7 @@ impl prompts::State {
             {
                 self.destination = Some(Destination::new(change.branch));
             }
-        } else if event["type"] == "turn"
+        } else if matches!(event["type"].as_str(), Some("turn" | "context"))
             && let Some(next) = &mut self.destination
         {
             next.observe(&decode_event(method, params)?);
@@ -2088,6 +2101,13 @@ impl Gateway {
             if let Some(scope) = &mut s.usage_scope {
                 scope.resume(None, &s.projection.branch, s.projection.through);
             }
+            let through = s.received_through();
+            s.v2.destination.get_or_insert_with(|| Destination {
+                branch: Some(s.projection.branch.clone()),
+                through,
+                turn: s.projection.turn.clone(),
+                manual: s.v2.activity.manual(),
+            });
             let switch = s.v2.switching.get_or_insert_default();
             switch.reconnect = Some(Reconnect::Attach(same_instance));
             switch.quiet_config = false;
@@ -2095,10 +2115,29 @@ impl Gateway {
         }
     }
     pub(super) fn begin_switch(&mut self, id: String, branch: Option<String>) {
-        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
-            && let Some(switch) = &mut s.v2.switching
-        {
-            switch.refresh |= switch.reconnect.take().is_some();
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            if let Some(switch) = &mut s.v2.switching {
+                switch.refresh |= switch.reconnect.take().is_some();
+            }
+            if let Some(branch) = &branch
+                && s.v2.destination.as_ref().and_then(|d| d.branch.as_ref()) != Some(branch)
+            {
+                let mut next = Destination::new(branch.clone());
+                if let Some(switch) = &s.v2.switching {
+                    for item in &switch.held.output {
+                        if let Output::Notice(method, params) = item
+                            && matches!(
+                                notice_event(method, params)["type"].as_str(),
+                                Some("turn" | "context")
+                            )
+                            && let Ok(notice) = decode_event(method, params)
+                        {
+                            next.observe(&notice);
+                        }
+                    }
+                }
+                s.v2.destination = Some(next);
+            }
         }
         let retry = branch.is_none();
         self.sync(id, branch, retry);
@@ -2200,7 +2239,10 @@ impl Gateway {
             }
             .await;
             #[cfg(feature = "testing")]
-            if matches!(result, Ok(SyncResult::History(..) | SyncResult::Snapshot(_))) {
+            if matches!(
+                result,
+                Ok(SyncResult::History(..) | SyncResult::Snapshot(_))
+            ) {
                 crate::lookup_gate::pause(&format!("snapshot:{id}")).await;
             }
             Work::Switched(id, token, result)

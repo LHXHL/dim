@@ -62,6 +62,7 @@ enum StopTarget {
 enum StopStage {
     Waiting(HashSet<Uuid>),
     Sent(Uuid),
+    Recovering,
 }
 
 struct Stop {
@@ -526,6 +527,12 @@ impl State {
             .and_then(|local| local.sent_compaction(&projection.branch));
         let mut stopping_command = false;
         self.stops.retain(|stop| {
+            if matches!(stop.stage, StopStage::Recovering)
+                && let StopTarget::Turn(turn) = &stop.target
+            {
+                return switching
+                    || stop.branch == projection.branch && projection.turn.as_ref() == Some(turn);
+            }
             let StopTarget::Compaction { operation, command } = stop.target else {
                 return true;
             };
@@ -534,7 +541,10 @@ impl State {
                 stopping_command |= local;
                 return true;
             }
-            if stop.branch != projection.branch || !switching && projection.turn.is_some() {
+            if switching {
+                return true;
+            }
+            if stop.branch != projection.branch || projection.turn.is_some() {
                 return false;
             }
             operation.map_or(local, |id| Some(id) == manual)
@@ -548,16 +558,17 @@ impl State {
                 .is_some_and(|end| end.load(Ordering::Relaxed) > received);
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
+            StopStage::Recovering if switching => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
-            StopStage::Waiting(_)
-                if matches!(stop.target, StopTarget::Compaction { .. })
-                    && self
-                        .submissions
-                        .values()
-                        .any(|r| r.branch == stop.branch && r.stop.blocking()) =>
+            _ if matches!(stop.target, StopTarget::Compaction { .. })
+                && self
+                    .submissions
+                    .values()
+                    .any(|r| r.branch == stop.branch && r.stop.blocking()) =>
             {
                 false
             }
+            StopStage::Recovering => true,
             StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
                 waiting.contains(&p.token)
                     && p.withdraw_failed.is_none()
@@ -626,15 +637,20 @@ impl State {
             }
         }
         self.prune();
-        self.stops.retain(|stop| {
-            matches!(stop.stage, StopStage::Waiting(_))
-                && !matches!(
-                    stop.target,
-                    StopTarget::Compaction {
-                        operation: None,
-                        ..
-                    }
-                )
+        self.stops.retain_mut(|stop| {
+            if matches!(stop.stage, StopStage::Sent(_)) {
+                if matches!(stop.target, StopTarget::Compaction { .. }) {
+                    return false;
+                }
+                stop.stage = StopStage::Recovering;
+            }
+            !matches!(
+                stop.target,
+                StopTarget::Compaction {
+                    operation: None,
+                    ..
+                }
+            )
         });
         for p in &mut self.pending {
             if let Stage::Sending(sent, abort) = &p.stage {
@@ -1083,40 +1099,44 @@ impl Session {
                 r.request_stop();
             }
         }
-        let (branch, target) = if let Some(next) = &v.destination {
-            let (Some(branch), Some(turn)) = (&next.branch, &next.turn) else {
+        let (branch, turn, manual, command) = if let Some(next) = &v.destination {
+            let Some(branch) = &next.branch else {
                 return;
             };
-            (branch, StopTarget::Turn(turn.clone()))
-        } else if v
-            .switching
-            .as_ref()
-            .is_some_and(|switch| !switch.reconnecting())
-        {
-            return;
-        } else if let Some(turn) = &self.projection.turn {
-            (branch, StopTarget::Turn(turn.clone()))
+            (branch, next.turn.as_ref(), next.manual, None)
+        } else {
+            if v.switching
+                .as_ref()
+                .is_some_and(|switch| !switch.reconnecting())
+            {
+                return;
+            }
+            let command = v
+                .commands
+                .front()
+                .and_then(|local| local.sent_compaction(branch));
+            (
+                branch,
+                self.projection.turn.as_ref(),
+                v.activity.manual(),
+                command,
+            )
+        };
+        let target = if let Some(turn) = turn {
+            StopTarget::Turn(turn.clone())
         } else {
             for r in v.submissions.values_mut() {
                 if matches!(r.phase, Phase::Released(..)) && r.branch == *branch {
                     r.request_stop();
                 }
             }
-            let running = v.activity.manual();
-            let command = v
-                .commands
-                .front()
-                .and_then(|local| local.sent_compaction(branch));
-            if command.is_none() && running.is_none() {
+            if command.is_none() && manual.is_none() {
                 return;
             }
-            (
-                branch,
-                StopTarget::Compaction {
-                    operation: running.or(v.activity.pending_manual),
-                    command,
-                },
-            )
+            StopTarget::Compaction {
+                operation: manual.or(v.activity.pending_manual),
+                command,
+            }
         };
         let waiting = v
             .pending

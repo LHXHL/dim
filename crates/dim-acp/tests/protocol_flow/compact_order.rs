@@ -563,3 +563,23 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn ownership_disconnect_does_not_resend_an_unscoped_compaction_stop() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    h.cancel().await;
+    let first = c.call("session.stop").await;
+    assert_eq!(
+        first["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.frames.send(json!("fixture")).unwrap();
+    c.attach("main").await;
+    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    assert!(collect_stops(&mut h, &mut c, 3).await.is_empty());
+    h.cancel().await;
+    assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
+    h.finish().await;
+}
