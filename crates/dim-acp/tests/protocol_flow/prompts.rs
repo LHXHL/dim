@@ -5874,13 +5874,13 @@ async fn v1_goal_outcome_waits_for_the_next_turn_after_a_normal_end() {
 
 #[tokio::test]
 async fn v1_goal_outcome_uses_the_last_received_end_after_downgrade() {
-    for failed in [true, false] {
+    for reason in ["failed", "end_turn", "output_limit"] {
         let (mut h, mut c) = v1_goal_running(true).await;
         c.event("main", queued_goal());
         c.event("main", turn("mine", 10, None));
         c.event("main", terminal("goal", 11, "consumed"));
-        let mut end = turn("mine", 12, Some("end_turn"));
-        if failed {
+        let mut end = turn("mine", 12, Some(reason));
+        if reason == "failed" {
             end["data"] = json!({"turn_id":"mine","status":"failed","error":"lost link"});
         }
         c.event("main", end);
@@ -5892,10 +5892,15 @@ async fn v1_goal_outcome_uses_the_last_received_end_after_downgrade() {
         assert!(get["params"].get("run").is_none());
         c.ok(&get, json!({"branchId":"main","through":15,"goal":null}));
         let reply = h.reply(3).await;
-        if failed {
+        if reason == "failed" {
             assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
         } else {
-            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+            let expected = if reason == "output_limit" {
+                "max_tokens"
+            } else {
+                "end_turn"
+            };
+            assert_eq!(reply["result"]["stopReason"], expected, "{reply}");
         }
         h.finish().await;
     }
