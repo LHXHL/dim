@@ -40,6 +40,9 @@ const PROGRAM_FILENAME: &str = "program.js";
 const PROGRAM_PREFIX: &str = "(function(tools) { return (async () => {";
 const PROGRAM_SUFFIX: &str = "\n\n})(); })";
 const MAX_EXCERPT_CHARS: usize = 160;
+const MAX_DIRECT_CALL_PROBES: usize = 16;
+const MAX_DIRECT_CALL_PROBE_BYTES: usize = 2 * 1024 * 1024;
+const STANDALONE_PROBE_BATCH_SIZE: usize = 64;
 
 const RUN_PROGRAM: &str = r#"
 (async function (__host, program) {
@@ -1072,15 +1075,19 @@ impl StackFrame {
     }
 }
 
-fn format_exception(exception: &Exception<'_>, code: &str) -> String {
-    let name = exception
+fn exception_name(exception: &Exception<'_>) -> String {
+    exception
         .as_object()
         .get::<_, Option<Coerced<String>>>("name")
         .ok()
         .flatten()
         .map(|value| value.0)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "Error".into());
+        .unwrap_or_else(|| "Error".into())
+}
+
+fn format_exception(exception: &Exception<'_>, code: &str) -> String {
+    let name = exception_name(exception);
     let mut message = exception.message().unwrap_or_default();
     let lines = split_source_lines(code);
     let raw_stack = exception.stack().unwrap_or_default();
@@ -1327,13 +1334,47 @@ fn excerpt_line(line: &str, col: Option<usize>, max_chars: usize) -> String {
     format!("{prefix}{}{suffix}", &line[slice_start..slice_end])
 }
 
+struct ProbeBudget {
+    remaining_probes: usize,
+    remaining_bytes: usize,
+    executed_probes: usize,
+    aborted: bool,
+}
+
+impl ProbeBudget {
+    fn new(max_probes: usize, max_bytes: usize) -> Self {
+        Self {
+            remaining_probes: max_probes,
+            remaining_bytes: max_bytes,
+            executed_probes: 0,
+            aborted: false,
+        }
+    }
+}
+
+enum ProbeOutcome {
+    Compiled,
+    SyntaxError(Option<UserLocation>),
+    Aborted,
+}
+
 fn direct_tools_call_name(
     ctx: &rquickjs::Ctx<'_>,
     code: &str,
     lines: &[&str],
     location: UserLocation,
 ) -> Option<String> {
-    compile_program_probe(ctx, code).ok()?;
+    let mut budget = ProbeBudget::new(MAX_DIRECT_CALL_PROBES, MAX_DIRECT_CALL_PROBE_BYTES);
+    direct_tools_call_name_with_budget(ctx, code, lines, location, &mut budget)
+}
+
+fn direct_tools_call_name_with_budget(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    lines: &[&str],
+    location: UserLocation,
+    budget: &mut ProbeBudget,
+) -> Option<String> {
     let source_line = *lines.get(location.line.saturating_sub(1))?;
     let line_start = source_line.as_ptr() as usize - code.as_ptr() as usize;
     let (target_start, target_end) = match location.col {
@@ -1353,27 +1394,51 @@ fn direct_tools_call_name(
             }
             seen_past_target = true;
         }
-        if let Some((name, open_paren)) = parse_direct_tools_callee(ctx, code, tools_pos) {
+        if let Some((name, open_paren)) = parse_direct_tools_callee(code, tools_pos) {
             candidates.push((tools_pos, name, open_paren));
         }
     }
+    if candidates.is_empty() {
+        return None;
+    }
+    if !matches!(
+        compile_program_probe(ctx, budget, code),
+        ProbeOutcome::Compiled
+    ) {
+        return None;
+    }
+
     for _ in 0..2 {
         let tail = candidates.pop()?;
-        if is_standalone_token_in_program(ctx, code, tail.0, tail.0 + 5)
+        if is_standalone_token_in_program(ctx, budget, code, tail.0, tail.0 + 5)?
             && let Some(name) =
-                match_candidate_span(ctx, code, lines, &tail, target_start, target_end)
+                match_candidate_span(ctx, budget, code, lines, &tail, target_start, target_end)?
         {
             return Some(name);
         }
     }
+    if candidates.is_empty() || !any_standalone_token_in_slice(ctx, budget, code, &candidates)? {
+        return None;
+    }
 
-    let mut standalone = Vec::new();
-    collect_standalone_candidates(ctx, code, &candidates, &mut standalone);
-    for candidate in standalone.iter().rev() {
-        if let Some(name) =
-            match_candidate_span(ctx, code, lines, candidate, target_start, target_end)
-        {
-            return Some(name);
+    for chunk in candidates.rchunks(STANDALONE_PROBE_BATCH_SIZE) {
+        if chunk.len() > 1 && !any_standalone_token_in_slice(ctx, budget, code, chunk)? {
+            continue;
+        }
+        for candidate in chunk.iter().rev() {
+            if is_standalone_token_in_program(ctx, budget, code, candidate.0, candidate.0 + 5)?
+                && let Some(name) = match_candidate_span(
+                    ctx,
+                    budget,
+                    code,
+                    lines,
+                    candidate,
+                    target_start,
+                    target_end,
+                )?
+            {
+                return Some(name);
+            }
         }
     }
 
@@ -1382,43 +1447,29 @@ fn direct_tools_call_name(
 
 fn match_candidate_span(
     ctx: &rquickjs::Ctx<'_>,
+    budget: &mut ProbeBudget,
     code: &str,
     lines: &[&str],
     &(tools_pos, ref name, open_paren): &(usize, String, usize),
     target_start: usize,
     target_end: usize,
-) -> Option<String> {
-    let start = preceding_await_start(ctx, code, tools_pos).unwrap_or(tools_pos);
+) -> Option<Option<String>> {
+    let start = preceding_await_start(ctx, budget, code, tools_pos)?.unwrap_or(tools_pos);
     if start > target_end {
-        return None;
+        return Some(None);
     }
-    let end = matching_call_close_paren(ctx, code, lines, open_paren)?;
-    (target_start <= end).then(|| name.clone())
-}
-
-fn collect_standalone_candidates(
-    ctx: &rquickjs::Ctx<'_>,
-    code: &str,
-    slice: &[(usize, String, usize)],
-    out: &mut Vec<(usize, String, usize)>,
-) {
-    if slice.is_empty() || !any_standalone_token_in_slice(ctx, code, slice) {
-        return;
-    }
-    if slice.len() == 1 {
-        out.push(slice[0].clone());
-        return;
-    }
-    let mid = slice.len() / 2;
-    collect_standalone_candidates(ctx, code, &slice[..mid], out);
-    collect_standalone_candidates(ctx, code, &slice[mid..], out);
+    let Some(end) = matching_call_close_paren(ctx, budget, code, lines, open_paren)? else {
+        return Some(None);
+    };
+    Some((target_start <= end).then(|| name.clone()))
 }
 
 fn any_standalone_token_in_slice(
     ctx: &rquickjs::Ctx<'_>,
+    budget: &mut ProbeBudget,
     code: &str,
     slice: &[(usize, String, usize)],
-) -> bool {
+) -> Option<bool> {
     let mut probe = String::with_capacity(code.len());
     let mut cursor = 0;
     for &(pos, _, _) in slice {
@@ -1427,90 +1478,133 @@ fn any_standalone_token_in_slice(
         cursor = pos + 5;
     }
     probe.push_str(&code[cursor..]);
-    compile_program_probe(ctx, &probe).is_err()
+    match compile_program_probe(ctx, budget, &probe) {
+        ProbeOutcome::Compiled => Some(false),
+        ProbeOutcome::SyntaxError(_) => Some(true),
+        ProbeOutcome::Aborted => None,
+    }
 }
 
 fn compile_program_probe(
     ctx: &rquickjs::Ctx<'_>,
+    budget: &mut ProbeBudget,
     candidate: &str,
-) -> Result<(), Option<UserLocation>> {
-    if candidate.as_bytes().contains(&0) {
-        return Err(None);
+) -> ProbeOutcome {
+    let wrapped_bytes = PROGRAM_PREFIX.len() + candidate.len() + PROGRAM_SUFFIX.len();
+    if budget.aborted
+        || budget.remaining_probes == 0
+        || wrapped_bytes > budget.remaining_bytes
+        || candidate.as_bytes().contains(&0)
+    {
+        budget.aborted = true;
+        return ProbeOutcome::Aborted;
     }
-    match ctx.eval_with_options::<Function<'_>, _>(
-        format!("{PROGRAM_PREFIX}{candidate}{PROGRAM_SUFFIX}"),
-        eval_options(PROGRAM_FILENAME),
-    ) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            let location = match CaughtError::from_error(ctx, error) {
-                CaughtError::Exception(exception) => {
-                    let probe_lines = split_source_lines(candidate);
-                    let stack = exception.stack().unwrap_or_default();
-                    normalize_stack(&stack, &probe_lines)
-                        .iter()
-                        .find_map(StackFrame::user_location)
-                }
-                _ => None,
-            };
-            Err(location)
-        }
+    budget.remaining_probes -= 1;
+    budget.remaining_bytes -= wrapped_bytes;
+    budget.executed_probes += 1;
+
+    let mut wrapped = String::with_capacity(wrapped_bytes);
+    wrapped.push_str(PROGRAM_PREFIX);
+    wrapped.push_str(candidate);
+    wrapped.push_str(PROGRAM_SUFFIX);
+
+    match ctx.eval_with_options::<Function<'_>, _>(wrapped, eval_options(PROGRAM_FILENAME)) {
+        Ok(_) => ProbeOutcome::Compiled,
+        Err(error) => match CaughtError::from_error(ctx, error) {
+            CaughtError::Exception(exception) if exception_name(&exception) == "SyntaxError" => {
+                let probe_lines = split_source_lines(candidate);
+                let stack = exception.stack().unwrap_or_default();
+                let location = normalize_stack(&stack, &probe_lines)
+                    .iter()
+                    .find_map(StackFrame::user_location);
+                ProbeOutcome::SyntaxError(location)
+            }
+            _ => {
+                budget.aborted = true;
+                ProbeOutcome::Aborted
+            }
+        },
     }
 }
 
 fn is_standalone_token_in_program(
     ctx: &rquickjs::Ctx<'_>,
+    budget: &mut ProbeBudget,
     code: &str,
     start: usize,
     end: usize,
-) -> bool {
+) -> Option<bool> {
     let mut probe = String::with_capacity(code.len());
     probe.push_str(&code[..start]);
     probe.push_str("while");
     probe.push_str(&code[end..]);
-    compile_program_probe(ctx, &probe).is_err()
+    match compile_program_probe(ctx, budget, &probe) {
+        ProbeOutcome::Compiled => Some(false),
+        ProbeOutcome::SyntaxError(_) => Some(true),
+        ProbeOutcome::Aborted => None,
+    }
 }
 
-fn preceding_await_start(ctx: &rquickjs::Ctx<'_>, code: &str, tools_pos: usize) -> Option<usize> {
+fn preceding_await_start(
+    ctx: &rquickjs::Ctx<'_>,
+    budget: &mut ProbeBudget,
+    code: &str,
+    tools_pos: usize,
+) -> Option<Option<usize>> {
     let mut earliest = None;
     let mut target = tools_pos;
     for (await_pos, _) in code[..tools_pos].rmatch_indices("await") {
         if await_pos + 5 <= target
             && skip_js_trivia(code, await_pos + 5) == target
-            && is_standalone_token_in_program(ctx, code, await_pos, await_pos + 5)
+            && is_standalone_token_in_program(ctx, budget, code, await_pos, await_pos + 5)?
         {
             earliest = Some(await_pos);
             target = await_pos;
         }
     }
-    earliest
+    Some(earliest)
 }
 
 fn matching_call_close_paren(
     ctx: &rquickjs::Ctx<'_>,
+    budget: &mut ProbeBudget,
     code: &str,
     lines: &[&str],
     open_paren: usize,
-) -> Option<usize> {
-    let open_line = line_number_at_offset(code, lines, open_paren)?;
+) -> Option<Option<usize>> {
+    let Some(open_line) = line_number_at_offset(code, lines, open_paren) else {
+        return Some(None);
+    };
     let mut unclosed = String::with_capacity(code.len() + 1);
     unclosed.push_str(&code[..=open_paren]);
     unclosed.push('[');
     unclosed.push_str(&code[open_paren + 1..]);
-    let Err(Some(err_loc)) = compile_program_probe(ctx, &unclosed) else {
-        return None;
+    let err_loc = match compile_program_probe(ctx, budget, &unclosed) {
+        ProbeOutcome::SyntaxError(Some(loc)) => loc,
+        ProbeOutcome::SyntaxError(None) | ProbeOutcome::Compiled => return Some(None),
+        ProbeOutcome::Aborted => return None,
     };
-    let err_col = err_loc.col?;
-    let err_line = *lines.get(err_loc.line.saturating_sub(1))?;
+    let Some(err_col) = err_loc.col else {
+        return Some(None);
+    };
+    let Some(&err_line) = lines.get(err_loc.line.saturating_sub(1)) else {
+        return Some(None);
+    };
     let err_line_start = err_line.as_ptr() as usize - code.as_ptr() as usize;
     let close_col_offset = if err_loc.line == open_line {
-        err_col.checked_sub(2)?
+        let Some(offset) = err_col.checked_sub(2) else {
+            return Some(None);
+        };
+        offset
     } else {
-        err_col.checked_sub(1)?
+        let Some(offset) = err_col.checked_sub(1) else {
+            return Some(None);
+        };
+        offset
     };
     let close_paren = err_line_start + close_col_offset;
     if close_paren < open_paren || code.as_bytes().get(close_paren) != Some(&b')') {
-        return None;
+        return Some(None);
     }
     let mut closed = String::with_capacity(code.len() + 3);
     closed.push_str(&code[..=open_paren]);
@@ -1518,9 +1612,11 @@ fn matching_call_close_paren(
     closed.push_str(&code[open_paren + 1..close_paren]);
     closed.push_str("\n]");
     closed.push_str(&code[close_paren..]);
-    compile_program_probe(ctx, &closed)
-        .is_ok()
-        .then_some(close_paren)
+    match compile_program_probe(ctx, budget, &closed) {
+        ProbeOutcome::Compiled => Some(Some(close_paren)),
+        ProbeOutcome::SyntaxError(_) => Some(None),
+        ProbeOutcome::Aborted => None,
+    }
 }
 
 fn line_number_at_offset(code: &str, lines: &[&str], offset: usize) -> Option<usize> {
@@ -1591,11 +1687,53 @@ fn skip_quoted_js_string(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn parse_direct_tools_callee(
-    ctx: &rquickjs::Ctx<'_>,
-    code: &str,
-    start: usize,
-) -> Option<(String, usize)> {
+fn unescape_js_string_literal(raw: &str) -> Option<String> {
+    if !raw.as_bytes().contains(&b'\\') {
+        return Some(raw.to_owned());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '0' => out.push('\0'),
+            'x' => {
+                let hi = chars.next()?.to_digit(16)?;
+                let lo = chars.next()?.to_digit(16)?;
+                out.push(char::from_u32((hi << 4) | lo)?);
+            }
+            'u' => {
+                let rest = chars.as_str();
+                let codepoint = if let Some(after_open) = rest.strip_prefix('{') {
+                    let end = after_open.find('}')?;
+                    let value = u32::from_str_radix(&after_open[..end], 16).ok()?;
+                    chars = after_open[end + 1..].chars();
+                    value
+                } else {
+                    let mut value = 0u32;
+                    for _ in 0..4 {
+                        value = (value << 4) | chars.next()?.to_digit(16)?;
+                    }
+                    value
+                };
+                out.push(char::from_u32(codepoint)?);
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn parse_direct_tools_callee(code: &str, start: usize) -> Option<(String, usize)> {
     let bytes = code.as_bytes();
     if start > 0
         && (is_js_ascii_ident_continue(bytes[start - 1]) || matches!(bytes[start - 1], b'.' | b'#'))
@@ -1637,13 +1775,7 @@ fn parse_direct_tools_callee(
             if bytes.get(close_bracket) != Some(&b']') {
                 return None;
             }
-            let name = match ctx.eval::<String, _>(&code[quote_pos..after_quote]) {
-                Ok(value) => value,
-                Err(_) => {
-                    let _ = ctx.catch();
-                    return None;
-                }
-            };
+            let name = unescape_js_string_literal(&code[quote_pos + 1..after_quote - 1])?;
             (name, close_bracket + 1)
         }
         _ => return None,
@@ -1855,6 +1987,107 @@ mod tests {
                 "failed on:\n{code}"
             );
         }
+    }
+
+    #[test]
+    fn direct_tools_call_bounds_probe_work_and_stops_on_interruption_or_exhaustion() {
+        let mut dense_prefix = String::from("if (false) {\n");
+        for _ in 0..4096 {
+            dense_prefix.push_str("  tools.write({});\n");
+        }
+        dense_prefix.push_str("}\n");
+
+        let mut dense_unrelated = dense_prefix.clone();
+        dense_unrelated.push_str("const bad = null;\nbad();\n");
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        let lines = split_source_lines(&dense_unrelated);
+        let mut budget = super::ProbeBudget::new(
+            super::MAX_DIRECT_CALL_PROBES,
+            super::MAX_DIRECT_CALL_PROBE_BYTES,
+        );
+        let unrelated_result = context.with(|ctx| {
+            super::direct_tools_call_name_with_budget(
+                &ctx,
+                &dense_unrelated,
+                &lines,
+                UserLocation {
+                    line: 4100,
+                    col: Some(4),
+                },
+                &mut budget,
+            )
+        });
+        assert_eq!(unrelated_result, None);
+        assert!(budget.aborted);
+        assert_eq!(budget.executed_probes, super::MAX_DIRECT_CALL_PROBES);
+
+        let mut dense_direct = dense_prefix.clone();
+        dense_direct.push_str("const out = 'out.txt';\nawait tools.read({ path: out });\n");
+        let direct_lines = split_source_lines(&dense_direct);
+        let mut direct_budget = super::ProbeBudget::new(
+            super::MAX_DIRECT_CALL_PROBES,
+            super::MAX_DIRECT_CALL_PROBE_BYTES,
+        );
+        let direct_result = context.with(|ctx| {
+            super::direct_tools_call_name_with_budget(
+                &ctx,
+                &dense_direct,
+                &direct_lines,
+                UserLocation {
+                    line: 4100,
+                    col: Some(31),
+                },
+                &mut direct_budget,
+            )
+        });
+        assert_eq!(direct_result.as_deref(), Some("read"));
+        assert!(!direct_budget.aborted);
+        assert!(
+            direct_budget.executed_probes <= 6,
+            "expected tail direct call to resolve in <= 6 probes, got {}",
+            direct_budget.executed_probes
+        );
+
+        let interrupted_runtime = Runtime::new().unwrap();
+        let interrupted_context = Context::full(&interrupted_runtime).unwrap();
+        interrupted_runtime.set_interrupt_handler(Some(Box::new(|| true)));
+        let mut interrupted_budget = super::ProbeBudget::new(
+            super::MAX_DIRECT_CALL_PROBES,
+            super::MAX_DIRECT_CALL_PROBE_BYTES,
+        );
+        let interrupted_result = interrupted_context.with(|ctx| {
+            super::direct_tools_call_name_with_budget(
+                &ctx,
+                &dense_direct,
+                &direct_lines,
+                UserLocation {
+                    line: 4100,
+                    col: Some(31),
+                },
+                &mut interrupted_budget,
+            )
+        });
+        assert_eq!(interrupted_result, None);
+        assert!(interrupted_budget.aborted);
+        assert_eq!(interrupted_budget.executed_probes, 1);
+
+        let mut byte_capped_budget = super::ProbeBudget::new(super::MAX_DIRECT_CALL_PROBES, 32);
+        let byte_capped_result = context.with(|ctx| {
+            super::direct_tools_call_name_with_budget(
+                &ctx,
+                &dense_direct,
+                &direct_lines,
+                UserLocation {
+                    line: 4100,
+                    col: Some(31),
+                },
+                &mut byte_capped_budget,
+            )
+        });
+        assert_eq!(byte_capped_result, None);
+        assert!(byte_capped_budget.aborted);
+        assert_eq!(byte_capped_budget.executed_probes, 0);
     }
 
     #[test]

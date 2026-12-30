@@ -5720,6 +5720,40 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert!(msg.contains("TypeError: not a function"), "{msg}");
     assert!(!msg.contains("tools.call("), "{msg}");
 
+    let mut dense_real_prefix =
+        String::from("await tools.call(\"echo\", { text: \"done\" });\nif (false) {\n");
+    for _ in 0..4096 {
+        dense_real_prefix.push_str("  tools.write({});\n");
+    }
+    dense_real_prefix.push_str("}\n");
+
+    let mut dense_late_unrelated = dense_real_prefix.clone();
+    dense_late_unrelated.push_str("const bad = null;\nbad();");
+    let dense_unrelated_res =
+        run_one(&fixture, vec!["run_js", "echo"], &dense_late_unrelated).await;
+    let msg = text(&dense_unrelated_res);
+    assert_eq!(dense_unrelated_res.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+    assert!(msg.contains("(program.js:4101:"), "{msg}");
+    assert!(
+        msg.contains("Some child calls may have completed; check their effects before retrying."),
+        "{msg}"
+    );
+
+    let mut dense_late_direct = dense_real_prefix;
+    dense_late_direct.push_str("const target = \"out.txt\";\nawait tools.read({ path: target });");
+    let dense_direct_res = run_one(&fixture, vec!["run_js", "echo"], &dense_late_direct).await;
+    let msg = text(&dense_direct_res);
+    assert_eq!(dense_direct_res.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("read", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:4101:"), "{msg}");
+
     let return_tools = run_one(&fixture, vec!["run_js", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
     assert_eq!(text(&return_tools), "{}");
