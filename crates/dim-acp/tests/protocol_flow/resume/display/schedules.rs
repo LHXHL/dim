@@ -1891,6 +1891,17 @@ async fn empty_pending_snapshot_keeps_a_late_exit_linked() {
     h.finish().await;
 }
 
+async fn lookup_page(c: &mut Controls, through: u64) -> Value {
+    let request = c.call("session.history").await;
+    if request["params"]["through"] != through {
+        c.frames.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+            "code":-32602,"message":"through is inside an atomic batch","data":{"appError":"invalid_params"}
+        }})).unwrap();
+    }
+    assert_eq!(request["params"]["through"], through, "{request}");
+    request
+}
+
 #[tokio::test]
 async fn cross_turn_recovery_scans_from_the_interrupted_write() {
     for (completed, received_end, resume, oversized) in [
@@ -1945,7 +1956,7 @@ async fn cross_turn_recovery_scans_from_the_interrupted_write() {
         let retry = c.call("session.history").await;
         assert_eq!(retry["params"]["after"], 15);
         c.ok(&retry, page(16, json!([])));
-        let scan = c.call("session.history").await;
+        let scan = lookup_page(&mut c, 16).await;
         assert_eq!(scan["params"]["after"], 9);
         let hunks = "@@ -0,0 +1 @@\n+saved\n";
         let mut events = vec![write];
@@ -1964,7 +1975,7 @@ async fn cross_turn_recovery_scans_from_the_interrupted_write() {
         if oversized {
             c.reject(&scan, "history_too_large");
         } else {
-            c.ok(&scan, page(15, json!(events)));
+            c.ok(&scan, page(16, json!(events)));
         }
         c.directory("main").await;
         let mut cards = Vec::new();
@@ -2347,7 +2358,7 @@ async fn recovered_write(
         .await;
         c.answer("session.history", page(16, json!([]))).await;
     }
-    let scan = c.call("session.history").await;
+    let scan = lookup_page(c, 16).await;
     assert_eq!(scan["params"]["after"], 9);
     let hunks = "@@ -0,0 +1 @@\n+saved\n";
     let mut saved = result(12, json!("saved"), false);
@@ -2356,11 +2367,7 @@ async fn recovered_write(
     c.ok(
         &scan,
         page(
-            if matches!(recovery, Recovery::Switch) {
-                15
-            } else {
-                16
-            },
+            16,
             json!([
                 write,
                 changed("child", 11),
@@ -2436,7 +2443,7 @@ async fn unavailable_older_history_releases_prompts_and_retries_on_resume() {
         let retry = c.call("session.history").await;
         assert_eq!(retry["params"]["after"], 15);
         c.ok(&retry, page(16, json!([])));
-        let old = c.call("session.history").await;
+        let old = lookup_page(&mut c, 16).await;
         assert_eq!(old["params"]["after"], 9);
         h.unkeyed(3, "queued").await;
         c.event("main", turn("next", 15, None));
@@ -2609,15 +2616,15 @@ async fn switch_with_old_page(partial: bool) -> (Harness, Controls, Value) {
     .await;
     c.answer("session.history", page(16, json!([]))).await;
     if partial {
-        c.answer(
-            "session.history",
-            json!({"through":15,"nextAfter":12,"done":false,
+        let first = lookup_page(&mut c, 16).await;
+        c.ok(
+            &first,
+            json!({"through":16,"nextAfter":12,"done":false,
             "events":[write,result(11,json!("saved"),false),step(12,"tool-call",
             json!({"calls":[{"id":"b","name":"read","input":{"path":"other"}}]}))]}),
-        )
-        .await;
+        );
     }
-    let failed = c.call("session.history").await;
+    let failed = lookup_page(&mut c, 16).await;
     assert_eq!(failed["params"]["after"], if partial { 12 } else { 9 });
     c.reject(&failed, "storage_failed");
     c.directory("main").await;
@@ -2789,9 +2796,9 @@ async fn interrupted_lookup_runs_after_the_last_reconnect_page() {
     assert_eq!(last["params"]["after"], 17);
     assert_eq!(last["params"]["through"], 18);
     c.ok(&last, page(18, json!([terminal("new", 18, "applied")])));
-    let old = c.call("session.history").await;
+    let old = lookup_page(&mut c, 18).await;
     assert_eq!(old["params"]["after"], 9);
-    c.ok(&old, page(17, json!([result(11, json!("saved"), false)])));
+    c.ok(&old, page(18, json!([result(11, json!("saved"), false)])));
     let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
     updates.extend(drain_updates(&mut h, &mut c).await);
     let mut cards = updates.iter().filter(|u| u["toolCallId"] == id);
@@ -2817,7 +2824,7 @@ async fn interrupted_lookup_drops_stale_results_during_live_resume() {
         .await;
         c.answer("session.attach", json!({"sequence":16})).await;
         c.directory("main").await;
-        let old = c.call("session.history").await;
+        let old = lookup_page(&mut c, 16).await;
         assert_eq!(old["params"]["after"], 9);
         if matches!(race, Race::Disconnect) {
             c.frames.send(json!("lost")).unwrap();
@@ -2866,4 +2873,42 @@ async fn interrupted_lookup_drops_stale_results_during_live_resume() {
         assert_eq!(cards[0]["content"][0]["content"]["text"], "live");
         h.finish().await;
     }
+}
+
+#[tokio::test]
+async fn interrupted_lookup_stops_inside_a_batch_on_live_resume() {
+    let (mut h, mut c, id) = switch_with_old_page(false).await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":20})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":20,"state":"open"}]}),
+    )
+    .await;
+    let old = lookup_page(&mut c, 20).await;
+    assert_eq!(old["params"]["after"], 9);
+    c.ok(
+        &old,
+        json!({"through":20,"nextAfter":19,"done":false,"events":[
+            turn("next",15,None),message("other",16),terminal("other",17,"applied"),
+            result(19,json!("past the delivered position"),false)
+        ]}),
+    );
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 4, "{reply}");
+    assert!(reply["result"].is_object());
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    assert!(
+        updates
+            .iter()
+            .all(|u| u["toolCallId"] != id || u["status"] != "completed"),
+        "{updates:?}"
+    );
+    h.finish().await;
 }

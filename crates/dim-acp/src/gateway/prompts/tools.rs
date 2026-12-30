@@ -88,7 +88,8 @@ impl Interrupted {
         rpc: &Rpc,
         id: &str,
         branch: &str,
-        through: u64,
+        stop_at: u64,
+        through: Option<u64>,
         turn_ids: bool,
     ) -> Result<(), Error> {
         self.calls.retain(|_, r| r.branch == branch);
@@ -103,8 +104,12 @@ impl Interrupted {
                 .saturating_sub(1)
             })
             .min()
-            .filter(|&at| at < through)
+            .filter(|&at| at < stop_at)
         else {
+            return Ok(());
+        };
+        let Some(through) = through.filter(|&end| end >= stop_at) else {
+            self.incomplete = true;
             return Ok(());
         };
         let mut tools = Tools {
@@ -112,6 +117,9 @@ impl Interrupted {
             ..Tools::default()
         };
         let result = resume::step(resume::scan(rpc, id, branch, after, through, |event| {
+            if event.sequence > stop_at {
+                return true;
+            }
             if matches!(
                 event.content,
                 EventContent::ToolResult(_)
@@ -128,7 +136,7 @@ impl Interrupted {
                     turn_ids,
                 );
             }
-            false
+            event.sequence == stop_at
         }))
         .await;
         if let Err(error) = result {

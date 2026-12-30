@@ -1417,9 +1417,20 @@ async fn prepare(
     let active_questions = active_match.as_ref().is_some_and(|entry| entry.questions);
     let live = replay.is_none() && delivered.is_some();
     if live {
+        let through = dim_client::wire::resume_cursor(
+            attached.default_branch.as_ref(),
+            attached.sequence,
+            branch,
+        )
+        .or_else(|| {
+            tree.branches
+                .iter()
+                .find(|b| b.branch_id == branch)
+                .map(|b| b.head)
+        });
         receipts
             .interrupted
-            .lookup(rpc, id, branch, delivered.unwrap_or(0), turn_ids)
+            .lookup(rpc, id, branch, delivered.unwrap_or(0), through, turn_ids)
             .await?;
     }
     let configuring = !args.config_options.is_empty();
@@ -1653,7 +1664,7 @@ async fn snapshot(
     session
         .v2
         .interrupted
-        .lookup(rpc, id, branch, from, turn_ids)
+        .lookup(rpc, id, branch, from, read.through, turn_ids)
         .await?;
     let cut = refresh_config(rpc, id, branch, &mut session.config, read.through).await?;
     session.v2.activity.config_through = cut;
@@ -2454,7 +2465,7 @@ impl Gateway {
                             let mut recovered = receipts.interrupted;
                             recovered.retries_only();
                             recovered
-                                .lookup(&rpc, &id, &current, after, turn_ids)
+                                .lookup(&rpc, &id, &current, after, Some(through), turn_ids)
                                 .await?;
                             recovered
                         } else {
