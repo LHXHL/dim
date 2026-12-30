@@ -1305,18 +1305,16 @@ async fn close_timeout_keeps_an_unkeyed_prompt_in_checks_out_of_the_model() {
     );
     assert_eq!(f.peer.reply(close).await["error"]["code"], -32001);
     f.peer.ok("session/list", json!({})).await;
-    if let Ok((stop, send)) = relay.calls.try_recv() {
-        assert_eq!(stop["method"], "session.stop");
-        assert_eq!(
-            stop["params"]["submissionId"],
-            submit["params"]["submissionId"]
-        );
-        send.send(()).unwrap();
-        assert_eq!(
-            relay.response_for(&stop["id"]).await["result"]["outcome"],
-            "refused"
-        );
-    }
+    let (stop, send) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    send.send(()).unwrap();
+    assert_eq!(
+        relay.response_for(&stop["id"]).await["result"]["outcome"],
+        "refused"
+    );
     proceed.add_permits(1);
     let receipt = relay.response_for(&submit["id"]).await;
     if receipt["result"]["inserted"] == true {
