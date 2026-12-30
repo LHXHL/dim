@@ -3386,15 +3386,17 @@ async fn reload_during_queue_release(stop_during_rebuild: bool) {
     tokio::time::timeout(Duration::from_secs(30), first)
         .await
         .unwrap();
-    assert_ok(&client.rpc("session.submit", submit("queued C")).await);
+    let queued = client.rpc("session.submit", submit("queued C")).await;
+    assert_ok(&queued);
+    let input_id = queued["result"]["event"]["id"].as_str().unwrap();
     state.set_behavior(MockTurnBehavior::SimpleText {
         text: "done".into(),
         resume_token: None,
     });
-    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+    let mut gate = dim_app_server::storage::timeline_testing::hold_input_applied(
         &id,
         ROOT_BRANCH_ID,
-        "input/applied",
+        input_id,
     );
     release_turn.notify_one();
     tokio::time::timeout(Duration::from_secs(30), gate.arrived())
