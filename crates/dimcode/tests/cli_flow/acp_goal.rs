@@ -1710,6 +1710,15 @@ pub(super) fn native(
 
 #[test]
 fn revision_cancel_only_withdraws_the_original_goal() {
+    cancel_queued_original(false);
+}
+
+#[test]
+fn legacy_cancel_only_withdraws_the_original_goal() {
+    cancel_queued_original(true);
+}
+
+fn cancel_queued_original(legacy: bool) {
     let home = Home::new();
     let model = Model::new(&home);
     let mut a = real(&home, false);
@@ -1720,7 +1729,17 @@ fn revision_cancel_only_withdraws_the_original_goal() {
         json!({"sessionId":id,"prompt":[{"type":"text","text":"Other client"}]}),
     );
     let held = model.next("Other client");
-    let mut b = real(&home, true);
+    let proxy = Home::new();
+    let daemon = legacy.then(|| {
+        let listener = listen(&proxy);
+        let endpoint = home.0.join("rust/daemon.sock");
+        thread::spawn(move || goal_bridge(listener.accept().unwrap().0, &endpoint, true, None))
+    });
+    let mut b = if legacy {
+        peer_via_proxy(&home, &proxy)
+    } else {
+        real(&home, true)
+    };
     b.send(
         2,
         "session/load",
@@ -1771,6 +1790,9 @@ fn revision_cancel_only_withdraws_the_original_goal() {
     answer(held, "Other reply");
     expect_stop(&mut a, 3, "end_turn");
     close(b);
+    if let Some(daemon) = daemon {
+        daemon.join().unwrap();
+    }
     close(a);
 }
 
@@ -1795,7 +1817,7 @@ pub(super) fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
     });
 }
 
-pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+fn peer_via_proxy(home: &Home, proxy: &Home) -> Peer {
     let mut b = Peer::spawn(
         proxy
             .command()
@@ -1804,6 +1826,11 @@ pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
             .arg("acp"),
     );
     initialize(&mut b, true, true);
+    b
+}
+
+pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+    let mut b = peer_via_proxy(home, proxy);
     b.send(
         2,
         "session/load",
