@@ -82,7 +82,7 @@ Run `dimcode app-server --help` for socket and listener flags (`--unix`, `--pipe
 
 ### 3. Remote Execution & Filesystem Hosts (`dim-endpoint`)
 
-Expose a remote machine or container's workspace over stdio (for example over SSH or container exec) using standalone `dim-endpoint` or `dimcode app-server endpoint`:
+Expose a remote machine or container's workspace over stdio (for example over SSH or container exec) using `dimcode endpoint` or the standalone `dim-endpoint` / `dim-app-server endpoint` binaries:
 
 ```sh
 dim-endpoint --stdio --name build-box --root /srv/workspace --home /srv/dim-endpoint-home

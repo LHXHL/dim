@@ -28,7 +28,7 @@ Expected output:
 ```text
 Checking ./guard-pack ...
   manifest   ok  name="guard-pack" (skills, hooks)
-  hooks      ok  1 event, 1 handler
+  hooks      ok  1 handler (PreToolUse, onFailure=block)
 Check passed: 0 errors, 0 warnings.
 ```
 
@@ -114,7 +114,7 @@ dimcode plugin list
 | Symptom or code | Stage | Cause & fix |
 | --- | --- | --- |
 | `ERROR [invalid_relative_hook]` in `plugin check` | Static | Plugin hook command used bare `./script.sh` or `../script.sh`. Hook `cwd` is the Session workspace, not the plugin directory—prefix plugin scripts with `"$DIM_PLUGIN_ROOT/..."`. (In workspace `.dimcode/hooks.json`, `cwd` is already the workspace root.) |
-| `ERROR [unsupported_hook_event]` in `plugin check` | Static | Event name is outside the 8 supported events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `Notification`). |
+| `WARN [unsupported_hook_event]` in `plugin check` | Static | Event name is outside the 8 supported events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `Notification`). `plugin check` emits a warning (`Check passed: 0 errors, 1 warning`) and ignores unsupported events. |
 | `".claude-plugin" is a plugin metadata subdirectory; pass the package root instead` | Load | Passed `.claude-plugin` or `.codex-plugin` directly. Pass the parent directory to `inspect` / `install`. |
 | Project `.dimcode/hooks.json` or workspace MCP never runs | Policy | Project-scoped entries start **disabled** regardless of flags inside the repo file. Enable the entry explicitly in user-local config. |
 | Hook crashes or times out, yet the tool still executes | Policy | Default `onFailure` is `"continue"`. Set `"onFailure": "block"` on security guardrails (and exit `2` to block intentionally). |

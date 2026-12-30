@@ -51,6 +51,10 @@ Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`). A
   "type": "module",
   "dependencies": {
     "@arcships/rutis": "0.26.0"
+  },
+  "devDependencies": {
+    "dimcode": "*",
+    "typescript": "^5.9.3"
   }
 }
 ```

@@ -12,7 +12,7 @@ On `reload <name>`, Dim disposes the running plugin generation and re-imports `i
 
 ## 2. Three Ownership Scopes (`process`, `Session`, `branch`)
 
-`code.entry` always runs in **`process`** scope. Putting a `session` or `branch` service in `dim-plugin.json` `code.inject` fails `dimcode plugin check` with `outside_instance_scope`.
+`code.entry` always runs in **`process`** scope. Putting a `session` or `branch` service in `dim-plugin.json` `code.inject` fails at load (and fails `dimcode plugin check` offline with `outside_instance_scope` for checked scoped services).
 
 | Scope | Registered where | Owns | Common services |
 | --- | --- | --- | --- |
