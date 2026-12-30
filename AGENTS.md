@@ -8,7 +8,7 @@ Code and documentation form an orthogonal partition with zero redundancy ([Decis
 
 - **Code is the sole primary context** for structure, protocols, schemas, SQL formats and migrations, CLI flags and menus, assembly graphs, control flow, and local invariants. Read source, types, tests, and on-demand `xtask graph` output rather than prose summaries.
 - **Documentation (`docs/`) holds only what code cannot express**, stated once in a single language (English or Chinese, no translation mirrors):
-  - `docs/rules/`: stable maintenance, verification, release, and architecture-invariant rules;
+  - `docs/rules/`: stable maintenance, verification, release, developer-documentation, and architecture-invariant rules (see [developer documentation rules](docs/rules/developer-documentation.md) before authoring or revising outward guides or authoring skills);
   - `docs/decisions/`: active high-level architectural and product trade-offs and their lifecycle ledger ([docs/decisions/README.md](docs/decisions/README.md) — never silently rewrite an accepted decision; record revisions and supersessions with owner confirmation);
   - `docs/requirements/`: non-code product requirements, user interaction contracts, and security/trust boundaries.
 - Never couple `docs/` to internal Rust type/function names, source paths, SQL DDL, JSON Schema copies, or language-binding appendices.
