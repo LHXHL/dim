@@ -875,10 +875,11 @@ async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error>
     Ok(STANDARD.encode(bytes))
 }
 
-fn stored_file_unreadable(error: &Error) -> bool {
-    error.data.as_ref().is_some_and(|data| {
-        data["code"] == "native_error" && data["nativeAppError"] == "storage_failed"
-    })
+fn is_native_error(error: &Error) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|data| data["code"] == "native_error")
 }
 
 fn context_not_configured(error: &Error) -> bool {
@@ -1448,7 +1449,7 @@ impl Gateway {
         };
         image.data = match image_data(&self.rpc, id, &file_id).await {
             Ok(data) => data,
-            Err(error) if stored_file_unreadable(&error) => {
+            Err(error) if is_native_error(&error) => {
                 *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
                 return Ok(());
             }

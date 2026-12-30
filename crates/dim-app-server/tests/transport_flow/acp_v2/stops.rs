@@ -54,7 +54,12 @@ impl Relay {
                     let frame: Value = serde_json::from_str(&line).unwrap();
                     if matches!(
                         frame["method"].as_str(),
-                        Some("session.input.withdraw" | "session.stop" | "session.context.compact")
+                        Some(
+                            "session.input.withdraw"
+                                | "session.stop"
+                                | "session.context.compact"
+                                | "attachment.read"
+                        )
                     ) {
                         let (resume, wait) = oneshot::channel();
                         send.send((frame, resume)).unwrap();
@@ -1605,6 +1610,7 @@ async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
 }
 
 mod promotions;
+mod v1_image;
 use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
 
 async fn before_compaction() -> (Fixture, OrderedRelay, Client, Arc<CompactionGate>) {
