@@ -2775,8 +2775,10 @@ async fn external_steer_during_running_turn_is_disarmed_without_stopping_running
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_branch_end_before_submission_deletion_deletes_once() {
+    use dim_agent_capabilities::agent_loop::environment_clients::CLIENTS;
     use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-    use dim_agent_types::{BranchSource, EventKind};
+    use dim_agent_runtime::testing::branch_events;
+    use dim_agent_types::{BranchSource, EventKind, InputBlock};
     let (dir, server) = start_server(false).await;
     let mut client = RpcClient::connect_local(&server).await;
     let state = MockDriverState::new(
@@ -2813,6 +2815,26 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
         .unwrap();
     wait_for_recorded_turns(&state, 1).await;
     let line = session.line(&child).unwrap();
+    let timeout = Duration::from_secs(30);
+    tokio::time::timeout(timeout, async {
+        let marker = format!("<dim-state source=\"{CLIENTS}\">");
+        let mut publications = line.publication().watch();
+        loop {
+            let events = branch_events(&session, &child, ..).await.unwrap();
+            if let Some(presence) = events.iter().find(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                    if data.blocks.iter().any(|block| matches!(block,
+                        InputBlock::Raw { text, .. } if text.starts_with(&marker))))
+            }) && events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == presence.id)
+            }) {
+                break;
+            }
+            publications.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the child applies its client presence before the submission stop race");
     let submission = uuid::Uuid::new_v4().to_string();
     let submitted = client
         .rpc(
@@ -2832,7 +2854,6 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
     let target = json!({"sessionId": id, "branchId": child, "submissionId": submission});
     let stop = client.rpc("session.stop", target);
     tokio::pin!(stop);
-    let timeout = Duration::from_secs(30);
     tokio::select! {
         result = tokio::time::timeout(timeout, arrived) => result.unwrap().unwrap(),
         reply = &mut stop => panic!("stop returned before reaching the deletion gate: {reply}"),
