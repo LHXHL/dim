@@ -113,6 +113,9 @@ impl Model {
                         return;
                     };
                     let data = if body["messages"].as_array().is_some_and(|m| m.len() == 2)
+                        && body["messages"][0]["content"]
+                            .as_str()
+                            .is_none_or(|text| !text.starts_with("You summarize a coding session"))
                         && title_request_input(&body).is_some()
                     {
                         model_frame(json!({"content":"Fixture title"}), json!("stop"))
@@ -2944,6 +2947,87 @@ pub(super) fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: 
     result["steer"]["inputId"].clone()
 }
 
+fn apply_steered_goal(model: &Model, c: &mut dim_client::Client, id: &str) {
+    let queue = native(model, c, "session.input.pending", id, json!({}));
+    let input = queue["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mode"] == "queue")
+        .unwrap();
+    let new = steer(model, c, id, &input["inputId"]);
+    model._runtime.block_on(async {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let dim_client::Message::Notice { method, params } = c.next().await.unwrap()
+                    && method == "session.event"
+                    && params["event"]["name"] == "applied"
+                    && params["event"]["data"]["input_id"] == new
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("steered input applied");
+    });
+}
+
+fn goal_during_compaction(stop_first: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut peer = real(&home, true);
+    let id = open(&mut peer, &home);
+    for n in 3..6 {
+        peer.send(
+            n,
+            "session/prompt",
+            json!({"sessionId":id,
+            "prompt":[{"type":"text","text":"Some earlier work. ".repeat(40)}]}),
+        );
+        answer(model.next("Some earlier work"), "Finished");
+        expect_stop(&mut peer, n, "end_turn");
+    }
+    let mut c = observer(&home, &model, &id);
+    model
+        ._runtime
+        .block_on(c.send(
+            "session.context.compact",
+            json!({"sessionId":id,"branchId":"main"}),
+        ))
+        .unwrap();
+    let _summary = model.next("summarize a coding session");
+    if stop_first {
+        native(&model, &mut c, "session.stop", &id, json!({}));
+    }
+    prompt(&mut peer, 6, &id, "set");
+    wait_status(&mut peer, 0, "active");
+    if stop_first {
+        fail(model.next("Reach Venus"), "failed after compaction");
+    } else {
+        apply_steered_goal(&model, &mut c, &id);
+        native(&model, &mut c, "session.stop", &id, json!({}));
+    }
+    let reply = response_within(&mut peer, 6, PATIENCE);
+    let code = if stop_first {
+        "turn_failed"
+    } else {
+        "goal_outcome_unknown"
+    };
+    assert_eq!(reply["error"]["data"]["code"], code, "{reply}");
+    close(peer);
+}
+
+#[test]
+fn compaction_stop_after_goal_release_frees_the_prompt_without_a_turn() {
+    goal_during_compaction(false);
+}
+
+#[test]
+fn compaction_stop_before_goal_release_keeps_the_next_turn_outcome() {
+    goal_during_compaction(true);
+}
+
 #[test]
 fn interrupted_steered_goal_releases_the_prompt_after_tool_wait() {
     let home = Home::new();
@@ -2959,29 +3043,7 @@ fn interrupted_steered_goal_releases_the_prompt_after_tool_wait() {
     assert!(b.response(2)["error"].is_null());
     prompt(&mut b, 3, &id, "set");
     wait_status(&mut b, 0, "active");
-    let queue = native(&model, &mut c, "session.input.pending", &id, json!({}));
-    let input = queue["inputs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["mode"] == "queue")
-        .unwrap();
-    let new = steer(&model, &mut c, &id, &input["inputId"]);
-    model._runtime.block_on(async {
-        tokio::time::timeout(PATIENCE, async {
-            loop {
-                if let dim_client::Message::Notice { method, params } = c.next().await.unwrap()
-                    && method == "session.event"
-                    && params["event"]["name"] == "applied"
-                    && params["event"]["data"]["input_id"] == new
-                {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("steered input applied during question");
-    });
+    apply_steered_goal(&model, &mut c, &id);
     native(&model, &mut c, "session.stop", &id, json!({}));
     expect_stop(&mut a, 3, "cancelled");
     let reply = response_within(&mut b, 3, PATIENCE);

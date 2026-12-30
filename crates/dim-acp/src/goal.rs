@@ -249,10 +249,14 @@ impl State {
                 }
                 return;
             }
-            (EventContent::StopInterrupt, Some(run)) if turn.is_some() => {
+            (EventContent::StopInterrupt, Some(run)) => {
                 for (_, status) in run.inputs.values_mut() {
-                    if *status == Input::AppliedDuringTurn {
-                        *status = Input::Interrupting;
+                    if matches!(status, Input::StartingTurn | Input::AppliedDuringTurn) {
+                        *status = if turn.is_some() {
+                            Input::Interrupting
+                        } else {
+                            Input::Interrupted
+                        };
                     }
                 }
                 return;
