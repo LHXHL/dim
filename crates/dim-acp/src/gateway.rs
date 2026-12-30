@@ -6838,7 +6838,12 @@ async fn read_goal_run(
         objective: None,
         run: Some(sequence),
     };
-    let GoalRunRead { current, run } = rpc.typed("session.goal.get", encode_native(query)?).await?;
+    let GoalRunRead { current, run } = tokio::time::timeout(
+        OPTIONAL_GOAL_TIMEOUT,
+        rpc.typed("session.goal.get", encode_native(query)?),
+    )
+    .await
+    .map_err(|_| Error::new(-32001, "Timed out reading goal run"))??;
     if current.branch_id != branch || current.through < at {
         return Err(Error::new(-32001, "Invalid goal snapshot position"));
     }
@@ -6855,7 +6860,12 @@ async fn read_goal_run(
             turn_id: Some(turn_id),
             through: None,
         };
-        let read: TurnRead = rpc.typed("session.turn.get", encode_native(query)?).await?;
+        let read: TurnRead = tokio::time::timeout(
+            OPTIONAL_GOAL_TIMEOUT,
+            rpc.typed("session.turn.get", encode_native(query)?),
+        )
+        .await
+        .map_err(|_| Error::new(-32001, "Timed out reading goal turn"))??;
         let unavailable = || {
             Error::new(-32001, "The goal turn's outcome is unavailable")
                 .data(json!({"code":"turn_outcome_unavailable","turnId":turn_id}))
