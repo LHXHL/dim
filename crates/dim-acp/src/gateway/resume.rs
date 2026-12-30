@@ -3302,6 +3302,7 @@ impl Gateway {
         let mcp = self.mcp.clone();
         let turn_ids = self.declarations.fork_at_turn;
         let source = args.session_id.to_string();
+        let viewed = self.fork_branch(&source);
         let path = args.cwd.into_inner();
         let options = args.config_options;
         self.spawn(async move {
@@ -3329,39 +3330,9 @@ impl Gateway {
                 if found.cwd != cwd {
                     return Err(Error::invalid_params());
                 }
-                let mut params = json!({"sessionId": source, "branchId": ROOT_BRANCH_ID});
-                if let Some(turn) = &fork_turn {
-                    params["turnId"] = json!(turn);
-                }
-                let state: Value = rpc.call("session.turn.get", params).await?;
-                let at = if fork_turn.is_some() {
-                    if state["turn"]["ended"] != true {
-                        return Err(Error::invalid_params());
-                    }
-                    state["turn"]["sequence"]
-                        .as_u64()
-                        .ok_or_else(Error::invalid_params)?
-                } else {
-                    state["through"]
-                        .as_u64()
-                        .ok_or_else(Error::internal_error)?
-                };
-                #[derive(Serialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Fork {
-                    session_id: String,
-                    at: u64,
-                }
-                let _route_admission = admission.read_owned().await;
-                let created: Created = rpc
-                    .typed(
-                        "session.fork",
-                        encode_native(Fork {
-                            session_id: source,
-                            at,
-                        })?,
-                    )
-                    .await?;
+                let (created, _route_admission) =
+                    fork::create(&rpc, found, viewed, fork_turn.as_deref(), None, admission)
+                        .await?;
                 let id = created.session_id;
                 created_id = Some(id.clone());
                 let attached = attach_session(&rpc, &id, None, None).await?;
@@ -3460,7 +3431,9 @@ impl Gateway {
                         chain: None,
                         before: None,
                     });
-                    session.projection.through = if branch == ROOT_BRANCH_ID { at } else { 0 };
+                    if branch == ROOT_BRANCH_ID {
+                        session.projection.through = created.sequence.unwrap_or(attached.sequence);
+                    }
                     session.v2.activity.config_through = cut;
                     if let Some(tree) = &tree {
                         session.v2.default_through = default_through(tree);

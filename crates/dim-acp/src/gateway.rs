@@ -1,4 +1,5 @@
 mod close;
+mod fork;
 mod prompts;
 mod resume;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
@@ -206,6 +207,7 @@ pub(crate) enum Work {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Created {
     session_id: String,
+    sequence: Option<u64>,
 }
 
 pub(crate) enum Submission {
@@ -224,6 +226,13 @@ pub(crate) struct SessionInfo {
     cwd: String,
     title: Option<String>,
     updated_at: Option<u64>,
+    branches: Option<BranchSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchSummary {
+    default_branch_id: String,
 }
 
 #[derive(serde::Serialize)]
@@ -2185,6 +2194,8 @@ impl Gateway {
                 }
                 self.creating += 1;
                 let admission = self.provider_route_admission.clone();
+                let source = args.session_id.to_string();
+                let viewed = self.fork_branch(&source);
                 self.spawn(async move {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
@@ -2194,7 +2205,6 @@ impl Gateway {
                             .into_os_string()
                             .into_string()
                             .map_err(|_| Error::invalid_params())?;
-                        let source = args.session_id.to_string();
                         let listed: Vec<SessionInfo> = rpc
                             .typed(
                                 if rpc.supports("session.summaries") {
@@ -2205,49 +2215,19 @@ impl Gateway {
                                 json!({}),
                             )
                             .await?;
-                        if !listed
-                            .iter()
-                            .any(|session| session.session_id == source && session.cwd == cwd)
-                        {
-                            return Err(Error::invalid_params());
-                        }
-                        let mut params = json!({"sessionId":source,"branchId":ROOT_BRANCH_ID});
-                        if let Some(turn) = &controls.fork_turn {
-                            params["turnId"] = json!(turn);
-                        }
-                        let state: Value = rpc.call("session.turn.get", params).await?;
-                        let at = if controls.fork_turn.is_some() {
-                            if state["turn"]["ended"] != true {
-                                return Err(Error::invalid_params());
-                            }
-                            state["turn"]["sequence"]
-                                .as_u64()
-                                .ok_or_else(Error::invalid_params)?
-                        } else {
-                            state["through"]
-                                .as_u64()
-                                .ok_or_else(Error::internal_error)?
-                        };
-                        #[derive(Serialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct Fork {
-                            session_id: String,
-                            at: u64,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            expected_config: Option<SessionConfigExpectation>,
-                        }
-                        let route_admission = admission.read_owned().await;
-                        let created = rpc
-                            .typed(
-                                "session.fork",
-                                encode_native(Fork {
-                                    session_id: source,
-                                    at,
-                                    expected_config,
-                                })?,
-                            )
-                            .await?;
-                        Ok((created, route_admission))
+                        let found = listed
+                            .into_iter()
+                            .find(|session| session.session_id == source && session.cwd == cwd)
+                            .ok_or_else(Error::invalid_params)?;
+                        fork::create(
+                            &rpc,
+                            found,
+                            viewed,
+                            controls.fork_turn.as_deref(),
+                            expected_config,
+                            admission,
+                        )
+                        .await
                     }
                     .await;
                     Work::Created {

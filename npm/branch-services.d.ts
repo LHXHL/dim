@@ -2753,6 +2753,7 @@ export type QuestionAnswer = {
 export type AskQuestionsReply = {
   answers?: QuestionAnswer[] | null
   declined?: boolean
+  isError?: boolean | null
   resultText: string
 }
 
