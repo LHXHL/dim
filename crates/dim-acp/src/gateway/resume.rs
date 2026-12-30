@@ -94,12 +94,10 @@ impl Pending {
         } else {
             s.tool_updates(
                 &notice.event,
-                if self.replay
-                    || !matches!(
-                        notice.event.content,
-                        EventContent::TurnEnd(_) | EventContent::TurnStart(_)
-                    )
-                {
+                if !matches!(
+                    notice.event.content,
+                    EventContent::TurnEnd(_) | EventContent::TurnStart(_)
+                ) {
                     prompts::tools::View::Tracked(&notice.branch_id)
                 } else {
                     prompts::tools::View::Switching(&notice.branch_id)
@@ -429,6 +427,8 @@ pub(super) struct Delivery {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Exit {
     Partial,
+    PendingSwitch,
+    Replay,
     Switch,
     Live,
     Settled,
@@ -777,6 +777,15 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
+    fn adopt_tools(&mut self, session: &mut Session) {
+        let branch = &session.projection.branch;
+        self.v2.tools.adopt(
+            branch,
+            std::mem::take(&mut session.v2.tools),
+            session.v2.interrupted.contains_key(branch),
+        );
+    }
+
     fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
         if self.projection.branch != session.projection.branch {
             self.v2.after_fork_configuring = false;
@@ -1023,6 +1032,12 @@ impl<'a> Read<'a> {
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
         let mut floor = s.v2.interrupted.remove(branch);
+        let oversized = |error: &Error| {
+            error
+                .data
+                .as_ref()
+                .is_some_and(|d| d["nativeAppError"] == "history_too_large")
+        };
         loop {
             s.v2.tools.begin_snapshot();
             let result = async {
@@ -1038,9 +1053,9 @@ impl<'a> Read<'a> {
                 } else {
                     after
                 };
-                let start = floor.take().map_or(from, |seq| seq.min(from));
-                reading_previous |= start < from;
-                scan(rpc, id, branch, start, state.through, |event| {
+                let mut start = floor.take().map_or(from, |seq| seq.min(from));
+                let mut skipped = None;
+                let mut visit = |event: Event| {
                     reading_previous &= event.sequence < after;
                     let current = event.sequence > after;
                     if event.sequence > from {
@@ -1078,16 +1093,39 @@ impl<'a> Read<'a> {
                         );
                     }
                     false
-                })
-                .await
+                };
+                if start < from {
+                    let extra = step(async {
+                        while start < from {
+                            let (events, _, next) =
+                                catch_up(rpc, id, branch, start, Some(state.through)).await?;
+                            for event in events {
+                                visit(event);
+                            }
+                            start = next.unwrap_or(state.through);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                    if let Err(error) = extra {
+                        if !degradable(&error) {
+                            return Err(error);
+                        }
+                        if !oversized(&error) {
+                            skipped = Some(start);
+                        }
+                        start = from;
+                    }
+                }
+                scan(rpc, id, branch, start, state.through, visit).await?;
+                if let Some(start) = skipped {
+                    s.v2.interrupted.insert(branch.into(), start);
+                }
+                Ok(())
             }
             .await;
             let Err(error) = result else { break };
-            let oversized = error
-                .data
-                .as_ref()
-                .is_some_and(|d| d["nativeAppError"] == "history_too_large");
-            if !reading_previous || !oversized {
+            if !reading_previous || !oversized(&error) {
                 return Err(error);
             }
             s.v2.activity = Default::default();
@@ -1398,7 +1436,8 @@ async fn prepare(
     let active_goal = active_match.as_ref().is_some_and(|entry| entry.goal);
     let active_tool_live = active_match.as_ref().is_some_and(|entry| entry.tool_live);
     let active_questions = active_match.as_ref().is_some_and(|entry| entry.questions);
-    let live = replay.is_none() && delivered.is_some();
+    let live =
+        replay.is_none() && delivered.is_some() && !receipts.interrupted.contains_key(branch);
     let configuring = !args.config_options.is_empty();
     if live && !configuring {
         if active_tool_live {
@@ -2613,6 +2652,12 @@ impl Gateway {
                     for update in s.retire_compactions() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
+                    if s.v2.tools.retry_history(&branch)
+                        && !s.v2.switching.as_ref().is_some_and(Switch::closed)
+                    {
+                        self.begin_switch(id, Some(branch));
+                        return Ok(());
+                    }
                     if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
                         self.update_configured(&id).await?;
                     }
@@ -2690,10 +2735,7 @@ impl Gateway {
                         for event in &held_compactions {
                             old.extend(s.activity_v2(event, &mut images));
                         }
-                        s.v2.tools.adopt(
-                            &session.projection.branch,
-                            std::mem::take(&mut session.v2.tools),
-                        );
+                        s.adopt_tools(&mut session);
                         old.extend(if moved {
                             s.switch_v2()
                         } else {
@@ -3009,7 +3051,12 @@ impl Gateway {
         let partial = held.replayed.is_some();
         let (requests, member_approvals) = self.drain_held(id, held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
-            for update in s.reconcile_v2(Exit::Partial) {
+            let exit = if s.v2.switch_pending {
+                Exit::PendingSwitch
+            } else {
+                Exit::Partial
+            };
+            for update in s.reconcile_v2(exit) {
                 s.publish_update(&self.cx, &self.outbox, Encoded::new(id, update)?)?;
             }
             if partial
@@ -3455,10 +3502,7 @@ impl Gateway {
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
                     if !replay {
-                        previous.v2.tools.adopt(
-                            &session.projection.branch,
-                            std::mem::take(&mut session.v2.tools),
-                        );
+                        previous.adopt_tools(&mut session);
                     }
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
@@ -3511,10 +3555,8 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
-        if !replay {
-            for update in s.reconcile_v2(Exit::Settled) {
-                s.send_update(&self.cx, &self.outbox, &id, update)?;
-            }
+        for update in s.reconcile_v2(if replay { Exit::Replay } else { Exit::Settled }) {
+            s.send_update(&self.cx, &self.outbox, &id, update)?;
         }
         let state = match s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
         {

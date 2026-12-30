@@ -737,13 +737,21 @@ impl Session {
         view: tools::View<'_>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
-        if (self.v2.switching.is_some() || matches!(view, tools::View::Switching(_)))
-            && let EventContent::TurnEnd(end) = &event.content
-        {
-            let branch = match view {
+        let view = if self.v2.switching.is_some()
+            && matches!(
+                event.content,
+                EventContent::TurnStart(_) | EventContent::TurnEnd(_)
+            ) {
+            tools::View::Switching(match view {
                 tools::View::Current | tools::View::Recovering => &self.projection.branch,
                 tools::View::Switching(branch) | tools::View::Tracked(branch) => branch,
-            };
+            })
+        } else {
+            view
+        };
+        if let tools::View::Switching(branch) = view
+            && let EventContent::TurnEnd(end) = &event.content
+        {
             self.v2.tools.hold_end(branch, &end.turn_id, &end.outcome);
         }
         let before = self.background();

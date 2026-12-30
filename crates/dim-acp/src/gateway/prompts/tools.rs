@@ -25,7 +25,9 @@ enum Origin {
 enum History {
     Current,
     Interrupted,
+    Superseded,
     Ended(Status),
+    Unread(Option<Status>),
 }
 
 fn unfinished_status(outcome: &TurnOutcome) -> Status {
@@ -430,10 +432,28 @@ impl Tools {
         current
     }
 
-    pub(in crate::gateway) fn adopt(&mut self, branch: &str, mut snapshot: Self) {
+    pub(in crate::gateway) fn retry_history(&self, branch: &str) -> bool {
+        self.records.values().any(|r| {
+            r.branch == branch && matches!(r.history, History::Unread(_)) && !terminal(&r.call)
+        })
+    }
+
+    pub(in crate::gateway) fn adopt(&mut self, branch: &str, mut snapshot: Self, skipped: bool) {
         self.sent_approvals();
         for (id, r) in &mut self.records {
-            if r.branch == branch && r.task.is_some() && !terminal(&r.call) {
+            if r.branch != branch || terminal(&r.call) {
+                continue;
+            }
+            if r.task.is_none() {
+                r.history = match (&r.history, skipped) {
+                    (History::Ended(status), true) => History::Unread(Some(status.clone())),
+                    (History::Interrupted | History::Superseded, true) => History::Unread(None),
+                    (History::Unread(end), false) => {
+                        end.clone().map_or(History::Interrupted, History::Ended)
+                    }
+                    _ => continue,
+                };
+            } else {
                 snapshot.match_exit(r);
                 if snapshot.exec_through.is_some_and(|cut| r.sequence <= cut)
                     && snapshot
@@ -559,7 +579,7 @@ impl Tools {
         for record in self.records.values_mut() {
             if record.branch == branch
                 && record.turn == turn
-                && matches!(record.history, History::Interrupted)
+                && matches!(record.history, History::Interrupted | History::Superseded)
             {
                 record.history = History::Ended(unfinished_status(outcome));
             }
@@ -577,11 +597,28 @@ impl Tools {
         self.sent_approvals();
         let mut updates = Vec::new();
         for (id, r) in &mut self.records {
+            if exit == resume::Exit::Replay
+                && !matches!(r.history, History::Superseded | History::Ended(_))
+            {
+                continue;
+            }
             let current = r.branch == branch;
             let visible = shown.card(id);
             if r.task.is_none() && !terminal(&r.call) {
                 let status = match &r.history {
+                    _ if matches!(
+                        exit,
+                        resume::Exit::Switch | resume::Exit::Live | resume::Exit::PendingSwitch
+                    ) =>
+                    {
+                        None
+                    }
                     History::Ended(status) => Some(status.clone()),
+                    History::Unread(Some(status)) if exit == resume::Exit::Close => {
+                        Some(status.clone())
+                    }
+                    History::Unread(_) if exit != resume::Exit::Close => continue,
+                    History::Superseded => Some(Status::Cancelled),
                     _ if exit == resume::Exit::Close => Some(Status::Cancelled),
                     History::Interrupted
                         if current && exit == resume::Exit::Settled && turn != Some(&r.turn) =>
@@ -603,7 +640,8 @@ impl Tools {
             if r.deferred || (r.exited && !terminal(&r.call)) {
                 continue;
             }
-            let listed = exit == resume::Exit::Partial && shown.listed(&r.call);
+            let listed = matches!(exit, resume::Exit::Partial | resume::Exit::PendingSwitch)
+                && shown.listed(&r.call);
             if !terminal(&r.call)
                 && (exit == resume::Exit::Live && (current || visible.is_some())
                     || exit == resume::Exit::Switch && current && turn == Some(&r.turn))
@@ -635,6 +673,13 @@ impl Tools {
         self.sent_approvals();
         let mut updates = Vec::new();
         for r in self.records.values_mut() {
+            if r.branch == branch
+                && r.turn == turn
+                && let History::Unread(end) = &mut r.history
+            {
+                *end = Some(unfinished_status(outcome));
+                continue;
+            }
             if terminal(&r.call)
                 || r.task.is_some()
                 || r.branch != branch
@@ -863,7 +908,7 @@ impl Tools {
                         && !terminal(&r.call)
                 }) {
                     if matches!(view, View::Switching(_)) {
-                        r.history = History::Ended(Status::Cancelled);
+                        r.history = History::Superseded;
                     } else {
                         updates.extend(r.change(
                             Call::new(r.call.tool_call_id.clone()).status(Status::Cancelled),
