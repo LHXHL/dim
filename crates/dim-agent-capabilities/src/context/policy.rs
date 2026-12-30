@@ -338,19 +338,16 @@ impl Pass<'_> {
             return Err("Compaction cut lies inside the retained tail.");
         }
         let kept = self.offset + cut.entry;
+        let strategy = strategy_messages.len();
         let Retained {
-            messages,
+            messages: replacement,
             ids,
             digest,
-        } = self
-            .rule
-            .retained(kept, self.rule.tokens(&strategy_messages));
+        } = self.rule.retained(kept, strategy_messages, 0.);
         let parts = ReplacementParts {
-            strategy: strategy_messages.len() as u64,
-            digest: (messages.len() - ids.len() - 1) as u64,
+            strategy: strategy as u64,
+            digest: (replacement.len() - strategy - ids.len() - 1) as u64,
         };
-        let mut replacement = strategy_messages;
-        replacement.extend(messages);
         let baseline = self.rule.view.history[kept - 1].baseline.clone();
         let tokens = self
             .rule
@@ -2103,9 +2100,8 @@ impl<'a> Retention<'a> {
         Some(build(low))
     }
 
-    fn retained(&self, kept: usize, summary_size: f64) -> Retained {
+    fn retained(&self, kept: usize, mut messages: Vec<Message>, reserved: f64) -> Retained {
         let (digest, note) = self.digest(kept);
-        let mut messages = Vec::new();
         messages.extend(note);
         messages.push(Message::text(Role::User, HANDOFF));
         let first_pin = messages.len() - 1;
@@ -2122,7 +2118,7 @@ impl<'a> Retention<'a> {
             .1;
         let limit = (RETAINED_SHARE * self.budget)
             .min(32_000.)
-            .min(input_budget(self.model) - frame - summary_size);
+            .min(input_budget(self.model) - frame - reserved);
         let mut remaining = limit;
         let pins = &self.pins[..self.pins.partition_point(|p| p.entry <= kept)];
         for pin in pins.iter().rev() {
@@ -2248,7 +2244,7 @@ impl<'a> Retention<'a> {
     }
 
     fn planned(&self, kept: usize, replacement_size: f64) -> f64 {
-        let retained = self.retained(kept, replacement_size);
+        let retained = self.retained(kept, Vec::new(), replacement_size);
         self.view
             .compacted(
                 self.model,
@@ -2298,7 +2294,14 @@ fn replanned(rule: &Retention<'_>, first: &Composed) -> Option<Replan> {
     let history = &rule.view.history[first.kept..];
     let mut cuts = legal_cuts(rule.order, history);
     let strategy = first.parts.strategy as usize;
-    let limit = rule.limit(history, &cuts, rule.tokens(&first.replacement[..strategy]));
+    let limit = rule.limit(
+        history,
+        &cuts,
+        first.replacement[..strategy]
+            .iter()
+            .map(|message| rule.cost(message))
+            .sum(),
+    );
     if let Some(index) = limit {
         for cut in &mut cuts[..=index] {
             cut.within_limit = true;
