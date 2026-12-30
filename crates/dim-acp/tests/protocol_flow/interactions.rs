@@ -851,6 +851,52 @@ fn assert_once_options(request: &Value) {
 }
 
 #[tokio::test]
+async fn v1_completing_and_stopping_other_turns_keep_both_requests_answerable() {
+    let (mut h, mut c) = client(false, json!({"form":{}})).await;
+    c.event("main", batch(10, json!([ask("ask")])));
+    let form = h.interaction(FORM).await;
+    let mut approval = file_approval();
+    approval.as_object_mut().unwrap().remove("source");
+    c.notice("approval.request", approval);
+    let permission = h.interaction(PERMISSION).await;
+
+    c.event("main", turn("first", 11, None));
+    c.event("main", turn("first", 12, Some("end_turn")));
+    h.barrier(&mut c, 3).await;
+
+    h.unkeyed(4, "second").await;
+    let submit = timeout_at(c.deadline, c.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submit["method"], "session.submit");
+    let event = input(&submit, "message", 13);
+    c.ok(&submit, json!({"event":event}));
+    c.event("main", event);
+    c.event("main", terminal("message", 14, "applied"));
+    c.event("main", turn("second", 15, None));
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    c.answer("session.stop", json!({"sequence":16})).await;
+    assert_eq!(h.answer(4).await["result"]["stopReason"], "cancelled");
+    c.event("main", turn("second", 16, Some("cancelled")));
+    h.barrier(&mut c, 6).await;
+
+    h.respond(&form, accepted_form()).await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "ask");
+    c.ok(&answer, json!({}));
+    c.event("main", result(17, "ask"));
+    h.respond(&permission, selected("reject_once")).await;
+    let deny = c.call("approval.respond").await;
+    assert_eq!(deny["params"]["requestId"], "approval-file");
+    assert_eq!(deny["params"]["decision"], "deny");
+    c.ok(&deny, json!({}));
+    c.resolve("approval-file", "deny");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn rejected_v1_grant_during_cancellation_follows_the_turn_not_the_queued_message() {
     for outcome in [
         "failed_stop",
@@ -893,6 +939,12 @@ async fn rejected_v1_grant_during_cancellation_follows_the_turn_not_the_queued_m
         };
         c.reject_answer(&answer, "connection_busy").await;
         h.barrier(&mut c, 4).await;
+        if matches!(outcome, "stopped" | "stop_before_turn_end") {
+            c.notice(
+                "approval.cancelled",
+                json!({"sessionId":"session","branchId":"main","requestId":"approval-file"}),
+            );
+        }
         match outcome {
             "withdrawn" => c.ok(&cancel, json!({"status":"deleted"})),
             "failed_stop" => c.reject(&cancel, "connection_busy"),

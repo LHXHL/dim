@@ -146,7 +146,6 @@ pub(crate) enum Work {
     },
     Cancelled {
         cancel: Cancel,
-        turn: Option<String>,
         paused: Option<u64>,
         id: String,
         submission: Option<String>,
@@ -3025,7 +3024,6 @@ impl Gateway {
             None => (None, Cancel::Stop),
         };
         session.stopping = true;
-        let turn = session.projection.turn.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let mut paused = None;
@@ -3054,7 +3052,6 @@ impl Gateway {
             };
             Work::Cancelled {
                 cancel,
-                turn,
                 paused,
                 id,
                 submission,
@@ -3782,7 +3779,6 @@ impl Gateway {
             }
             Work::Cancelled {
                 cancel,
-                turn,
                 paused,
                 id,
                 submission,
@@ -3792,19 +3788,6 @@ impl Gateway {
                     return Ok(());
                 };
                 session.stopping = false;
-                if matches!(cancel, Cancel::Stop)
-                    && result.as_ref().is_ok_and(|reply| reply["stopped"] != false)
-                    && let Some(turn) = turn
-                    && session.projection.turn.as_ref() == Some(&turn)
-                {
-                    Self::end_turn_interactions(
-                        &mut session.questions,
-                        &mut self.interactions,
-                        &id,
-                        &session.projection.branch,
-                        &turn,
-                    );
-                }
                 if let Some(prompt) = &mut session.prompt
                     && submission.as_ref() == Some(&prompt.submission)
                 {
@@ -5232,67 +5215,63 @@ impl Gateway {
         self.project_event(notice).await
     }
 
-    fn end_turn_interactions(
-        questions: &mut dim_client::question::Pending,
-        interactions: &mut HashMap<String, Interaction>,
-        id: &str,
-        branch: &str,
-        turn: &str,
-    ) {
-        questions.clear_branch(branch);
-        interactions.retain(|_, interaction| {
-            if interaction.foreground(id, branch, turn) {
-                interaction.token.cancel();
-                return false;
-            }
-            true
-        });
-    }
-
     fn observe_interactions(
         session: &mut Session,
         interactions: &mut HashMap<String, Interaction>,
         notice: &EventNotice,
         v2: bool,
     ) {
-        let after_snapshot = notice.event.sequence
+        let mut completed = None;
+        if v2 {
+            match &notice.event.content {
+                EventContent::TurnEnd(end)
+                    if notice.event.sequence
+                        > if notice.branch_id == session.projection.branch {
+                            session.projection.through
+                        } else {
+                            session
+                                .question_through
+                                .get(&notice.branch_id)
+                                .copied()
+                                .unwrap_or(0)
+                        } =>
+                {
+                    session.questions.clear_branch(&notice.branch_id);
+                    interactions.retain(|_, interaction| {
+                        if interaction.foreground(
+                            &notice.session_id,
+                            &notice.branch_id,
+                            &end.turn_id,
+                        ) {
+                            interaction.token.cancel();
+                            return false;
+                        }
+                        true
+                    });
+                }
+                EventContent::ToolCompleted(data) => {
+                    completed = session
+                        .questions
+                        .calls()
+                        .find(|call| {
+                            call.branch_id == notice.branch_id
+                                && call.request_id == data.request_id
+                                && call.call_id == data.call_id
+                        })
+                        .cloned();
+                    if let Some(call) = &completed {
+                        session.questions.remove(call);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let settled = if notice.event.sequence
             > session
                 .question_through
                 .get(&notice.branch_id)
                 .copied()
-                .unwrap_or(0);
-        let current = notice.branch_id == session.projection.branch;
-        let mut completed = None;
-        match &notice.event.content {
-            EventContent::TurnEnd(end)
-                if (after_snapshot || v2 && current)
-                    && (!current || notice.event.sequence > session.projection.through) =>
-            {
-                Self::end_turn_interactions(
-                    &mut session.questions,
-                    interactions,
-                    &notice.session_id,
-                    &notice.branch_id,
-                    &end.turn_id,
-                );
-            }
-            EventContent::ToolCompleted(data) if v2 => {
-                completed = session
-                    .questions
-                    .calls()
-                    .find(|call| {
-                        call.branch_id == notice.branch_id
-                            && call.request_id == data.request_id
-                            && call.call_id == data.call_id
-                    })
-                    .cloned();
-                if let Some(call) = &completed {
-                    session.questions.remove(call);
-                }
-            }
-            _ => {}
-        }
-        let settled = if after_snapshot
+                .unwrap_or(0)
             || v2 && matches!(&notice.event.content, EventContent::ToolResult(_))
         {
             fold_questions(&mut session.questions, &notice.branch_id, &notice.event)
