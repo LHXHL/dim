@@ -74,6 +74,14 @@ impl RpcClient {
     }
 
     async fn connect_local_with_features(server: &RunningServer, features: &[&str]) -> Self {
+        Self::connect_local_version(server, features, 4).await
+    }
+
+    async fn connect_local_version(
+        server: &RunningServer,
+        features: &[&str],
+        version: u32,
+    ) -> Self {
         #[cfg(unix)]
         let stream = {
             let path = server.unix_path.as_ref().expect("unix socket path");
@@ -88,7 +96,8 @@ impl RpcClient {
                 .open(pipe)
                 .expect("named pipe connect")
         };
-        Self::handshake_with_features(Transport::Local(BufReader::new(stream)), features).await
+        Self::handshake_with_features(Transport::Local(BufReader::new(stream)), features, version)
+            .await
     }
 
     async fn connect_web(local: &mut Self) -> Self {
@@ -138,10 +147,14 @@ impl RpcClient {
     }
 
     async fn handshake(transport: Transport) -> Self {
-        Self::handshake_with_features(transport, &[]).await
+        Self::handshake_with_features(transport, &[], 4).await
     }
 
-    async fn handshake_with_features(transport: Transport, features: &[&str]) -> Self {
+    async fn handshake_with_features(
+        transport: Transport,
+        features: &[&str],
+        version: u32,
+    ) -> Self {
         let mut client = Self {
             transport,
             next_id: 0,
@@ -149,7 +162,7 @@ impl RpcClient {
             features: Vec::new(),
         };
         let mut params = json!({
-            "protocolVersion": 4,
+            "protocolVersion": version,
             "clientKind": "cli",
             "clientName": "external-agent-test"
         });
@@ -1959,6 +1972,22 @@ async fn interactive_approval_allow_and_deny_round_trip() {
         .unwrap()
         .to_owned();
     assert_eq!(approval_event["params"]["reason"], "Run echo command");
+    let turn = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+    let expected =
+        json!({"kind":"tool","turn_id":turn,"request_id":approval_id,"call_id":approval_id});
+    assert_eq!(approval_event["params"]["source"], expected);
+    serde_json::from_value::<dim_agent_types::BranchSource>(expected).unwrap();
+    drop(client);
+    let mut client = RpcClient::connect_local(&server).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId":session_id}))
+            .await,
+    );
+    let replay = client
+        .next_notice(|n| n["method"] == "approval.request")
+        .await;
+    assert_eq!(replay["params"], approval_event["params"]);
     assert_ok(
         &client
             .rpc(

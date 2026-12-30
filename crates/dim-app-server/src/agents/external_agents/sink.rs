@@ -550,10 +550,8 @@ impl ExternalTurnSink {
         let cancel = turn.cancel.child_token();
         let prompt = PromptRequest {
             call: request.call,
-            source: ApprovalSource::Tool {
+            source: ApprovalSource::Turn {
                 turn_id: turn.turn_id.clone(),
-                request_id: turn.current_request_id(),
-                call_id: uuid::Uuid::new_v4().to_string(),
             },
             reason: request.reason,
             risk: None,
