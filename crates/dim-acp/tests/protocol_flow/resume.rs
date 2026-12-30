@@ -5255,6 +5255,7 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
         json!([{"sessionId":"src","cwd":cwd,"createdAt":1,"updatedAt":1}]),
     )
     .await;
+    c.directory("main").await;
     let turn_read = c.call("session.turn.get").await;
     assert_eq!(turn_read["params"]["sessionId"], "src");
     c.ok(
@@ -5916,6 +5917,7 @@ async fn fork_until_mcp() -> (Harness, Controls, Value) {
     .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -5956,6 +5958,26 @@ async fn fork_until_mcp() -> (Harness, Controls, Value) {
 }
 
 #[tokio::test]
+async fn v2_fork_refuses_a_default_child_without_branch_support() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.directory("child").await;
+    let reply = h.answer(2).await;
+    assert_eq!(reply["error"]["code"], -32001, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("session.fork.branch")
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn v2_fork_post_creation_failures_include_created_session_id() {
     let (mut h, mut c, _) = parity_client(false).await;
     let cwd = std::fs::canonicalize("/tmp").unwrap();
@@ -5963,6 +5985,7 @@ async fn v2_fork_post_creation_failures_include_created_session_id() {
         .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -6031,6 +6054,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
     .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.answer("session.branches", json!({"branches":[]})).await;
     let turn_read = c.call("session.turn.get").await;
     assert!(
         turn_read["params"].get("turnId").is_none(),
@@ -6124,6 +6148,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         .await;
         c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
             .await;
+        c.directory("main").await;
         let turn_read = c.call("session.turn.get").await;
         assert_eq!(turn_read["params"]["turnId"], turn_id);
         c.ok(
@@ -6157,6 +6182,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         .await;
         c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
             .await;
+        c.directory("main").await;
         let turn_read = c.call("session.turn.get").await;
         assert_eq!(turn_read["params"]["turnId"], turn_id);
         c.ok(
@@ -6432,6 +6458,7 @@ async fn v2_fork_without_changes_emits_no_extra_updates_and_queues_prompt_during
         .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -6811,6 +6838,7 @@ async fn v2_fork_includes_archived_sources_in_summaries_lookup() {
     let lookup = c.call("session.summaries").await;
     assert_eq!(lookup["params"], json!({"archived":"include"}), "{lookup}");
     c.ok(&lookup, json!([{"sessionId":"archived-src","cwd":cwd}]));
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -6876,6 +6904,7 @@ async fn fork_holding_catchup() -> (Harness, Controls, String, Value, Value, Val
         .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),

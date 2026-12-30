@@ -1,0 +1,130 @@
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_versions() {
+    let mut f = Fixture::start().await;
+    let cwd = f.store.0.canonicalize().unwrap();
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let id = &f.id;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    f.model.1.store(false, Ordering::SeqCst);
+    f.peer.ok("session/prompt", prompt(id, "first")).await;
+    f.peer.ended(1).await;
+    let session = f.session();
+    f.peer.ok("session/close", json!({"sessionId":id})).await;
+    let mut parent = "main".to_owned();
+    for text in ["middle", "child"] {
+        let branch = native
+            .rpc(
+                "session.branch_create",
+                json!({
+                    "sessionId":id,"parentBranchId":parent,
+                    "at":session.sequence(&parent).unwrap(),"prompt":text
+                }),
+            )
+            .await;
+        assert_ok(&branch);
+        parent = branch["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        session.idle(&parent).await.unwrap();
+    }
+    let child = parent;
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":id,"branchId":child}),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":child,"text":"last"}),
+            )
+            .await,
+    );
+    session.idle(&child).await.unwrap();
+
+    let mut v2 = Peer::connect(&f.server).await;
+    let init = json!({
+        "protocolVersion":2,"info":{"name":"test","version":"1"},
+        "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}
+    });
+    v2.ok("initialize", init.clone()).await;
+    v2.ok(
+        "session/resume",
+        json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    let turns: Vec<_> = v2
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message")
+        .map(|u| u["_meta"]["ai.lody/turn_id"].as_str().unwrap().to_owned())
+        .collect();
+    let messages = ["first", "middle", "child", "last"];
+    assert_eq!(turns.len(), messages.len());
+    let (mut v1, _) = tool_live::mount_v1(&f.server, false).await;
+    v1.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}}),
+    )
+    .await;
+    v1.ok(
+        "session/load",
+        json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+    )
+    .await;
+    let mut replay = Peer::connect(&f.server).await;
+    replay.ok("initialize", init).await;
+    for index in 0..=turns.len() {
+        let mut one = json!({"sessionId":id,"cwd":cwd,"mcpServers":[]});
+        let mut two = json!({"sessionId":id,"cwd":cwd});
+        if let Some(turn) = turns.get(index) {
+            assert!(
+                v1.updates
+                    .iter()
+                    .any(|u| u["_meta"]["lody"]["turnId"] == *turn)
+            );
+            one["_meta"] = json!({"lody":{"forkAtTurn":{"version":1,"turnId":turn}}});
+            two["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":turn}});
+        }
+        for copy in [
+            v1.ok("session/fork", one).await,
+            v2.ok("session/fork", two).await,
+        ] {
+            replay.updates.clear();
+            replay
+                .ok(
+                    "session/resume",
+                    json!({
+                        "sessionId":copy["sessionId"],"cwd":cwd,"replayFrom":{"type":"start"}
+                    }),
+                )
+                .await;
+            let texts: Vec<_> = replay
+                .updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "user_message" && u.get("content").is_some())
+                .map(|u| u["content"][0]["text"].as_str().unwrap())
+                .collect();
+            let copied: Vec<_> = replay
+                .updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "agent_message")
+                .map(|u| u["_meta"]["ai.lody/turn_id"].as_str().unwrap())
+                .collect();
+            let end = (index + 1).min(messages.len());
+            assert_eq!(texts, messages[..end]);
+            assert_eq!(copied, turns[..end]);
+        }
+    }
+    replay.finish().await;
+    v1.finish().await;
+    v2.finish().await;
+    f.finish().await;
+}
