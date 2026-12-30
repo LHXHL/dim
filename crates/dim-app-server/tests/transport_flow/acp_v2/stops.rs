@@ -1177,7 +1177,7 @@ async fn refusal_after_disconnect_blocks_only_the_live_connection() {
     let mid = f.peer.accepted(retry).await;
     f.call().await.send(Ok(())).unwrap();
     f.peer.ended(1).await;
-    assert_eq!(f.inputs("main", 1).await, [mid.clone()]);
+    assert_eq!(f.inputs("main", 1).await, std::slice::from_ref(&mid));
     f = f.cold_restart().await;
     relay.forward.await.unwrap();
     let retry = f.send("lost").await;
