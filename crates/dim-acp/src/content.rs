@@ -44,6 +44,7 @@ pub(crate) fn parse_v2(
     blocks: Vec<v2::ContentBlock>,
     attachments: bool,
 ) -> Result<Vec<Part>, Error> {
+    let unsupported = || Error::invalid_params().data(json!({"code":"unsupported_content"}));
     blocks
         .into_iter()
         .map(|b| match b {
@@ -59,9 +60,9 @@ pub(crate) fn parse_v2(
                     r.mime_type.map(|m| m.to_string()),
                     attachments,
                 ),
-                _ => Err(crate::protocol::unsupported_content()),
+                _ => Err(unsupported()),
             },
-            _ => Err(crate::protocol::unsupported_content()),
+            _ => Err(unsupported()),
         })
         .collect()
 }

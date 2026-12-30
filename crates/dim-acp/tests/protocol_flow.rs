@@ -589,15 +589,14 @@ async fn start_with(
         client_name: "AcpGateway",
         protocol_version: 3,
     };
-    let client = Client::connect_with_features(
-        &connection,
-        &[
-            dim_agent_types::USAGE_SOURCE_FEATURE,
-            dim_agent_types::TOOL_LIVE_FEATURE,
-        ],
-    )
-    .await
-    .unwrap();
+    let protocols = if v2 {
+        dim_acp::Protocols::Auto
+    } else {
+        dim_acp::Protocols::default()
+    };
+    let client = Client::connect_with_features(&connection, dim_acp::NATIVE_FEATURES)
+        .await
+        .unwrap();
     let (peer, transport) = tokio::io::duplex(buffer_size);
     let (reader, writer) = tokio::io::split(transport);
     let (gateway, finished) = AcpGateway::new(
@@ -619,7 +618,7 @@ async fn start_with(
         },
         terminal_args: Some(vec!["dimcode".into()]),
     });
-    let gateway = if v2 { gateway.protocol_v2() } else { gateway };
+    let gateway = gateway.protocols(protocols);
     let root = rutis::Ctx::root().unwrap();
     let mounted = root.plugin(gateway);
     (&mounted).await.unwrap();
@@ -1646,6 +1645,31 @@ async fn history_cancellation_during_disconnect_answers_once() {
         }
         assert_connection_failed(harness).await;
     }
+}
+
+#[tokio::test]
+async fn v2_terminal_auth_preserves_the_v1_device_login_command() {
+    let (mut harness, _controls) = start_with(
+        Daemon::V2Auth,
+        true,
+        64 * 1024,
+        "http://127.0.0.1:9/callback".into(),
+    )
+    .await;
+    let init = harness
+        .initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"},
+                "capabilities":{"auth":{"terminal":{}}}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 2);
+    assert_eq!(
+        init["result"]["authMethods"],
+        json!([{"type":"terminal","methodId":TERMINAL_ID,"name":"Fixture (device)",
+            "args":["dimcode","--auth-setup",TERMINAL_ID]}])
+    );
+    harness.finish().await;
 }
 
 #[tokio::test]

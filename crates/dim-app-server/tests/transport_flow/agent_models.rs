@@ -211,7 +211,7 @@ async fn the_agent_request_title_reads_as_a_few_capitalized_words() {
     server.join().await.unwrap();
 }
 
-fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
+pub(super) fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     let file: dim_agent_aimux::config::ModelConfigFile = serde_json::from_value(json!({
         "defaultModel": {"providerId":"local","modelId":"main"},
         "providers": [{

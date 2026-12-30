@@ -821,6 +821,43 @@ async fn steering_a_queued_reference_keeps_one_block() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_v2_skill_command_reaches_the_model_with_the_expanded_project_skill() {
+    let home = home("acp-v2");
+    let project = project_skill(&home, "checkin", "Answers check-ins", "CHECKIN-BODY");
+    let model = Arc::new(Recording::default());
+    let (server, _) = launch_in_database(&home, model.clone(), &home.join("dimcode.sqlite")).await;
+    let mut peer = super::acp_v2::Peer::connect(&server).await;
+    peer.initialize().await;
+    let opened = peer.ok("session/new", json!({"cwd":project})).await;
+    let id = opened["sessionId"].as_str().unwrap();
+    let text = "/skill:checkin what is new?";
+    let reply = peer
+        .ok(
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":text}]}),
+        )
+        .await;
+    assert!(reply["messageId"].is_string());
+    peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    assert_eq!(
+        model.last_user_texts(),
+        [
+            text.to_owned(),
+            block(
+                "checkin",
+                "Answers check-ins",
+                "CHECKIN-BODY",
+                &project.join(".agents/skills/checkin/SKILL.md"),
+            ),
+        ]
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_at_the_start_and_mid_sentence_loads_the_skill() {
     let home = home("token-grammar");
     let project = project_skill(&home, "checkin", "Answers check-ins", "CHECKIN-BODY");

@@ -12,7 +12,7 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    pub(super) async fn connect(server: &RunningServer) -> Self {
+    pub(crate) async fn connect(server: &RunningServer) -> Self {
         Self::connect_as(server, None).await
     }
 
@@ -33,10 +33,7 @@ impl Peer {
                 client_name: "AcpGateway",
                 protocol_version: 3,
             },
-            &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
+            dim_acp::NATIVE_FEATURES,
         )
         .await
         .unwrap();
@@ -64,7 +61,7 @@ impl Peer {
                     open_browser: Some(|_| panic!("no browser login expected")),
                     terminal_args: None,
                 })
-                .protocol_v2(),
+                .protocols(dim_acp::Protocols::Auto),
         );
         (&mounted).await.unwrap();
         Self {
@@ -77,7 +74,7 @@ impl Peer {
         }
     }
 
-    pub(super) async fn initialize(&mut self) -> Value {
+    pub(crate) async fn initialize(&mut self) -> Value {
         let init = self
             .ok(
                 "initialize",
@@ -134,7 +131,7 @@ impl Peer {
         }
     }
 
-    pub(super) async fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn ok(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         let frame = self.reply(id).await;
         assert!(frame["result"].is_object(), "{method}: {frame}");

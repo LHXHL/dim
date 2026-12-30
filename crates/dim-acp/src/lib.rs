@@ -38,6 +38,11 @@ use tokio_util::{
     task::TaskTracker,
 };
 
+pub const NATIVE_FEATURES: &[&str] = &[
+    dim_agent_types::USAGE_SOURCE_FEATURE,
+    dim_agent_types::TOOL_LIVE_FEATURE,
+];
+
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,7 +82,7 @@ impl AcpGateway {
                 version,
                 done,
                 login: None,
-                protocols: Protocols::V1,
+                protocols: Protocols::default(),
             }))),
             finished,
         )
@@ -88,9 +93,8 @@ impl AcpGateway {
         self
     }
 
-    #[cfg(feature = "testing")]
-    pub fn protocol_v2(self) -> Self {
-        self.0.lock().unwrap().as_mut().unwrap().protocols = Protocols::V1WithV2;
+    pub fn protocols(self, protocols: Protocols) -> Self {
+        self.0.lock().unwrap().as_mut().unwrap().protocols = protocols;
         self
     }
 }
@@ -134,34 +138,23 @@ impl Plugin for AcpGateway {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Protocols {
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Protocols {
+    #[default]
     V1,
-    #[cfg(feature = "testing")]
-    V1WithV2,
+    Auto,
 }
 
 impl Protocols {
-    fn native_features(self) -> &'static [&'static str] {
-        &[
-            dim_agent_types::USAGE_SOURCE_FEATURE,
-            dim_agent_types::TOOL_LIVE_FEATURE,
-        ]
-    }
-
     fn router(self, v1: Side) -> agent_client_protocol::AgentProtocolRouter {
         let router = Agent.protocol_router();
-        #[cfg(feature = "testing")]
-        {
-            if matches!(self, Self::V1WithV2) {
-                let v2 = Side {
-                    protocol: ProtocolVersion::V2,
-                    ..v1.clone()
-                };
-                return router.with_v1(v1).with_v2(v2);
-            }
+        match self {
+            Self::V1 => router.with_v1(v1),
+            Self::Auto => router.with_v1(v1.clone()).with_v2(Side {
+                protocol: ProtocolVersion::V2,
+                ..v1
+            }),
         }
-        router.with_v1(v1)
     }
 }
 
@@ -184,7 +177,6 @@ impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> for Side {
         self,
         client: impl agent_client_protocol::ConnectTo<agent_client_protocol::Agent>,
     ) -> Result<(), Error> {
-        #[cfg(feature = "testing")]
         if self.protocol == ProtocolVersion::V2 {
             return self.connect(Agent.v2(), client).await;
         }
@@ -413,12 +405,8 @@ async fn serve(
             Ok(writer)
         }
     });
-    let (rpc, failed) = rpc::Rpc::start(
-        client,
-        &native_tasks,
-        native_stop.clone(),
-        protocols.native_features(),
-    );
+    let (rpc, failed) =
+        rpc::Rpc::start(client, &native_tasks, native_stop.clone(), NATIVE_FEATURES);
     let mcp = mcp::Bindings::start(rpc.clone(), &tasks, work_stop.clone());
     let connection = protocols
         .router(Side {
