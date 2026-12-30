@@ -1177,6 +1177,8 @@ async fn v2_reconnect_keeps_the_next_turns_question() {
 }
 
 async fn reconnect_across_turns(v2: bool) {
+    use futures_util::FutureExt;
+
     async fn completed(native: &mut Client) {
         loop {
             let notice = native.notice("session.event").await;
@@ -1216,13 +1218,18 @@ async fn reconnect_across_turns(v2: bool) {
     let path = dir.path().join("proxy.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let forward = || async {
-        let (mut downstream, _) = listener.accept().await.unwrap();
-        let mut upstream = UnixStream::connect(server.unix_path.as_ref().unwrap())
+    let connect = || async {
+        let (downstream, _) = listener.accept().await.unwrap();
+        let upstream = UnixStream::connect(server.unix_path.as_ref().unwrap())
             .await
             .unwrap();
-        tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+        (downstream, upstream)
+    };
+    let forward = || {
+        connect().map(|(mut downstream, mut upstream)| {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+            })
         })
     };
     let ((peer, _), relay) = within("gateway connection", async {
