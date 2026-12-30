@@ -716,6 +716,13 @@ async fn run_reads_distinguish_queued_steered_replaced_and_cleared_goals() {
     assert_eq!(old["run"], json!({"status":"stopped","turnId":"prior"}));
     env.end_turn("main", "prior", "completed");
     env.turn_start("main", "new");
+    let new = env
+        .all_events("main")
+        .await
+        .into_iter()
+        .find(|e| e.sequence == replacement)
+        .unwrap();
+    env.consume("main", &new.id);
     let clear = env.goal("clear", json!({})).await.unwrap();
     let read = run(replacement).await.unwrap();
     assert_eq!(read["run"], json!({"status":"stopped","turnId":"new"}));
@@ -819,5 +826,128 @@ async fn run_stops_in_the_open_turn_before_it_ends() {
             "{action}"
         );
         env.close().await;
+    }
+}
+
+async fn check_stopping_turn(turn: Option<&str>, scenario: impl AsyncFnOnce(&Env) -> u64) {
+    use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
+    let path = std::env::temp_dir().join(format!("goal-run-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = SqliteStorage::open(path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let env = Env::start_store(store.clone()).await;
+    let session = env.session_id().to_owned();
+    let sequence = scenario(&env).await;
+    let params = json!({"run":sequence});
+    let live = env.goal("get", params.clone()).await.unwrap();
+    env.close().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let db = SqliteStorage::open(path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let env = Env::start_store(store.clone())
+        .await
+        .restore_seeded(&session)
+        .await;
+    let restored = env.goal("get", params).await.unwrap();
+    env.close().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+    let _ = std::fs::remove_file(path);
+    assert_eq!(restored["run"], live["run"]);
+    assert_eq!(live["run"], json!({"status":"stopped","turnId":turn}));
+}
+
+#[tokio::test]
+async fn run_queued_behind_another_goal_does_not_own_its_failure() {
+    check_stopping_turn(None, async |env| {
+        env.turn_start("main", "busy");
+        let first = env.set("A").await;
+        let second = env.goal("set", json!({"objective":"B"})).await.unwrap();
+        env.end_turn("main", "busy", "completed");
+        env.turn_start("main", "A");
+        env.consume("main", &first.id);
+        env.goal("pause", json!({})).await.unwrap();
+        env.end_turn("main", "A", "failed");
+        second["sequence"].as_u64().unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_queued_during_an_interrupted_turn_does_not_own_it() {
+    check_stopping_turn(None, async |env| {
+        env.turn_start("main", "busy");
+        let input = env.set("B").await;
+        env.interrupt("main");
+        env.end_turn("main", "busy", "cancelled");
+        env.wait_for("main", r#"reason="interrupted""#).await;
+        input.sequence
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_paused_during_another_clients_turn_keeps_its_success() {
+    check_stopping_turn(Some("first"), async |env| {
+        let first = env.set("A").await;
+        env.turn_start("main", "first");
+        env.consume("main", &first.id);
+        let other = env.emit("main", user("other", InputMode::Queue));
+        env.end_turn("main", "first", "completed");
+        env.turn_start("main", "other");
+        env.consume("main", &other.id);
+        env.goal("pause", json!({})).await.unwrap();
+        env.end_turn("main", "other", "failed");
+        first.sequence
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_counts_a_background_wakeup_only_when_it_stops_the_goal() {
+    for cause in ["failure", "completed", "interrupt", "pause"] {
+        let expected = if cause == "pause" { "first" } else { "wakeup" };
+        check_stopping_turn(Some(expected), async |env| {
+            let first = env.set("A").await;
+            env.turn_start("main", "first");
+            env.consume("main", &first.id);
+            env.exec_started("main", "first", "work");
+            env.end_turn("main", "first", "completed");
+            env.exec_ended("main", "work", "completed");
+            let wake = env.write_message(
+                "main",
+                vec![raw(
+                    "<dim-notification task=\"work\">background task finished</dim-notification>",
+                    None,
+                    false,
+                )],
+                InputMode::Queue,
+            );
+            env.turn_start("main", "wakeup");
+            env.consume("main", &wake.id);
+            match cause {
+                "completed" => {
+                    env.tool("main", json!({"status":"completed","summary":"done"}))
+                        .await;
+                    env.end_turn("main", "wakeup", "completed");
+                }
+                "failure" => {
+                    env.end_turn("main", "wakeup", "failed");
+                    env.wait_for("main", r#"reason="turn_failed""#).await;
+                }
+                "interrupt" => {
+                    env.interrupt("main");
+                    env.end_turn("main", "wakeup", "cancelled");
+                    env.wait_for("main", r#"reason="interrupted""#).await;
+                }
+                _ => {
+                    env.goal("pause", json!({})).await.unwrap();
+                    env.end_turn("main", "wakeup", "failed");
+                }
+            }
+            first.sequence
+        })
+        .await;
     }
 }
