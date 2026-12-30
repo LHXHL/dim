@@ -43,6 +43,7 @@ pub(crate) enum Input {
     Queued,
     Withdrawing,
     StartingTurn,
+    InterruptedStart,
     AppliedDuringTurn,
     Interrupting,
     Interrupted,
@@ -102,10 +103,12 @@ impl Run {
     pub fn awaiting_input(&self, through: u64) -> bool {
         !self.recovered
             && (self.sequence.is_some_and(|at| through < at)
-                || self
-                    .inputs
-                    .values()
-                    .any(|(_, status)| !matches!(status, Input::Consumed | Input::Interrupted)))
+                || self.inputs.values().any(|(_, status)| {
+                    !matches!(
+                        status,
+                        Input::Consumed | Input::Interrupted | Input::InterruptedStart
+                    )
+                }))
     }
 
     pub fn unconsumed(&self) -> Vec<String> {
@@ -151,7 +154,10 @@ impl Run {
         }
         let starting = !self.recovered
             && self.paused.is_some()
-            && self.inputs.values().any(|(_, s)| *s == Input::StartingTurn);
+            && self
+                .inputs
+                .values()
+                .any(|(_, s)| matches!(s, Input::StartingTurn | Input::InterruptedStart));
         if stops_turn(self.turn.as_deref(), turn, starting) {
             self.stopped = Some(turn.map(str::to_owned));
             return Some(Cancel::Stop);
@@ -251,13 +257,12 @@ impl State {
             }
             (EventContent::StopInterrupt, Some(run)) => {
                 for (_, status) in run.inputs.values_mut() {
-                    if matches!(status, Input::StartingTurn | Input::AppliedDuringTurn) {
-                        *status = if turn.is_some() {
-                            Input::Interrupting
-                        } else {
-                            Input::Interrupted
-                        };
-                    }
+                    *status = match (*status, turn) {
+                        (Input::StartingTurn, None) => Input::InterruptedStart,
+                        (Input::AppliedDuringTurn, None) => Input::Interrupted,
+                        (Input::AppliedDuringTurn, Some(_)) => Input::Interrupting,
+                        _ => continue,
+                    };
                 }
                 return;
             }

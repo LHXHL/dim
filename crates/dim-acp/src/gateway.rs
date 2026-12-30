@@ -596,6 +596,7 @@ impl Prompt {
             goal::Input::AppliedDuringTurn
             | goal::Input::Interrupting
             | goal::Input::Interrupted
+            | goal::Input::InterruptedStart
             | goal::Input::StartingTurn
             | goal::Input::Consumed => Some(Cancel::Finish(true)),
         }
