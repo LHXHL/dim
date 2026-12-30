@@ -1117,7 +1117,7 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
     server.join().await.unwrap();
 }
 
-async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
+async fn mount_gateway(endpoint: &std::path::Path, dual: bool) -> (Peer, Vec<String>) {
     let features: &[&str] = if dual {
         &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE]
     } else {
@@ -1125,7 +1125,7 @@ async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
     };
     let native = dim_client::Client::connect_with_features(
         &dim_client::ConnectionConfig {
-            endpoint: server.unix_path.clone().unwrap(),
+            endpoint: endpoint.to_owned(),
             server: dim_client::Server {
                 program: "unused".into(),
                 embedded: false,
@@ -1167,6 +1167,129 @@ async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_reconnect_keeps_the_next_turns_question() {
+    reconnect_across_turns(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_reconnect_keeps_the_next_turns_question() {
+    reconnect_across_turns(true).await;
+}
+
+async fn reconnect_across_turns(v2: bool) {
+    async fn completed(native: &mut Client) {
+        loop {
+            let notice = native.notice("session.event").await;
+            let event = &notice["params"]["event"];
+            if event["type"] == "turn" && event["name"] == "end" {
+                assert_eq!(event["data"]["status"], "completed", "{event}");
+                return;
+            }
+        }
+    }
+
+    let store = Store::new();
+    let model = Arc::new(TurnBatchesModel::new(vec![
+        vec![],
+        vec![question_call("q-2", "Proceed?")],
+    ]));
+    let server = launch_inner_with_model(
+        ControlledTools::new(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["ask_user"]),
+        json!(["ask_user"]),
+    )
+    .await;
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":sid})).await);
+
+    let dir = private_temp_dir("acp-reconnect");
+    let path = dir.path().join("proxy.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let forward = || async {
+        let (mut downstream, _) = listener.accept().await.unwrap();
+        let mut upstream = UnixStream::connect(server.unix_path.as_ref().unwrap())
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+        })
+    };
+    let ((peer, _), relay) = within("gateway connection", async {
+        tokio::join!(mount_gateway(&path, v2), forward())
+    })
+    .await;
+    let mut peer = if v2 {
+        let mut live = LivePeer::from_peer(peer).await;
+        live.ok("session/resume", json!({"sessionId":sid,"cwd":store.0}))
+            .await;
+        live
+    } else {
+        let mut live = LivePeer {
+            peer,
+            requests: Vec::new(),
+            cancels: Vec::new(),
+        };
+        let init = live
+            .ok(
+                "initialize",
+                json!({"protocolVersion":1,
+            "clientCapabilities":{"elicitation":{"form":{}}}}),
+            )
+            .await;
+        assert_eq!(init["protocolVersion"], 1);
+        live.ok(
+            "session/load",
+            json!({"sessionId":sid,"cwd":store.0,"mcpServers":[]}),
+        )
+        .await;
+        live
+    };
+    relay.abort();
+    assert!(relay.await.unwrap_err().is_cancelled());
+    let submit = |text: &str| json!({"sessionId":sid,"branchId":"main","text":text});
+    assert_ok(&native.rpc("session.submit", submit("first")).await);
+    within("first turn end", completed(&mut native)).await;
+    assert_ok(&native.rpc("session.submit", submit("second")).await);
+    within("second turn question", async {
+        loop {
+            let notice = native.notice("session.notice").await;
+            if notice["params"]["source"] == TOOL_LIVE_NOTICE_SOURCE
+                && notice["params"]["data"]["waiting"][0]["callId"] == "q-2"
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    let relay = within("gateway reconnection", forward()).await;
+    let form = peer.wait_request("elicitation/create", |_| true).await;
+    peer.peer.updates.clear();
+    peer.respond(&form, json!({"action":"accept","content":{"q0":"No"}}))
+        .await;
+    within("second turn end", completed(&mut native)).await;
+    if v2 {
+        assert_eq!(peer.wait_state("idle").await["stopReason"], "end_turn");
+    }
+    peer.barrier().await;
+    assert!(peer.requests.is_empty(), "{:?}", peer.requests);
+    peer.finish().await;
+    within("gateway disconnect", relay).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v1_real_server_behavior_and_frames_stay_unchanged() {
     let store = Store::new();
     let tools = ControlledTools::new();
@@ -1202,8 +1325,9 @@ async fn v1_real_server_behavior_and_frames_stay_unchanged() {
             .await,
     );
 
-    let (mut v1_only, only_features) = mount_v1(&server, false).await;
-    let (mut v1_dual, dual_features) = mount_v1(&server, true).await;
+    let endpoint = server.unix_path.as_ref().unwrap();
+    let (mut v1_only, only_features) = mount_gateway(endpoint, false).await;
+    let (mut v1_dual, dual_features) = mount_gateway(endpoint, true).await;
     assert!(
         !only_features.iter().any(|f| f == TOOL_LIVE_FEATURE),
         "v1-only must not negotiate session.tool.live: {only_features:?}"

@@ -131,6 +131,112 @@ async fn rejected_detach_keeps_live_questions_available() {
 }
 
 #[tokio::test]
+async fn v1_reconnect_respects_the_question_snapshot_across_turns() {
+    for cut in [10, 12, 9] {
+        let (mut h, mut c) = start(Daemon::Questions).await;
+        let init = h
+            .initialize(
+                1,
+                json!({"protocolVersion":1,
+            "clientCapabilities":{"elicitation":{"form":{}}}}),
+            )
+            .await;
+        assert_eq!(init["result"]["protocolVersion"], 1);
+        create_live_session(&mut h, &mut c, 2, "session").await;
+        assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+        let calls = json!([ask("q2", "Proceed?")]);
+        let mut history = vec![
+            turn("old", 9, None),
+            turn("old", 10, Some("end_turn")),
+            turn("turn", 11, None),
+            batch_event(12, "b2", "r2", calls.clone()),
+        ];
+        for event in &history[..cut - 8] {
+            c.event("main", event.clone());
+        }
+        let ended = cut == 12;
+        if ended {
+            loop {
+                let frame = h.frame().await;
+                if frame["method"] == FORM {
+                    break;
+                }
+                assert_eq!(frame["method"], "session/update");
+            }
+            history.push(batch_result(13, "b2", "r2", &["q2"]));
+            history.push(turn("turn", 14, Some("end_turn")));
+        }
+        h.barrier(&mut c, 3).await;
+        c.frames.send(json!("fixture")).unwrap();
+        let through = history.last().unwrap()["sequence"].as_u64().unwrap();
+        c.answer("session.attach", json!({"sequence":through}))
+            .await;
+        c.answer(
+            "session.branches",
+            json!({"defaultBranchId":"main",
+            "branches":[{"branchId":"main","head":through,"state":"open"}]}),
+        )
+        .await;
+        history.insert(
+            0,
+            input(&json!({"params":{"submissionId":"first"}}), "message", 8),
+        );
+        let mut window = page(through, json!(history));
+        window["nextBefore"] = json!(8);
+        c.answer("session.history", window).await;
+        let mut batches = Vec::new();
+        if !ended {
+            batches.push(json!({"eventId":"b2","sequence":12,"requestId":"r2","calls":calls}));
+        }
+        c.answer(
+            "session.question.pending",
+            json!({"branchId":"main","through":through,"batches":batches}),
+        )
+        .await;
+        let current = (!ended).then(|| json!({"turnId":"turn","sequence":11,"ended":false}));
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":through,"turn":current}),
+        )
+        .await;
+        let mut form = None;
+        loop {
+            let frame = h.frame().await;
+            if frame["method"] == FORM {
+                assert!(form.replace(frame).is_none());
+            } else if frame["params"]["update"]["_meta"]["dim/history"]["replace"] == true {
+                h.request(4, "session/list", json!({})).await;
+                c.answer("session.list", json!([])).await;
+            } else if frame["id"] == 4 && frame["result"].is_object() {
+                break;
+            } else {
+                assert!(
+                    matches!(
+                        frame["method"].as_str(),
+                        Some("session/update" | "$/cancel_request")
+                    ),
+                    "{frame}"
+                );
+            }
+        }
+        assert_eq!(form.is_some(), !ended, "disconnected after {cut}");
+        if let Some(form) = form {
+            send(
+                &mut h.writer,
+                json!({"jsonrpc":"2.0","id":form["id"],
+                "result":{"action":"accept","content":{"q0":"No"}}}),
+            )
+            .await;
+            let answer = c.call("session.question.respond").await;
+            assert_eq!(answer["params"]["requestId"], "r2");
+            assert_eq!(answer["params"]["callId"], "q2");
+            c.ok(&answer, json!({}));
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn v1_shutdown_detaches_after_session_closed() {
     let (mut h, mut c) = start(Daemon::ToolLive).await;
     let init = h

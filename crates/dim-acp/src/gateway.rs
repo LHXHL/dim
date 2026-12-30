@@ -5255,19 +5255,18 @@ impl Gateway {
         notice: &EventNotice,
         v2: bool,
     ) {
+        let after_snapshot = notice.event.sequence
+            > session
+                .question_through
+                .get(&notice.branch_id)
+                .copied()
+                .unwrap_or(0);
+        let current = notice.branch_id == session.projection.branch;
         let mut completed = None;
         match &notice.event.content {
             EventContent::TurnEnd(end)
-                if notice.event.sequence
-                    > if notice.branch_id == session.projection.branch {
-                        session.projection.through
-                    } else {
-                        session
-                            .question_through
-                            .get(&notice.branch_id)
-                            .copied()
-                            .unwrap_or(0)
-                    } =>
+                if (after_snapshot || v2 && current)
+                    && (!current || notice.event.sequence > session.projection.through) =>
             {
                 Self::end_turn_interactions(
                     &mut session.questions,
@@ -5293,12 +5292,7 @@ impl Gateway {
             }
             _ => {}
         }
-        let settled = if notice.event.sequence
-            > session
-                .question_through
-                .get(&notice.branch_id)
-                .copied()
-                .unwrap_or(0)
+        let settled = if after_snapshot
             || v2 && matches!(&notice.event.content, EventContent::ToolResult(_))
         {
             fold_questions(&mut session.questions, &notice.branch_id, &notice.event)
