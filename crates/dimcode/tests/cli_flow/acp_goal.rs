@@ -221,6 +221,11 @@ fn handshake_requires_both_declarations_and_the_plugin() {
     daemon.join().unwrap();
 }
 
+fn finish_goal(continuation: oneshot::Sender<String>) {
+    let arguments = json!({"status":"completed","summary":"all done"}).to_string();
+    continuation.send(model_frame(json!({"role":"assistant","tool_calls":[{"index":0,"id":"goal-update","type":"function","function":{"name":"goal_update","arguments":arguments}}]}),Value::Null)+&model_frame(json!({}),json!("tool_calls"))).unwrap();
+}
+
 #[test]
 fn one_prompt_owns_continuations_until_the_model_completes_the_goal() {
     let home = Home::new();
@@ -240,8 +245,7 @@ fn one_prompt_owns_continuations_until_the_model_completes_the_goal() {
         json!({"sessionId":id,"prompt":[{"type":"text","text":"more"}]}),
     );
     assert!(peer.response(5)["error"].is_object());
-    let arguments = json!({"status":"completed","summary":"all done"}).to_string();
-    continuation.send(model_frame(json!({"role":"assistant","tool_calls":[{"index":0,"id":"goal-update","type":"function","function":{"name":"goal_update","arguments":arguments}}]}),Value::Null)+&model_frame(json!({}),json!("tool_calls"))).unwrap();
+    finish_goal(continuation);
     answer(model.next("goal_update recorded"), "At Venus");
     expect_stop(&mut peer, 4, "end_turn");
     assert_eq!(
@@ -3001,6 +3005,140 @@ fn goal_control_resume_cleared_after_preread_returns_invalid_params() {
     assert_eq!(
         response["error"]["data"]["nativeAppError"], "no_goal",
         "{response}"
+    );
+    close(b);
+    daemon.join().unwrap();
+}
+
+fn stop_model_server(model: &Model, mut client: dim_client::Client, server: OwnedChild) {
+    let _: Value = model
+        ._runtime
+        .block_on(client.typed("daemon.shutdown", json!({})))
+        .unwrap();
+    assert!(server.wait().status.success());
+}
+
+#[test]
+fn goal_run_turns_survive_a_daemon_restart_and_subsequent_changes() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let server = model_server(&home, &endpoint);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    assert!(
+        c.features()
+            .iter()
+            .any(|name| name == "session.goal.get.run")
+    );
+    let mut runs = Vec::new();
+    let mut next = None;
+    for action in ["pause", "complete", "replace", "clear"] {
+        let run = next.take().unwrap_or_else(|| {
+            let (method, params) = if action == "complete" {
+                ("session.goal.resume", json!({}))
+            } else {
+                ("session.goal.set", json!({"objective":"Reach Venus"}))
+            };
+            native(&model, &mut c, method, &id, params)["sequence"].clone()
+        });
+        answer(model.next("Reach Venus"), "First orbit");
+        let continuation = model.next("continuation");
+        let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(turn["turn"]["ended"], false);
+        runs.push((run, turn["turn"]["turnId"].clone()));
+        match action {
+            "complete" => {
+                finish_goal(continuation);
+                answer(model.next("goal_update recorded"), "At Venus");
+            }
+            "replace" => {
+                let changed = native(
+                    &model,
+                    &mut c,
+                    "session.goal.set",
+                    &id,
+                    json!({"objective":"Reach Venus again"}),
+                );
+                next = Some(changed["sequence"].clone());
+                answer(continuation, "Changed course");
+                continue;
+            }
+            _ => {
+                native(
+                    &model,
+                    &mut c,
+                    &format!("session.goal.{action}"),
+                    &id,
+                    json!({}),
+                );
+                answer(continuation, "Stopped");
+            }
+        }
+        native(&model, &mut c, "session.idle", &id, json!({}));
+    }
+    close(host);
+    stop_model_server(&model, c, server);
+    let _restarted = model_server(&home, &endpoint);
+    let mut c = observer(&home, &model, &id);
+    let plain = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    let legacy: dim_agent_types::GoalRead = serde_json::from_value(plain.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&plain).unwrap(),
+        serde_json::to_vec(&serde_json::to_value(legacy).unwrap()).unwrap()
+    );
+    assert!(plain["goal"].is_null());
+    for (run, turn_id) in runs {
+        let read = native(&model, &mut c, "session.goal.get", &id, json!({"run":run}));
+        assert_eq!(
+            read["run"],
+            json!({"status":"stopped","turnId":turn_id}),
+            "{read}"
+        );
+        assert!(read["goal"].is_null());
+    }
+}
+
+#[test]
+fn recovered_goal_outcome_survives_daemon_restart_after_a_failed_continuation() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let server = model_server(&home, &endpoint);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    answer(model.next("Reach Venus"), "First orbit");
+    let continuation = model.next("continuation");
+    wait_status(&mut b, 0, "active");
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    fail(continuation, "Orbit refused");
+    wait_status(&mut host, 0, "paused");
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    native(&model, &mut c, "session.goal.clear", &id, json!({}));
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    close(host);
+    stop_model_server(&model, c, server);
+    let _restarted = model_server(&home, &endpoint);
+    let mut c = observer(&home, &model, &id);
+    let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert!(goal["goal"].is_null(), "{goal}");
+    go.send(()).unwrap();
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Orbit refused")
     );
     close(b);
     daemon.join().unwrap();
