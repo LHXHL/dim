@@ -2090,8 +2090,7 @@ impl Gateway {
         };
         let received = s.received_through();
         let v = &mut s.v2;
-        let resuming = self.resumes.contains_key(&id);
-        let mut notify = |update| {
+        let mut notice = |update| {
             if let Some(pending) = self.resumes.get_mut(&id) {
                 return pending.update(update, None);
             }
@@ -2115,7 +2114,7 @@ impl Gateway {
                 v.cancellation_warnings.push(target);
                 return Ok(());
             }
-            notify(cancellation_warning())
+            notice(cancellation_warning())
         };
 
         match action {
@@ -2326,7 +2325,7 @@ impl Gateway {
                         && r.inserted
                     {
                         for warning in &r.warnings {
-                            notify(v2::SessionUpdate::Notice(
+                            notice(v2::SessionUpdate::Notice(
                                 v2::Notice::new(
                                     v2::NoticeSeverity::Warning,
                                     "Message submitted with a warning",
@@ -2336,6 +2335,12 @@ impl Gateway {
                         }
                     }
                 }
+                let mut notify = |s: &mut Session, update| {
+                    if let Some(pending) = self.resumes.get_mut(&id) {
+                        return pending.update(update, None);
+                    }
+                    s.send_update(&self.cx, &self.outbox, &id, update)
+                };
                 let queried = matches!(result, Ok(Delivery::Found(_)))
                     .then_some(known)
                     .flatten();
@@ -2456,14 +2461,14 @@ impl Gateway {
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
                         if let Some(running) = s.waiting_v2(false) {
-                            s.send_update(&self.cx, &self.outbox, &id, running)?;
+                            notify(s, running)?;
                         }
                         if let Some(update) = update {
-                            notify(update)?;
+                            notify(s, update)?;
                         }
                         s.v2.finish(i, Ok(mid))?;
                         if !active && let Some(update) = s.snapshot(None) {
-                            s.send_update(&self.cx, &self.outbox, &id, update)?;
+                            notify(s, update)?;
                         }
                         if first {
                             self.start_command(id.clone());
@@ -2496,23 +2501,19 @@ impl Gateway {
                                 if r.branch_id == s.projection.branch {
                                     let unseen =
                                         (p.sent || p.input.is_some()) && !v.seen.contains_key(&mid);
-                                    if unseen
-                                        && r.replaced_by.is_none()
-                                        && (resuming
-                                            || v.delivery.shown.messages.insert(mid.clone()))
-                                    {
+                                    if unseen && r.replaced_by.is_none() {
                                         let message = v2::UserMessage::new(mid.clone())
                                             .content(std::mem::take(&mut p.blocks));
                                         if self.declarations.fork_at_turn {
                                             v.activity.user_messages.insert(mid.clone());
                                         }
-                                        notify(v2::SessionUpdate::UserMessage(message))?;
+                                        notify(s, v2::SessionUpdate::UserMessage(message))?;
                                     }
-                                    v.discard_compaction_stop(&r.branch_id, |operation| {
+                                    s.v2.discard_compaction_stop(&r.branch_id, |operation| {
                                         unseen || r.event.sequence > operation.unwrap_or(received)
                                     });
                                 }
-                                v.finish(i, Ok(mid))?;
+                                s.v2.finish(i, Ok(mid))?;
                             }
                             _ => {
                                 let origin = if r.replaced_by.is_some() {
