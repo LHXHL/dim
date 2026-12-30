@@ -146,6 +146,10 @@ enum ScriptedInvoke {
 }
 
 enum ScriptedDecide {
+    Jev {
+        host: Arc<ModelHost>,
+        endpoint: String,
+    },
     Choice {
         decision: &'static str,
         confidence: f64,
@@ -347,11 +351,35 @@ impl ProviderOperations for MockReviewerProvider {
     fn decide(
         &self,
         request: ModelDecisionRequest,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> HostFuture<'_, ModelDecisionReply> {
         Box::pin(async move {
-            self.captured_decides.lock().unwrap().push(request);
-            match self.decides.lock().unwrap().pop_front() {
+            self.captured_decides.lock().unwrap().push(request.clone());
+            let script = self.decides.lock().unwrap().pop_front();
+            match script {
+                Some(ScriptedDecide::Jev { host, endpoint }) => {
+                    let connection = ModelConnection::Http(HttpModelConnection {
+                        protocol: ModelProtocol::Jev,
+                        base_url: endpoint,
+                        network: Default::default(),
+                        headers: Default::default(),
+                        bearer: None,
+                        api_key: None,
+                        preset: None,
+                    });
+                    let reply = host.0.decide(Arc::new(request), connection, cancel).await;
+                    if let Err(HostError::Failed { kind, model, .. }) = &reply {
+                        assert_eq!(
+                            *kind,
+                            HostErrorKind::Http {
+                                status: Some(200),
+                                code: None
+                            }
+                        );
+                        assert_eq!(model.as_ref().unwrap().kind, ModelFailureKind::Unknown);
+                    }
+                    reply
+                }
                 Some(ScriptedDecide::Choice {
                     decision,
                     confidence,
@@ -728,6 +756,110 @@ async fn stage2_allow_deny_and_usage_totals_work_via_permission_advisor() {
             + totals.compaction.total_tokens
             + totals.approval_review.total_tokens
     );
+}
+
+#[tokio::test]
+async fn inconsistent_jev_deny_reason_sends_a_confident_allow_to_the_user() {
+    use rutis::host::CtxHost;
+
+    let app = axum::Router::new().route("/systemone", axum::routing::post(|| async {
+        axum::Json(json!({
+            "model": "jev-1",
+            "answers": {
+                "outcome": {
+                    "type": "choice", "choice": "allow", "confidence": 0.90,
+                    "probabilities": {"allow": 0.90, "require_user_approval": 0.05, "deny": 0.05}
+                },
+                "deny_reason": {
+                    "type": "choice", "choice": "destructive", "confidence": 0.49,
+                    "probabilities": {
+                        "outside_user_request": 0.50, "destructive": 0.49, "sensitive_data": 0.01,
+                        "prompt_injection": 0.0, "unsafe_network": 0.0
+                    }
+                }
+            },
+            "usage": {"input_tokens": 42, "output_tokens": 2}
+        }))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/systemone", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(dim_agent_aimux::AimuxPlugin::default())
+        .await
+        .unwrap();
+    let provider = MockReviewerProvider::new(
+        vec![],
+        vec![ScriptedDecide::Jev {
+            host: root.get::<ModelHost>().unwrap(),
+            endpoint,
+        }],
+    );
+    let test = start_host(
+        Arc::new(ProbeTools::default()),
+        provider.clone(),
+        AutoReviewConfig {
+            model: None,
+            decision_model: Some(ModelId {
+                provider_id: "fast".into(),
+                model_id: "jev-1".into(),
+            }),
+        },
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let approval = session.line("main").unwrap().service::<Approval>().unwrap();
+    let reviewer = approval.clone();
+    let task = tokio::spawn(async move {
+        reviewer
+            .admit(
+                dim_agent_capabilities::permission::approval::AdmitRequest {
+                    source: BranchSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "r1".into(),
+                        call_id: "c1".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "fetch_api".into(),
+                        input: json!({"url": "https://example.com"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    },
+                    risk: Some("network".into()),
+                    env: None,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
+            .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(
+        pending
+            .reason
+            .contains("Question \"deny_reason\" did not select a highest-probability option"),
+        "{}",
+        pending.reason
+    );
+    assert!(provider.captured_invokes.lock().unwrap().is_empty());
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(dim_agent_capabilities::permission::approval::AdmitError::Denied { .. })
+    ));
+    server.abort();
 }
 
 #[tokio::test]
