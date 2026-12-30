@@ -5160,11 +5160,6 @@ impl Gateway {
                     session
                         .prompt
                         .as_ref()
-                        .and_then(|p| p.goal_lookup(&self.rpc))
-                        .is_some(),
-                    session
-                        .prompt
-                        .as_ref()
                         .filter(|p| !p.cancel_uncertain)
                         .and_then(|p| p.goal.as_ref())
                         .filter(|run| run.sequence.is_some())
@@ -5179,9 +5174,7 @@ impl Gateway {
             self.recovering = false;
         }
         let capabilities = self.history_capabilities();
-        for (id, cwd, conversation, submission, accepted_input, turn_id, run_lookup, pending) in
-            sessions
-        {
+        for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
@@ -5222,10 +5215,7 @@ impl Gateway {
                         attached,
                         directory,
                         Some(deadline),
-                        HistoryCapabilities {
-                            goals: capabilities.goals && !run_lookup,
-                            ..capabilities
-                        },
+                        capabilities,
                         None,
                     )
                     .await?;
