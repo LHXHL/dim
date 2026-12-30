@@ -320,6 +320,8 @@ export type BranchSourceWire =
   | { kind: "host"; operation_id: string }
   | { kind: "user"; operation_id: string }
 
+export type ApprovalSourceWire = BranchSourceWire | { kind: "turn"; turn_id: string }
+
 export type SessionGrant = {
   path: string
   kind: "file" | "dir"
@@ -654,7 +656,7 @@ export type WireApprovalRequest = {
   sessionId: string
   branchId: string
   requestId: string
-  source: BranchSourceWire
+  source: ApprovalSourceWire
   call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
   env?: string
