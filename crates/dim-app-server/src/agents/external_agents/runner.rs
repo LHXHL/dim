@@ -26,10 +26,10 @@ use dim_agent_capabilities::prompt::{Prompt, TurnDelivery};
 use dim_agent_capabilities::workspace_tools::tool_binding::ToolBinding;
 use dim_agent_questions::Questions;
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, Names,
-    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
-    SESSION_GROUP, SessionConfig, SessionScope, StateCell, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
+    LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
+    QuerySelect, QuerySpec, SESSION_GROUP, SessionConfig, SessionLifecycle, SessionScope,
+    StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
@@ -103,6 +103,8 @@ struct RunnerState {
     generation: u64,
     prior_history: bool,
     session_config: SessionConfig,
+    branch_lifecycle: Arc<BranchLifecycle>,
+    session_lifecycle: Arc<SessionLifecycle>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     tool_binding: Arc<ToolBinding>,
@@ -231,7 +233,17 @@ impl RunnerState {
     }
 
     async fn rebuild(self: &Arc<Self>) -> dim_agent_runtime::Result<u64> {
-        let through = self.timeline.committed();
+        loop {
+            let through = self.timeline.committed();
+            match self.rebuild_at(through).await {
+                Err(AgentError::Cancelled(_))
+                    if self.timeline.committed() != through && !self.lifecycle.is_cancelled() => {}
+                result => return result.map(|()| through),
+            }
+        }
+    }
+
+    async fn rebuild_at(self: &Arc<Self>, through: u64) -> dim_agent_runtime::Result<()> {
         let mut cursor = CursorState::default();
         let mut pending: Vec<Applied> = Vec::new();
         let mut claimed: HashSet<String> = HashSet::new();
@@ -372,6 +384,14 @@ impl RunnerState {
             after = reply.next;
         }
 
+        self.ending.store(ending, Ordering::Release);
+        self.interrupted_at.store(interrupted_at, Ordering::Release);
+        *self.pending.lock().unwrap() = pending;
+        *self.claimed.lock().unwrap() = claimed;
+        *self.messages.lock().unwrap() = messages;
+        *self.cursor.lock().unwrap() = cursor;
+        self.publish_loop(&None);
+
         if let Some(turn_id) = open_turn {
             let mut drafts = Vec::new();
             if let Some(request_id) = open_request {
@@ -410,17 +430,10 @@ impl RunnerState {
                     error: CAPABILITY_RELOADING.into(),
                 },
             })));
-            let _ = self.timeline.append_batch(drafts);
+            self.timeline.append_batch(drafts)?;
+            return Ok(());
         }
-
-        self.ending.store(ending, Ordering::Release);
-        self.interrupted_at.store(interrupted_at, Ordering::Release);
-        *self.pending.lock().unwrap() = pending;
-        *self.claimed.lock().unwrap() = claimed;
-        *self.messages.lock().unwrap() = messages;
-        *self.cursor.lock().unwrap() = cursor;
-        self.publish_loop(&None);
-        Ok(through)
+        self.maybe_start_turn(Some(through))
     }
 
     fn on_event(self: &Arc<Self>, event: Arc<AgentEvent>) -> dim_agent_runtime::Result<()> {
@@ -442,7 +455,7 @@ impl RunnerState {
                             .push(Applied::new(&event, data));
                     }
                 }
-                self.maybe_start_turn()
+                self.maybe_start_turn(None)
             }
             EventKind::InputConsumed(data) => {
                 self.claimed.lock().unwrap().insert(data.input_id.clone());
@@ -500,7 +513,7 @@ impl RunnerState {
                     self.publish_loop(&slot);
                 }
                 drop(slot);
-                self.maybe_start_turn()
+                self.maybe_start_turn(None)
             }
             EventKind::Extension(ext)
                 if ext.domain() == CURSOR_EXTENSION_DOMAIN
@@ -522,9 +535,16 @@ impl RunnerState {
         }
     }
 
-    fn maybe_start_turn(self: &Arc<Self>) -> dim_agent_runtime::Result<()> {
+    fn maybe_start_turn(
+        self: &Arc<Self>,
+        rebuilt_through: Option<u64>,
+    ) -> dim_agent_runtime::Result<()> {
         let mut slot = self.turn.lock().unwrap();
-        if slot.is_some() {
+        if slot.is_some()
+            || self.branch_lifecycle.phase() >= BranchPhase::Closing
+            || self.branch_lifecycle.is_ended()
+            || self.lifecycle.is_cancelled()
+        {
             return Ok(());
         }
         let Some(opener) = self.first_driving_input() else {
@@ -558,9 +578,13 @@ impl RunnerState {
             request_id: request_id.clone(),
         })));
         let (appended, host_config) =
-            self.tool_binding.start_turn(&self.prompt, &turn_id, || {
-                self.timeline.append_batch(drafts)
-            })?;
+            self.tool_binding
+                .start_turn(&self.prompt, &turn_id, || match rebuilt_through {
+                    Some(through) => self.timeline.append_at(through, drafts)?.ok_or_else(|| {
+                        AgentError::Cancelled("timeline moved during external turn recovery".into())
+                    }),
+                    None => self.timeline.append_batch(drafts),
+                })?;
         let turn_start_seq = appended[0].sequence;
         let cancel = self.lifecycle.child_token();
         *slot = Some(RunningTurn {
@@ -898,29 +922,34 @@ impl RunnerState {
         host_config: Option<HostAdoption>,
         cancel: CancellationToken,
     ) {
-        let handover_inputs = if let Some(snapshot) = host_config {
-            let adopted = async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        return Err(AgentError::Cancelled(
-                            "turn cancelled before host configuration adoption".into(),
-                        ));
-                    }
-                    result = self.dispatcher.reached(turn_start_seq) => {
-                        result.map_err(AgentError::from)?;
-                    }
-                }
-                let delivery = TurnDelivery {
-                    turn_id: turn_id.clone(),
-                    request_id: request_id.clone(),
-                };
-                self.tool_binding
-                    .adopt_host(&self.prompt, &self.timeline, snapshot, delivery, &cancel)
-                    .await
+        let ready = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(AgentError::Cancelled("turn cancelled before startup".into()))
             }
-            .await;
-            if let Err(error) = adopted {
+            result = async {
+                if !self.branch_lifecycle.activated().await
+                    || !self.session_lifecycle.activated().await
+                {
+                    return Err(AgentError::Cancelled("external turn owner closed".into()));
+                }
+                self.dispatcher.reached(turn_start_seq).await.map_err(AgentError::from)
+            } => result,
+        };
+        if let Err(error) = ready {
+            self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
+            return;
+        }
+        let handover_inputs = if let Some(snapshot) = host_config {
+            let delivery = TurnDelivery {
+                turn_id: turn_id.clone(),
+                request_id: request_id.clone(),
+            };
+            if let Err(error) = self
+                .tool_binding
+                .adopt_host(&self.prompt, &self.timeline, snapshot, delivery, &cancel)
+                .await
+            {
                 self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
                 return;
             }
@@ -1471,6 +1500,7 @@ pub(crate) struct ExternalProxyBranchPlugin {
     prompt: Key<Prompt>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_scope: Key<SessionScope>,
+    session_lifecycle: Key<SessionLifecycle>,
     approval: Key<Approval>,
     registry: Key<ExternalTurnRegistry>,
     binding: Key<ExternalDriverBinding>,
@@ -1492,6 +1522,7 @@ impl ExternalProxyBranchPlugin {
             prompt: names.key()?,
             branch_lifecycle: names.key()?,
             session_scope: names.key()?,
+            session_lifecycle: names.key()?,
             approval: names.key()?,
             registry: names.key()?,
             binding: Key::named(EXTERNAL_DRIVER_BINDING_KEY).instance(session_instance),
@@ -1522,6 +1553,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
             self.prompt.erase(),
             self.branch_lifecycle.erase(),
             self.session_scope.erase(),
+            self.session_lifecycle.erase(),
             self.approval.erase(),
             self.registry.erase(),
             self.binding.erase(),
@@ -1561,6 +1593,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 generation: binding.generation,
                 prior_history: binding.prior_history,
                 session_config,
+                branch_lifecycle: branch_lifecycle.clone(),
+                session_lifecycle: ctx.require_at(&self.session_lifecycle)?,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 tool_binding,
