@@ -5709,6 +5709,17 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert!(msg.contains("TypeError: not a function"), "{msg}");
     assert!(!msg.contains("tools.call("), "{msg}");
 
+    let private_field_tools = run_one(
+        &fixture,
+        vec!["run_js"],
+        "class Box { #tools = { write: 1 }; run() { return this.#tools.write({}); } }\nreturn new Box().run();",
+    )
+    .await;
+    let msg = text(&private_field_tools);
+    assert_eq!(private_field_tools.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+
     let return_tools = run_one(&fixture, vec!["run_js", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
     assert_eq!(text(&return_tools), "{}");

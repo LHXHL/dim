@@ -1344,27 +1344,90 @@ fn direct_tools_call_name(
         None => (line_start, line_start + source_line.len()),
     };
 
-    let mut matched = None;
+    let mut candidates: Vec<(usize, String, usize)> = Vec::new();
+    let mut seen_past_target = false;
     for (tools_pos, _) in code.match_indices("tools") {
-        let Some((name, open_paren)) = parse_direct_tools_callee(ctx, code, tools_pos) else {
-            continue;
-        };
-        if !is_standalone_token_in_program(ctx, code, tools_pos, tools_pos + 5) {
-            continue;
+        if tools_pos > target_end {
+            if seen_past_target {
+                break;
+            }
+            seen_past_target = true;
         }
-        let start = preceding_await_start(ctx, code, tools_pos).unwrap_or(tools_pos);
-        if start > target_end {
-            continue;
+        if let Some((name, open_paren)) = parse_direct_tools_callee(ctx, code, tools_pos) {
+            candidates.push((tools_pos, name, open_paren));
         }
-        let Some(end) = matching_call_close_paren(ctx, code, lines, open_paren) else {
-            continue;
-        };
-        if target_start <= end {
-            matched = Some(name);
+    }
+    for _ in 0..2 {
+        let tail = candidates.pop()?;
+        if is_standalone_token_in_program(ctx, code, tail.0, tail.0 + 5)
+            && let Some(name) =
+                match_candidate_span(ctx, code, lines, &tail, target_start, target_end)
+        {
+            return Some(name);
         }
     }
 
-    matched
+    let mut standalone = Vec::new();
+    collect_standalone_candidates(ctx, code, &candidates, &mut standalone);
+    for candidate in standalone.iter().rev() {
+        if let Some(name) =
+            match_candidate_span(ctx, code, lines, candidate, target_start, target_end)
+        {
+            return Some(name);
+        }
+    }
+
+    None
+}
+
+fn match_candidate_span(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    lines: &[&str],
+    &(tools_pos, ref name, open_paren): &(usize, String, usize),
+    target_start: usize,
+    target_end: usize,
+) -> Option<String> {
+    let start = preceding_await_start(ctx, code, tools_pos).unwrap_or(tools_pos);
+    if start > target_end {
+        return None;
+    }
+    let end = matching_call_close_paren(ctx, code, lines, open_paren)?;
+    (target_start <= end).then(|| name.clone())
+}
+
+fn collect_standalone_candidates(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    slice: &[(usize, String, usize)],
+    out: &mut Vec<(usize, String, usize)>,
+) {
+    if slice.is_empty() || !any_standalone_token_in_slice(ctx, code, slice) {
+        return;
+    }
+    if slice.len() == 1 {
+        out.push(slice[0].clone());
+        return;
+    }
+    let mid = slice.len() / 2;
+    collect_standalone_candidates(ctx, code, &slice[..mid], out);
+    collect_standalone_candidates(ctx, code, &slice[mid..], out);
+}
+
+fn any_standalone_token_in_slice(
+    ctx: &rquickjs::Ctx<'_>,
+    code: &str,
+    slice: &[(usize, String, usize)],
+) -> bool {
+    let mut probe = String::with_capacity(code.len());
+    let mut cursor = 0;
+    for &(pos, _, _) in slice {
+        probe.push_str(&code[cursor..pos]);
+        probe.push_str("while");
+        cursor = pos + 5;
+    }
+    probe.push_str(&code[cursor..]);
+    compile_program_probe(ctx, &probe).is_err()
 }
 
 fn compile_program_probe(
@@ -1534,7 +1597,9 @@ fn parse_direct_tools_callee(
     start: usize,
 ) -> Option<(String, usize)> {
     let bytes = code.as_bytes();
-    if start > 0 && (is_js_ascii_ident_continue(bytes[start - 1]) || bytes[start - 1] == b'.') {
+    if start > 0
+        && (is_js_ascii_ident_continue(bytes[start - 1]) || matches!(bytes[start - 1], b'.' | b'#'))
+    {
         return None;
     }
     if bytes
@@ -1765,6 +1830,11 @@ mod tests {
                 2,
                 None,
             ),
+            (
+                "class Box { #tools = { write: 1 }; run() { return this.#tools.write({}); } }\nnew Box().run();",
+                1,
+                None,
+            ),
             ("if (cond) foo(); tools[\"write\"]({});", 1, Some("write")),
             (
                 "const ratio = a / \"tools.write({})\".length;\nbad();",
@@ -1785,5 +1855,37 @@ mod tests {
                 "failed on:\n{code}"
             );
         }
+    }
+
+    #[test]
+    fn direct_tools_call_avoids_rescanning_large_programs_past_or_inside_strings() {
+        let repeated_calls = "tools.write({});\n".repeat(4096);
+        assert_eq!(
+            lookup(
+                &repeated_calls,
+                UserLocation {
+                    line: 1,
+                    col: Some(13),
+                },
+            )
+            .as_deref(),
+            Some("write")
+        );
+
+        let mut string_heavy = String::from("const payload = `\n");
+        for _ in 0..4096 {
+            string_heavy.push_str("tools.write({});\n");
+        }
+        string_heavy.push_str("`;\nbad();\n");
+        assert_eq!(
+            lookup(
+                &string_heavy,
+                UserLocation {
+                    line: 4099,
+                    col: Some(1),
+                },
+            ),
+            None
+        );
     }
 }
