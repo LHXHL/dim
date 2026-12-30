@@ -62,7 +62,12 @@ async fn through(client: &mut Client, session: &str, branch: &str) -> u64 {
     page["result"]["through"].as_u64().unwrap()
 }
 
-async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &str) -> String {
+pub(super) async fn open_line(
+    client: &mut Client,
+    session: &str,
+    parent: &str,
+    prompt: &str,
+) -> String {
     let at = through(client, session, parent).await;
     let created = client
         .rpc(
@@ -77,7 +82,7 @@ async fn open_line(client: &mut Client, session: &str, parent: &str, prompt: &st
         .to_owned()
 }
 
-async fn directory(client: &mut Client, session: &str) -> Value {
+pub(super) async fn directory(client: &mut Client, session: &str) -> Value {
     let reply = client
         .rpc("session.branches", json!({"sessionId":session}))
         .await;
@@ -632,7 +637,7 @@ fn mismatch_field(reply: &Value) -> &str {
         .unwrap_or_else(|| panic!("a field name: {reply}"))
 }
 
-async fn set_preset(session: &dim_agent_runtime::Session, branch: &str, preset: &str) {
+pub(super) async fn set_preset(session: &dim_agent_runtime::Session, branch: &str, preset: &str) {
     use dim_agent_capabilities::permission::{Permission, PermissionState};
 
     let expected = session

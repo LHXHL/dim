@@ -1050,6 +1050,14 @@ impl Connection {
                 )
                 .await?;
                 configuration_outcome(outcome)?;
+                #[cfg(feature = "testing")]
+                {
+                    let hold = provider.route_configured_hold.lock().unwrap().take();
+                    if let Some(hold) = hold {
+                        hold.entered.notify_one();
+                        hold.release.notified().await;
+                    }
+                }
                 let retained = match rpc
                     .ctx
                     .get::<dim_agent_capabilities::model_provider::service::ProviderService>(

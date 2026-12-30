@@ -263,6 +263,8 @@ pub struct TimelineTree {
     close_started: AtomicBool,
     end_notify: tokio::sync::Notify,
     default_moved: watch::Sender<u64>,
+    #[cfg(feature = "testing")]
+    default_hold: Mutex<Option<testing::DefaultHold>>,
     retry: tokio::sync::Mutex<()>,
     operations: Arc<tokio::sync::Mutex<()>>,
     settling: TaskTracker,

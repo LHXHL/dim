@@ -576,6 +576,8 @@ impl TimelineTree {
             close_started: AtomicBool::new(false),
             end_notify: tokio::sync::Notify::new(),
             default_moved: watch::channel(0).0,
+            #[cfg(feature = "testing")]
+            default_hold: Mutex::default(),
             retry: tokio::sync::Mutex::new(()),
             operations: Arc::new(tokio::sync::Mutex::new(())),
             settling: TaskTracker::new(),
@@ -1566,6 +1568,8 @@ impl TimelineTree {
         let branch = id.to_owned();
         let wait = self.settle(operations, async move {
             Self::published(&timeline, event.sequence).await?;
+            #[cfg(feature = "testing")]
+            testing::default_published(&owner, event.sequence).await;
             owner.apply_default(&branch, from);
             Ok(branch)
         });
