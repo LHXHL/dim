@@ -1389,6 +1389,7 @@ async fn an_interrupt_before_dispatch_never_registers_a_waiter() {
         .expect("the batch reached the Dispatcher");
     let events = branch_events(&session, "main", ..).await.unwrap();
     let asked = named(&events, "main", "c1").expect("tool call event is committed");
+    let seq = session.sequence("main").unwrap();
     assert!(!waits(&session, &asked).await);
     assert_eq!(
         session
@@ -1397,7 +1398,12 @@ async fn an_interrupt_before_dispatch_never_registers_a_waiter() {
             .pending_summary(),
         PendingRequestSummary::default()
     );
-    assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
+    let pending_at_cut = pending(&session, "main", Some(seq)).await;
+    assert_eq!(
+        pending_at_cut["batches"].as_array().unwrap().len(),
+        1,
+        "fixed-cut body discovery sees the committed tool-call batch"
+    );
     let timeline = gate.timeline.lock().unwrap().clone().unwrap();
     timeline
         .append(
@@ -1412,6 +1418,8 @@ async fn an_interrupt_before_dispatch_never_registers_a_waiter() {
     let events = turn(&session, "main").await;
     let settled = result(&events, "c1");
     assert_eq!(settled.is_error, Some(true), "the call did not run");
+    assert_eq!(pending(&session, "main", Some(seq)).await, pending_at_cut);
+    assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
     let late = respond(
         &session,
         params(
@@ -1859,6 +1867,20 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_never_exposes_pen
     let questions = session
         .session_service::<dim_agent_questions::Questions>()
         .unwrap();
+    let latest_live_waiting = || -> Vec<ToolLiveWaiting> {
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(kind, _)| kind == "ToolRegistry/live")
+            .map(|(_, data)| {
+                serde_json::from_value::<ToolLiveSnapshot>(data.clone())
+                    .unwrap()
+                    .waiting
+            })
+            .unwrap_or_default()
+    };
 
     model.push(&[
         ("ask_user", "pre-deny", json!({"questions":[today()]})),
@@ -1872,15 +1894,17 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_never_exposes_pen
         .await
         .expect("PreToolUse hook started");
     let seq = session.sequence("main").unwrap();
+    let events_while_gated = branch_events(&session, "main", ..).await.unwrap();
+    let pre_deny_asked =
+        named(&events_while_gated, "main", "pre-deny").expect("tool call committed");
+    assert!(!waits(&session, &pre_deny_asked).await);
     assert_eq!(
         questions.pending_summary(),
         PendingRequestSummary::default()
     );
-    assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
-    assert_eq!(
-        pending(&session, "main", Some(seq)).await["batches"],
-        json!([])
-    );
+    assert!(latest_live_waiting().is_empty());
+    let before_pre_deny = pending(&session, "main", Some(seq)).await;
+    assert_eq!(before_pre_deny["batches"].as_array().unwrap().len(), 1);
     hook_release.notify_one();
     let events = turn(&session, "main").await;
     let denied = result(&events, "pre-deny");
@@ -1889,6 +1913,12 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_never_exposes_pen
     assert_eq!(
         questions.pending_summary(),
         PendingRequestSummary::default()
+    );
+    assert!(latest_live_waiting().is_empty());
+    assert_eq!(
+        pending(&session, "main", Some(seq)).await,
+        before_pre_deny,
+        "fixed cut must remain identical before and after PreToolUse denial"
     );
     assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
     assert_eq!(
@@ -1922,15 +1952,17 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_never_exposes_pen
         .await
         .expect("permission.advise started");
     let seq = session.sequence("main").unwrap();
+    let events_while_gated = branch_events(&session, "main", ..).await.unwrap();
+    let advise_deny_asked =
+        named(&events_while_gated, "main", "advise-deny").expect("tool call committed");
+    assert!(!waits(&session, &advise_deny_asked).await);
     assert_eq!(
         questions.pending_summary(),
         PendingRequestSummary::default()
     );
-    assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
-    assert_eq!(
-        pending(&session, "main", Some(seq)).await["batches"],
-        json!([])
-    );
+    assert!(latest_live_waiting().is_empty());
+    let before_advise_deny = pending(&session, "main", Some(seq)).await;
+    assert_eq!(before_advise_deny["batches"].as_array().unwrap().len(), 1);
     advisor_gate.release.notify_one();
     let events = turn(&session, "main").await;
     let denied = result(&events, "advise-deny");
@@ -1939,6 +1971,12 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_never_exposes_pen
     assert_eq!(
         questions.pending_summary(),
         PendingRequestSummary::default()
+    );
+    assert!(latest_live_waiting().is_empty());
+    assert_eq!(
+        pending(&session, "main", Some(seq)).await,
+        before_advise_deny,
+        "fixed cut must remain identical before and after permission.advise denial"
     );
     assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
     assert_eq!(
@@ -1955,34 +1993,94 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_never_exposes_pen
     advisor_gate
         .deny
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    model.push(&[("ask_user", "admitted", json!({"questions":[today()]}))]);
+    model.push(&[
+        ("ask_user", "admitted-1", json!({"questions":[today()]})),
+        ("ask_user", "admitted-2", json!({"questions":[today()]})),
+    ]);
     session
-        .submit("admitted".into(), InputMode::Queue, "main")
+        .submit("admitted pair".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let asked = waiting(&session, "main", "admitted").await;
-    assert_eq!(questions.pending_summary().count, 1);
+    let asked_1 = waiting(&session, "main", "admitted-1").await;
+    let asked_2 = waiting(&session, "main", "admitted-2").await;
+    assert_eq!(questions.pending_summary().count, 2);
+    for _ in 0..200 {
+        if latest_live_waiting().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(latest_live_waiting().len(), 2);
+    let pair_page = pending(&session, "main", None).await;
+    let pair_cut = pair_page["through"].as_u64().unwrap();
     assert_eq!(
-        pending(&session, "main", None).await["batches"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        pair_page["batches"][0]["calls"].as_array().unwrap().len(),
+        2
     );
+
     respond(
         &session,
         params(
             &session,
-            &asked,
+            &asked_1,
             json!([{"questionId":"ship","selected":["Yes"]}]),
         ),
     )
     .await
     .unwrap();
+    assert_eq!(questions.pending_summary().count, 1);
+    for _ in 0..200 {
+        if latest_live_waiting().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waiting_after_first = latest_live_waiting();
+    assert_eq!(waiting_after_first.len(), 1);
+    assert_eq!(waiting_after_first[0].call_id, "admitted-2");
+    assert_eq!(
+        pending(&session, "main", Some(pair_cut)).await,
+        pair_page,
+        "answering one of two admitted questions must not mutate the fixed-cut page"
+    );
+
+    respond(
+        &session,
+        params(
+            &session,
+            &asked_2,
+            json!([{"questionId":"ship","selected":["No"]}]),
+        ),
+    )
+    .await
+    .unwrap();
     let events = turn(&session, "main").await;
-    let admitted = result(&events, "admitted");
-    assert_eq!(admitted.is_error, None);
-    assert_eq!(text(&admitted), "User answered:\n1. Ship today?\n   -> Yes");
+    assert_eq!(questions.pending_summary().count, 0);
+    for _ in 0..200 {
+        if latest_live_waiting().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(latest_live_waiting().is_empty());
+    assert_eq!(
+        pending(&session, "main", Some(pair_cut)).await,
+        pair_page,
+        "batch settlement must not mutate the fixed-cut page"
+    );
+    assert_eq!(pending(&session, "main", None).await["batches"], json!([]));
+    let first_admitted = result(&events, "admitted-1");
+    assert_eq!(first_admitted.is_error, None);
+    assert_eq!(
+        text(&first_admitted),
+        "User answered:\n1. Ship today?\n   -> Yes"
+    );
+    let second_admitted = result(&events, "admitted-2");
+    assert_eq!(second_admitted.is_error, None);
+    assert_eq!(
+        text(&second_admitted),
+        "User answered:\n1. Ship today?\n   -> No"
+    );
     agent.close().await.unwrap();
     let _ = std::fs::remove_dir_all(&temp_home);
 }

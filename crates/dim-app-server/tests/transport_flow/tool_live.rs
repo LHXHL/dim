@@ -536,6 +536,21 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             },
         ]
     );
+    let pending_pair = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending_pair);
+    let pair_through = pending_pair["result"]["through"].as_u64().unwrap();
+    assert_eq!(
+        pending_pair["result"]["batches"][0]["calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     assert_ok(
         &client_a
@@ -597,6 +612,13 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
         ]
     );
     assert_eq!(read_live(&mut client_b, &sid, "main").await, last);
+    let pending_after_first = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": pair_through}),
+        )
+        .await;
+    assert_eq!(pending_after_first["result"], pending_pair["result"]);
 
     assert_ok(
         &client_b
@@ -636,6 +658,20 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             )
             .await,
     );
+    let pending_after_settlement = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": pair_through}),
+        )
+        .await;
+    assert_eq!(pending_after_settlement["result"], pending_pair["result"]);
+    let pending_at_head = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(pending_at_head["result"]["batches"], json!([]));
 
     server.shutdown();
     server.join().await.unwrap();

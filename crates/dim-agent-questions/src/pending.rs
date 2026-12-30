@@ -18,7 +18,6 @@ struct Params {
 
 pub(super) async fn read(
     tree: &TimelineTree,
-    questions: &Questions,
     value: Value,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
@@ -95,62 +94,6 @@ pub(super) async fn read(
     let QueryOutput::Rows { rows } = selected.result else {
         unreachable!("question fields")
     };
-    let settled_after_cut = if p.through.is_some() && !rows.is_empty() {
-        let ids: Vec<Value> = rows
-            .iter()
-            .map(|row| match &row.values[0] {
-                QueryValue::Value { value } => value.clone(),
-                _ => unreachable!("tool-call event id"),
-            })
-            .collect();
-        let settled = tree
-            .read(
-                p.branch_id.clone(),
-                TimelineQuery {
-                    scope: TimelineQueryScope::Branch,
-                    from: None,
-                    through: None,
-                    include_publishing: false,
-                    query: QuerySpec {
-                        filter: Some(QueryFilter::And {
-                            conditions: vec![
-                                equal("kind", json!("step/tool-result")),
-                                QueryFilter::In {
-                                    value: QueryOperand::Field {
-                                        path: "data.call_event_id".into(),
-                                    },
-                                    values: ids,
-                                },
-                            ],
-                        }),
-                        select: QuerySelect::Fields {
-                            fields: vec!["data.call_event_id".into()],
-                        },
-                        group_by: vec![],
-                        pick: None,
-                        order_by: vec![],
-                    },
-                    page: Some(QueryPage {
-                        limit: NonZeroU64::new(128).unwrap(),
-                        after: None,
-                    }),
-                },
-            )
-            .await?;
-        let QueryOutput::Rows { rows } = settled.result else {
-            unreachable!("settled call ids")
-        };
-        rows.into_iter()
-            .filter_map(|row| match row.values.into_iter().next() {
-                Some(QueryValue::Value {
-                    value: Value::String(id),
-                }) => Some(id),
-                _ => None,
-            })
-            .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
-    };
     let mut batches = Vec::with_capacity(rows.len());
     for row in rows {
         if cancel.is_cancelled() {
@@ -165,8 +108,6 @@ pub(super) async fn read(
         else {
             unreachable!("tool-call identity and names")
         };
-        let event_id = id.as_str().expect("event id");
-        let request_id = request_id.as_str().expect("request id");
         let fields = names
             .iter()
             .enumerate()
@@ -198,7 +139,7 @@ pub(super) async fn read(
         let QueryOutput::Rows { rows } = body.result else {
             unreachable!("question arguments")
         };
-        let mut calls: Vec<ToolCall> = rows
+        let calls = rows
             .into_iter()
             .next()
             .expect("selected batch at fixed cut")
@@ -211,16 +152,10 @@ pub(super) async fn read(
                 serde_json::from_value(value).expect("ToolCall property")
             })
             .collect();
-        if !settled_after_cut.contains(event_id) {
-            calls.retain(|call| questions.is_waiting(&p.branch_id, request_id, &call.id));
-        }
-        if calls.is_empty() {
-            continue;
-        }
         batches.push(PendingQuestionBatch {
-            event_id: event_id.into(),
+            event_id: id.as_str().expect("event id").into(),
             sequence: sequence.as_u64().expect("sequence"),
-            request_id: request_id.into(),
+            request_id: request_id.as_str().expect("request id").into(),
             calls,
         });
     }

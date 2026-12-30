@@ -656,23 +656,6 @@ impl Waiters {
 }
 
 impl Questions {
-    fn is_waiting(&self, branch_id: &str, request_id: &str, call_id: &str) -> bool {
-        let waiters = self.waiters.lock().unwrap();
-        waiters
-            .table
-            .get(&(
-                branch_id.to_owned(),
-                request_id.to_owned(),
-                call_id.to_owned(),
-            ))
-            .is_some_and(|waiter| {
-                waiter
-                    .publication
-                    .as_ref()
-                    .is_none_or(ToolCallPublication::is_published)
-            })
-    }
-
     fn register(
         &self,
         call: &ToolCall,
@@ -1061,7 +1044,7 @@ impl DynPlugin for QuestionsPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             RESPOND => questions.respond(value),
-                            PENDING => pending::read(&tree, &questions, value, &cancel).await,
+                            PENDING => pending::read(&tree, value, &cancel).await,
                             _ => Err(RpcError::unknown_method()),
                         }
                     })

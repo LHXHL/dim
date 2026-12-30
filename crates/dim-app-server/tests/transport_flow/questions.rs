@@ -1047,14 +1047,40 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_emits_no_pending_
     tokio::time::timeout(Duration::from_secs(10), hook_entered.notified())
         .await
         .expect("PreToolUse entered");
-    let pending = client
+    let asked = step(&mut client, "tool-call").await;
+    let request_id = request(&asked);
+    let call_id = asked["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let premature = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&premature), "question_not_pending");
+    let pending_before = client
         .rpc(
             "session.question.pending",
             json!({"sessionId": sid, "branchId": "main"}),
         )
         .await;
-    assert_ok(&pending);
-    assert_eq!(pending["result"]["batches"], json!([]));
+    assert_ok(&pending_before);
+    assert_eq!(
+        pending_before["result"]["batches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let pre_cut = pending_before["result"]["through"].as_u64().unwrap();
     let live = client
         .rpc(
             TOOL_LIVE_FEATURE,
@@ -1089,6 +1115,20 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_emits_no_pending_
             )
             .await,
     );
+    let pending_same_cut = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": pre_cut}),
+        )
+        .await;
+    assert_eq!(pending_same_cut["result"], pending_before["result"]);
+    let pending_live_head = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(pending_live_head["result"]["batches"], json!([]));
     assert!(client.notices.iter().all(|n| !is_live_notice(n)));
     assert!(
         watcher
@@ -1105,14 +1145,40 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_emits_no_pending_
     tokio::time::timeout(Duration::from_secs(10), advisor_gate.entered.notified())
         .await
         .expect("permission.advise entered");
-    let pending = client
+    let asked = step(&mut client, "tool-call").await;
+    let request_id = request(&asked);
+    let call_id = asked["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let premature = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&premature), "question_not_pending");
+    let pending_before = client
         .rpc(
             "session.question.pending",
             json!({"sessionId": sid, "branchId": "main"}),
         )
         .await;
-    assert_ok(&pending);
-    assert_eq!(pending["result"]["batches"], json!([]));
+    assert_ok(&pending_before);
+    assert_eq!(
+        pending_before["result"]["batches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let advise_cut = pending_before["result"]["through"].as_u64().unwrap();
     let live = client
         .rpc(
             TOOL_LIVE_FEATURE,
@@ -1143,6 +1209,20 @@ async fn denied_ask_user_by_pre_tool_use_and_permission_advise_emits_no_pending_
             )
             .await,
     );
+    let pending_same_cut = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": advise_cut}),
+        )
+        .await;
+    assert_eq!(pending_same_cut["result"], pending_before["result"]);
+    let pending_live_head = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(pending_live_head["result"]["batches"], json!([]));
     assert!(client.notices.iter().all(|n| !is_live_notice(n)));
     assert!(
         watcher
