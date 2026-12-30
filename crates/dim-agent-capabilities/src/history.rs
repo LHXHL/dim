@@ -933,7 +933,7 @@ impl StreamedContext {
                     scope: TimelineQueryScope::Branch,
                     include_publishing: false,
                     from: Some(TimelinePosition {
-                        branch_id: timeline.branch_id().into(),
+                        branch_id: timeline.branch_id(),
                         sequence: turn_start,
                     }),
                     through: Some(through),
