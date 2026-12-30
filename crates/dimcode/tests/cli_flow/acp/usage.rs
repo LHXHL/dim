@@ -10,6 +10,12 @@ fn greeting(wire: &mut Wire, instance: &str) {
             .unwrap()
             .contains(&json!("session.usage.source"))
     );
+    assert!(
+        hello["params"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.tool.live"))
+    );
     wire.2 = true;
     let features = [
         METHODS,

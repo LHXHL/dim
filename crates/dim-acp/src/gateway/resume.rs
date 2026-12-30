@@ -1129,6 +1129,25 @@ async fn refresh_config(
     Ok(cut)
 }
 
+pub(super) async fn read_live(
+    rpc: &Rpc,
+    session_id: &str,
+    branch_id: &str,
+) -> Result<dim_agent_types::ToolLiveSnapshot, Error> {
+    let snapshot: dim_agent_types::ToolLiveSnapshot = step(rpc.typed(
+        dim_agent_types::TOOL_LIVE_FEATURE,
+        encode_native(Target {
+            session_id,
+            branch_id,
+        })?,
+    ))
+    .await?;
+    if snapshot.branch_id != branch_id {
+        return Err(Error::internal_error());
+    }
+    Ok(snapshot)
+}
+
 pub(super) async fn read_open_live(
     rpc: &Rpc,
     session_id: &str,
@@ -1144,17 +1163,7 @@ pub(super) async fn read_open_live(
         .filter(|item| Some(item.branch_id.as_str()) != branch && item.state != "ended")
         .map(|item| item.branch_id.as_str());
     for branch_id in branch.into_iter().chain(others) {
-        let snapshot: dim_agent_types::ToolLiveSnapshot = step(rpc.typed(
-            dim_agent_types::TOOL_LIVE_FEATURE,
-            encode_native(Target {
-                session_id,
-                branch_id,
-            })?,
-        ))
-        .await?;
-        if snapshot.branch_id != branch_id {
-            return Err(Error::internal_error());
-        }
+        let snapshot = read_live(rpc, session_id, branch_id).await?;
         let (ack, received) = tokio::sync::oneshot::channel();
         let work = Work::LiveRead(session_id.into(), reads.token, snapshot, ack);
         reads

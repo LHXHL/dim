@@ -1011,7 +1011,10 @@ async fn run_acp(
         options,
         true,
         locale,
-        &[dim_agent_types::USAGE_SOURCE_FEATURE],
+        &[
+            dim_agent_types::USAGE_SOURCE_FEATURE,
+            dim_agent_types::TOOL_LIVE_FEATURE,
+        ],
     )
     .await?
     .ok_or("App Server did not start")?;

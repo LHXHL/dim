@@ -286,6 +286,7 @@ pub(crate) struct Prepared {
     title_revision: u64,
     title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
+    question_live: Vec<dim_agent_types::ToolLiveSnapshot>,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
@@ -442,6 +443,12 @@ struct LiveReads {
     incoming: mpsc::Sender<Incoming>,
     generation: u64,
     token: u64,
+}
+
+#[derive(Clone, Copy)]
+struct HistoryCapabilities {
+    goals: bool,
+    form: bool,
 }
 
 struct Loading {
@@ -1473,7 +1480,7 @@ impl Gateway {
         self.next_preparation += 1;
         let preparation = self.next_preparation;
         let rpc = self.rpc.clone();
-        let goals = self.goals();
+        let capabilities = self.history_capabilities();
         let v2 = self.protocol == ProtocolVersion::V2;
         let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
         let mcp = self.mcp.clone();
@@ -1512,7 +1519,7 @@ impl Gateway {
                     attached,
                     directory,
                     None,
-                    goals,
+                    capabilities,
                     v2.then_some(&reads),
                 )
                 .await?;
@@ -3473,6 +3480,9 @@ impl Gateway {
                             }
                         }
                         session.questions.clear_branch(&branch);
+                        for snapshot in prepared.question_live {
+                            session.v2.live.accept(snapshot);
+                        }
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -4191,6 +4201,9 @@ impl Gateway {
                             .into_iter()
                             .next_back()
                             .expect("a history window");
+                        for snapshot in prepared.question_live {
+                            session.v2.live.accept(snapshot);
+                        }
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -5037,6 +5050,7 @@ impl Gateway {
                 self.outbox.suggestion(&self.cx, &id, &turn, None)?;
             }
             if self.protocol != ProtocolVersion::V2 {
+                session.v2.live.clear();
                 session.recovery = Some(Vec::new());
             }
             for snapshot in session.subagents.disconnected(&id) {
@@ -5105,7 +5119,7 @@ impl Gateway {
         if sessions.is_empty() {
             self.recovering = false;
         }
-        let goals = self.goals();
+        let capabilities = self.history_capabilities();
         for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
@@ -5141,9 +5155,16 @@ impl Gateway {
                     }
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
-                    let prepared =
-                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, None)
-                            .await?;
+                    let prepared = read_history(
+                        &rpc,
+                        &id,
+                        attached,
+                        directory,
+                        Some(deadline),
+                        capabilities,
+                        None,
+                    )
+                    .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -5745,6 +5766,12 @@ impl Gateway {
             (_, Some(Slot::Ready(session))) => match &mut session.v2.switching {
                 Some(switch) if switch.closed() => return Ok(()),
                 Some(switch) => &mut switch.held.live,
+                None if self.protocol == ProtocolVersion::V1 => {
+                    if session.v2.live.accept(snapshot).is_some() {
+                        self.ask_questions(id);
+                    }
+                    return Ok(());
+                }
                 None => {
                     if session.adopt_tool_live(snapshot) {
                         self.revoke_withdrawn(id);
@@ -5762,11 +5789,8 @@ impl Gateway {
         Ok(())
     }
 
-    fn questions(&mut self, id: &str) {
-        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
-            return;
-        };
-        if self.replaying_notices
+    fn interactions_paused(&self, id: &str, session: &Session) -> bool {
+        self.replaying_notices
             || session.removal == Some(Removal::Closed)
             || self.closing.contains_key(id)
             || session.config_delivery != resume::ConfigDelivery::Live
@@ -5775,11 +5799,14 @@ impl Gateway {
                 .switching
                 .as_ref()
                 .is_some_and(|sw| sw.reconnecting())
-        {
+    }
+
+    fn questions(&mut self, id: &str) {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
-        }
+        };
         let mut approvals = Vec::new();
-        if !self.refused.is_empty() {
+        if !self.refused.is_empty() && !self.interactions_paused(id, session) {
             let pending = self.interactions.extract_if(|key, interaction| {
                 interaction.session == id
                     && !(session.stopping && interaction.branch == session.projection.branch)
@@ -5791,9 +5818,7 @@ impl Gateway {
             });
             approvals.extend(pending.filter_map(|(_, interaction)| interaction.approval));
         }
-        if self.form && session.config.methods.contains("session.question.respond") {
-            self.ask_questions(id);
-        }
+        self.ask_questions(id);
         for approval in approvals {
             self.request_approval(approval);
         }
@@ -5803,11 +5828,19 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
         };
-        let live_questions = self.protocol == ProtocolVersion::V2
-            && session
-                .config
-                .methods
-                .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        if !self.form
+            || !session.config.methods.contains("session.question.respond")
+            || self.interactions_paused(id, session)
+        {
+            return;
+        }
+        let live_questions = session
+            .config
+            .methods
+            .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        if live_questions && session.recovery.is_some() {
+            return;
+        }
         let held = session.v2.switching.as_ref().map(|sw| &sw.held.live);
         let calls: Vec<_> = session
             .questions
@@ -5902,6 +5935,13 @@ impl Gateway {
 
     fn goals(&self) -> bool {
         self.declarations.goal && self.rpc.supports("session.goal")
+    }
+
+    fn history_capabilities(&self) -> HistoryCapabilities {
+        HistoryCapabilities {
+            goals: self.goals(),
+            form: self.form,
+        }
     }
 
     fn goal_settle(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
@@ -6755,7 +6795,7 @@ async fn read_history(
     attached: Attached,
     directory: Option<dim_client::wire::BranchDirectory>,
     ancestor_deadline: Option<tokio::time::Instant>,
-    goals: bool,
+    capabilities: HistoryCapabilities,
     live_reads: Option<&LiveReads>,
 ) -> Result<Prepared, Error> {
     let grantable = attached
@@ -7025,7 +7065,7 @@ async fn read_history(
         .await?;
     let output = turn.output;
     let turn = turn.turn.filter(|t| !t.ended);
-    let goal = if goals && config.methods.contains("session.goal.get") {
+    let goal = if capabilities.goals && config.methods.contains("session.goal.get") {
         if live_reads.is_some() {
             read_goal_optional(rpc, id, &conversation, through).await
         } else {
@@ -7034,20 +7074,28 @@ async fn read_history(
     } else {
         None
     };
-    if let Some(reads) = live_reads
-        && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE)
-    {
-        resume::read_open_live(
-            rpc,
-            id,
-            Some(&conversation),
-            directory.as_ref(),
-            config.methods.contains("session.question.pending"),
-            reads,
-        )
-        .await?;
+    let mut question_live = Vec::new();
+    if config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE) {
+        if let Some(reads) = live_reads {
+            resume::read_open_live(
+                rpc,
+                id,
+                Some(&conversation),
+                directory.as_ref(),
+                config.methods.contains("session.question.pending"),
+                reads,
+            )
+            .await?;
+        } else if capabilities.form && config.methods.contains("session.question.respond") {
+            for (branch, (_, batches)) in &questions {
+                if !batches.is_empty() {
+                    question_live.push(resume::read_live(rpc, id, branch).await?);
+                }
+            }
+        }
     }
     Ok(Prepared {
+        question_live,
         directory,
         goal,
         branch: conversation,

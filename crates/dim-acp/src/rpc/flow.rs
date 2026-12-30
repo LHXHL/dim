@@ -108,7 +108,7 @@ async fn connect() -> (tempfile::TempDir, UnixListener, Peer, Rpc) {
 async fn live_burst_preserves_terminal_events_and_replies_with_consumer_paused() {
     timeout(Duration::from_secs(15), async {
         let (_home, _listener, mut peer, rpc) = connect().await;
-        let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
+        let mut events = rpc.subscribe().unwrap();
         peer.attach(&rpc, "one").await;
         peer.attach(&rpc, "two").await;
         let keys = [("one", ROOT_BRANCH_ID), ("one", "child"), ("two", ROOT_BRANCH_ID)];
@@ -158,7 +158,7 @@ async fn live_burst_preserves_terminal_events_and_replies_with_consumer_paused()
 async fn live_unread_snapshots_survive_pending_and_rejected_detach() {
     timeout(Duration::from_secs(15), async {
         let (_home, _listener, mut peer, rpc) = connect().await;
-        let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
+        let mut events = rpc.subscribe().unwrap();
         peer.attach(&rpc, "one").await;
         peer.snapshot("one", ROOT_BRANCH_ID, 50).await;
         peer.barrier(&rpc).await;
@@ -192,7 +192,7 @@ async fn live_unread_snapshots_survive_pending_and_rejected_detach() {
 async fn live_reattach_starts_at_revision_one_after_detach_or_close() {
     timeout(Duration::from_secs(15), async {
         let (_home, _listener, mut peer, rpc) = connect().await;
-        let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
+        let mut events = rpc.subscribe().unwrap();
         peer.attach(&rpc, "two").await;
         for closed in [false, true] {
             peer.attach(&rpc, "one").await;
@@ -231,7 +231,7 @@ async fn live_reattach_starts_at_revision_one_after_detach_or_close() {
 async fn live_reconnect_discards_unread_snapshots_and_fences_new_revisions() {
     timeout(Duration::from_secs(15), async {
         let (_home, listener, mut peer, rpc) = connect().await;
-        let mut events = rpc.subscribe(ProtocolVersion::V2).unwrap();
+        let mut events = rpc.subscribe().unwrap();
         peer.attach(&rpc, "one").await;
         peer.snapshot("one", ROOT_BRANCH_ID, 99).await;
         peer.snapshot("one", "child", 50).await;

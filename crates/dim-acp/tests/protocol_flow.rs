@@ -588,19 +588,15 @@ async fn start_with(
         client_name: "AcpGateway",
         protocol_version: 3,
     };
-    let client = if v2 {
-        Client::connect_with_features(
-            &connection,
-            &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
-        )
-        .await
-        .unwrap()
-    } else {
-        Client::connect(&connection).await.unwrap()
-    };
+    let client = Client::connect_with_features(
+        &connection,
+        &[
+            dim_agent_types::USAGE_SOURCE_FEATURE,
+            dim_agent_types::TOOL_LIVE_FEATURE,
+        ],
+    )
+    .await
+    .unwrap();
     let (peer, transport) = tokio::io::duplex(buffer_size);
     let (reader, writer) = tokio::io::split(transport);
     let (gateway, finished) = AcpGateway::new(
