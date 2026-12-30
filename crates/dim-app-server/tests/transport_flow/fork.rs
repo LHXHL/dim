@@ -2164,7 +2164,7 @@ async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect(
     server.join().await.unwrap();
 }
 
-async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -> u64 {
+pub(super) async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -> u64 {
     let reply = client
         .rpc(
             "session.submit",
@@ -2184,7 +2184,7 @@ async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -
     sequence
 }
 
-async fn replace_message(
+pub(super) async fn replace_message(
     client: &mut Client,
     session: &str,
     parent: &str,
@@ -2269,6 +2269,52 @@ fn last_requested_text(events: &[Arc<AgentEvent>]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fork_keeps_a_root_request_but_refuses_a_child_after_switching_back_to_root() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = session(&mut client).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    turn_on(&mut client, &sid, "main", "inherited").await;
+    let source = agent.get_session(&sid).unwrap();
+    let edit = turn_on(&mut client, &sid, "main", "original").await;
+    let root = client
+        .rpc("session.branches", json!({"sessionId":sid}))
+        .await;
+    assert_eq!(root["result"]["defaultBranchId"], "main");
+    let head = source.sequence("main").unwrap();
+
+    let (child, _) = replace_message(&mut client, &sid, "main", edit, "edited").await;
+    source.idle(&child).await.unwrap();
+    let current = client
+        .rpc("session.branches", json!({"sessionId":sid}))
+        .await;
+    assert_eq!(current["result"]["defaultBranchId"], child);
+    let copy = forked(&fork(&mut client, &sid, head).await);
+    let events = history(&agent.get_session(&copy).unwrap(), "main").await;
+    assert_eq!(input_texts(&events), ["inherited", "original"]);
+
+    let at = source.sequence(&child).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":sid,"branchId":"main"}),
+            )
+            .await,
+    );
+    let refused = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":child,"at":at}),
+        )
+        .await;
+    assert_eq!(error(&refused).0, "invalid_params", "{refused}");
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2589,6 +2635,7 @@ async fn a_fork_of_a_branch_edited_again_flattens_three_segments() {
     let mut client =
         Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
     let sid = session(&mut client).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
     turn_on(&mut client, &sid, "main", "first question").await;
     let second = turn_on(&mut client, &sid, "main", "second question").await;
     let source = agent.get_session(&sid).unwrap();
@@ -2599,12 +2646,28 @@ async fn a_fork_of_a_branch_edited_again_flattens_three_segments() {
             .await,
     );
     let third = turn_on(&mut client, &sid, &edited, "third question").await;
+    let outside = source.sequence(&edited).unwrap();
     let (nested, _) = replace_message(&mut client, &sid, &edited, third, "edited third").await;
     assert_ok(
         &client
             .rpc("session.idle", json!({"sessionId":sid,"branchId":nested}))
             .await,
     );
+
+    let refused = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":outside}),
+        )
+        .await;
+    assert_eq!(error(&refused).0, "invalid_params", "{refused}");
+    let resolved = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":edited}),
+        )
+        .await;
+    assert_eq!(error(&resolved).0, "invalid_params", "{resolved}");
 
     let head = source.sequence(&nested).unwrap();
     let reply = client

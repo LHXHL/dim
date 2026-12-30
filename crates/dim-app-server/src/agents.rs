@@ -3799,7 +3799,7 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
-        let target = fork::fork_branch(&usage.session, branch_id)
+        let target = fork::fork_branch(&usage.session, branch_id, None)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
         let line = self.line(source, &target)?;
         let tree = usage
@@ -3855,12 +3855,12 @@ impl AgentIndex {
                 ),
             ));
         }
-        let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID))
+        let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID), Some(at))
             .map_err(|error| RpcError::invalid(error.to_string()))?;
         let branch = self.line(source, &target)?;
+        let tree =
+            session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
         let prepared: std::result::Result<u64, AgentError> = async {
-            let tree =
-                session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
             let at = fork::cut_before_attachment_companion(&tree, &target, at).await?;
             fork::validate_cut(&branch, at).await?;
             Ok(at)
@@ -3873,7 +3873,7 @@ impl AgentIndex {
         let chain = if target == ROOT_BRANCH_ID {
             None
         } else {
-            Some(fork::branch_chain(session, &target, at)?)
+            Some(fork::branch_chain(&tree.directory(), &target, at)?)
         };
         let creation_below = chain.as_ref().map_or(at, |segments| {
             segments.first().map_or(at, |(_, through)| *through)
@@ -3927,8 +3927,7 @@ impl AgentIndex {
         if usage.host.driver.is_none()
             && let Some((provider, scope)) = scope
         {
-            let adopted = session
-                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+            let adopted = tree
                 .adopted_configuration(target, Some(at))
                 .await?
                 .configuration;

@@ -1022,7 +1022,7 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
     server.join().await.unwrap();
 }
 
-async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
+pub(super) async fn mount_v1(server: &RunningServer, dual: bool) -> (Peer, Vec<String>) {
     let features: &[&str] = if dual {
         &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE]
     } else {

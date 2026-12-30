@@ -5978,7 +5978,15 @@ async fn parity_client(usage: bool) -> (Harness, Controls, Value) {
     if usage {
         params["capabilities"] = json!({"_meta":{"lody":{"version":1,"usage":{"version":1}}}});
     }
-    let (mut h, c) = start_with(Daemon::V2Parity, true, 64 * 1024, String::new()).await;
+    let (mut h, c) = start_with(
+        Daemon::V2Parity {
+            branch_forks: false,
+        },
+        true,
+        64 * 1024,
+        String::new(),
+    )
+    .await;
     let init = h.initialize(1, params).await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
     (h, c, init)
@@ -6066,6 +6074,7 @@ async fn v2_fork_applies_options_mcp_skips_prior_usage_and_supports_prompt_and_r
         json!([{"sessionId":"src","cwd":cwd,"createdAt":1,"updatedAt":1}]),
     )
     .await;
+    c.directory("main").await;
     let turn_read = c.call("session.turn.get").await;
     assert_eq!(turn_read["params"]["sessionId"], "src");
     c.ok(
@@ -6727,6 +6736,7 @@ async fn fork_until_mcp() -> (Harness, Controls, Value) {
     .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -6767,6 +6777,106 @@ async fn fork_until_mcp() -> (Harness, Controls, Value) {
 }
 
 #[tokio::test]
+async fn v2_fork_refuses_an_unknown_default_or_an_unsupported_child() {
+    let (mut h, mut c, _) = parity_client(false).await;
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.directory("child").await;
+    let reply = h.answer(2).await;
+    assert_eq!(reply["error"]["code"], -32001, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("session.fork.branch")
+    );
+    h.request(3, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer("session.branches", json!({"branches":[]})).await;
+    let reply = h.answer(3).await;
+    assert_eq!(reply["error"]["code"], -32001, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("default branch")
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v2_fork_searches_the_root_even_when_the_child_inherits_no_events() {
+    let (mut h, mut c) = start_with(
+        Daemon::V2Parity { branch_forks: true },
+        true,
+        64 * 1024,
+        String::new(),
+    )
+    .await;
+    let init = h
+        .initialize(
+            1,
+            json!({
+                "protocolVersion":2,"info":{"name":"client","version":"1"},
+                "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}
+            }),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    h.request(
+        2,
+        "session/fork",
+        json!({
+            "sessionId":"src","cwd":cwd,
+            "_meta":{"ai.lody/fork_at_turn":{"version":1,"turnId":"t"}}
+        }),
+    )
+    .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","head":9,"state":"open"},
+            {"branchId":"child","parentBranchId":"main","branchPoint":0,"head":3,"state":"open"}
+        ]}),
+    )
+    .await;
+    let child = c.call("session.turn.get").await;
+    assert_eq!(
+        child["params"],
+        json!({"sessionId":"src","branchId":"child","turnId":"t"})
+    );
+    c.ok(&child, json!({"branchId":"child","through":3,"turn":null}));
+    let root = c.call("session.turn.get").await;
+    assert_eq!(
+        root["params"],
+        json!({"sessionId":"src","branchId":"main","turnId":"t"})
+    );
+    c.ok(
+        &root,
+        json!({
+            "branchId":"main","through":9,
+            "turn":{"turnId":"t","sequence":7,"ended":true}
+        }),
+    );
+    let fork = c.call("session.fork").await;
+    assert_eq!(fork["params"], json!({"sessionId":"src","at":7}));
+    c.reject(&fork, "session_invalid_input");
+    assert_eq!(
+        h.answer(2).await["error"]["data"]["nativeAppError"],
+        "session_invalid_input"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn v2_fork_post_creation_failures_include_created_session_id() {
     let (mut h, mut c, _) = parity_client(false).await;
     let cwd = std::fs::canonicalize("/tmp").unwrap();
@@ -6774,6 +6884,7 @@ async fn v2_fork_post_creation_failures_include_created_session_id() {
         .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -6842,6 +6953,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
     .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     let turn_read = c.call("session.turn.get").await;
     assert!(
         turn_read["params"].get("turnId").is_none(),
@@ -6935,6 +7047,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         .await;
         c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
             .await;
+        c.directory("main").await;
         let turn_read = c.call("session.turn.get").await;
         assert_eq!(turn_read["params"]["turnId"], turn_id);
         c.ok(
@@ -6968,6 +7081,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
         .await;
         c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
             .await;
+        c.directory("main").await;
         let turn_read = c.call("session.turn.get").await;
         assert_eq!(turn_read["params"]["turnId"], turn_id);
         c.ok(
@@ -7243,6 +7357,7 @@ async fn v2_fork_without_changes_emits_no_extra_updates_and_queues_prompt_during
         .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -7622,6 +7737,7 @@ async fn v2_fork_includes_archived_sources_in_summaries_lookup() {
     let lookup = c.call("session.summaries").await;
     assert_eq!(lookup["params"], json!({"archived":"include"}), "{lookup}");
     c.ok(&lookup, json!([{"sessionId":"archived-src","cwd":cwd}]));
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
@@ -7687,6 +7803,7 @@ async fn fork_holding_catchup() -> (Harness, Controls, String, Value, Value, Val
         .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
+    c.directory("main").await;
     c.answer(
         "session.turn.get",
         json!({"branchId":"main","through":5,"turn":null}),
