@@ -4726,6 +4726,10 @@ impl Gateway {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && s.v2.hold_switch(&method, &params)?
             {
+                #[cfg(feature = "testing")]
+                if resume::notice_event(&method, &params)["name"] == "start" {
+                    crate::lookup_gate::pause(&format!("held-start:{id}")).await;
+                }
                 self.questions(id);
                 return Ok(());
             }

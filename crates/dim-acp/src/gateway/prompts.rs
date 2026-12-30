@@ -1365,6 +1365,8 @@ impl Gateway {
                         };
                         (result, None)
                     };
+                    #[cfg(feature = "testing")]
+                    crate::lookup_gate::pause(&format!("slash-result:{id}")).await;
                     Work::PromptV2(id, Action::Command(token, result, through, None))
                 });
             }

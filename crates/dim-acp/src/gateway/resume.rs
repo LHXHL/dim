@@ -2199,6 +2199,10 @@ impl Gateway {
                 }
             }
             .await;
+            #[cfg(feature = "testing")]
+            if matches!(result, Ok(SyncResult::History(..) | SyncResult::Snapshot(_))) {
+                crate::lookup_gate::pause(&format!("snapshot:{id}")).await;
+            }
             Work::Switched(id, token, result)
         });
     }
@@ -2544,6 +2548,8 @@ impl Gateway {
             }
             self.commands(&id)?;
         }
+        #[cfg(feature = "testing")]
+        crate::lookup_gate::pause(&format!("switched:{id}")).await;
         if branch_moved {
             self.clear_suggestion(&id)?;
         }
