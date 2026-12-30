@@ -138,7 +138,8 @@ struct ActiveRun {
     sequence: u64,
     input_id: String,
     turn_id: Option<String>,
-    pending: Option<String>,
+    trigger: Option<String>,
+    continuation: Option<String>,
     interrupted: Option<String>,
     evaluated: Option<String>,
 }
@@ -231,7 +232,8 @@ impl Runs {
                 sequence: sequence - 1,
                 input_id: input.to_owned(),
                 turn_id: None,
-                pending: Some(input.to_owned()),
+                trigger: Some(input.to_owned()),
+                continuation: None,
                 interrupted: None,
                 evaluated: None,
             });
@@ -262,30 +264,36 @@ impl Runs {
         };
         match &event.kind {
             EventKind::InputMessage(_) if fold.continuation_inputs.contains(&event.id) => {
-                run.pending = Some(event.id.clone());
+                run.continuation = Some(event.id.clone());
             }
             EventKind::StopInterrupt(stop)
                 if stop.scope == InterruptScope::Turn && fold.turn_start > run.sequence =>
             {
                 run.interrupted.clone_from(&self.open_turn);
             }
-            EventKind::InputConsumed(data) if run.pending.as_ref() == Some(&data.input_id) => {
+            EventKind::InputConsumed(data)
+                if run.trigger.take_if(|id| *id == data.input_id).is_some()
+                    || run
+                        .continuation
+                        .take_if(|id| *id == data.input_id)
+                        .is_some() =>
+            {
                 run.turn_id.clone_from(&self.open_turn);
-                run.pending = None;
             }
-            EventKind::InputMessage(_) if run.pending.is_some() && event.sequence < batch_end => {
+            EventKind::InputMessage(_) if run.trigger.is_some() && event.sequence < batch_end => {
                 if self.batch_end != batch_end {
                     self.replacements.clear();
                     self.batch_end = batch_end;
                 }
                 self.replacements.push_back(event.id.clone());
             }
-            EventKind::InputDeleted(data) if run.pending.is_some() => {
+            EventKind::InputDeleted(data) => {
+                run.continuation.take_if(|id| *id == data.input_id);
                 let next = (event.sequence <= self.batch_end)
                     .then(|| self.replacements.pop_front())
                     .flatten();
-                if run.pending.as_ref() == Some(&data.input_id) {
-                    run.pending = next;
+                if run.trigger.as_ref() == Some(&data.input_id) {
+                    run.trigger = next;
                 }
             }
             _ => {}

@@ -2758,3 +2758,60 @@ async fn evaluated_older_turn_only_counts_if_it_consumed_the_resumed_input() {
         env.close().await;
     }
 }
+
+#[tokio::test]
+async fn replaced_continuation_does_not_claim_another_clients_turn() {
+    use dim_agent_types::{
+        CompactionTrigger, ContextCompactionData, ContextCompactionResult,
+        ContextCompactionStartData, InputAppliedData,
+    };
+    let env = Env::start().await;
+    let (evaluation, create) = completion_requested(&env).await;
+    let start = env.emit(
+        "main",
+        EventKind::ContextCompactionStart(ContextCompactionStartData {
+            turn_id: None,
+            request_id: None,
+            command: None,
+            through: evaluation,
+            trigger: CompactionTrigger::Manual,
+            strategy: "summary".into(),
+        }),
+    );
+    write_conclusion(
+        &env,
+        &create.branch,
+        evaluation,
+        "continue",
+        "CONTINUE: finish tests",
+    );
+    let continuation = wait_evaluated(&env, "main", evaluation).await;
+    let other = env.emit("main", user("other", InputMode::Steer));
+    env.emit(
+        "main",
+        EventKind::InputApplied(InputAppliedData {
+            input_id: other.id.clone(),
+            mode: Some(InputMode::Steer),
+        }),
+    );
+    env.emit(
+        "main",
+        EventKind::ContextCompaction(ContextCompactionData {
+            turn_id: None,
+            request_id: None,
+            command: None,
+            start: Some(start.sequence),
+            through: evaluation,
+            outcome: ContextCompactionResult::Cancelled {
+                reason: "cancelled".into(),
+            },
+        }),
+    );
+    env.turn_start("main", "other");
+    env.consume("main", &other.id);
+    env.consume("main", &replace_with_steer(&env, continuation.id));
+    env.goal("pause", json!({})).await.unwrap();
+    env.end_turn("main", "other", "failed");
+    assert_evaluated_run(&env).await;
+    env.close().await;
+}
