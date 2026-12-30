@@ -322,6 +322,36 @@ async fn drive_until_frame(
     }
 }
 
+async fn reload_ext(
+    h: &mut Harness,
+    c: &mut Controls,
+    server: &ExtServer,
+    branch: &str,
+    through: u64,
+) {
+    h.request(
+        99,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}}),
+    )
+    .await;
+    let (reply,_) = drive_until_reply(h,c,99,server,|c,call| {
+        let result = match call["method"].as_str() {
+            Some("session.attach") => json!({"sequence":through}),
+            Some("session.branches") if branch == "main" => single_branch_directory(through),
+            Some("session.branches") => json!({"defaultBranchId":branch,"branches":[
+                {"branchId":"main","head":1,"state":"open"},
+                {"branchId":branch,"head":through,"state":"open","parentBranchId":"main","branchPoint":1}
+            ]}),
+            Some("session.history") => page(call["params"]["through"].as_u64().unwrap_or(through),json!([])),
+            _ => return false,
+        };
+        c.ok(&call,result);
+        true
+    }).await;
+    assert!(reply["result"].is_object(), "{reply}");
+}
+
 async fn open_new_ext(
     h: &mut Harness,
     c: &mut Controls,
@@ -1468,6 +1498,9 @@ async fn v2_prompt_suggestions_require_owned_turn_and_clear_on_transitions() {
         "{cleared}"
     );
 
+    h.unkeyed(98, "on child").await;
+    h.changed(98).await;
+    reload_ext(&mut h, &mut c, &server, "child", 1).await;
     h.request(
         6,
         "session/prompt",
@@ -3192,6 +3225,14 @@ async fn v2_in_flight_goal_control_handles_branch_switch_disconnect_and_close() 
     }
 
     h.request(
+        98,
+        "_lody/session/goal",
+        json!({"sessionId":"session","action":"pause"}),
+    )
+    .await;
+    h.changed(98).await;
+    reload_ext(&mut h, &mut c, &server, "child", 2).await;
+    h.request(
         5,
         "_lody/session/goal",
         json!({"sessionId": "session", "action": "pause"}),
@@ -3255,6 +3296,15 @@ async fn v2_in_flight_goal_control_handles_branch_switch_disconnect_and_close() 
         );
     }
 
+    h.request(
+        98,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[],
+        "_meta":{"ai.lody/goal_control":{"version":1,"action":"clear"}}}),
+    )
+    .await;
+    h.changed(98).await;
+    reload_ext(&mut h, &mut c, &server, "main", 6).await;
     h.request(
         6,
         "session/prompt",

@@ -99,15 +99,37 @@ fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T)
     commands
 }
 
-pub(crate) async fn run(
+pub(crate) struct Execution<'a> {
+    pub(crate) cancel: &'a CancellationToken,
+    pub(crate) sent: Option<&'a std::sync::OnceLock<bool>>,
+}
+
+impl<'a> From<&'a CancellationToken> for Execution<'a> {
+    fn from(cancel: &'a CancellationToken) -> Self {
+        Self { cancel, sent: None }
+    }
+}
+
+impl Execution<'_> {
+    fn begin_change(&self) -> Result<(), Error> {
+        if self.sent.is_some_and(|sent| sent.set(true).is_err()) {
+            return Err(Error::request_cancelled());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run<'a>(
     rpc: &Rpc,
     id: &str,
     branch: &str,
     config: &Config,
     name: &str,
     words: &str,
-    cancelled: &CancellationToken,
+    execution: impl Into<Execution<'a>>,
 ) -> Result<Option<String>, Error> {
+    let execution = execution.into();
+    let cancelled = execution.cancel;
     if cancelled.is_cancelled() {
         return Err(Error::request_cancelled());
     }
@@ -123,8 +145,8 @@ pub(crate) async fn run(
             usage(rpc, &config.model.as_ref().unwrap().provider_id, cancelled).await?
         }
         "usage" => "Usage: /usage".into(),
-        "goal" => goal(rpc, id, branch, words, cancelled).await?,
-        "loop" => loops(rpc, id, branch, words, cancelled).await?,
+        "goal" => goal(rpc, id, branch, words, &execution).await?,
+        "loop" => loops(rpc, id, branch, words, &execution).await?,
         _ => unreachable!(),
     };
     Ok(Some(text))
@@ -149,7 +171,7 @@ async fn goal(
     id: &str,
     branch: &str,
     words: &str,
-    cancelled: &CancellationToken,
+    execution: &Execution<'_>,
 ) -> Result<String, Error> {
     let (verb, rest) = words.split_once(char::is_whitespace).unwrap_or((words, ""));
     let rest = rest.trim();
@@ -185,9 +207,10 @@ async fn goal(
         if let Some(objective) = objective {
             params["objective"] = json!(objective);
         }
-        if cancelled.is_cancelled() {
+        if execution.cancel.is_cancelled() {
             return Err(Error::request_cancelled());
         }
+        execution.begin_change()?;
         match rpc.call(method, params).await {
             Ok(_) => {
                 read = rpc.typed("session.goal.get", query).await?;
@@ -275,7 +298,7 @@ async fn loops(
     id: &str,
     branch: &str,
     words: &str,
-    cancelled: &CancellationToken,
+    execution: &Execution<'_>,
 ) -> Result<String, Error> {
     let (verb, rest) = words.split_once(char::is_whitespace).unwrap_or((words, ""));
     let rest = rest.trim();
@@ -322,9 +345,10 @@ async fn loops(
             r#loop: Loop,
             settled: Option<bool>,
         }
-        if cancelled.is_cancelled() {
+        if execution.cancel.is_cancelled() {
             return Err(Error::request_cancelled());
         }
+        execution.begin_change()?;
         let stopped: Stopped = rpc
             .typed("session.loop.stop", json!({"sessionId":id,"loopId":target}))
             .await?;
@@ -358,6 +382,7 @@ async fn loops(
     struct Started {
         r#loop: Loop,
     }
+    execution.begin_change()?;
     let started: Started = rpc.typed("session.loop.start", params).await?;
     Ok(format!(
         "Loop {} started on main ({}).",

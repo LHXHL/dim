@@ -242,12 +242,15 @@ async fn ordinary_tool_traffic_does_not_delay_switch_cancel_or_prompt() {
     h.unkeyed(3, "queued").await;
     let stop = c.call("session.stop").await;
     assert_eq!(stop["params"]["branchId"], "child");
+    h.changed(3).await;
     c.ok(&stop, json!({}));
     c.event("child", turn("busy", 22, Some("cancelled")));
     assert_eq!(
         update(&mut h, "state_update").await["stopReason"],
         "cancelled"
     );
+    h.reload(&mut c, "child", 22).await;
+    h.unkeyed(3, "queued").await;
     let submit = c.call("session.submit").await;
     assert_eq!(submit["params"]["branchId"], "child");
     let queued = input(&submit, "queued", 23);
@@ -269,6 +272,7 @@ async fn answered_during_switch_is_not_reopened_by_an_older_snapshot() {
     dismissed(&mut h, id).await;
     finish_switch(&mut h, &mut c, &verify, "running", Some("live")).await;
     tool(&mut h, "child", "live", "completed").await;
+    reload_warning(&mut h).await;
     no_popup(h, c).await;
 }
 
@@ -278,6 +282,7 @@ async fn switching_to_a_pending_question_opens_it_once() {
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, Some("pending")).await;
     finish_switch(&mut h, &mut c, &verify, "requires_action", Some("pending")).await;
+    reload_warning(&mut h).await;
     let id = popup(&mut h, "child", "pending").await;
     c.event("child", asked("pending", 2, "ask_user"));
     c.event("child", answered("pending", 3));
@@ -295,6 +300,7 @@ async fn another_branch_can_dismiss_its_question_after_a_switch() {
     c.event("main", changed("child", 9));
     let verify = snapshot(&mut c, None).await;
     finish_switch(&mut h, &mut c, &verify, "running", None).await;
+    reload_warning(&mut h).await;
     c.event("member", answered("member", 2));
     dismissed(&mut h, id).await;
     no_popup(h, c).await;
@@ -314,6 +320,7 @@ async fn offline_answer_is_not_reopened_when_the_default_moves() {
     update(&mut h, "session_info_update").await;
     let verify = snapshot(&mut c, None).await;
     finish_switch(&mut h, &mut c, &verify, "running", None).await;
+    reload_warning(&mut h).await;
     no_popup(h, c).await;
 }
 
@@ -385,6 +392,7 @@ async fn switching_with_a_live_tool_keeps_the_new_branch_running_until_it_finish
     c.event("child", asked("read", 3, "read"));
     finish_switch(&mut h, &mut c, &verify, "running", Some("pending")).await;
     tool(&mut h, "child", "read", "pending").await;
+    reload_warning(&mut h).await;
     let id = popup(&mut h, "child", "pending").await;
     c.event("child", answered("read", 4));
     h.state("requires_action").await;
@@ -516,6 +524,7 @@ async fn reconnect_to_a_new_default_keeps_questions_newer_than_a_buffered_turn_e
     );
     let verify = c.call("session.branches").await;
     finish_switch(&mut h, &mut c, &verify, "requires_action", Some("new")).await;
+    reload_warning(&mut h).await;
     let id = popup(&mut h, "child", "new").await;
     c.event("child", turn("busy", 13, Some("cancelled")));
     dismissed(&mut h, id).await;
@@ -545,6 +554,7 @@ async fn reconnect_keeps_an_open_question_on_the_previous_default_branch() {
     c.ok(&verify, tree);
     h.state("idle").await;
     h.state("running").await;
+    reload_warning(&mut h).await;
     let id = popup(&mut h, "main", "still-open").await;
     assert_ne!(original, id);
     send(
@@ -631,6 +641,7 @@ async fn switching_back_before_adopting_a_snapshot_keeps_the_other_branch_questi
     .await;
     c.answer("session.branches", open_branches("main", 10, 2))
         .await;
+    reload_warning(&mut h).await;
     let retry = popup(&mut h, "child", "waiting").await;
     assert_ne!(retry, original);
     c.event("main", turn("barrier", 11, None));

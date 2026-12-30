@@ -424,6 +424,9 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     );
     session.idle(child).await.unwrap();
     f.model.1.store(true, Ordering::SeqCst);
+    let rejected = f.send("accepted").await;
+    f.changed(rejected).await;
+    f.reload().await;
     let a = f.send("accepted").await;
     let mid = f.peer.accepted(a).await;
     let call = f.call().await;
@@ -634,6 +637,20 @@ async fn local_commands_are_immediate_and_their_keys_expire_on_disconnect() {
 }
 
 impl Fixture {
+    async fn reload(&mut self) {
+        self.peer.ok("session/resume", self.replay_request()).await;
+        self.peer.updates.clear();
+    }
+
+    async fn changed(&mut self, request: u64) {
+        let reply = self.peer.reply(request).await;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"code":"conversation_changed","sessionId":self.id})
+        );
+    }
+
     fn replay_request(&self) -> Value {
         json!({"sessionId":self.id,"cwd":self.store.0,"replayFrom":{"type":"start"}})
     }
@@ -839,6 +856,13 @@ async fn replay_on_a_child_excludes_later_parent_inputs_and_replaces_existing_ou
             )
             .await,
     );
+    f.peer
+        .wait_update(|u| {
+            u["sessionUpdate"] == "notice"
+                && u["severity"] == "warning"
+                && u["title"] == "The conversation changed elsewhere. Reload this session from the start to continue."
+        })
+        .await;
     let mut reader = Peer::connect(&f.server).await;
     reader.initialize().await;
     let mut previous = None;
@@ -932,6 +956,13 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
         let retry = f.send("shared").await;
         let next = f.send("next").await;
         assert_eq!(f.peer.accepted(retry).await, original["messageId"]);
+        let next = if moved {
+            f.changed(next).await;
+            f.reload().await;
+            f.send("next").await
+        } else {
+            next
+        };
         let new = f.peer.accepted(next).await;
         f.peer.ended_after_message(&new).await;
         let inputs = f.inputs("main", 1).await;
@@ -1241,6 +1272,11 @@ async fn cross_connection(before: bool) {
                 .await,
         );
     }
+    if before {
+        let stale = f.send("cross").await;
+        f.changed(stale).await;
+        f.reload().await;
+    }
     let mut other = Peer::connect(&f.server).await;
     other.initialize().await;
     other
@@ -1261,6 +1297,13 @@ async fn cross_connection(before: bool) {
     release.send(()).unwrap();
     let answer = f.peer.accepted(k).await;
     assert_eq!(answer, original["messageId"]);
+    let l = if before {
+        l
+    } else {
+        f.changed(l).await;
+        f.reload().await;
+        f.send("later").await
+    };
     let later = f.peer.accepted(l).await;
     f.peer.ended_after_message(&later).await;
     session.idle(child).await.unwrap();
@@ -1896,7 +1939,7 @@ async fn return_to_running_branch(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
+async fn cancelled_retry_does_not_stop_a_later_release_after_a_switch() {
     for redirect in [false, true] {
         let mut f = Fixture::start().await;
         let session = f.session();
@@ -1931,6 +1974,9 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
         release.send(()).unwrap();
         assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
         if let Some(branch) = child {
+            let rejected = f.send("next").await;
+            f.changed(rejected).await;
+            f.reload().await;
             f.peer.ok("session/prompt", prompt(&f.id, "next")).await;
             f.call().await.send(Ok(())).expect("new branch stopped");
             session.idle(&branch).await.unwrap();
@@ -1979,6 +2025,9 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
                 .rpc("session.branch_set_default", target(&child))
                 .await,
         );
+        other.wait_update(|u| u["sessionUpdate"] == "notice").await;
+        other.ok("session/resume", f.replay_request()).await;
+        other.updates.clear();
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let work = f.call().await;
         leave_running_branch(&mut f, &mut other, &mut native, "main").await;
@@ -3038,15 +3087,14 @@ async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_goal_controls_work_end_to_end_on_real_server() {
+async fn goal_fixture() -> (Fixture, Client) {
     let store = super::super::deletion::Store::new();
     let home = store.0.join("home");
-    let (tx, mut calls) = mpsc::unbounded_channel();
+    let (tx, calls) = mpsc::unbounded_channel();
     let model = Arc::new(Model(tx, AtomicBool::new(true)));
     let server = launch_inner_with_model(
         Arc::new(MockTools),
-        Some(model),
+        Some(model.clone()),
         ServerConfig {
             product_home: Some(home),
             ..store.config()
@@ -3096,6 +3144,32 @@ async fn v2_goal_controls_work_end_to_end_on_real_server() {
     let opened = peer.ok("session/new", json!({"cwd": store.0})).await;
     let id = opened["sessionId"].as_str().unwrap().to_owned();
 
+    (
+        Fixture {
+            store,
+            model,
+            calls,
+            server,
+            peer,
+            id,
+        },
+        native,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_goal_controls_work_end_to_end_on_real_server() {
+    let (
+        Fixture {
+            mut peer,
+            id,
+            mut calls,
+            server,
+            store: _store,
+            ..
+        },
+        _native,
+    ) = goal_fixture().await;
     let set_params = json!({
         "sessionId": id,
         "idempotencyKey": "goal-set-1",
@@ -3504,4 +3578,104 @@ async fn v2_unconsumed_append_gets_turn_id_only_when_consumed_on_real_server() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_queued_goal_clear_stays_on_the_viewed_branch() {
+    let (mut f, mut native) = goal_fixture().await;
+    let session = f.session();
+    let id = f.id.clone();
+    let target = |branch: &str| json!({"sessionId":id,"branchId":branch});
+    f.model.1.store(false, Ordering::SeqCst);
+    let branch = native
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main",
+        "at":session.sequence("main").unwrap(),"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    f.model.1.store(true, Ordering::SeqCst);
+    for branch in ["main", child] {
+        let mut args = target(branch);
+        args["objective"] = json!(format!("Keep {branch}"));
+        if branch == "main" {
+            f.peer
+                .ok("session/prompt", prompt(&id, "/goal set Keep main"))
+                .await;
+        } else {
+            assert_ok(&native.rpc("session.goal.set", args).await);
+        }
+        let call = f.call().await;
+        assert_ok(&native.rpc("session.goal.pause", target(branch)).await);
+        let _ = call.send(Ok(()));
+        session.idle(branch).await.unwrap();
+    }
+    f.peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    f.peer.updates.clear();
+    let (ready, release) = dim_acp::lookup_gate::install(format!("slash-result:{id}"));
+    f.peer.ok("session/prompt", prompt(&id, "/goal")).await;
+    settled("first goal command", ready).await.unwrap();
+    f.peer.updates.clear();
+    let clear = prompt(&id, "/goal clear");
+    let queued = f.peer.ok("session/prompt", clear.clone()).await;
+    let (switched, finish) = dim_acp::lookup_gate::install(format!("switched:{id}"));
+    assert_ok(
+        &native
+            .rpc("session.branch_set_default", target(child))
+            .await,
+    );
+    settled("child selected", switched).await.unwrap();
+    finish.send(()).unwrap();
+    release.send(()).unwrap();
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.ok("session/prompt", clear).await, queued);
+    let reason: Vec<_> = f
+        .peer
+        .updates
+        .iter()
+        .filter_map(|u| u["stopReason"].as_str())
+        .collect();
+    assert_eq!(reason, ["cancelled"]);
+    let control = json!({"sessionId":id,"prompt":[],
+        "_meta":{"ai.lody/goal_control":{"version":1,"action":"clear"}}});
+    for (method, args) in [
+        ("session/prompt", control),
+        (
+            "_lody/session/goal",
+            json!({"sessionId":id,"action":"clear"}),
+        ),
+    ] {
+        assert_eq!(
+            f.peer.error(method, args, -32001).await,
+            json!({"code":"conversation_changed","sessionId":id})
+        );
+    }
+    for branch in ["main", child] {
+        let current = native.rpc("session.goal.get", target(branch)).await;
+        assert_eq!(
+            current["result"]["goal"]["objective"],
+            format!("Keep {branch}"),
+            "{current}"
+        );
+    }
+    f.peer.ok("session/resume", f.replay_request()).await;
+    f.peer.updates.clear();
+    let mut fresh = prompt(&id, "/goal clear");
+    fresh["idempotencyKey"] = json!("fresh");
+    f.peer.ok("session/prompt", fresh).await;
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    f.peer
+        .wait_update(|u| {
+            u["sessionUpdate"] == "session_info_update"
+                && u["_meta"].get("ai.lody/goal") == Some(&Value::Null)
+        })
+        .await;
+    let current = native.rpc("session.goal.get", target(child)).await;
+    assert_ok(&current);
+    assert!(current["result"]["goal"].is_null());
+    f.finish().await;
 }

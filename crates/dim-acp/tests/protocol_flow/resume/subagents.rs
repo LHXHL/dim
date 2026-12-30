@@ -1166,6 +1166,7 @@ async fn tracked_subagent_settles_after_switching_default_branch() {
 
     c.event("main", changed("other", 11));
     c.switched("other").await;
+    reload_warning(&mut h).await;
 
     c.event(
         "main",
@@ -1279,6 +1280,7 @@ async fn replay_after_default_branch_change_preserves_other_branch_subagent() {
     )
     .await;
     c.answer("session.branches", tree.clone()).await;
+    reload_warning(&mut h).await;
     c.event("other", turn("other-turn", 9, None));
     assert_eq!(
         session_update(&mut h, "session", "state_update").await["background"][0]["sessionId"],
@@ -1659,6 +1661,14 @@ async fn same_branch_refresh_preserves_running_announces_new_and_idles_finished(
         }
     }
 
+    if let Some(frame) = frames
+        .iter()
+        .find(|frame| frame["update"]["sessionUpdate"] == "notice")
+    {
+        check_reload_warning(&frame["update"]);
+    } else {
+        reload_warning(&mut h).await;
+    }
     assert!(
         !frames.iter().any(|f| {
             f["sessionId"] == "session"
@@ -2360,6 +2370,7 @@ async fn resume_idles_other_open_branch_subagent_finished_offline() {
     )
     .await;
     c.answer("session.branches", tree.clone()).await;
+    reload_warning(&mut h).await;
     c.event("other", turn("other-turn", 9, None));
     assert_eq!(
         session_update(&mut h, "session", "state_update").await["background"][0]["sessionId"],
@@ -3096,6 +3107,7 @@ async fn reused_member_offline_finish_on_other_branch_ignores_old_branch_failure
     )
     .await;
     c.answer("session.branches", to_other).await;
+    reload_warning(&mut h).await;
 
     c.event(
         "other",
@@ -3261,6 +3273,7 @@ async fn reused_member_completed_on_other_branch_ignores_old_branch_failure_on_r
     )
     .await;
     c.answer("session.branches", to_other).await;
+    reload_warning(&mut h).await;
 
     c.event(
         "other",
@@ -3605,6 +3618,7 @@ async fn reused_member_replay_keeps_newer_title_with_known_outcome() {
     .await;
     c.answer("session.branches", tree_with_default(12, 3, "other"))
         .await;
+    reload_warning(&mut h).await;
     c.event(
         "other",
         requested_at(member_collab_request("X", 4, "NewB"), 20),
@@ -3708,6 +3722,7 @@ async fn reused_member_replay_keeps_newer_title_after_offline_finish() {
     )
     .await;
     c.answer("session.branches", to_other).await;
+    reload_warning(&mut h).await;
 
     c.event(
         "other",
@@ -4334,6 +4349,14 @@ async fn resume_held_delivery_after_reconnect_supersedes_unchecked_work() {
             break;
         }
         frames.push(frame);
+    }
+    if let Some(frame) = frames
+        .iter()
+        .find(|frame| frame["update"]["sessionUpdate"] == "notice")
+    {
+        check_reload_warning(&frame["update"]);
+    } else {
+        reload_warning(&mut h).await;
     }
     assert!(
         frames

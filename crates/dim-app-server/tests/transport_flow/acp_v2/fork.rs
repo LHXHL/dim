@@ -114,6 +114,17 @@ async fn fork_keeps_each_loaded_conversation_after_an_external_edit() {
             one["_meta"] = json!({"lody":{"forkAtTurn":{"version":1,"turnId":original}}});
             two["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":edited}});
         }
+        if !with_turn {
+            assert_eq!(
+                v2.error("session/fork", two.clone(), -32001).await,
+                json!({"code":"conversation_changed","sessionId":id})
+            );
+            v2.ok(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
+            )
+            .await;
+        }
         let copy = v2.ok("session/fork", two).await;
         assert_copy(
             &mut replay,
@@ -216,6 +227,17 @@ async fn fork_keeps_replayed_root_turns_after_switching_to_an_idle_child() {
         let mut params = json!({"sessionId":id,"cwd":cwd});
         if let Some(turn) = turn {
             params["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":turn}});
+        }
+        if turn.is_none() {
+            assert_eq!(
+                v2.error("session/fork", params.clone(), -32001).await,
+                json!({"code":"conversation_changed","sessionId":id})
+            );
+            v2.ok(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
+            )
+            .await;
         }
         let copy = v2.ok("session/fork", params).await;
         assert_copy(
@@ -335,5 +357,122 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
     replay.finish().await;
     v1.finish().await;
     v2.finish().await;
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_idle_edit_requires_replay_before_prompt_or_fork() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let id = f.id.clone();
+    let cwd = f.store.0.canonicalize().unwrap();
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    f.peer.finish().await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let at = turn_on(&mut native, &id, "main", "ROOT_VISIBLE").await;
+    let (child, _) = replace_message(&mut native, &id, "main", at, "CHILD_EDIT").await;
+    let session = f.server.agent().unwrap().get_session(&id).unwrap();
+    session.idle(&child).await.unwrap();
+    let target = |branch: &str| json!({"sessionId":id,"branchId":branch});
+    assert_ok(
+        &native
+            .rpc("session.branch_set_default", target("main"))
+            .await,
+    );
+    f.peer = Peer::connect(&f.server).await;
+    f.peer.initialize().await;
+    let messages = |peer: &Peer| {
+        history(&peer.updates)
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "user_message" && u.get("content").is_some())
+            .map(|u| u["content"][0]["text"].clone())
+            .collect::<Vec<_>>()
+    };
+    let replay = f.replay_request();
+    f.peer.updates.clear();
+    f.peer.ok("session/resume", replay.clone()).await;
+    assert_eq!(messages(&f.peer), [json!("ROOT_VISIBLE")]);
+    f.peer.updates.clear();
+    let (switched, release) = dim_acp::lookup_gate::install(format!("switched:{id}"));
+    assert_ok(
+        &native
+            .rpc("session.branch_set_default", target(&child))
+            .await,
+    );
+    settled("idle switch", switched).await.unwrap();
+    release.send(()).unwrap();
+    let before = [
+        session.sequence("main").unwrap(),
+        session.sequence(&child).unwrap(),
+    ];
+    let changed = json!({"code":"conversation_changed","sessionId":id});
+    let fork = json!({"sessionId":id,"cwd":cwd});
+    let follow = prompt(&id, "FOLLOW_UP");
+    for (method, args) in [
+        ("session/prompt", follow.clone()),
+        ("session/prompt", prompt(&id, "/compact")),
+        ("session/fork", fork.clone()),
+    ] {
+        assert_eq!(f.peer.error(method, args, -32001).await, changed);
+    }
+    assert_eq!(
+        f.peer
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "notice" && u["severity"] == "warning")
+            .count(),
+        1,
+        "{:?}",
+        f.peer.updates
+    );
+    assert!(
+        !f.peer
+            .updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "user_message")
+    );
+    assert_eq!(
+        before,
+        [
+            session.sequence("main").unwrap(),
+            session.sequence(&child).unwrap()
+        ]
+    );
+    f.attach().await;
+    assert_eq!(
+        f.peer.error("session/prompt", follow.clone(), -32001).await,
+        changed
+    );
+    f.peer.updates.clear();
+    f.peer.ok("session/resume", replay).await;
+    assert_eq!(messages(&f.peer), [json!("CHILD_EDIT")]);
+    let copy = f.peer.ok("session/fork", fork).await;
+    let mid = f.peer.ok("session/prompt", follow.clone()).await;
+    assert_eq!(f.peer.ok("session/prompt", follow).await, mid);
+    f.peer
+        .ended_after_message(mid["messageId"].as_str().unwrap())
+        .await;
+    session.idle(&child).await.unwrap();
+    let mut found = Vec::new();
+    for branch in ["main", &child] {
+        for event in branch_events(&session, branch, ..).await.unwrap() {
+            if let EventKind::ModelCall(ref call) = event.kind {
+                let text = serde_json::to_string(&call.request.messages).unwrap();
+                if text.contains("FOLLOW_UP") {
+                    assert!(text.contains("CHILD_EDIT") && !text.contains("ROOT_VISIBLE"));
+                    found.push(branch);
+                }
+            }
+        }
+    }
+    assert_eq!(found, [child.as_str()]);
+    let fork_id = copy["sessionId"].as_str().unwrap();
+    let first = f
+        .peer
+        .ok("session/prompt", prompt(fork_id, "first on copy"))
+        .await;
+    f.peer
+        .ended_after_message(first["messageId"].as_str().unwrap())
+        .await;
     f.finish().await;
 }

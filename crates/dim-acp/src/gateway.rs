@@ -2732,6 +2732,9 @@ impl Gateway {
                         return reply.respond_with_error(self.missing(id));
                     }
                 };
+                if self.protocol == ProtocolVersion::V2 && session.v2.viewed().is_none() {
+                    return reply.respond_with_error(prompts::conversation_changed(&id));
+                }
                 if !session.config.methods.contains(args.action.method())
                     || !session.config.methods.contains("session.goal.get")
                 {
@@ -3106,6 +3109,16 @@ impl Gateway {
                 #[cfg(feature = "testing")]
                 if matches!(action, prompts::Action::Command(..)) {
                     crate::lookup_gate::pause(&format!("command-reply:{id}")).await;
+                }
+                #[cfg(feature = "testing")]
+                if matches!(
+                    action,
+                    prompts::Action::Stopped(_, Err(_)) | prompts::Action::Delivered(_, _, Err(_))
+                ) && crate::lookup_gate::pause(&format!("stop-error:{id}")).await
+                {
+                    while self.rpc.generation() == generation {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 self.action_v2(id.clone(), action)?;
                 self.check_resume_buffer(&id).await?;
@@ -3514,6 +3527,8 @@ impl Gateway {
                                 self.declarations.model_capabilities,
                             );
                             let commands = crate::commands::v2_commands(&session.config);
+                            session.v2.adopt_progress(&session.projection);
+                            session.v2.bind_view(&session.projection.branch);
                             session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
@@ -4504,7 +4519,7 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removal = None;
-            if session.v2.destination.take().is_some() && result.is_err() {
+            if std::mem::take(&mut session.v2.switch_pending) && result.is_err() {
                 session.v2.switching.get_or_insert_default().refresh = true;
                 self.begin_switch(id.to_owned(), None);
             } else if let Some(update) = session.reopen_v2() {
@@ -4727,6 +4742,10 @@ impl Gateway {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && s.v2.hold_switch(&method, &params)?
             {
+                #[cfg(feature = "testing")]
+                if resume::notice_event(&method, &params)["name"] == "start" {
+                    crate::lookup_gate::pause(&format!("held-start:{id}")).await;
+                }
                 self.questions(id);
                 return Ok(());
             }
@@ -5319,19 +5338,20 @@ impl Gateway {
                 return Ok(());
             }
             session.v2.default_through = notice.event.sequence;
+            session.v2.observe_default(&change.branch);
             if session.removal.is_some()
                 || session.projection.branch != change.branch
                 || session.v2.switching.is_some()
             {
-                session.v2.destination = Some(resume::Destination::new(change.branch.clone()));
+                session
+                    .v2
+                    .select_branch(&change.branch, notice.event.sequence);
+                session.v2.switch_pending = true;
                 if session.removal.is_none() {
                     self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 }
             }
             return Ok(());
-        }
-        if let Some(next) = &mut session.v2.destination {
-            next.observe(&notice);
         }
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == session.projection.branch

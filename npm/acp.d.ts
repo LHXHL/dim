@@ -215,6 +215,7 @@ export type AcpKnownGatewayErrorData =
   | { code: "unsupported_content" }
   | { code: "unsupported_additional_directories" }
   | { code: "unsupported_history_version"; version: number }
+  | { code: "conversation_changed"; sessionId: string }
   | { code: "submission_unknown"; sessionId: string; submissionId: string }
   | { code: "turn_failed"; errorKind?: "rate_limit" }
   | { code: "turn_outcome_unavailable"; inputId: string; turnId: string }
