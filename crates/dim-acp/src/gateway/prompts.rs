@@ -39,6 +39,7 @@ pub(super) struct State {
     seen: HashMap<String, Notice>,
     submissions: Vec<Submission>,
     stops: Vec<Stop>,
+    snapshot_releases: Vec<Release>,
     close_error: Option<Error>,
     pub(super) close_report: Option<CloseReport>,
 }
@@ -59,8 +60,19 @@ enum StopTarget {
     },
 }
 
+#[derive(Clone)]
+struct Release {
+    branch: String,
+    target: String,
+    current: Option<String>,
+    through: u64,
+}
+
 enum StopStage {
-    Waiting(HashSet<Uuid>),
+    Waiting {
+        prompts: HashSet<Uuid>,
+        releases: Vec<Release>,
+    },
     Sent(Uuid),
 }
 
@@ -71,6 +83,13 @@ struct Stop {
 }
 
 impl Stop {
+    fn awaiting_release(&self) -> bool {
+        match &self.stage {
+            StopStage::Waiting { releases, .. } => releases.iter().any(|r| r.current.is_some()),
+            StopStage::Sent(_) => false,
+        }
+    }
+
     fn turn(&self) -> Option<(&str, &str)> {
         match &self.target {
             StopTarget::Turn(turn) => Some((&self.branch, turn)),
@@ -429,6 +448,40 @@ impl State {
         });
     }
 
+    fn releases(&mut self) -> impl Iterator<Item = &mut Release> {
+        self.stops
+            .iter_mut()
+            .flat_map(|s| match &mut s.stage {
+                StopStage::Waiting { releases, .. } => releases.as_mut_slice(),
+                StopStage::Sent(_) => &mut [],
+            })
+            .chain(&mut self.snapshot_releases)
+    }
+
+    fn wait_for_release(&mut self, receipt: &Receipt, local: bool, received: u64, i: usize) {
+        if self.seen.contains_key(receipt.input()) {
+            return;
+        }
+        for stop in &mut self.stops {
+            if stop.branch == receipt.branch_id
+                && let StopTarget::Compaction { operation, .. } = stop.target
+                && (local || receipt.event.sequence > operation.unwrap_or(received))
+                && let StopStage::Waiting { releases, .. } = &mut stop.stage
+            {
+                let current = self.pending[i]
+                    .input
+                    .as_ref()
+                    .map_or(&receipt.event.id, |input| &input.id);
+                releases.push(Release {
+                    branch: receipt.branch_id.clone(),
+                    target: receipt.input().to_owned(),
+                    current: Some(current.clone()),
+                    through: receipt.event.sequence,
+                });
+            }
+        }
+    }
+
     fn observe_through(&mut self, branch: String, through: u64) {
         let known = self.known_through.entry(branch).or_default();
         known.fetch_max(through, Ordering::Relaxed);
@@ -523,7 +576,7 @@ impl State {
         let stop = self.stops.iter_mut().find(|stop| match &stop.stage {
             StopStage::Sent(_) => false,
             _ if defer_compaction && matches!(stop.target, StopTarget::Compaction { .. }) => false,
-            StopStage::Waiting(_)
+            StopStage::Waiting { .. }
                 if matches!(stop.target, StopTarget::Compaction { .. })
                     && self
                         .submissions
@@ -532,11 +585,14 @@ impl State {
             {
                 false
             }
-            StopStage::Waiting(waiting) => !self.pending.iter().any(|p| {
-                waiting.contains(&p.token)
-                    && p.withdraw_failed.is_none()
-                    && p.queued_on(&stop.branch)
-            }),
+            StopStage::Waiting { prompts, .. } => {
+                !stop.awaiting_release()
+                    && !self.pending.iter().any(|p| {
+                        prompts.contains(&p.token)
+                            && p.withdraw_failed.is_none()
+                            && p.queued_on(&stop.branch)
+                    })
+            }
         })?;
         let token = Uuid::new_v4();
         stop.stage = StopStage::Sent(token);
@@ -594,7 +650,7 @@ impl State {
             _ => true,
         });
         self.stops.retain(|stop| {
-            matches!(stop.stage, StopStage::Waiting(_))
+            matches!(stop.stage, StopStage::Waiting { .. })
                 && !matches!(
                     stop.target,
                     StopTarget::Compaction {
@@ -675,6 +731,11 @@ impl State {
             let known = self.known_through.entry(branch.into()).or_default();
             state.known_through.insert(branch.into(), known.clone());
         }
+        state.snapshot_releases.extend(
+            self.releases()
+                .filter(|r| r.current.is_some())
+                .map(|r| r.clone()),
+        );
         state
             .submissions
             .extend(self.submissions.iter().map(|r| Submission {
@@ -744,6 +805,15 @@ impl State {
     }
 
     pub(super) fn reconcile(&mut self, snapshot: &Self) {
+        for release in self.releases() {
+            if let Some(seen) = snapshot.snapshot_releases.iter().find(|r| {
+                r.branch == release.branch
+                    && r.target == release.target
+                    && r.through > release.through
+            }) {
+                release.clone_from(seen);
+            }
+        }
         let rows: HashMap<_, _> = snapshot
             .submissions
             .iter()
@@ -793,7 +863,6 @@ impl State {
             self.retire_consumed(branch, event.sequence);
         }
         if let EventContent::InputDeleted(d) = &event.content {
-            self.stop_progress(branch, event.sequence, Some(&d.input_id));
             if let Some(next) = &d.replaced_by {
                 self.replace_input(&d.input_id, next);
                 for r in &mut self.submissions {
@@ -804,7 +873,21 @@ impl State {
                         r.phase = Phase::Queued(next.clone(), event.sequence);
                     }
                 }
+                let mut edited = None;
+                for release in self.releases() {
+                    if release.branch == branch && release.current.as_ref() == Some(&d.input_id) {
+                        release.current = Some(next.clone());
+                        release.through = event.sequence;
+                        edited = Some(release.target.clone());
+                    }
+                }
+                self.stop_progress(
+                    branch,
+                    event.sequence,
+                    Some(edited.as_ref().unwrap_or(next)),
+                );
             } else {
+                self.stop_progress(branch, event.sequence, Some(&d.input_id));
                 self.submitted.remove(&d.input_id);
                 for r in &mut self.submissions {
                     if r.branch == branch && r.phase.input() == Some(&d.input_id) {
@@ -814,6 +897,12 @@ impl State {
             }
         }
         if let EventContent::InputApplied(d) = &event.content {
+            for release in self.releases() {
+                if release.branch == branch && release.target == d.input_id {
+                    release.current = None;
+                    release.through = event.sequence;
+                }
+            }
             for r in &mut self.submissions {
                 if r.branch == branch && r.phase.input() == Some(&d.input_id) {
                     r.phase.release(&d.input_id, event.sequence);
@@ -1133,15 +1222,19 @@ impl Session {
                 },
             )
         };
-        let waiting = v
+        let prompts = v
             .pending
             .iter()
             .filter(|p| p.queued_on(branch))
             .map(|p| p.token)
             .collect();
+        let waiting = StopStage::Waiting {
+            prompts,
+            releases: Vec::new(),
+        };
         for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
             use StopTarget::Compaction;
-            if matches!(stop.stage, StopStage::Waiting(_))
+            if matches!(stop.stage, StopStage::Waiting { .. })
                 && (stop.target == target
                     || matches!(
                         (&stop.target, &target),
@@ -1149,7 +1242,7 @@ impl Session {
                     ))
             {
                 stop.target = target;
-                stop.stage = StopStage::Waiting(waiting);
+                stop.stage = waiting;
                 return;
             }
             match (&stop.target, &target) {
@@ -1173,7 +1266,7 @@ impl Session {
         v.stops.push(Stop {
             branch: branch.clone(),
             target,
-            stage: StopStage::Waiting(waiting),
+            stage: waiting,
         });
     }
 
@@ -1632,8 +1725,8 @@ impl Gateway {
                 && settled
                 && !v.stopping(None)
                 && !v.stops.iter().any(|stop| {
-                    matches!(stop.stage, StopStage::Sent(_))
-                        && matches!(stop.target, StopTarget::Compaction { .. })
+                    matches!(stop.target, StopTarget::Compaction { .. })
+                        && (matches!(stop.stage, StopStage::Sent(_)) || stop.awaiting_release())
                 })
             {
                 if let Some(error) = v
@@ -2124,9 +2217,7 @@ impl Gateway {
                                         }
                                         notify(v2::SessionUpdate::UserMessage(message))?;
                                     }
-                                    v.discard_compaction_stop(&r.branch_id, |operation| {
-                                        unseen || r.event.sequence > operation.unwrap_or(received)
-                                    });
+                                    v.wait_for_release(&r, unseen, received, i);
                                 }
                                 v.finish(i, Ok(mid))?;
                                 if s.removal.is_some() {
