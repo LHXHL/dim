@@ -5503,9 +5503,8 @@ impl Gateway {
                                 failure,
                             },
                         );
-                    } else {
-                        prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
                     }
+                    prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
                 }
                 _ if prompt.goal.is_some() => {}
                 EventContent::Input(data)
