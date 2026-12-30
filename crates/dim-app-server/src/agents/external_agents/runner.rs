@@ -28,8 +28,8 @@ use dim_agent_questions::Questions;
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
     LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
-    QuerySelect, QuerySpec, SESSION_GROUP, SessionConfig, SessionLifecycle, SessionScope,
-    StateCell, Timeline, TimelineQuery, TimelineQueryScope,
+    QuerySelect, QuerySpec, SESSION_GROUP, SessionConfig, SessionLifecycle, SessionPhase,
+    SessionScope, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
@@ -80,6 +80,21 @@ impl Applied {
     }
 }
 
+enum TurnSlot {
+    Loading,
+    Idle,
+    Running(RunningTurn),
+}
+
+impl TurnSlot {
+    fn running(&self) -> Option<&RunningTurn> {
+        match self {
+            Self::Running(turn) => Some(turn),
+            Self::Loading | Self::Idle => None,
+        }
+    }
+}
+
 struct RunningTurn {
     turn_id: String,
     opener: String,
@@ -104,7 +119,7 @@ struct RunnerState {
     prior_history: bool,
     session_config: SessionConfig,
     branch_lifecycle: Arc<BranchLifecycle>,
-    session_lifecycle: Arc<SessionLifecycle>,
+    session_scope: Arc<SessionScope>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     tool_binding: Arc<ToolBinding>,
@@ -122,7 +137,7 @@ struct RunnerState {
     closed: AtomicBool,
     ending: AtomicBool,
     interrupted_at: AtomicU64,
-    turn: Mutex<Option<RunningTurn>>,
+    turn: Mutex<TurnSlot>,
     pending: Mutex<Vec<Applied>>,
     claimed: Mutex<HashSet<String>>,
     messages: Mutex<HashMap<String, InputMessageData>>,
@@ -132,14 +147,16 @@ struct RunnerState {
 impl RunnerState {
     fn stop_turn(&self, turn_id: &str, reason: String) -> dim_agent_runtime::Result<Option<u64>> {
         let mut slot = self.turn.lock().unwrap();
-        let Some(turn) = slot.as_mut().filter(|turn| {
-            turn.turn_id == turn_id
-                && !turn.ending
-                && turn.interrupted.is_none()
-                && !turn.cancel.is_cancelled()
-        }) else {
+        let TurnSlot::Running(turn) = &mut *slot else {
             return Ok(None);
         };
+        if turn.turn_id != turn_id
+            || turn.ending
+            || turn.interrupted.is_some()
+            || turn.cancel.is_cancelled()
+        {
+            return Ok(None);
+        }
         let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
         else {
             return Ok(None);
@@ -155,7 +172,7 @@ impl RunnerState {
         reason: String,
     ) -> dim_agent_runtime::Result<Option<StopSubmissionAction>> {
         let mut slot = self.turn.lock().unwrap();
-        if let Some(turn) = slot.as_mut()
+        if let TurnSlot::Running(turn) = &mut *slot
             && turn.opener == input_id
         {
             if turn.ending || turn.interrupted.is_some() || turn.cancel.is_cancelled() {
@@ -199,15 +216,16 @@ impl RunnerState {
         Ok(Some(StopSubmissionAction::Deleted { sequence }))
     }
 
-    fn publish_loop(&self, slot: &Option<RunningTurn>) {
+    fn publish_loop(&self, slot: &TurnSlot) {
         let phase = match slot {
-            Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
-            Some(_) => LoopPhase::Running,
-            None => LoopPhase::Idle,
+            TurnSlot::Running(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
+            TurnSlot::Running(_) => LoopPhase::Running,
+            TurnSlot::Loading if self.first_driving_input().is_some() => LoopPhase::Running,
+            TurnSlot::Idle | TurnSlot::Loading => LoopPhase::Idle,
         };
         let snapshot = LoopSnapshot {
             phase,
-            turn_id: slot.as_ref().map(|turn| turn.turn_id.clone()),
+            turn_id: slot.running().map(|turn| turn.turn_id.clone()),
         };
         if self.loop_cell.get() != snapshot {
             self.loop_cell.set(snapshot);
@@ -390,7 +408,7 @@ impl RunnerState {
         *self.claimed.lock().unwrap() = claimed;
         *self.messages.lock().unwrap() = messages;
         *self.cursor.lock().unwrap() = cursor;
-        self.publish_loop(&None);
+        self.publish_loop(&self.turn.lock().unwrap());
 
         if let Some(turn_id) = open_turn {
             let mut drafts = Vec::new();
@@ -477,7 +495,7 @@ impl RunnerState {
                 self.interrupted_at
                     .fetch_max(event.sequence, Ordering::AcqRel);
                 let mut slot = self.turn.lock().unwrap();
-                if let Some(turn) = slot.as_mut() {
+                if let TurnSlot::Running(turn) = &mut *slot {
                     if turn.interrupted.is_none() {
                         turn.interrupted = Some(data.reason.clone());
                     }
@@ -491,7 +509,7 @@ impl RunnerState {
             EventKind::BranchEnd(_) => {
                 self.ending.store(true, Ordering::Release);
                 let mut slot = self.turn.lock().unwrap();
-                if let Some(turn) = slot.as_mut() {
+                if let TurnSlot::Running(turn) = &mut *slot {
                     if turn.interrupted.is_none() {
                         turn.interrupted = Some("Branch ended".into());
                     }
@@ -506,10 +524,10 @@ impl RunnerState {
             EventKind::TurnEnd(data) => {
                 let mut slot = self.turn.lock().unwrap();
                 if slot
-                    .as_ref()
+                    .running()
                     .is_some_and(|turn| turn.turn_id == data.turn_id)
                 {
-                    *slot = None;
+                    *slot = TurnSlot::Idle;
                     self.publish_loop(&slot);
                 }
                 drop(slot);
@@ -535,13 +553,53 @@ impl RunnerState {
         }
     }
 
+    async fn activate(
+        self: &Arc<Self>,
+        session: &SessionLifecycle,
+    ) -> dim_agent_runtime::Result<()> {
+        if !self.branch_lifecycle.activated().await || !session.activated().await {
+            return Ok(());
+        }
+        loop {
+            let through = self.timeline.committed();
+            self.dispatcher
+                .reached(through)
+                .await
+                .map_err(AgentError::from)?;
+            let mut slot = self.turn.lock().unwrap();
+            *slot = TurnSlot::Idle;
+            match self.start_turn(&mut slot, Some(through)) {
+                Err(AgentError::Cancelled(_)) if self.timeline.committed() != through => {
+                    *slot = TurnSlot::Loading;
+                }
+                result => {
+                    self.publish_loop(&slot);
+                    return result;
+                }
+            }
+        }
+    }
+
     fn maybe_start_turn(
         self: &Arc<Self>,
         rebuilt_through: Option<u64>,
     ) -> dim_agent_runtime::Result<()> {
         let mut slot = self.turn.lock().unwrap();
-        if slot.is_some()
-            || self.branch_lifecycle.phase() >= BranchPhase::Closing
+        if matches!(*slot, TurnSlot::Loading) {
+            self.publish_loop(&slot);
+            return Ok(());
+        }
+        self.start_turn(&mut slot, rebuilt_through)
+    }
+
+    fn start_turn(
+        self: &Arc<Self>,
+        slot: &mut TurnSlot,
+        rebuilt_through: Option<u64>,
+    ) -> dim_agent_runtime::Result<()> {
+        if slot.running().is_some()
+            || self.branch_lifecycle.phase() != BranchPhase::Active
+            || self.session_scope.phase() != SessionPhase::Active
             || self.branch_lifecycle.is_ended()
             || self.lifecycle.is_cancelled()
         {
@@ -550,16 +608,13 @@ impl RunnerState {
         let Some(opener) = self.first_driving_input() else {
             return Ok(());
         };
-        let input_ids: Vec<_> = {
-            let mut claimed = self.claimed.lock().unwrap();
-            self.pending
-                .lock()
-                .unwrap()
-                .drain(..)
-                .map(|input| input.id)
-                .filter(|id| claimed.insert(id.clone()))
-                .collect()
-        };
+        let mut claimed = self.claimed.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let input_ids: Vec<_> = pending
+            .iter()
+            .map(|input| input.id.clone())
+            .filter(|id| claimed.insert(id.clone()))
+            .collect();
         let turn_id = uuid::Uuid::new_v4().to_string();
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut drafts = Vec::with_capacity(input_ids.len() + 2);
@@ -577,25 +632,32 @@ impl RunnerState {
             turn_id: turn_id.clone(),
             request_id: request_id.clone(),
         })));
-        let (appended, host_config) =
+        let started =
             self.tool_binding
                 .start_turn(&self.prompt, &turn_id, || match rebuilt_through {
                     Some(through) => self.timeline.append_at(through, drafts)?.ok_or_else(|| {
                         AgentError::Cancelled("timeline moved during external turn recovery".into())
                     }),
                     None => self.timeline.append_batch(drafts),
-                })?;
+                });
+        let (appended, host_config) = started.inspect_err(|_| {
+            for id in &input_ids {
+                claimed.remove(id);
+            }
+        })?;
+        pending.clear();
+        drop(pending);
+        drop(claimed);
         let turn_start_seq = appended[0].sequence;
         let cancel = self.lifecycle.child_token();
-        *slot = Some(RunningTurn {
+        *slot = TurnSlot::Running(RunningTurn {
             turn_id: turn_id.clone(),
             opener,
             cancel: cancel.clone(),
             interrupted: None,
             ending: false,
         });
-        self.publish_loop(&slot);
-        drop(slot);
+        self.publish_loop(slot);
 
         let runner = self.clone();
         self.tasks.spawn(async move {
@@ -750,7 +812,7 @@ impl RunnerState {
                 .turn
                 .lock()
                 .unwrap()
-                .as_ref()
+                .running()
                 .filter(|turn| turn.turn_id == turn_id)
                 .and_then(|turn| turn.interrupted.clone());
             let reason = interrupted_reason.unwrap_or_else(|| {
@@ -927,14 +989,7 @@ impl RunnerState {
             _ = cancel.cancelled() => {
                 Err(AgentError::Cancelled("turn cancelled before startup".into()))
             }
-            result = async {
-                if !self.branch_lifecycle.activated().await
-                    || !self.session_lifecycle.activated().await
-                {
-                    return Err(AgentError::Cancelled("external turn owner closed".into()));
-                }
-                self.dispatcher.reached(turn_start_seq).await.map_err(AgentError::from)
-            } => result,
+            result = self.dispatcher.reached(turn_start_seq) => result.map_err(AgentError::from),
         };
         if let Err(error) = ready {
             self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
@@ -1072,7 +1127,7 @@ impl RunnerState {
             .turn
             .lock()
             .unwrap()
-            .as_ref()
+            .running()
             .filter(|turn| turn.turn_id == turn_id)
             .and_then(|turn| turn.interrupted.clone());
 
@@ -1334,12 +1389,12 @@ impl RunnerState {
     ) -> dim_agent_runtime::Result<()> {
         let result = {
             let mut slot = self.turn.lock().unwrap();
-            let Some(turn) = slot
-                .as_mut()
-                .filter(|turn| turn.turn_id == end.turn_id && !turn.ending)
-            else {
+            let TurnSlot::Running(turn) = &mut *slot else {
                 return Ok(());
             };
+            if turn.turn_id != end.turn_id || turn.ending {
+                return Ok(());
+            }
             turn.ending = true;
             dim_agent_runtime::core::append_turn_end(
                 &self.timeline,
@@ -1583,6 +1638,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                     ))
                 })?
                 .config;
+            let loading = branch_lifecycle.phase() == BranchPhase::Loading
+                || session_scope.phase() == SessionPhase::Loading;
             let identity = branch_lifecycle.identity();
             let lifecycle = ctx.cancellation_token();
             let (provider_service, progress_cell) = external_model_provider(lifecycle.clone());
@@ -1594,7 +1651,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 prior_history: binding.prior_history,
                 session_config,
                 branch_lifecycle: branch_lifecycle.clone(),
-                session_lifecycle: ctx.require_at(&self.session_lifecycle)?,
+                session_scope,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 tool_binding,
@@ -1612,7 +1669,11 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 closed: AtomicBool::new(false),
                 ending: AtomicBool::new(false),
                 interrupted_at: AtomicU64::new(0),
-                turn: Mutex::new(None),
+                turn: Mutex::new(if loading {
+                    TurnSlot::Loading
+                } else {
+                    TurnSlot::Idle
+                }),
                 pending: Mutex::new(Vec::new()),
                 claimed: Mutex::new(HashSet::new()),
                 messages: Mutex::new(HashMap::new()),
@@ -1634,7 +1695,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
             let teardown = state.clone();
             ctx.effect(move || async move {
                 teardown.closed.store(true, Ordering::Release);
-                if let Some(turn) = teardown.turn.lock().unwrap().as_ref() {
+                if let Some(turn) = teardown.turn.lock().unwrap().running() {
                     turn.cancel.cancel();
                 }
                 teardown.lifecycle.cancel();
@@ -1672,6 +1733,23 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 )
                 .await?;
 
+            if loading {
+                let session = ctx.require_at(&self.session_lifecycle)?;
+                let owner = state.clone();
+                state.tasks.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = owner.lifecycle.cancelled() => {}
+                        _ = owner.branch_lifecycle.closing() => {}
+                        _ = session.closing() => {}
+                        result = owner.activate(&session) => {
+                            if let Err(error) = result {
+                                owner.dispatcher.fail(error.into());
+                            }
+                        }
+                    }
+                });
+            }
             ctx.provide_at(self.agent_loop.clone(), loop_service)?;
             ctx.provide_at(self.model_provider.clone(), provider_service)?;
             Ok(Effect::Done)
