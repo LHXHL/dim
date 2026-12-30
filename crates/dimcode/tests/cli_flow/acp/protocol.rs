@@ -63,7 +63,11 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
             json!({"protocolVersion":2,"info":{"name":"test","version":"1"},"capabilities":{}}),
             lody_0_125_1(),
         ];
-        for (request, version) in requests.into_iter().zip(versions) {
+        let cases = requests
+            .into_iter()
+            .zip(versions.map(Some))
+            .chain((args == "acp --protocol auto").then(|| (lody_0_125_1(), None)));
+        for (request, version) in cases {
             let home = Home::new();
             let daemon =
                 home.daemon(move |wire| {
@@ -82,6 +86,9 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
                     ]);
                     if args == "acp --protocol auto" {
                         offered.push("session.tool.live");
+                        if version.is_some() {
+                            features.push("session.stop.submissionId");
+                        }
                         features.extend([
                             "session.turn.get",
                             "session.input.acrossBranches",
@@ -101,12 +108,21 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
             let mut peer = Peer::spawn(home.command().args(args.split_whitespace()));
             peer.send(1, "initialize", request);
             let reply = peer.response(1);
-            let result = &reply["result"];
-            assert_eq!(result["protocolVersion"], version, "{args}: {reply}");
-            assert_eq!(result["agentInfo"].is_object(), version == 1);
-            assert_eq!(result["agentCapabilities"].is_object(), version == 1);
-            assert_eq!(result["info"].is_object(), version == 2);
-            assert_eq!(result["capabilities"].is_object(), version == 2);
+            if let Some(version) = version {
+                let result = &reply["result"];
+                assert_eq!(result["protocolVersion"], version, "{args}: {reply}");
+                assert_eq!(result["agentInfo"].is_object(), version == 1);
+                assert_eq!(result["agentCapabilities"].is_object(), version == 1);
+                assert_eq!(result["info"].is_object(), version == 2);
+                assert_eq!(result["capabilities"].is_object(), version == 2);
+            } else {
+                let error = &reply["error"];
+                assert_eq!(error["code"], -32001, "{reply}");
+                assert_eq!(error["data"]["code"], "daemon_unavailable");
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("session.stop.submissionId"), "{reply}");
+                assert!(reply.get("result").is_none());
+            }
             peer.close();
             daemon.join().unwrap();
         }
