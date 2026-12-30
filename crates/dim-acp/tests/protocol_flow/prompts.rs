@@ -5557,8 +5557,7 @@ async fn v1_goal_session(runs: bool, busy: bool) -> (Harness, Controls) {
     (h, c)
 }
 
-async fn v1_goal_running(runs: bool) -> (Harness, Controls) {
-    let (mut h, mut c) = v1_goal_session(runs, false).await;
+async fn submit_goal(h: &mut Harness) {
     h.request(
         3,
         "session/prompt",
@@ -5567,6 +5566,15 @@ async fn v1_goal_running(runs: bool) -> (Harness, Controls) {
         }),
     )
     .await;
+}
+
+fn queued_goal() -> Value {
+    json!({"id":"goal","sequence":9,"create_at":1,"type":"input","name":"message","data":{"mode":"queue","blocks":[{"type":"raw","key":"goal:state","text":"state"}]}})
+}
+
+async fn v1_goal_running(runs: bool) -> (Harness, Controls) {
+    let (mut h, mut c) = v1_goal_session(runs, false).await;
+    submit_goal(&mut h).await;
     c.answer("session.goal.set", json!({"sequence":9})).await;
     let mut params = json!({"sessionId":"session","branchId":"main"});
     let mut snapshot = json!({"branchId":"main","through":10,
@@ -5725,7 +5733,7 @@ async fn v1_reconnected_goal_clears_the_snapshot_on_a_default_branch_switch() {
 #[tokio::test]
 async fn v1_reconnected_goal_legacy_keeps_the_replayed_continuation_failure() {
     let (mut h, mut c) = v1_goal_running(false).await;
-    c.event("main",json!({"id":"goal","sequence":9,"create_at":1,"type":"input","name":"message","data":{"mode":"queue","blocks":[{"type":"raw","key":"goal:state","text":"state"}]}}));
+    c.event("main", queued_goal());
     c.event("main", turn("first", 10, None));
     c.event("main", terminal("goal", 11, "consumed"));
     c.event("main", turn("first", 12, Some("end_turn")));
@@ -5791,4 +5799,143 @@ async fn v1_reconnected_goal_capability_does_not_change_pause_or_clear() {
         assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
         h.finish().await;
     }
+}
+
+async fn goal_still_pending(h: &mut Harness, c: &mut Controls, id: u64) {
+    h.request(id, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    loop {
+        let frame = h.frame().await;
+        if frame["id"] == id {
+            return;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn v1_goal_outcome_waits_for_its_marker_then_withdrawal_or_consumption() {
+    for withdraw in [true, false] {
+        let (mut h, mut c) = v1_goal_session(true, true).await;
+        submit_goal(&mut h).await;
+        c.answer("session.goal.set", json!({"sequence":9})).await;
+        let get = c.call("session.goal.get").await;
+        assert_eq!(get["params"]["run"], 9);
+        let mut paused = active_goal();
+        paused["status"] = json!({"kind":"paused","reason":"user"});
+        c.ok(&get,json!({"branchId":"main","through":14,"goal":paused,"run":{"status":"stopped","turnId":null}}));
+        loop {
+            let frame = h.frame().await;
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            if frame["params"]["update"]["_meta"]["lody"]["goal"]["status"] == "paused" {
+                break;
+            }
+        }
+        goal_still_pending(&mut h, &mut c, 4).await;
+        c.event("main", queued_goal());
+        goal_still_pending(&mut h, &mut c, 5).await;
+        if withdraw {
+            c.event("main", terminal("goal", 11, "deleted"));
+        } else {
+            c.event("main", turn("other", 11, Some("end_turn")));
+            c.event("main", terminal("goal", 12, "applied"));
+            c.event("main", turn("mine", 13, None));
+            c.event("main", terminal("goal", 14, "consumed"));
+        }
+        let reply = h.reply(3).await;
+        assert_eq!(
+            reply["error"]["data"]["code"], "goal_outcome_unknown",
+            "{reply}"
+        );
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn v1_goal_outcome_waits_for_the_next_turn_after_a_normal_end() {
+    let (mut h, mut c) = v1_goal_session(true, true).await;
+    submit_goal(&mut h).await;
+    c.answer("session.goal.set", json!({"sequence":9})).await;
+    let get = c.call("session.goal.get").await;
+    c.event("main", queued_goal());
+    c.event("main", terminal("goal", 10, "applied"));
+    c.event("main", turn("other", 11, Some("end_turn")));
+    c.ok(&get,json!({"branchId":"main","through":13,"goal":null,"run":{"status":"stopped","turnId":null}}));
+    goal_still_pending(&mut h, &mut c, 4).await;
+    c.event("main", turn("next", 12, None));
+    c.event("main", terminal("goal", 13, "consumed"));
+    let reply = h.reply(3).await;
+    assert_eq!(
+        reply["error"]["data"]["code"], "goal_outcome_unknown",
+        "{reply}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_goal_outcome_uses_the_last_received_end_after_downgrade() {
+    for failed in [true, false] {
+        let (mut h, mut c) = v1_goal_running(true).await;
+        c.event("main", queued_goal());
+        c.event("main", turn("mine", 10, None));
+        c.event("main", terminal("goal", 11, "consumed"));
+        let mut end = turn("mine", 12, Some("end_turn"));
+        if failed {
+            end["data"] = json!({"turn_id":"mine","status":"failed","error":"lost link"});
+        }
+        c.event("main", end);
+        let held = c.call("session.goal.get").await;
+        assert_eq!(held["params"]["run"], 9);
+        c.frames.send(json!("legacy")).unwrap();
+        v1_attach(&mut c, 15, false, &[]).await;
+        let get = c.call("session.goal.get").await;
+        assert!(get["params"].get("run").is_none());
+        c.ok(&get, json!({"branchId":"main","through":15,"goal":null}));
+        let reply = h.reply(3).await;
+        if failed {
+            assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+        } else {
+            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        }
+        h.finish().await;
+    }
+}
+
+async fn goal_read_overtakes_refresh(busy: bool) {
+    let (mut h, mut c) = v1_goal_session(true, false).await;
+    submit_goal(&mut h).await;
+    let set = c.call("session.goal.set").await;
+    c.event("main", queued_goal());
+    let plain = c.call("session.goal.get").await;
+    assert!(plain["params"].get("run").is_none());
+    c.event("main", turn("mine", 10, None));
+    c.event("main", terminal("goal", 11, "consumed"));
+    c.event("main", turn("mine", 12, Some("end_turn")));
+    c.ok(&set, json!({"sequence":9}));
+    if busy {
+        c.reject(&plain, "busy");
+    }
+    c.deadline = Instant::now() + Duration::from_secs(5);
+    let mut read = c.call("session.goal.get").await;
+    assert_eq!(read["params"]["run"], 9);
+    if busy {
+        c.reject(&read, "busy");
+        read = c.call("session.goal.get").await;
+        assert_eq!(read["params"]["run"], 9);
+    }
+    c.ok(&read,json!({"branchId":"main","through":12,"goal":null,"run":{"status":"stopped","turnId":"mine"}}));
+    h.deadline = Instant::now() + Duration::from_secs(5);
+    let reply = h.reply(3).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_goal_outcome_is_not_blocked_by_a_stalled_refresh() {
+    goal_read_overtakes_refresh(false).await;
+}
+
+#[tokio::test]
+async fn v1_goal_outcome_retries_even_if_the_superseded_refresh_fails() {
+    goal_read_overtakes_refresh(true).await;
 }

@@ -229,7 +229,7 @@ async fn greeted(
             }
             if let Daemon::GoalRuns(runs) = daemon {
                 features.push("session.goal");
-                if runs {
+                if runs && instance != "legacy" {
                     features.push("session.goal.get.run");
                 }
             }
