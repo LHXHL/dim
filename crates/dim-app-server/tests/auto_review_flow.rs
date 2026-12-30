@@ -854,7 +854,7 @@ async fn inconsistent_jev_deny_reason_sends_a_confident_allow_to_the_user() {
         reviewer
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r1".into(),
                         call_id: "c1".into(),
@@ -953,7 +953,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
     let allowed = approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "c1".into(),
@@ -977,7 +977,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
     let denied = approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r2".into(),
                     call_id: "c2".into(),
@@ -1008,7 +1008,7 @@ async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
         approval_task
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r3".into(),
                         call_id: "c3".into(),
@@ -1086,7 +1086,7 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
         unsandboxed_approval
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r0".into(),
                         call_id: "c0".into(),
@@ -1151,7 +1151,7 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
             approval_clone
                 .admit(
                     dim_agent_capabilities::permission::approval::AdmitRequest {
-                        source: BranchSource::Tool {
+                        source: ApprovalSource::Tool {
                             turn_id: "t1".into(),
                             request_id: call_id.into(),
                             call_id: call_id.into(),
@@ -1189,7 +1189,7 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
         resource_approval
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r4".into(),
                         call_id: "c4".into(),
@@ -1277,7 +1277,7 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     let disallow_task = tokio::spawn(async move {
         a1.admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "c1".into(),
@@ -1329,7 +1329,7 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     let rule_deny_task = tokio::spawn(async move {
         a2.admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r2".into(),
                     call_id: "c2".into(),
@@ -1365,7 +1365,7 @@ async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow
     let preset_task = tokio::spawn(async move {
         a3.admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r3".into(),
                     call_id: "c3".into(),
@@ -1447,7 +1447,7 @@ async fn member_approval_allow_always_routes_to_human_without_model_call() {
     let task = tokio::spawn(async move {
         a.admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "c1".into(),
@@ -1688,7 +1688,7 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
     restored.idle(&user_branch).await.unwrap();
 
     let admit_request = || dim_agent_capabilities::permission::approval::AdmitRequest {
-        source: BranchSource::Tool {
+        source: ApprovalSource::Tool {
             turn_id: "t1".into(),
             request_id: "r1".into(),
             call_id: "c1".into(),
@@ -1894,7 +1894,7 @@ async fn provider_error_fallback_and_totals_dedup_stage1_preservation_and_mixed_
     let task = tokio::spawn(async move {
         a.admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "c1".into(),
@@ -1992,7 +1992,7 @@ async fn write_only_sandbox_reports_truthful_escalation_and_snapshot_state() {
             local_exec
                 .admit(
                     dim_agent_capabilities::permission::approval::AdmitRequest {
-                        source: BranchSource::Tool {
+                        source: ApprovalSource::Tool {
                             turn_id: "t1".into(),
                             request_id: "r1".into(),
                             call_id: "c1".into(),
@@ -2031,7 +2031,7 @@ async fn write_only_sandbox_reports_truthful_escalation_and_snapshot_state() {
         let api_decision = approval
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r2".into(),
                         call_id: "c2".into(),
@@ -2198,7 +2198,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
         admit_offline
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t1".into(),
                         request_id: "r1".into(),
                         call_id: "c1".into(),
@@ -2255,7 +2255,7 @@ async fn auto_review_checks_network_mode_sandbox_readiness() {
     online_approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r2".into(),
                     call_id: "c2".into(),
@@ -2446,7 +2446,7 @@ async fn goal_tool_branch_and_streamed_text_context_flow_into_snapshot_with_trus
     let admitted = approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t-child".into(),
                     request_id: "r-child".into(),
                     call_id: "c-curl".into(),
@@ -2639,7 +2639,7 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
     direct_approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "c1".into(),
@@ -2700,7 +2700,7 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
     direct_approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1b".into(),
                     call_id: "c1b".into(),
@@ -2766,7 +2766,7 @@ async fn reviewer_prompts_define_three_tier_rubric_sandbox_and_user_language() {
         approval_clone
             .admit(
                 dim_agent_capabilities::permission::approval::AdmitRequest {
-                    source: BranchSource::Tool {
+                    source: ApprovalSource::Tool {
                         turn_id: "t2".into(),
                         request_id: "r2".into(),
                         call_id: "c2".into(),
@@ -2913,7 +2913,7 @@ async fn snapshot_compression_preserves_first_and_latest_user_inputs_with_omissi
     approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t-check".into(),
                     request_id: "r-check".into(),
                     call_id: "c-check".into(),
@@ -3068,7 +3068,7 @@ async fn untrusted_history_cannot_forge_entries_and_oversized_entry_truncates() 
     approval
         .admit(
             dim_agent_capabilities::permission::approval::AdmitRequest {
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r3".into(),
                     call_id: "c3".into(),

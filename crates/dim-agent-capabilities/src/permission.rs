@@ -29,7 +29,7 @@ use dim_agent_runtime::{
     Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
-    AgentEvent, ApprovalCallData, BranchSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
+    AgentEvent, ApprovalCallData, ApprovalSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
     CommandRuleDecision, EventKind, FileAccess, PermissionChangedData, PermissionPolicy,
     PermissionPreset, PermissionRisk,
     grant::{GrantKind, GrantMode},
@@ -68,7 +68,7 @@ pub struct DecisionRequest {
 pub struct AdmitDecisionRequest {
     pub call: ApprovalCallData,
     pub risk: Option<String>,
-    pub source: BranchSource,
+    pub source: ApprovalSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -147,7 +147,7 @@ pub enum DecisionError {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdviceRequest {
-    pub source: BranchSource,
+    pub source: ApprovalSource,
     pub call: ApprovalCallData,
     pub risk: Option<String>,
     pub decision: Decision,

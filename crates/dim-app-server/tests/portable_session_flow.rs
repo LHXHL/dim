@@ -3773,7 +3773,7 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
             Some("outer-1"),
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: "ap-inner-1".into(),
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "inner-1".into(),
@@ -4123,7 +4123,7 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
             10,
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: "ap-stopped".into(),
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "c1".into(),
@@ -4271,7 +4271,7 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
             25,
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: "ap-accepted".into(),
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t2".into(),
                     request_id: "r2".into(),
                     call_id: "c2".into(),
