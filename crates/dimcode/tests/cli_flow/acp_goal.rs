@@ -2063,6 +2063,8 @@ fn legacy_recovery_cannot_stop_a_replacement_goals_continuation() {
         reply["result"]["_meta"]["dim"]["nativeCancellation"],
         "unconfirmed"
     );
+    let paused = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert_eq!(paused["goal"]["status"]["reason"], "user", "{paused}");
     let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
     assert_eq!(running["turn"]["turnId"], before["turn"]["turnId"]);
     assert_eq!(running["turn"]["ended"], false);
