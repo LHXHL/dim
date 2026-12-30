@@ -2130,7 +2130,7 @@ impl dim_agent_capabilities::host::ModelDriver for LargeModel {
         })
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
     use dim_agent_capabilities::{
         defaults::adapters::DefaultPrepareModelPlugin,
@@ -2161,7 +2161,7 @@ async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
         builder,
         ServerConfig {
             unix_path: Some(socket),
-            write_timeout: Duration::from_secs(2),
+            write_timeout: FLOW_GUARD,
             ..Default::default()
         },
     )
@@ -2188,25 +2188,31 @@ async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
             )
             .await,
     );
-    for client in [&mut control, &mut remote] {
-        let text = loop {
-            let event = client.notice("session.event").await["params"]["event"].clone();
+    async fn receive_text(client: &mut Client) {
+        loop {
+            let notice = client.notice("session.event").await;
+            let event = &notice["params"]["event"];
             if event["name"] == "text" {
-                break event;
+                let delta = event["data"]["delta"].as_str().unwrap();
+                assert_eq!(delta.len(), 8 * 1024 * 1024);
+                assert!(delta.bytes().all(|byte| byte == b'L'));
+                return;
             }
-        };
-        assert_eq!(
-            text["data"]["delta"].as_str().unwrap().len(),
-            8 * 1024 * 1024
-        );
+        }
     }
+    tokio::join!(receive_text(&mut control), receive_text(&mut remote));
+    let ping = control.rpc("daemon.ping", json!({})).await;
+    assert_eq!(ping["result"]["connections"], 3);
     drop(remote);
     assert_ok(
         &control
             .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::pause();
+    tokio::time::advance(FLOW_GUARD).await;
+    tokio::time::resume();
+    settled("only the control connection remains", async {
         loop {
             let ping = control.rpc("daemon.ping", json!({})).await;
             assert_eq!(ping["result"]["sessions"], 1);
@@ -2216,8 +2222,7 @@ async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("slow connection is removed without closing its Session");
+    .await;
     drop(slow);
     let listed = control.rpc("session.summaries", json!({})).await;
     assert_eq!(listed["result"].as_array().unwrap().len(), 1);
