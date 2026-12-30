@@ -788,6 +788,15 @@ impl Session {
         view: tools::View<'_>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
+        if self.v2.switching.is_some()
+            && let EventContent::TurnEnd(end) = &event.content
+        {
+            let branch = match view {
+                tools::View::Current | tools::View::Recovering => &self.projection.branch,
+                tools::View::Switching(branch) | tools::View::Tracked(branch) => branch,
+            };
+            self.v2.tools.hold_end(branch, &end.turn_id, &end.outcome);
+        }
         let before = self.v2.tools.background();
         let mut updates = self.v2.tools.event(
             &self.projection.branch,

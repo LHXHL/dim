@@ -833,6 +833,7 @@ impl State {
     }
 
     fn lost(&mut self) {
+        self.tools.disconnected();
         self.switching = None;
         for progress in self.branches.values_mut() {
             progress.turn_unverified = true;

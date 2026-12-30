@@ -16,6 +16,21 @@ pub(in crate::gateway) enum View<'a> {
 }
 
 #[derive(Clone)]
+enum History {
+    Current,
+    Interrupted,
+    Ended(Status),
+}
+
+fn unfinished_status(outcome: &TurnOutcome) -> Status {
+    if matches!(outcome, TurnOutcome::Failed { .. }) {
+        Status::Failed
+    } else {
+        Status::Cancelled
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::gateway) struct Record {
     pub(in crate::gateway) call: Call,
     branch: String,
@@ -25,6 +40,7 @@ pub(in crate::gateway) struct Record {
     delivered: u64,
     deferred: bool,
     before_history: Option<Box<Call>>,
+    history: History,
 }
 
 pub(in crate::gateway) fn terminal(call: &Call) -> bool {
@@ -471,6 +487,49 @@ impl Tools {
         }
     }
 
+    pub(super) fn disconnected(&mut self) {
+        self.sent_approvals();
+        for record in self.records.values_mut() {
+            if record.task.is_none()
+                && !terminal(&record.call)
+                && matches!(record.history, History::Current)
+            {
+                record.history = History::Interrupted;
+            }
+        }
+    }
+
+    pub(super) fn hold_end(&mut self, branch: &str, turn: &str, outcome: &TurnOutcome) {
+        for record in self.records.values_mut() {
+            if record.branch == branch
+                && record.turn == turn
+                && matches!(record.history, History::Interrupted)
+            {
+                record.history = History::Ended(unfinished_status(outcome));
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn finish_switch(
+        &mut self,
+        branch: &str,
+        turn_ids: bool,
+    ) -> Vec<Update> {
+        let mut updates = Vec::new();
+        for record in self.records.values_mut() {
+            if let History::Ended(status) = &record.history {
+                if record.task.is_none() && !terminal(&record.call) {
+                    let call = Call::new(record.call.tool_call_id.clone()).status(status.clone());
+                    updates.extend(record.change(call, false, turn_ids));
+                }
+            } else if record.branch != branch {
+                continue;
+            }
+            record.history = History::Current;
+        }
+        updates
+    }
+
     pub(super) fn finish_foreground(
         &mut self,
         turn: Option<(&str, &str)>,
@@ -482,7 +541,9 @@ impl Tools {
         for r in self.records.values_mut() {
             if terminal(&r.call)
                 || r.task.is_some()
-                || turn.is_some_and(|(b, t)| r.branch != b || r.turn != t)
+                || turn.is_some_and(|(b, t)| {
+                    r.branch != b || r.turn != t || matches!(r.history, History::Ended(_))
+                })
             {
                 continue;
             }
@@ -502,15 +563,8 @@ impl Tools {
         outcome: &TurnOutcome,
         turn_ids: bool,
     ) -> Vec<Update> {
-        let updates = self.finish_foreground(
-            Some((branch, turn)),
-            if matches!(outcome, TurnOutcome::Failed { .. }) {
-                Status::Failed
-            } else {
-                Status::Cancelled
-            },
-            turn_ids,
-        );
+        let updates =
+            self.finish_foreground(Some((branch, turn)), unfinished_status(outcome), turn_ids);
         if !self.pending_exec(branch) {
             self.exits.retain(|(b, _), _| b != branch);
         }
@@ -798,6 +852,7 @@ impl Record {
             delivered: 0,
             deferred: false,
             before_history: None,
+            history: History::Current,
         }
     }
     fn change(&mut self, mut patch: Call, replay: bool, turn_ids: bool) -> Option<Update> {

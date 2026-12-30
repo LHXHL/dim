@@ -914,7 +914,7 @@ impl<'a> Read<'a> {
                     };
                     if relevant {
                         let _ = s.project_v2(&event, &mut Vec::new());
-                    } else if current {
+                    } else {
                         s.v2.tools.event(
                             branch,
                             &s.cwd,
@@ -939,6 +939,7 @@ impl<'a> Read<'a> {
                 return Err(error);
             }
             s.v2.activity = Default::default();
+            s.v2.tools = Default::default();
             reading_previous = false;
         }
         s.v2.retire_consumed(branch, after);
@@ -2544,6 +2545,9 @@ impl Gateway {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
+            for update in s.v2.tools.finish_switch(&s.projection.branch, s.turn_ids) {
+                s.send_update(&self.cx, &self.outbox, &id, update)?;
+            }
             branch_moved = finished.moved;
             let reload_images = finished.reconnecting() || finished.refresh;
             quiet_config = finished.quiet_config;
