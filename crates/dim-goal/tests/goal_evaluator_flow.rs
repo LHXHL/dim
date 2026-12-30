@@ -50,6 +50,10 @@ async fn completion_requested_with(env: &Env, limit: Option<u64>) -> (u64, Branc
         .await;
     env.turn_start("main", "work");
     env.consume("main", &continuation.id);
+    request_evaluation(env).await
+}
+
+async fn request_evaluation(env: &Env) -> (u64, BranchCreateData) {
     env.tool(
         "main",
         json!({"status": "completed", "summary": "all tests pass"}),
@@ -2709,4 +2713,48 @@ fn assert_decision_and_state(writes: &[Block], markers: &[&str], case: &str, fac
         last.marker.contains(needle),
         "{case}: the goal keeps the state decided at {fact}; writes: {markers:#?}"
     );
+}
+
+fn replace_with_steer(env: &Env, input_id: String) -> String {
+    env.timeline("main")
+        .append_batch(vec![
+            user("edited", InputMode::Steer).into(),
+            EventKind::InputDeleted(dim_agent_types::InputDeletedData { input_id }).into(),
+        ])
+        .unwrap()[0]
+        .id
+        .clone()
+}
+
+#[tokio::test]
+async fn evaluated_older_turn_only_counts_if_it_consumed_the_resumed_input() {
+    for consumed in [true, false] {
+        let env = Env::start().await;
+        env.goal("set", json!({"objective":"ship it","judge":"evaluator"}))
+            .await
+            .unwrap();
+        let first = env.wait_for("main", r#"op="set""#).await;
+        env.goal("pause", json!({})).await.unwrap();
+        env.turn_start("main", "work");
+        env.consume("main", &first.id);
+        env.goal("resume", json!({})).await.unwrap();
+        let resume = env.wait_for("main", r#"op="resume""#).await;
+        if consumed {
+            env.consume("main", &replace_with_steer(&env, resume.id));
+        } else {
+            env.delete("main", &resume);
+        }
+        let (evaluation, create) = request_evaluation(&env).await;
+        write_conclusion(&env, &create.branch, evaluation, "done", "DONE: shipped");
+        env.wait_for("main", r#"status="completed""#).await;
+        let read = env
+            .goal("get", json!({"run":resume.sequence}))
+            .await
+            .unwrap();
+        assert_eq!(
+            read["run"],
+            json!({"status":"stopped","turnId":consumed.then_some("work")})
+        );
+        env.close().await;
+    }
 }

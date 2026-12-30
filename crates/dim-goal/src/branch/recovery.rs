@@ -143,6 +143,12 @@ struct ActiveRun {
     evaluated: Option<String>,
 }
 
+impl ActiveRun {
+    fn counts_turn(&self, start: u64, id: &str) -> bool {
+        start > self.sequence || self.turn_id.as_deref() == Some(id)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Runs {
     open_turn: Option<String>,
@@ -169,7 +175,9 @@ impl Runs {
 
     pub(super) fn evaluating(&mut self, end: &TurnEnd) {
         if let Some(run) = &mut self.active {
-            run.evaluated = Some(end.turn_id.clone());
+            run.evaluated = run
+                .counts_turn(end.turn_start, &end.turn_id)
+                .then(|| end.turn_id.clone());
         }
     }
 
@@ -186,7 +194,7 @@ impl Runs {
             Some(Answers::TurnEnd { .. }) => fold
                 .turn_end
                 .as_ref()
-                .filter(|end| end.turn_start > run.sequence)
+                .filter(|end| run.counts_turn(end.turn_start, &end.turn_id))
                 .map(|end| &end.turn_id),
             Some(Answers::Interrupt) => run.interrupted.as_ref(),
             Some(
@@ -195,13 +203,14 @@ impl Runs {
                 | Answers::EvaluationFailed(_)
                 | Answers::EvaluatedContinuation { .. },
             ) => run.evaluated.as_ref(),
-            None if fold.turn_start > run.sequence
-                && matches!(
-                    business.state,
-                    text::State::Completed(_) | text::State::Blocked(_)
-                ) =>
+            None if matches!(
+                business.state,
+                text::State::Completed(_) | text::State::Blocked(_)
+            ) =>
             {
-                self.open_turn.as_ref()
+                self.open_turn
+                    .as_ref()
+                    .filter(|id| run.counts_turn(fold.turn_start, id))
             }
             _ => None,
         };
