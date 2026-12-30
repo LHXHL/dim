@@ -3059,6 +3059,120 @@ async fn external_stopped_unstarted_steer_does_not_run_after_reload_or_reopen() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_follows_next_turn_after_stop() {
+    released_queue_after_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_follows_next_turn_after_reopen() {
+    released_queue_after_stop(true).await;
+}
+
+async fn released_queue_after_stop(reopen: bool) {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: Arc::new(Notify::new()),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let branch = json!({"sessionId": id, "branchId": ROOT_BRANCH_ID});
+    let submit = |text: &str, mode: &str| {
+        json!({
+            "sessionId": id,
+            "branchId": ROOT_BRANCH_ID,
+            "text": text,
+            "mode": mode,
+        })
+    };
+    assert_ok(&client.rpc("session.submit", submit("first", "queue")).await);
+    wait_for_recorded_turns(&state, 1).await;
+    let queued = client
+        .rpc("session.submit", submit("queued B", "queue"))
+        .await;
+    assert_ok(&queued);
+    let input = queued["result"]["event"]["id"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.submit", submit("steer S", "steer"))
+            .await,
+    );
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        &id,
+        ROOT_BRANCH_ID,
+        "turn/end",
+    );
+    release_turn.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), gate.arrived())
+        .await
+        .unwrap();
+    gate.release();
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    assert!(turn_input_text(&turns[1]).contains("steer S"));
+    assert!(!turn_input_text(&turns[1]).contains("queued B"));
+    let pending = client.rpc("session.input.pending", branch.clone()).await;
+    assert_ok(&pending);
+    assert!(
+        pending["result"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["inputId"] == input && entry["applied"] == true),
+        "{pending}"
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "done".into(),
+        resume_token: None,
+    });
+    assert_ok(&client.rpc("session.stop", branch.clone()).await);
+    assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+    if reopen {
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while server.has_session_slot(&id) {
+                server.unload_idle_sessions().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stopped session unloads");
+        client = RpcClient::connect_local(&server).await;
+        assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+        assert_ok(&client.rpc("session.idle", branch.clone()).await);
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+    }
+    submit_and_wait_turn_end(&mut client, &id, "followup C").await;
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 3);
+    let text = turn_input_text(&turns[2]);
+    assert_eq!(text.matches("queued B").count(), 1, "{text}");
+    assert!(text.contains("followup C"));
+    let pending = client.rpc("session.input.pending", branch).await;
+    assert_ok(&pending);
+    assert!(
+        pending["result"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["inputId"] != input)
+    );
+    assert_ok(&client.rpc("session.export", json!({"sessionId": id})).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn named_stop_respects_an_undispatched_external_branch_stop() {
     complete_before_stop_dispatch(false).await;
 }
