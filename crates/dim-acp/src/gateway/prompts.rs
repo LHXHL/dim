@@ -2090,6 +2090,7 @@ impl Gateway {
         };
         let received = s.received_through();
         let v = &mut s.v2;
+        let resuming = self.resumes.contains_key(&id);
         let mut notify = |update| {
             if let Some(pending) = self.resumes.get_mut(&id) {
                 return pending.update(update, None);
@@ -2497,7 +2498,8 @@ impl Gateway {
                                         (p.sent || p.input.is_some()) && !v.seen.contains_key(&mid);
                                     if unseen
                                         && r.replaced_by.is_none()
-                                        && v.activity.echoed.insert(mid.clone())
+                                        && (resuming
+                                            || v.delivery.shown.messages.insert(mid.clone()))
                                     {
                                         let message = v2::UserMessage::new(mid.clone())
                                             .content(std::mem::take(&mut p.blocks));

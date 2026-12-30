@@ -9363,3 +9363,128 @@ async fn named_cancel_includes_released_input_if_the_old_turn_is_unverified() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn replay_and_cancel_show_a_released_prompt_once_per_replay() {
+    for in_history in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        let start = turn("one", 9, None);
+        c.event("main", start.clone());
+        h.state("running").await;
+        h.unkeyed(3, "hello").await;
+        let msg = c.queued("held", 10).await;
+        h.barrier(&mut c, 4).await;
+        let read = begin(&mut h, &mut c, 5).await;
+        h.cancel().await;
+        let withdraw = c.stop_submission().await;
+        c.ok(&withdraw, stop_none());
+        c.answer(
+            "session.input_lookup",
+            accepted("main", msg.clone(), "released"),
+        )
+        .await;
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["turnId"], "one");
+        c.ok(&stop, stop_none());
+        let applied = terminal("held", 11, "applied");
+        let full = page(11, json!([start, msg, applied]));
+        c.ok(
+            &read,
+            if in_history {
+                full.clone()
+            } else {
+                page(10, json!([start, msg]))
+            },
+        );
+        c.directory("main").await;
+        let mut replayed = false;
+        let mut accepted = false;
+        let mut shown = Vec::new();
+        loop {
+            let frame = h.frame().await;
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("user_message") => {
+                    assert_eq!(update["messageId"], "held");
+                    assert_eq!(update["content"][0]["text"], "hello");
+                    shown.push(replayed);
+                }
+                Some("replay_complete") => replayed = true,
+                _ if frame["id"] == 3 => {
+                    assert_eq!(frame["result"]["messageId"], "held");
+                    accepted = true;
+                }
+                _ if frame["id"] == 5 => {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    assert!(replayed);
+                    c.event("main", applied.clone());
+                    h.request(6, "session/list", json!({})).await;
+                    c.answer("session.list", json!([])).await;
+                }
+                _ if frame["id"] == 6 => break,
+                _ => {}
+            }
+        }
+        assert!(accepted);
+        assert_eq!(shown, [!in_history]);
+        let again = begin(&mut h, &mut c, 7).await;
+        c.ok(&again, full);
+        c.directory("main").await;
+        assert_eq!(update(&mut h, "user_message").await["messageId"], "held");
+        update(&mut h, "replay_complete").await;
+        assert!(h.answer(7).await["result"].is_object());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn turn_metadata_during_failed_resume_preserves_the_live_image_read() {
+    for cancel in [false, true] {
+        let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
+        h.initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"},
+            "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}}),
+        )
+        .await;
+        let first = begin(&mut h, &mut c, 2).await;
+        c.ok(&first, page(0, json!([])));
+        c.directory("main").await;
+        h.answer(2).await;
+        c.event("main", image("photo", 1));
+        c.event("main", terminal("photo", 2, "applied"));
+        assert_eq!(
+            update(&mut h, "user_message").await["content"][0]["text"],
+            "[Loading image…]"
+        );
+        let read = c.call("attachment.read").await;
+        h.request(
+            3,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        let attach = c.call("session.attach").await;
+        c.event("main", turn("t", 3, None));
+        c.event("main", terminal("photo", 4, "consumed"));
+        h.barrier(&mut c, 4).await;
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&attach, "fixture_error");
+        }
+        assert!(h.answer(3).await["error"].is_object());
+        h.state("running").await;
+        let meta = update(&mut h, "user_message").await;
+        assert_eq!(meta["messageId"], "photo");
+        assert_eq!(meta["_meta"]["ai.lody/turn_id"], "t");
+        assert!(meta.get("content").is_none());
+        c.ok(&read, json!({"data":"YWJj","eof":false}));
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+        let loaded = update(&mut h, "user_message").await;
+        assert_eq!(loaded["messageId"], "photo");
+        assert_eq!(loaded["content"][0]["data"], "YWJj");
+        h.finish().await;
+    }
+}

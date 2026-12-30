@@ -113,7 +113,6 @@ pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) config_through: u64,
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
-    pub(super) echoed: HashSet<String>,
     pub(super) user_messages: HashSet<String>,
     pub(super) compacting: HashMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
@@ -479,7 +478,7 @@ impl Session {
     pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, ImageRead)> {
         let input = image_input(event)?;
         let user = self.projection.inputs.get(input)?;
-        if self.v2.activity.echoed.contains(input)
+        if self.v2.delivery.shown.messages.contains(input)
             || self.v2.pending.iter().any(|p| {
                 p.input
                     .as_ref()
@@ -901,7 +900,7 @@ impl Session {
             }
             EventContent::InputApplied(d) => {
                 let user = projection.inputs.remove(&d.input_id);
-                if activity.echoed.remove(&d.input_id) {
+                if self.v2.delivery.shown.messages.contains(&d.input_id) {
                     return updates;
                 }
                 let blocks = self
