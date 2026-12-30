@@ -395,14 +395,22 @@ fn paused_goal(order: GoalOrder) {
             }),
         );
         assert_eq!(withdrawn["status"], "deleted");
+        let reply = response_within(&mut peer, 3, PATIENCE);
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        assert_eq!(reply["error"]["data"]["code"], "goal_outcome_unknown");
+        answer(held, "Final reply");
+        peer.wait_update("other client's reply", &|frame| {
+            frame["params"]["update"]["content"]["text"] == "Final reply"
+        });
+    } else {
+        answer(held, "Final reply");
+        completed(&mut peer, 3);
+        assert!(
+            peer.updates
+                .iter()
+                .any(|frame| frame["params"]["update"]["content"]["text"] == "Final reply")
+        );
     }
-    answer(held, "Final reply");
-    completed(&mut peer, 3);
-    assert!(
-        peer.updates
-            .iter()
-            .any(|frame| frame["params"]["update"]["content"]["text"] == "Final reply")
-    );
     if matches!(order, GoalOrder::GoalOnly) {
         assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), json!({"accepted":true}));
         answer(model.next("You predict the next message"), "Show the diff");

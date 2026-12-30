@@ -169,6 +169,11 @@ impl Run {
 
     pub fn suggestion_turn(self) -> Option<String> {
         let (turn, trigger) = self.ended?;
+        if let Some(observation) = self.observation
+            && !matches!(observation.status, GoalRun::Stopped { turn_id: Some(id) } if id == turn)
+        {
+            return None;
+        }
         (self.driving && self.sequence == Some(trigger)).then_some(turn)
     }
 
@@ -237,6 +242,7 @@ impl State {
                 return;
             }
             (EventContent::TurnEnd(data), Some(run)) => {
+                run.ended = None;
                 if let Some(turn) = run.turn.take_if(|id| *id == data.turn_id)
                     && let Some((trigger, _)) =
                         run.inputs.values().find(|(_, s)| *s == Input::Consumed)

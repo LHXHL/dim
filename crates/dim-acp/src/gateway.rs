@@ -5492,10 +5492,6 @@ impl Gateway {
             self.outbox
                 .suggestion(&self.cx, &notice.session_id, &turn, None)?;
         }
-        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
-        session
-            .goal
-            .event(&notice.event, run, session.projection.turn.as_deref());
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
             prompt.model.event(&notice.event.content, None);
@@ -5581,6 +5577,10 @@ impl Gateway {
                 _ => {}
             }
         }
+        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
+        session
+            .goal
+            .event(&notice.event, run, session.projection.turn.as_deref());
         if matches!(&notice.event.content, EventContent::PermissionChanged(_)) {
             session.config.event(&notice.event);
             session.policy_revision += 1;
@@ -6100,11 +6100,7 @@ impl Gateway {
             }
             if let Some(sequence) = prompt.goal_lookup(&self.rpc) {
                 if let Some(observation) = &run.observation
-                    && (observation.through >= session.goal.dirty
-                        || matches!(
-                            &observation.status,
-                            GoalRun::Stopped { turn_id: Some(id) } if prompt.ended.contains_key(id)
-                        ))
+                    && observation.through >= session.goal.dirty
                 {
                     match &observation.status {
                         GoalRun::Active => return Ok(()),
@@ -6113,14 +6109,14 @@ impl Gateway {
                         } => {
                             let result = if let Some(end) = prompt.ended.get(turn) {
                                 prompt_outcome(false, &end.outcome, end.failure)
-                            } else if let Some(outcome) = &observation.outcome {
+                            } else if let Some(outcome) = &observation.outcome
+                                && session.projection.turn.as_ref() != Some(turn)
+                            {
                                 prompt_outcome(false, outcome, prompt.model.failure(turn, outcome))
                             } else {
                                 return Ok(());
                             };
-                            let turn = turn.clone();
-                            let mut prompt = session.prompt.take().unwrap();
-                            prompt.turn = Some(turn);
+                            let prompt = session.prompt.take().unwrap();
                             return self.reply_prompt(id, prompt, result);
                         }
                         GoalRun::Unknown | GoalRun::Stopped { turn_id: None } => {
