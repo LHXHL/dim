@@ -636,6 +636,14 @@ async fn v2_model_capabilities_keep_duplicate_ids_under_v2_values_only_in_respon
         .await;
     let (opts, _) = drive_until_reply(&mut h, &mut c, 2, &server, |_, _| false).await;
     assert_eq!(opts["result"]["_meta"], expected, "{opts}");
+    h.request(
+        20,
+        "session/options",
+        json!({"cwd":"/tmp","sessionId":"saved"}),
+    )
+    .await;
+    let (missing, _) = drive_until_reply(&mut h, &mut c, 20, &server, |_, _| false).await;
+    assert_eq!(missing["error"]["code"], -32002, "{missing}");
 
     let (opened, _) = open_new_ext(&mut h, &mut c, 3, &server).await;
     assert_eq!(opened["result"]["_meta"], expected, "{opened}");

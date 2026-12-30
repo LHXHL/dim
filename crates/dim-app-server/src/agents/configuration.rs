@@ -330,3 +330,93 @@ async fn adopt_profile(
         _ = cancel.cancelled() => Err(RpcError::interrupted()),
     }
 }
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum PreviewModel {
+    Initial(ModelSelection),
+    Adopted(dim_agent_types::ModelConfiguration),
+}
+
+pub(crate) fn configured_selection(model: dim_agent_types::ModelConfiguration) -> ModelSelection {
+    ModelSelection {
+        provider_id: model.provider_id,
+        model_id: model.model_id,
+        capability_snapshot: model.capability_snapshot,
+        config: model.config,
+        metadata: model.metadata,
+    }
+}
+
+impl AgentIndex {
+    pub(crate) async fn preview_configuration(
+        self: &Arc<Self>,
+        id: &str,
+        expected: &std::path::Path,
+    ) -> dim_agent_runtime::Result<(String, PreviewModel, dim_agent_types::PermissionPolicy)> {
+        use super::ThreadTargetLifecycle;
+        use dim_agent_capabilities::timeline_tree::read;
+        use dim_agent_runtime::AgentError;
+        let (host, slot) = self.require_owned_slot(id).await?;
+        let gate = slot.gate.clone();
+        let target = self.observe_slot(id, slot);
+        let _gate;
+        let state = match target.lifecycle() {
+            ThreadTargetLifecycle::Unloaded => {
+                _gate = gate.lock().await;
+                target.lifecycle()
+            }
+            state => state,
+        };
+        let loaded = match state {
+            ThreadTargetLifecycle::Closed | ThreadTargetLifecycle::Deleted => {
+                return Err(AgentError::Closed(id.into()));
+            }
+            ThreadTargetLifecycle::Live(session) => Some(session),
+            ThreadTargetLifecycle::Unloaded => None,
+        };
+        let store = || {
+            self.session_store()
+                .ok_or_else(|| AgentError::Closed(id.into()))
+        };
+        let stored;
+        let config = if let Some(session) = &loaded {
+            session.config()
+        } else {
+            stored = store()?
+                .session_config(id)
+                .await?
+                .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
+            &stored
+        };
+        let member = self.member_environment(id, config).await?;
+        let inherited = member
+            .as_ref()
+            .map(|member| crate::environment::session::inherited_from_state(config, &member.state));
+        super::check_expected_cwd(
+            super::effective_attach_cwd(config, inherited.as_ref()),
+            expected,
+        )
+        .await?;
+        let initial = config.permission_policy.clone();
+        let (adopted, policy) = if let Some(session) = &loaded {
+            let branch = super::session_tree::default_line(session)?;
+            read::published_configuration(session.line(&branch)?.timeline(), initial).await?
+        } else {
+            read::stored_configuration(
+                self.admission_ctx().clone(),
+                store()?.timeline_store(),
+                id,
+                initial,
+            )
+            .await?
+        };
+        Ok((
+            host.agent_id.clone(),
+            adopted.map_or_else(
+                || PreviewModel::Initial(config.model.clone()),
+                PreviewModel::Adopted,
+            ),
+            policy,
+        ))
+    }
+}
