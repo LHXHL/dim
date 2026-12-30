@@ -2830,12 +2830,13 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
     let mut gate =
         dim_app_server::storage::timeline_testing::hold_publication(&id, &child, "branch/end");
     let target = json!({"sessionId": id, "branchId": child, "submissionId": submission});
-    let stop = tokio::spawn(async move { client.rpc("session.stop", target).await });
+    let stop = client.rpc("session.stop", target);
+    tokio::pin!(stop);
     let timeout = Duration::from_secs(30);
-    tokio::time::timeout(timeout, arrived)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::select! {
+        result = tokio::time::timeout(timeout, arrived) => result.unwrap().unwrap(),
+        reply = &mut stop => panic!("stop returned before reaching the deletion gate: {reply}"),
+    }
     let mut closed = dim_agent_capabilities::timeline_tree::testing::hold_end_record(&id, &child);
     let ending = tokio::spawn(async move {
         session
@@ -2850,7 +2851,7 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
     tokio::time::timeout(timeout, gate.arrived()).await.unwrap();
     let through = line.timeline().committed();
     resume.send(()).unwrap();
-    let reply = tokio::time::timeout(timeout, stop).await.unwrap().unwrap();
+    let reply = tokio::time::timeout(timeout, stop).await.unwrap();
     assert_eq!(
         reply["result"],
         json!({"stopped": false, "outcome": "none"}),
