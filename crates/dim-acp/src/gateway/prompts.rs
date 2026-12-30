@@ -441,6 +441,10 @@ impl State {
         }
     }
 
+    fn retire_compaction_stops_through(&mut self, branch: &str, through: u64) {
+        self.discard_compaction_stop(branch, |operation| operation.is_none_or(|id| id <= through));
+    }
+
     pub(super) fn discard_compaction_stop(
         &mut self,
         branch: &str,
@@ -456,7 +460,7 @@ impl State {
         });
     }
 
-    fn observe_through(&mut self, branch: String, through: u64) {
+    pub(super) fn observe_through(&mut self, branch: String, through: u64) {
         let known = self.known_through.entry(branch).or_default();
         known.fetch_max(through, Ordering::Relaxed);
     }
@@ -476,6 +480,11 @@ impl State {
         {
             return Err(Error::internal_error());
         }
+        self.observe_stop_events(branch, &events);
+        Ok(events)
+    }
+
+    pub(super) fn observe_stop_events(&self, branch: &str, events: &[Event]) {
         if let Some(known) = self.known_through.get(branch)
             && let Some(event) = events.iter().rev().find(|event| {
                 matches!(
@@ -488,7 +497,6 @@ impl State {
         {
             known.fetch_max(event.sequence, Ordering::Relaxed);
         }
-        Ok(events)
     }
 
     fn command_cancelled(&self, local: &Local, closing: bool) -> bool {
@@ -717,12 +725,10 @@ impl State {
         }
     }
 
-    pub(super) fn for_snapshot(&mut self, replay: Option<&str>) -> Self {
+    pub(super) fn for_snapshot(&mut self, branch: &str) -> Self {
         let mut state = Self::default();
-        if let Some(branch) = replay {
-            let known = self.known_through.entry(branch.into()).or_default();
-            state.known_through.insert(branch.into(), known.clone());
-        }
+        let known = self.known_through.entry(branch.into()).or_default();
+        state.known_through.insert(branch.into(), known.clone());
         state
             .submissions
             .extend(self.submissions.iter().map(|(sid, r)| {
@@ -1130,7 +1136,7 @@ impl Session {
                     r.request_stop();
                 }
             }
-            if command.is_none() && manual.is_none() {
+            if self.removal.is_some() || command.is_none() && manual.is_none() {
                 return;
             }
             StopTarget::Compaction {

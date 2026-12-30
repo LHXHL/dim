@@ -583,3 +583,31 @@ async fn ownership_disconnect_does_not_resend_an_unscoped_compaction_stop() {
     assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
     h.finish().await;
 }
+#[tokio::test]
+async fn ownership_shared_close_preserves_an_earlier_stop_only_for_the_same_compaction() {
+    for successor in [false, true] {
+        let mut f = Withdrawal::begin().await;
+        f.h.request(20, "session/close", json!({"sessionId":"session"}))
+            .await;
+        f.h.barrier(&mut f.c, 21).await;
+        if successor {
+            f.end();
+            f.c.event("main", turn("other", 17, None));
+            f.h.barrier(&mut f.c, 22).await;
+        }
+        f.release().await;
+        if !successor {
+            let stop = f.c.call("session.stop").await;
+            assert_eq!(
+                stop["params"],
+                json!({"sessionId":"session","branchId":"main"})
+            );
+            f.c.ok(&stop, json!({}));
+        }
+        f.c.directory("main").await;
+        f.c.clients(2).await;
+        assert_eq!(f.c.next_method().await, "session.detach");
+        assert!(f.h.answer(20).await["result"].is_object());
+        f.h.finish().await;
+    }
+}

@@ -5536,6 +5536,15 @@ async fn child_validation_defers_compaction_stop_only_for_observed_events() {
 
 #[tokio::test]
 async fn turn_completed_during_switch_discards_unbound_compaction_stop() {
+    cancel_after_switch(18).await;
+}
+
+#[tokio::test]
+async fn ownership_fresh_cancel_ignores_a_private_snapshot_tail() {
+    cancel_after_switch(20).await;
+}
+
+async fn cancel_after_switch(through: u64) {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
@@ -5557,20 +5566,20 @@ async fn turn_completed_during_switch_discards_unbound_compaction_stop() {
     c.event("main", changed("main", 18));
     c.answer(
         "session.turn.get",
-        json!({"branchId":"main","through":18,
+        json!({"branchId":"main","through":through,
         "turn":{"turnId":"later","sequence":15,"ended":true}}),
     )
     .await;
     c.answer(
         "session.history",
-        json!({"turnStart":14,"through":18,
-        "events":[],"nextAfter":18,"done":false}),
+        json!({"turnStart":14,"through":through,
+        "events":[],"nextAfter":through,"done":false}),
     )
     .await;
     c.answer(
         "session.history",
         page(
-            18,
+            through,
             json!([
                 turn("later", 15, Some("done")),
                 compact_command(16),
@@ -5585,7 +5594,7 @@ async fn turn_completed_during_switch_discards_unbound_compaction_stop() {
     c.ok(&compact, json!({"sequence":11,"status":"completed"}));
     h.cancel().await;
     assert_eq!(collect_stops(&mut h, &mut c, 9).await, ["main"]);
-    c.event("main", compacted(19, 17, "cancelled"));
+    c.event("main", compacted(through + 1, 17, "cancelled"));
     h.finish().await;
 }
 
@@ -8494,5 +8503,48 @@ async fn recovery_target_cancels_a_released_input_once_without_new_events() {
     );
     c.ok(&stop, stop_none());
     h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_target_keeps_a_new_compaction_stop_after_an_older_compaction() {
+    cancel_buffered_compaction([
+        compact_command(9),
+        compacting(10),
+        compacted(11, 10, "completed"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_target_keeps_a_new_compaction_stop_after_an_older_turn() {
+    cancel_buffered_compaction([turn("old", 10, None), turn("old", 11, Some("done"))]).await;
+}
+
+async fn cancel_buffered_compaction(previous: impl IntoIterator<Item = Value>) {
+    let (mut h, mut c) = open(false).await;
+    let read = reconnect_read(&mut c, "fixture", 8).await;
+    for event in previous
+        .into_iter()
+        .chain([compact_command(12), compacting(13)])
+    {
+        c.event("main", event);
+    }
+    h.barrier(&mut c, 3).await;
+    h.cancel().await;
+    h.barrier(&mut c, 4).await;
+    c.ok(&read, page(8, json!([])));
+    loop {
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        if update["compactionId"] == r#"["compaction",13]"# {
+            assert_eq!(update["status"], "in_progress");
+            break;
+        }
+    }
+    assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
+    c.event("main", compacted(14, 13, "cancelled"));
+    h.barrier(&mut c, 7).await;
     h.finish().await;
 }

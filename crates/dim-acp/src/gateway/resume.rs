@@ -879,6 +879,9 @@ impl<'a> Read<'a> {
         }
         self.through = Some(state.through);
         s.projection.through = state.through;
+        if let Some(turn) = &state.turn {
+            s.v2.observe_through(state.branch_id, turn.sequence);
+        }
         let after = state.turn.as_ref().map_or(0, |turn| turn.sequence);
         let (id, branch) = (self.session_id, self.branch_id);
         let mut reading_previous = state.turn.as_ref().is_some_and(|turn| turn.ended);
@@ -901,6 +904,7 @@ impl<'a> Read<'a> {
                     after
                 };
                 scan(rpc, id, branch, from, state.through, |event| {
+                    s.v2.observe_stop_events(branch, std::slice::from_ref(&event));
                     reading_previous &= event.sequence < after;
                     let current = event.sequence > after;
                     s.v2.observe_submission(branch, &event);
@@ -2161,7 +2165,7 @@ impl Gateway {
         let cwd = s.cwd.clone();
         let rpc = self.rpc.clone();
         let reconnect = switch.reconnect;
-        let receipts = s.v2.for_snapshot(None);
+        let receipts = s.v2.for_snapshot(&s.projection.branch);
         let current = s.projection.branch.clone();
         let after = s.projection.through;
         let questions = s.config.methods.contains("session.question.pending");
@@ -2726,7 +2730,7 @@ impl Gateway {
                             .contains(dim_agent_types::TOOL_LIVE_FEATURE),
                         questions: s.config.methods.contains("session.question.pending"),
                     }),
-                    s.v2.for_snapshot(args.replay_from.is_some().then_some(branch)),
+                    s.v2.for_snapshot(branch),
                 )
             }
             _ => Default::default(),

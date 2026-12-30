@@ -150,9 +150,9 @@ impl Session {
         if command == activity.pending_manual {
             activity.pending_manual = None;
         }
-        if command.is_some() || operation.as_ref().and_then(|a| a.manual).is_some() {
+        if let Some(manual) = command.or_else(|| operation.as_ref().and_then(|a| a.manual)) {
             self.v2
-                .discard_compaction_stop(&self.projection.branch, |_| true);
+                .retire_compaction_stops_through(&self.projection.branch, manual);
         }
         operation.is_some()
     }
@@ -960,7 +960,7 @@ impl Session {
                 activity.interrupted = false;
                 projection.turn = Some(d.turn_id.clone());
                 self.v2
-                    .discard_compaction_stop(&projection.branch, |_| true);
+                    .retire_compaction_stops_through(&projection.branch, event.sequence);
             }
             EventContent::StopInterrupt if projection.turn.is_some() => {
                 activity.interrupted = true;
