@@ -46,6 +46,7 @@ pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(45);
 
 const DECISION_CONFIDENCE_THRESHOLD: f64 = 0.85;
 const MAX_USER_INPUTS_BYTES: usize = 12_288;
+const MAX_USER_INPUT_ENTRY_BYTES: usize = 4_096;
 const MAX_EVIDENCE_BYTES: usize = 16_384;
 const MAX_EVIDENCE_ENTRY_BYTES: usize = 2_048;
 const MAX_ACTION_ARGS_BYTES: usize = 8_192;
@@ -53,6 +54,7 @@ const MAX_HISTORY_ITEMS: usize = 12;
 const MAX_REVIEW_IMAGES: usize = 4;
 const MAX_SUMMARY_BYTES: usize = 512;
 const MAX_REASON_BYTES: usize = 1_024;
+const ITEM_SEPARATOR: &str = "\n---\n";
 
 const REVIEWER_SYSTEM_PROMPT: &str = "\
 You are Dim's single-shot approval reviewer. Evaluate ONE pending tool action against the frozen snapshot before it runs.\n\
@@ -1477,8 +1479,8 @@ async fn build_snapshot(
     let bounded_args = bound_text(&args_json, MAX_ACTION_ARGS_BYTES);
     let expected_hash = action_hash(call, cwd, env, args_truncated);
 
-    let user_inputs_block = join_tail_bounded(&user_inputs, MAX_USER_INPUTS_BYTES);
-    let evidence_block = join_tail_bounded(&evidence, MAX_EVIDENCE_BYTES);
+    let user_inputs_block = join_user_inputs_bounded(&user_inputs, MAX_USER_INPUTS_BYTES);
+    let evidence_block = join_evidence_bounded(&evidence, MAX_EVIDENCE_BYTES);
     let history_block = approval_history
         .into_iter()
         .rev()
@@ -1730,25 +1732,140 @@ fn tool_content_text(content: &ToolContent) -> String {
     }
 }
 
-fn join_tail_bounded(items: &[String], max_bytes: usize) -> String {
+fn omission_marker(count: usize, singular: &str, plural: &str) -> String {
+    let noun = if count == 1 { singular } else { plural };
+    format!("[... {count} earlier {noun} omitted ...]")
+}
+
+fn joined_len(items: &[&str]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    items.iter().map(|item| item.len()).sum::<usize>() + ITEM_SEPARATOR.len() * (items.len() - 1)
+}
+
+fn join_user_inputs_bounded(items: &[String], max_bytes: usize) -> String {
     if items.is_empty() {
         return "(none)".into();
     }
-    let mut selected: Vec<&str> = Vec::new();
-    let mut used = 0usize;
-    for item in items.iter().rev() {
-        let len = item.len() + usize::from(!selected.is_empty());
-        if used + len > max_bytes && !selected.is_empty() {
-            break;
-        }
-        selected.push(item.as_str());
-        used += len;
-        if used >= max_bytes {
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+    if joined_len(&refs) <= max_bytes {
+        return refs.join(ITEM_SEPARATOR);
+    }
+    if items.len() == 1 {
+        return bound_text(&items[0], max_bytes);
+    }
+    if items.len() == 2 {
+        let budget = max_bytes.saturating_sub(ITEM_SEPARATOR.len());
+        let half = budget / 2;
+        let (first, last) = if items[0].len() <= half {
+            (
+                items[0].clone(),
+                bound_text(&items[1], budget.saturating_sub(items[0].len())),
+            )
+        } else if items[1].len() <= half {
+            (
+                bound_text(&items[0], budget.saturating_sub(items[1].len())),
+                items[1].clone(),
+            )
+        } else {
+            (
+                bound_text(&items[0], half),
+                bound_text(&items[1], budget - half),
+            )
+        };
+        return format!("{first}{ITEM_SEPARATOR}{last}");
+    }
+
+    let max_marker = omission_marker(items.len() - 2, "user input", "user inputs");
+    let entry_cap = MAX_USER_INPUT_ENTRY_BYTES
+        .min(max_bytes.saturating_sub(ITEM_SEPARATOR.len() * 2 + max_marker.len()) / 2);
+    let first = bound_text(&items[0], entry_cap);
+    let last = bound_text(items.last().unwrap(), entry_cap);
+    let middle: Vec<String> = items[1..items.len() - 1]
+        .iter()
+        .map(|item| bound_text(item, entry_cap))
+        .collect();
+
+    let base = first.len() + ITEM_SEPARATOR.len() + last.len();
+    let all_middle_bytes: usize = middle
+        .iter()
+        .map(|item| item.len() + ITEM_SEPARATOR.len())
+        .sum();
+    if base + all_middle_bytes <= max_bytes {
+        let mut parts = Vec::with_capacity(items.len());
+        parts.push(first.as_str());
+        parts.extend(middle.iter().map(String::as_str));
+        parts.push(last.as_str());
+        return parts.join(ITEM_SEPARATOR);
+    }
+
+    let mut kept_middle: Vec<&str> = Vec::new();
+    let mut middle_bytes = 0usize;
+    for index in (1..middle.len()).rev() {
+        let marker_cost =
+            omission_marker(index, "user input", "user inputs").len() + ITEM_SEPARATOR.len();
+        let entry_cost = middle[index].len() + ITEM_SEPARATOR.len();
+        if base + marker_cost + middle_bytes + entry_cost <= max_bytes {
+            kept_middle.push(middle[index].as_str());
+            middle_bytes += entry_cost;
+        } else {
             break;
         }
     }
-    selected.reverse();
-    bound_text(&selected.join("\n---\n"), max_bytes)
+    kept_middle.reverse();
+    let omitted = middle.len() - kept_middle.len();
+    let marker = omission_marker(omitted, "user input", "user inputs");
+    let mut parts = Vec::with_capacity(kept_middle.len() + 3);
+    parts.push(first.as_str());
+    parts.push(marker.as_str());
+    parts.extend(kept_middle);
+    parts.push(last.as_str());
+    parts.join(ITEM_SEPARATOR)
+}
+
+fn join_evidence_bounded(items: &[String], max_bytes: usize) -> String {
+    if items.is_empty() {
+        return "(none)".into();
+    }
+    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+    if joined_len(&refs) <= max_bytes {
+        return refs.join(ITEM_SEPARATOR);
+    }
+    if items.len() == 1 {
+        return bound_text(&items[0], max_bytes);
+    }
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for index in (1..items.len()).rev() {
+        let item = items[index].as_str();
+        let marker_cost = omission_marker(index, "evidence entry", "evidence entries").len()
+            + ITEM_SEPARATOR.len();
+        let sep = if kept.is_empty() {
+            0
+        } else {
+            ITEM_SEPARATOR.len()
+        };
+        if marker_cost + used + sep + item.len() <= max_bytes {
+            kept.push(item);
+            used += sep + item.len();
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        let marker = omission_marker(items.len() - 1, "evidence entry", "evidence entries");
+        let remaining = max_bytes.saturating_sub(marker.len() + ITEM_SEPARATOR.len());
+        return format!(
+            "{marker}{ITEM_SEPARATOR}{}",
+            bound_text(items.last().unwrap(), remaining)
+        );
+    }
+    kept.reverse();
+    let omitted = items.len() - kept.len();
+    let marker = omission_marker(omitted, "evidence entry", "evidence entries");
+    format!("{marker}{ITEM_SEPARATOR}{}", kept.join(ITEM_SEPARATOR))
 }
 
 fn bound_text(text: &str, max_bytes: usize) -> String {
