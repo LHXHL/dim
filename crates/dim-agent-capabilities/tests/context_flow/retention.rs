@@ -194,7 +194,7 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
         Arc::new(EchoModel),
         HistoryRenderer::default(),
         Context {
-            threshold: Some(3_600.),
+            threshold: Some(3_300.),
             ..Context::default()
         },
     ))
@@ -207,7 +207,7 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
     session
         .input(
             InputMessageData {
-                blocks: vec![context_block::raw("k".repeat(900), Some("state".into()))],
+                blocks: vec![context_block::raw("k".repeat(200), Some("state".into()))],
                 ..InputMessageData::text("x".repeat(1_200), Some(InputMode::Queue))
             },
             "main",
@@ -279,24 +279,42 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
             .unwrap()
             .contains("<dim-summary>")
     );
+    let MessageContent::Text(reply) = &request
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap()
+        .content
+    else {
+        panic!("expected a shortened reply")
+    };
+    let id = reply
+        .rsplit_once("[event ")
+        .unwrap()
+        .1
+        .strip_suffix(']')
+        .unwrap();
+    let result =
+        dim_agent_capabilities::agent_loop::narrative::recall::testing::Narrative::new(&events)
+            .answer(
+                "later",
+                serde_json::json!({"open": id}).as_object().unwrap(),
+            );
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(matches!(result.content, ToolContent::Text(text) if text.contains(&"x".repeat(1200))));
+    assert_eq!(*request.messages[3], handoff());
     assert!(
-        serde_json::to_string(&request.messages[2])
-            .unwrap()
-            .contains("[event "),
-        "the preceding reply is shortened before the latest input"
-    );
-    assert!(
-        !serde_json::to_string(&request.messages[2])
+        !serde_json::to_string(&request.messages[1])
             .unwrap()
             .contains("kkkk"),
         "a keyed block is replayed from the baseline, never pinned"
     );
     assert_eq!(
         *request.messages[4],
-        Message::text(Role::User, "k".repeat(900))
+        Message::text(Role::User, "k".repeat(200))
     );
     assert_eq!(
-        *request.messages[3],
+        *request.messages[2],
         Message::text(Role::User, "z".repeat(800))
     );
     agent.close().await.unwrap();

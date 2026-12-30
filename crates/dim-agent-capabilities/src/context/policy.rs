@@ -79,7 +79,7 @@ fn rising_chain(
     }
 }
 
-const HANDOFF: &str = "Retained user messages quote the user. Missing replies do not imply unfinished work. Check the summary and recent conversation for completed work. Trust recent messages and the workspace over the summary. Follow the latest user request. Verify progress before resuming to avoid repeating work.";
+const HANDOFF: &str = "<dim-handoff>Retained operator messages quote the user. Missing replies do not imply unfinished work. Check the summary and recent conversation for completed work. Trust recent messages and the workspace over the summary. Follow the latest user request. Verify progress before resuming to avoid repeating work.</dim-handoff>";
 
 const RETAINED_SHARE: f64 = 0.25;
 
@@ -331,7 +331,10 @@ impl Pass<'_> {
                     "Compaction cut is outside the fixed context history."
                 }
             })?;
-        if !cut.within_limit {
+        if !cut.within_limit
+            && (self.cuts.iter().any(|other| other.within_limit)
+                || (!self.rule.recovery && cut.entry == self.history.len()))
+        {
             return Err("Compaction cut lies inside the retained tail.");
         }
         let kept = self.offset + cut.entry;
@@ -339,10 +342,12 @@ impl Pass<'_> {
             messages,
             ids,
             digest,
-        } = self.rule.retained(kept);
+        } = self
+            .rule
+            .retained(kept, self.rule.tokens(&strategy_messages));
         let parts = ReplacementParts {
             strategy: strategy_messages.len() as u64,
-            digest: (messages.len() - ids.len()) as u64,
+            digest: (messages.len() - ids.len() - 1) as u64,
         };
         let mut replacement = strategy_messages;
         replacement.extend(messages);
@@ -444,9 +449,8 @@ impl ContextPolicy {
             if index >= first {
                 return history.get(index - first)?.input_id.clone();
             }
-            let (ids, replacement) = saved_pins(context.compaction()?)?;
-            ids.get(index.checked_sub(replacement.len().checked_sub(ids.len())?)?)
-                .cloned()
+            let (ids, _, offset) = saved_pins(context.compaction()?)?;
+            ids.get(index.checked_sub(offset)?).cloned()
         });
         let mut reused = None;
         let mut reused_compaction = None;
@@ -486,7 +490,7 @@ impl ContextPolicy {
                     reused_compaction
                         .as_ref()
                         .and_then(saved_pins)
-                        .map_or(&[], |(ids, _)| ids),
+                        .map_or((&[], 0), |(ids, _, offset)| (ids, offset)),
                     &checkpoint.context_baseline,
                     &history,
                 );
@@ -1145,14 +1149,13 @@ impl ContextPolicy {
     ) -> Result<Compacted, HostError> {
         let started = Instant::now();
         let order = self.cut_order(view, model.as_ref()).await?;
-        let manual = step.trigger == CompactionTrigger::Manual;
         let budget = crate::context::summary_strategy::shaping_budget(
             step.trigger,
             step.provider_budget.as_ref(),
             model.as_ref(),
             &view.prepared,
         );
-        let rule = Retention::new(self, view, model.as_ref(), manual, &order, budget).await?;
+        let rule = Retention::new(self, view, model.as_ref(), &step, &order, budget).await?;
         let replacement_size = rule.summary_estimate;
         let mut cuts = legal_cuts(&order, &view.history);
         let limit = rule.limit(&view.history, &cuts, replacement_size);
@@ -1200,7 +1203,18 @@ impl ContextPolicy {
         };
         let first_input = input(
             view.history.clone(),
-            view.checkpoint.clone(),
+            view.checkpoint.clone().map(|mut checkpoint| {
+                if let Some((ids, _, offset)) = view
+                    .reused_compaction
+                    .as_ref()
+                    .or_else(|| view.context.compaction())
+                    .and_then(saved_pins)
+                    && checkpoint.replacement.len() == offset + ids.len() + 1
+                {
+                    checkpoint.replacement = checkpoint.replacement[..offset + ids.len()].into();
+                }
+                checkpoint
+            }),
             limit_from.clone(),
             cuts.clone(),
             None,
@@ -1309,7 +1323,8 @@ impl ContextPolicy {
                 match redo {
                     None => completed(composed, diagnostics, limit_from),
                     Some(redo) => {
-                        let redo_limit = Some(redo.cuts[redo.limit].retain_from.clone());
+                        let redo_limit =
+                            redo.limit.map(|index| redo.cuts[index].retain_from.clone());
                         let second = self
                             .pass(
                                 &Pass {
@@ -1322,7 +1337,9 @@ impl ContextPolicy {
                                     redo.history.clone(),
                                     Some(CompactionCheckpoint {
                                         retain_from: composed.retain_from.clone(),
-                                        replacement: composed.replacement.clone().into(),
+                                        replacement: composed.replacement
+                                            [..composed.replacement.len() - 1]
+                                            .into(),
                                         context_baseline: composed.baseline.clone(),
                                         replacement_parts: Some(composed.parts),
                                     }),
@@ -1589,7 +1606,7 @@ impl View {
             self.prefix_len,
             replacement,
             self.operator_id.as_deref(),
-            ids,
+            (ids, replacement.len() - ids.len() - 1),
             baseline,
             &self.history[kept..],
         );
@@ -1615,7 +1632,7 @@ fn project(
     prefix_len: usize,
     replacement: &[Message],
     operator_id: Option<&str>,
-    ids: &[String],
+    (ids, offset): (&[String], usize),
     baseline: &[ContextBaselineEntry],
     kept: &[HistoryEntry],
 ) -> Arc<ModelRequest> {
@@ -1628,7 +1645,7 @@ fn project(
             } else {
                 let id = operator_id?;
                 let position = ids.iter().rposition(|pin| pin == id)?;
-                Some(replacement.len().checked_sub(ids.len())? + position)
+                Some(offset + position)
             }
         });
         metadata.turn_input = Some(TurnInput::from(operator));
@@ -1749,16 +1766,22 @@ fn message_text(message: &Message) -> String {
     }
 }
 
-fn saved_pins(data: &ContextCompactionData) -> Option<(&[String], &[Message])> {
+pub(crate) fn saved_pins(data: &ContextCompactionData) -> Option<(&[String], &[Message], usize)> {
     let ContextCompactionResult::Completed {
         replacement,
-        pinned_inputs: Some(ids),
+        pinned_inputs,
+        replacement_parts,
         ..
     } = &data.outcome
     else {
         return None;
     };
-    Some((ids, replacement))
+    let ids = pinned_inputs.as_deref().unwrap_or_default();
+    let offset = replacement_parts.map_or_else(
+        || replacement.len() - ids.len(),
+        |parts| (parts.strategy + parts.digest) as usize,
+    );
+    Some((ids, &replacement[offset..offset + ids.len()], offset))
 }
 
 fn prior_pins(view: &View) -> impl Iterator<Item = (&str, &Message)> {
@@ -1767,16 +1790,14 @@ fn prior_pins(view: &View) -> impl Iterator<Item = (&str, &Message)> {
         .or_else(|| view.context.compaction())
         .and_then(saved_pins)
         .into_iter()
-        .flat_map(|(ids, replacement)| {
-            let offset = replacement.len().saturating_sub(ids.len());
-            ids.iter().map(String::as_str).zip(&replacement[offset..])
-        })
+        .flat_map(|(ids, messages, _)| ids.iter().map(String::as_str).zip(messages))
 }
 
 struct Retention<'a> {
     view: &'a View,
     model: &'a dyn ContextModel,
     manual: bool,
+    recovery: bool,
     order: &'a CutOrder,
     budget: f64,
     empty: f64,
@@ -1791,7 +1812,7 @@ impl<'a> Retention<'a> {
         policy: &ContextPolicy,
         view: &'a View,
         model: &'a dyn ContextModel,
-        manual: bool,
+        step: &CompactionStep,
         order: &'a CutOrder,
         budget: f64,
     ) -> Result<Self, HostError> {
@@ -1802,6 +1823,26 @@ impl<'a> Retention<'a> {
                 ids.push(id);
             }
         }
+        let mut latest = view
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| {
+                if entry.message.role != Role::Assistant || entry.tool_context {
+                    return None;
+                }
+                let text = message_text(&entry.message);
+                (!text.is_empty()).then(|| Pin {
+                    entry: index + 1,
+                    id: entry.event_id.clone(),
+                    message: Message::text(Role::Assistant, text),
+                })
+            });
+        if let Some(reply) = &latest {
+            ids.push(&reply.id);
+        }
+        let mut reply_request = None;
         let mut tools = HashMap::new();
         for (index, entry) in view.history.iter().enumerate() {
             if entry.operator
@@ -1847,6 +1888,16 @@ impl<'a> Retention<'a> {
                 unreachable!("event selection returns events")
             };
             for row in events {
+                if latest
+                    .as_ref()
+                    .is_some_and(|reply| reply.id == row.event.id)
+                {
+                    reply_request = match &row.event.kind {
+                        EventKind::ModelOutputEnd(data) => Some(data.request_id.clone()),
+                        EventKind::ToolResult(data) => Some(data.request_id.clone()),
+                        _ => None,
+                    };
+                }
                 match &row.event.kind {
                     EventKind::InputMessage(input) => {
                         if let Some(message) = input.user.as_ref().and_then(operator_message) {
@@ -1864,23 +1915,37 @@ impl<'a> Retention<'a> {
                 }
             }
         }
+        if let (Some(reply), Some(request)) = (&mut latest, reply_request) {
+            let query = newest_chain(
+                Some("step/model-start"),
+                view.through,
+                Some(QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "data.request_id".into(),
+                    },
+                    values: vec![request.into()],
+                }),
+                QuerySelect::Fields {
+                    fields: vec!["id".into()],
+                },
+            );
+            let QueryOutput::Rows { rows } = policy
+                .timeline
+                .query(query)
+                .await
+                .map_err(|e| HostError::failed(e.to_string()))?
+                .result
+            else {
+                unreachable!("model start id")
+            };
+            if let Some(QueryValue::Value {
+                value: serde_json::Value::String(id),
+            }) = rows.first().and_then(|row| row.values.first())
+            {
+                reply.id.clone_from(id);
+            }
+        }
         effects.sort_by_key(|(entry, _)| *entry);
-        let latest = view
-            .history
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, entry)| {
-                if entry.message.role != Role::Assistant || entry.tool_context {
-                    return None;
-                }
-                let text = message_text(&entry.message);
-                (!text.is_empty()).then(|| Pin {
-                    entry: index + 1,
-                    id: entry.event_id.clone(),
-                    message: Message::text(Role::Assistant, text),
-                })
-            });
         let mut pins = Vec::new();
         for (id, message) in prior_pins(view) {
             let saved = match message.role {
@@ -1915,7 +1980,8 @@ impl<'a> Retention<'a> {
         Ok(Self {
             view,
             model,
-            manual,
+            manual: step.trigger == CompactionTrigger::Manual,
+            recovery: step.provider_budget.is_some(),
             order,
             budget,
             empty,
@@ -1973,18 +2039,18 @@ impl<'a> Retention<'a> {
         Some(build(low))
     }
 
-    fn retained(&self, kept: usize) -> Retained {
+    fn retained(&self, kept: usize, summary_size: f64) -> Retained {
         let (digest, note) = self.digest(kept);
         let mut messages = Vec::new();
         messages.extend(note);
         messages.push(Message::text(Role::User, HANDOFF));
-        let first_pin = messages.len();
+        let first_pin = messages.len() - 1;
         let mut ids = Vec::new();
         let frame = self
             .view
             .compacted(
                 self.model,
-                self.view.history.len(),
+                kept,
                 &messages,
                 &[],
                 &self.view.history[kept - 1].baseline,
@@ -1992,24 +2058,15 @@ impl<'a> Retention<'a> {
             .1;
         let limit = (RETAINED_SHARE * self.budget)
             .min(32_000.)
-            .min(input_budget(self.model) - frame - self.summary_estimate);
+            .min(input_budget(self.model) - frame - summary_size);
         let mut remaining = limit;
         let pins = &self.pins[..self.pins.partition_point(|p| p.entry <= kept)];
-        let next = self.view.history[kept - 1]
-            .baseline
-            .first()
-            .map(|b| &b.message)
-            .or_else(|| self.view.history.get(kept).map(|e| &e.message))
-            .or_else(|| self.view.request.messages.get(self.view.prefix_len));
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
-            if reply && ids.is_empty() && next.is_some_and(|m| m.role == Role::Assistant) {
-                continue;
-            }
             let cost = self.cost(&pin.message);
             let share = if reply && ids.is_empty() && pins.len() > 1 {
                 let user = self.cost(&pins[pins.len() - 2].message);
-                remaining - user.min(limit / 2.)
+                remaining - user
             } else {
                 remaining
             };
@@ -2098,7 +2155,7 @@ impl<'a> Retention<'a> {
     }
 
     fn planned(&self, kept: usize, replacement_size: f64) -> f64 {
-        let retained = self.retained(kept);
+        let retained = self.retained(kept, replacement_size);
         self.view
             .compacted(
                 self.model,
@@ -2135,23 +2192,29 @@ impl<'a> Retention<'a> {
                         <= BOUND_SHARE * self.budget)
                     .then_some(i)
             })
-            .or_else(|| cuts.len().checked_sub(1))
     }
 }
 
 struct Replan {
     history: Vec<HistoryEntry>,
     cuts: Vec<CompactionCut>,
-    limit: usize,
+    limit: Option<usize>,
 }
 
 fn replanned(rule: &Retention<'_>, first: &Composed) -> Option<Replan> {
     let history = &rule.view.history[first.kept..];
     let mut cuts = legal_cuts(rule.order, history);
     let strategy = first.parts.strategy as usize;
-    let limit = rule.limit(history, &cuts, rule.tokens(&first.replacement[..strategy]))?;
-    for cut in &mut cuts[..=limit] {
-        cut.within_limit = true;
+    let limit = rule.limit(history, &cuts, rule.tokens(&first.replacement[..strategy]));
+    if let Some(index) = limit {
+        for cut in &mut cuts[..=index] {
+            cut.within_limit = true;
+        }
+    } else if !cuts
+        .iter()
+        .any(|cut| rule.recovery || cut.entry < history.len())
+    {
+        return None;
     }
     Some(Replan {
         history: history.to_vec(),
@@ -2215,11 +2278,17 @@ fn resident_parts(
         ),
         (
             InsufficientSpacePartName::Digest,
-            count(replacement[strategy..after_digest].to_vec()) - base,
+            count(
+                replacement[strategy..after_digest]
+                    .iter()
+                    .chain(replacement.last())
+                    .cloned()
+                    .collect(),
+            ) - base,
         ),
         (
             InsufficientSpacePartName::PinnedInputs,
-            count(replacement[after_digest..].to_vec()) - base,
+            count(replacement[after_digest..replacement.len() - 1].to_vec()) - base,
         ),
     ]
 }

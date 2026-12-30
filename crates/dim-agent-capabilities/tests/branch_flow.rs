@@ -110,19 +110,6 @@ impl ModelDriver for FlowModel {
             && messages[end - 1].role == Role::User
             && said(&messages[end - 1]).starts_with("tool:");
         let current = command && Some(end - 1) == request.operator_message();
-        if current
-            && messages[..end - 1]
-                .iter()
-                .all(|message| matches!(message.content, MessageContent::Text(_)))
-            && messages.first().is_some_and(|message| {
-                let text = said(message);
-                text.starts_with("<dim-summary>") && text.contains(ANSWERED_OPERATOR)
-            })
-        {
-            let mut echo = (*request).clone();
-            echo.messages.truncate(1);
-            return EchoModel.invoke(Arc::new(echo), connection, cancel);
-        }
         if !current {
             return EchoModel.invoke(request, connection, cancel);
         }

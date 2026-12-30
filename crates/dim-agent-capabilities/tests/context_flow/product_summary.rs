@@ -1227,7 +1227,7 @@ async fn a_second_compaction_carries_the_previous_summary_and_pins_only() {
         request.messages
     );
     assert!(
-        system.contains(SUMMARY_ENTRY),
+        system.contains(SUMMARY_ENTRY) && system.contains("<dim-handoff>"),
         "the request explains the summary it carries: {system}"
     );
     session
@@ -1731,7 +1731,7 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         .expect("the first compaction completed");
     assert_eq!(
         digest.0.map(|parts| parts.digest),
-        Some(2),
+        Some(1),
         "the first replacement carries a digest and a handoff"
     );
     assert!(

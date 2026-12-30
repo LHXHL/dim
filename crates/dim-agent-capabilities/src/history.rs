@@ -889,29 +889,19 @@ impl StreamedContext {
         if data.turn_id.as_deref() != Some(turn_id) {
             return Ok(None);
         }
-        let ContextCompactionResult::Completed {
-            replacement,
-            pinned_inputs: Some(ids),
-            ..
-        } = &data.outcome
-        else {
+        let Some((ids, messages, offset)) = crate::context::policy::saved_pins(data) else {
             return Ok(None);
         };
-        let Some(offset) = replacement.len().checked_sub(ids.len()) else {
-            return Ok(None);
-        };
-        let has_image = replacement[offset..]
-            .iter()
-            .any(|message| match &message.content {
-                MessageContent::Parts(parts) => parts
-                    .iter()
-                    .any(|part| matches!(part, MessagePart::Image { .. })),
-                MessageContent::Text(_) => false,
-            });
+        let has_image = messages.iter().any(|message| match &message.content {
+            MessageContent::Parts(parts) => parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Image { .. })),
+            MessageContent::Text(_) => false,
+        });
         if !has_image {
             return Ok(None);
         }
-        let mut end = replacement.len();
+        let mut end = offset + ids.len();
         for group in ids.chunk_by(|a, b| a == b).rev() {
             let mut query = chain_by_id(&group[0], through, QuerySelect::Exists);
             query.page = None;

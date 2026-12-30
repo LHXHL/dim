@@ -179,7 +179,7 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
     assert_eq!(replacement.len(), 3, "{replacement:?}");
     assert_eq!(replacement[0], summary_message("short"));
     assert_eq!(
-        replacement[2],
+        replacement[1],
         Message::text(Role::User, "use the tool"),
         "the running turn's input is pinned verbatim"
     );
@@ -187,7 +187,7 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 1
+            digest: 0
         })
     );
     let at = events
@@ -210,7 +210,7 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
         "the pin follows the summary"
     );
     assert_eq!(
-        call.messages[2].as_ref(),
+        call.messages[1].as_ref(),
         &Message::text(Role::User, "use the tool")
     );
     agent.close().await.unwrap();
@@ -228,12 +228,12 @@ async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
     assert_eq!(replacement.len(), 4, "{replacement:?}");
     assert_eq!(replacement[0], summary_message("short"));
     assert_eq!(
-        replacement[2],
+        replacement[1],
         Message::text(Role::User, "use the tool"),
         "the turn's first input comes first"
     );
     assert_eq!(
-        replacement[3],
+        replacement[2],
         Message::text(Role::User, "use the tool"),
         "the steer that joined the turn follows it"
     );
@@ -241,17 +241,10 @@ async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 1
+            digest: 0
         })
     );
     agent.close().await.unwrap();
-}
-
-pub(super) fn one_tool_call() -> Arc<dyn ModelDriver> {
-    Arc::new(WaitOnInput {
-        text: "y".repeat(1_000),
-        ..Default::default()
-    })
 }
 
 #[derive(Default)]
@@ -380,6 +373,25 @@ async fn a_queued_input_consumed_at_the_next_turns_start_is_pinned() {
             .all(|event| !matches!(event.kind, EventKind::InputMessage(_))),
         "the queued input's message precedes the turn's start"
     );
+    let first = &replacements(&events)[0];
+    assert_eq!(
+        first,
+        &[
+            summary_message("short"),
+            Message::text(Role::User, "run one"),
+            Message::text(Role::Assistant, "Checking now"),
+            handoff()
+        ]
+    );
+    for event in &events {
+        if let EventKind::ModelCall(data) = &event.kind {
+            assert!(!data.request.messages.windows(2).any(|messages| {
+                messages
+                    .iter()
+                    .all(|message| message.role == Role::Assistant)
+            }));
+        }
+    }
     let pinned = replacements(&events)
         .into_iter()
         .flatten()
@@ -418,8 +430,8 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
         replacement,
         vec![
             summary_message("short"),
-            handoff(),
             Message::text(Role::User, "use the tool"),
+            handoff(),
         ],
         "the input before the cut is pinned; the steer at it is not"
     );
@@ -427,7 +439,7 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 1
+            digest: 0
         })
     );
     let at = events
@@ -502,10 +514,10 @@ async fn an_idle_compaction_keeps_earlier_requests_and_the_complete_latest_turn(
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 1
+            digest: 0
         })
     );
-    let pin = text(&replacement[2..]);
+    let pin = text(&replacement[1..replacement.len() - 1]);
     assert!(pin.contains("xxx") && pin.contains("[input "));
     let projected = super::manual_compaction::projected(&session, "main").await;
     assert_eq!(&projected[..3], replacement);
@@ -619,7 +631,7 @@ fn text(messages: &[Message]) -> String {
     serde_json::to_string(messages).unwrap()
 }
 
-async fn until(
+pub(super) async fn until(
     session: &dim_agent_runtime::Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
@@ -710,7 +722,7 @@ async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
         .expect("the steer's pin");
     assert_eq!(
         (carried, steer),
-        (2, 3),
+        (1, 2),
         "the carried pin comes first, then the steer the turn consumed since: {second:?}"
     );
     agent.close().await.unwrap();
@@ -753,7 +765,7 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         .collect();
     assert_eq!(second.len(), 4, "{second:?}");
     assert_eq!(second[0], summary_message("short"));
-    let carried = serde_json::to_string(&second[2]).unwrap();
+    let carried = serde_json::to_string(&second[1]).unwrap();
 
     assert!(
         carried.contains(MARKED),
@@ -763,7 +775,7 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         carried.contains(&format!("[input {}]", ids[0])),
         "the carried pin names its own input: {carried}"
     );
-    assert_eq!(second[3], Message::text(Role::User, steer()));
+    assert_eq!(second[2], Message::text(Role::User, steer()));
     assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ContextCompaction(ContextCompactionData {
         outcome: ContextCompactionResult::Completed { replacement, pinned_inputs: Some(pins), .. }, ..
     }) if replacement == second && pins == &ids)));
@@ -897,8 +909,8 @@ async fn repeated_compaction_keeps_only_operator_blocks_and_the_latest_reply_in_
         };
         expected.push(Message::text(Role::Assistant, format!("Echo: {last}")));
         expected.push(Message::text(Role::User, format!("step {n}")));
-        assert_eq!(after[1], handoff());
-        assert_eq!(&after[2..], expected);
+        assert_eq!(after.last(), Some(&handoff()));
+        assert_eq!(&after[1..after.len() - 1], expected);
         assert_eq!(
             events
                 .iter()
@@ -981,7 +993,7 @@ async fn planning_counts_cross_turn_inputs_at_both_window_sizes() {
         assert_eq!(diagnostics.model_call_count, 1);
         assert!(diagnostics.estimated_output_tokens.unwrap() <= context.compaction_budget() / 2.);
         let parts = parts.unwrap();
-        let kept = &replacement[(parts.strategy + parts.digest) as usize..];
+        let kept = &replacement[(parts.strategy + parts.digest) as usize..replacement.len() - 1];
         assert_eq!(kept.last(), Some(&Message::text(Role::User, tail)));
         let tokens = context.count_tokens(&ModelRequest::new("", "", kept.to_vec())) - 2.;
         assert!(tokens <= limit && tokens > limit - 16., "{tokens}");
@@ -1034,6 +1046,7 @@ async fn a_compacted_image_from_an_earlier_turn_is_not_the_current_input() {
         .push(ContentBlock::Text {
             text: "<dim-skill>extra</dim-skill>".into(),
         });
+    original.web_search = Some(true);
     for current in [false, true] {
         let session = agent
             .create_session(
@@ -1080,6 +1093,16 @@ async fn a_compacted_image_from_an_earlier_turn_is_not_the_current_input() {
             })
             .unwrap();
         for request in [sent, next] {
+            assert_eq!(
+                request.metadata.as_ref().unwrap().web_search,
+                current.then_some(true)
+            );
+            assert!(
+                !request
+                    .messages
+                    .windows(2)
+                    .any(|pair| pair.iter().all(|m| m.role == Role::Assistant))
+            );
             let input = request.metadata.as_ref().unwrap().turn_input;
             if current {
                 let Some(TurnInput::Operator(index)) = input else {
@@ -1132,4 +1155,132 @@ async fn an_automatic_cut_with_no_gain_after_retention_skips_the_summary() {
     assert_eq!(projected[0], Message::text(Role::User, input));
     assert!(!projected.contains(&handoff()));
     agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn over_half_resident_preserves_the_last_tool_pair() {
+    let context = Context {
+        window: 32_000.,
+        output: 16_000.,
+        threshold: Some(12_800.),
+        ..Context::default()
+    };
+    let agent = MinimalHost::start(&configured(
+        Arc::new(WaitOnInput {
+            text: "proof".repeat(50),
+            ..Default::default()
+        }),
+        context,
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["wait".into()]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let mut input = InputMessageData::text("run once", Some(InputMode::Queue));
+    input.blocks = vec![
+        context_block::raw("k".repeat(8500), Some("state".into())),
+        context_block::raw("d".repeat(3800), None),
+    ];
+    session.input(input, "main").await.unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (data, _, _) = completed(&events);
+    assert_eq!(
+        match &data.outcome {
+            ContextCompactionResult::Completed { diagnostics, .. } => diagnostics.trigger,
+            _ => unreachable!(),
+        },
+        CompactionTrigger::Threshold
+    );
+    let sent = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            EventKind::ModelCall(data) => Some(&data.request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(sent.messages.last().unwrap().role, Role::ToolResult);
+    assert!(
+        serde_json::to_string(&sent.messages)
+            .unwrap()
+            .contains("proof")
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_resizes_excerpts_to_the_written_summary() {
+    for (standing, estimate, summary, latest) in [
+        (14_800, 1_600., "short", "continue".to_owned()),
+        (
+            12_000,
+            1_600.,
+            std::str::from_utf8(&[b's'; 1800]).unwrap(),
+            format!("head{}tail", "x".repeat(4200)),
+        ),
+    ] {
+        let context = Context {
+            window: 32_000.,
+            output: 16_000.,
+            threshold: Some(16_000.),
+            replacement: Some(estimate),
+            summary: Some(summary),
+            ..Context::default()
+        };
+        let agent = MinimalHost::start(&configured(Arc::new(EchoModel), context))
+            .await
+            .unwrap();
+        let session = agent
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
+        let mut input = InputMessageData::text(&latest, Some(InputMode::Queue));
+        input.blocks = vec![
+            context_block::raw("k".repeat(standing), Some("state".into())),
+            context_block::raw("d".repeat(2100), None),
+        ];
+        session.input(input, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let (data, replacement, _) = completed(&events);
+        assert_eq!(
+            match &data.outcome {
+                ContextCompactionResult::Completed { diagnostics, .. } => diagnostics.trigger,
+                _ => unreachable!(),
+            },
+            CompactionTrigger::ProviderOutputBudgetExhausted
+        );
+        let pins = text(&replacement);
+        if latest == "continue" {
+            assert!(replacement.contains(&Message::text(Role::User, latest)));
+        } else {
+            assert!(
+                pins.contains("head")
+                    && pins.contains("tail")
+                    && pins.contains(&format!("[input {}]", queued(&events, &latest)))
+            );
+        }
+        let sent = events
+            .iter()
+            .find_map(|e| match &e.kind {
+                EventKind::ModelCall(data) => Some(&data.request),
+                _ => None,
+            })
+            .expect("the recovered request was sent");
+        assert!(context.count_tokens(sent) <= 16_000.);
+        agent.close().await.unwrap();
+    }
 }

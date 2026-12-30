@@ -64,9 +64,9 @@ async fn snapshot_codecs_preserve_completed_compaction_even_when_saving_fails() 
                     ..
                 },
             ] if replacement.len() == 3
-                && replacement[1] == handoff()
+                && replacement[2] == handoff()
                 && replacement[0] == dim_agent_capabilities::history::summary_message("short")
-                && *replacement_parts == Some(ReplacementParts { strategy: 1, digest: 1 })));
+                && *replacement_parts == Some(ReplacementParts { strategy: 1, digest: 0 })));
         let saved = store
             .latest_snapshot(
                 &TimelineKey {

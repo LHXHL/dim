@@ -112,11 +112,13 @@ impl ModelDriver for ToolOnRequest {
         let asks = matches!(&request.messages.last().unwrap().content,
             MessageContent::Text(text) if text == "use the tool");
         Box::pin(async move {
-            if !asks || !self.hold.swap(false, Ordering::SeqCst) {
+            if !asks {
                 return EchoModel.invoke(request, connection, cancel).await;
             }
-            self.entered.notify_one();
-            self.release.notified().await;
+            if self.hold.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             let text = self.text.lock().unwrap().clone();
             Ok(Box::pin(futures_util::stream::iter(vec![
                 Ok(ModelChunk::MessageStart {
@@ -747,9 +749,9 @@ async fn a_manual_compaction_with_no_turn_writes_only_its_facts() {
         .unwrap();
     assert_eq!(*request.messages[0], summary_message("short"));
     let text = serde_json::to_string(&request.messages).unwrap();
-    assert_eq!(*request.messages[1], handoff());
-    assert_eq!(*request.messages[2], Message::text(Role::User, first()));
-    assert_eq!(*request.messages[3], Message::text(Role::User, "second"));
+    assert_eq!(*request.messages[1], Message::text(Role::User, first()));
+    assert_eq!(*request.messages[2], Message::text(Role::User, "second"));
+    assert_eq!(*request.messages[3], handoff());
     assert!(text.contains("third"));
     assert!(!text.contains("Echo: first") && !text.contains("Echo: second"));
     assert_paired(&events);
@@ -1026,17 +1028,17 @@ async fn a_manual_compaction_inside_a_turn_runs_at_the_next_step_boundary() {
     assert_eq!(*request.messages[0], summary_message("short"));
     let text = serde_json::to_string(&request.messages).unwrap();
     assert!(text.contains("tool output"));
-    assert_eq!(*request.messages[1], handoff());
-    assert_eq!(*request.messages[2], Message::text(Role::User, first()));
-    assert_eq!(*request.messages[3], Message::text(Role::User, "second"));
+    assert_eq!(*request.messages[1], Message::text(Role::User, first()));
+    assert_eq!(*request.messages[2], Message::text(Role::User, "second"));
     assert_eq!(
-        *request.messages[4],
+        *request.messages[3],
         Message::text(Role::Assistant, "Echo: second")
     );
     assert_eq!(
-        *request.messages[5],
+        *request.messages[4],
         Message::text(Role::User, "use the tool")
     );
+    assert_eq!(*request.messages[5], handoff());
     assert_eq!(
         events
             .iter()
