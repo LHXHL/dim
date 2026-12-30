@@ -1,8 +1,10 @@
+mod running;
+
 use crate::{
     context::usage::Estimate,
     history::{
         HistoryEntry, HistoryRenderer, chain_by_id, context_compaction, context_configuration,
-        digest_message, truncate_middle, user_message,
+        digest_with_running, truncate_middle, user_message,
     },
     host::*,
 };
@@ -1780,6 +1782,7 @@ struct Retention<'a> {
     summary_estimate: f64,
     pins: Vec<Pin>,
     effects: Vec<(usize, ToolEffect)>,
+    running: running::Running,
 }
 
 impl<'a> Retention<'a> {
@@ -1918,6 +1921,7 @@ impl<'a> Retention<'a> {
             summary_estimate: policy.strategy.replacement_size(model, budget),
             pins,
             effects,
+            running: running::Running::read(&policy.timeline, view.through).await?,
         })
     }
 
@@ -1969,12 +1973,11 @@ impl<'a> Retention<'a> {
     }
 
     fn retained(&self, kept: usize) -> Retained {
-        let mut result = Retained::default();
-        result.digest = self.digest(kept);
-        let digest = result
-            .digest
-            .as_ref()
-            .map(|digest| digest_message(&digest.entries, digest.dropped));
+        let (entries, digest) = self.digest(kept);
+        let mut result = Retained {
+            digest: entries,
+            ..Default::default()
+        };
         let frame = self
             .view
             .compacted(
@@ -2037,7 +2040,7 @@ impl<'a> Retention<'a> {
         result
     }
 
-    fn digest(&self, kept: usize) -> Option<DigestEntries> {
+    fn digest(&self, kept: usize) -> (Option<DigestEntries>, Option<Message>) {
         let previous = self
             .view
             .reused_compaction
@@ -2055,23 +2058,43 @@ impl<'a> Retention<'a> {
             entries.retain(|existing| digest_key(existing) != digest_key(effect));
             entries.push(effect.clone());
         }
+        let mut running = self.running.lines(false);
+        if !dropped && entries.is_empty() && running.is_empty() {
+            return (None, None);
+        }
+        let render = |entries: &[ToolEffect], dropped, running: &[String]| {
+            digest_with_running(
+                entries.iter().filter(|entry| !self.running.covers(entry)),
+                dropped,
+                running,
+            )
+        };
         let limit = DIGEST_SHARE * self.budget;
-        let count =
-            |entries: &[ToolEffect], dropped| self.tokens(&[digest_message(entries, dropped)]);
-        if (dropped || !entries.is_empty()) && count(&entries, dropped) > limit {
-            dropped = true;
-            let (mut low, mut high) = (0, entries.len());
+        if !running.is_empty() && self.cost(&render(&[], false, &running)) > limit {
+            running = self.running.lines(true);
+        }
+        if self.cost(&render(&entries, dropped, &running)) > limit {
+            let (mut low, mut high) = (0, entries.len() + running.len());
             while low < high {
                 let middle = low + (high - low) / 2;
-                if count(&entries[middle..], true) <= limit {
+                let suffix = render(
+                    &entries[middle.min(entries.len())..],
+                    true,
+                    &running[middle.saturating_sub(entries.len())..],
+                );
+                if self.cost(&suffix) <= limit {
                     high = middle;
                 } else {
                     low = middle + 1;
                 }
             }
-            entries = entries.split_off(low);
+            running.drain(..low.saturating_sub(entries.len()));
+            entries.drain(..low.min(entries.len()));
+            dropped = true;
         }
-        (dropped || !entries.is_empty()).then_some(DigestEntries { entries, dropped })
+        let message = render(&entries, dropped, &running);
+        let record = (dropped || !entries.is_empty()).then_some(DigestEntries { entries, dropped });
+        (record, Some(message))
     }
 
     fn planned(&self, kept: usize, replacement_size: f64) -> f64 {

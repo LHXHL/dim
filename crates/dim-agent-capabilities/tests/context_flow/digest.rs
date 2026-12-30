@@ -983,3 +983,171 @@ async fn the_digest_bound_scales_with_the_compaction_budget() {
     assert!(!entries.entries.is_empty(), "the newest entries stand");
     agent.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_updates() {
+    let script = Arc::new(Script::default());
+    let (agent, session) = effects_session(script.clone(), facts(32_000.)).await;
+    let line = session.line_of("main").unwrap();
+    let timeline = line.timeline();
+    let append = |kind: EventKind| timeline.append(kind.into()).unwrap();
+    let start = |id: &str| {
+        append(EventKind::ExecStarted(ExecStartedData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            call_id: id.into(),
+            task_id: id.into(),
+            description: "build".into(),
+            title: None,
+            output_path: format!("logs/{id}"),
+            env: Some("remote".into()),
+        }))
+    };
+    let delegate = |name: &str| {
+        append(EventKind::CollaborationRequest(CollaborationRequestData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            call_id: name.into(),
+            target: CollaborationTarget::Agent {
+                agent_id: name.into(),
+            },
+            prompt: "check".into(),
+            title: None,
+        }))
+    };
+    start("before-fork");
+    delegate("before-fork");
+    append(EventKind::SessionForked(SessionForkedData {}));
+    start("live");
+    let pending = delegate("pending");
+    let request = delegate("check");
+    append(EventKind::CollaborationDelivered(
+        CollaborationDeliveredData {
+            op_event_id: request.id.clone(),
+            delivery: CollaborationDelivery::Ok {
+                agent_id: "check".into(),
+                session_id: "s-41".into(),
+                input_event_id: None,
+                outcome: None,
+            },
+        },
+    ));
+    let failed = delegate("failed");
+    append(EventKind::CollaborationDelivered(
+        CollaborationDeliveredData {
+            op_event_id: failed.id.clone(),
+            delivery: CollaborationDelivery::Error {
+                error: CollaborationErrorCode::Busy,
+            },
+        },
+    ));
+    turn(
+        &script,
+        &session,
+        &"x".repeat(10_000),
+        vec![
+            Step::Calls(vec![(
+                "declare",
+                json!({"effects":[{"kind":"commandRun","command":"build\ntest"}]}),
+            )]),
+            Step::Says("done"),
+        ],
+    )
+    .await;
+    turn(&script, &session, "next", vec![Step::Says("ok")]).await;
+    let (command, events) = compact_now(&session).await;
+    let (_, entries, replacement) = parts(&completed(&events, command));
+    let digest = text(&replacement[1]);
+    assert!(
+        digest.contains("taskId=live")
+            && digest.contains("output=logs/live")
+            && digest.contains("env=remote"),
+        "{digest}"
+    );
+    assert!(digest.contains("agentId=check sessionId=s-41"), "{digest}");
+    assert!(
+        !digest.contains("before-fork")
+            && !digest.contains("failed")
+            && !digest.contains("exit not observed")
+    );
+    assert!(digest.contains("Later messages"));
+    assert!(digest.contains(&format!("agentId=pending requestId={}", pending.id)));
+    append(EventKind::CollaborationDelivered(
+        CollaborationDeliveredData {
+            op_event_id: pending.id.clone(),
+            delivery: CollaborationDelivery::Error {
+                error: CollaborationErrorCode::Busy,
+            },
+        },
+    ));
+    assert!(
+        entries
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| matches!(entry, ToolEffect::CommandRun { .. }))
+    );
+    append(EventKind::ExecEnded(ExecEndedData {
+        task_id: "live".into(),
+        status: ExecStatus::Completed,
+        result: ToolResult::text("ok"),
+    }));
+    append(EventKind::CollaborationResult(CollaborationResultData {
+        request_event_id: request.id.clone(),
+        agent_id: "check".into(),
+        session_id: "s-41".into(),
+        last_turn_id: None,
+        text: "finished".into(),
+        outcome: CollaborationOutcome::Completed,
+    }));
+    let notice = r#"<dim-notification task="live">completed</dim-notification>"#;
+    script.push(vec![Step::Says("ack")]);
+    session
+        .input(
+            InputMessageData {
+                blocks: vec![dim_agent_capabilities::context::block::raw(
+                    notice.into(),
+                    None,
+                )],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let projected = super::manual_compaction::projected(&session, "main").await;
+    assert_eq!(&projected[1], &replacement[1]);
+    assert!(projected[2..].contains(&Message::text(Role::User, notice)));
+    turn(
+        &script,
+        &session,
+        &"y".repeat(10_000),
+        vec![Step::Says("done")],
+    )
+    .await;
+    turn(&script, &session, "next", vec![Step::Says("ok")]).await;
+    let (command, events) = compact_now(&session).await;
+    let (_, _, replacement) = parts(&completed(&events, command));
+    assert!(!text(&replacement[1]).contains("taskId="));
+    assert!(!text(&replacement[1]).contains("agentId="));
+    start("before-import");
+    delegate("before-import");
+    append(EventKind::Extension(
+        ExtensionEvent::new("import", "imported", json!({})).unwrap(),
+    ));
+    start("after-import");
+    turn(
+        &script,
+        &session,
+        &"z".repeat(10_000),
+        vec![Step::Says("done")],
+    )
+    .await;
+    turn(&script, &session, "next", vec![Step::Says("ok")]).await;
+    let (command, events) = compact_now(&session).await;
+    let (_, _, replacement) = parts(&completed(&events, command));
+    assert!(!text(&replacement[1]).contains("before-import"));
+    assert!(text(&replacement[1]).contains("taskId=after-import"));
+    agent.close().await.unwrap();
+}

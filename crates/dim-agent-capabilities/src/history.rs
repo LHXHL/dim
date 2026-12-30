@@ -1941,7 +1941,22 @@ pub fn summary_message(summary: &str) -> Message {
 }
 
 pub fn digest_message(entries: &[ToolEffect], dropped: bool) -> Message {
-    let mut lines: Vec<String> = entries.iter().map(digest_line).collect();
+    digest_with_running(entries.iter(), dropped, &[])
+}
+
+pub(crate) fn digest_with_running<'a>(
+    entries: impl Iterator<Item = &'a ToolEffect>,
+    dropped: bool,
+    running: &[String],
+) -> Message {
+    let mut lines = Vec::new();
+    if !running.is_empty() {
+        lines.push(
+            "Work in progress at compaction. Later messages supersede these statuses.".into(),
+        );
+        lines.extend(running.iter().map(|line| digest_text(line)));
+    }
+    lines.extend(entries.map(digest_line));
     if dropped {
         lines.push("Earlier effects are not listed.".into());
     }
@@ -1954,24 +1969,25 @@ pub fn digest_message(entries: &[ToolEffect], dropped: bool) -> Message {
     )
 }
 
-fn digest_line(entry: &ToolEffect) -> String {
-    let text = |value: &str| {
-        let mut escaped = String::with_capacity(value.len());
-        for character in value.chars() {
-            match character {
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\u{85}' => escaped.push_str("\\u0085"),
-                '\u{2028}' => escaped.push_str("\\u2028"),
-                '\u{2029}' => escaped.push_str("\\u2029"),
-                other => escaped.push(other),
-            }
+fn digest_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\u{85}' => escaped.push_str("\\u0085"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            other => escaped.push(other),
         }
-        escaped
-    };
+    }
+    escaped
+}
+
+fn digest_line(entry: &ToolEffect) -> String {
     match entry {
-        ToolEffect::FileWritten { path } => format!("wrote {}", text(path)),
+        ToolEffect::FileWritten { path } => format!("wrote {}", digest_text(path)),
         ToolEffect::CommandRun {
             command,
             exit_code,
@@ -1982,7 +1998,7 @@ fn digest_line(entry: &ToolEffect) -> String {
                 (None, Some(signal)) => format!("signal {signal}"),
                 (None, None) => "exit not observed".to_owned(),
             };
-            format!("ran {status}: {}", text(command))
+            format!("ran {status}: {}", digest_text(command))
         }
     }
 }
