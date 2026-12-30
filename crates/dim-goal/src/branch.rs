@@ -448,7 +448,7 @@ impl DynPlugin for GoalBranch {
                     "Goal".into(),
                     KEYS.iter()
                         .copied()
-                        .chain([recovery::KEY])
+                        .chain([recovery::KEY, recovery::RUN_KEY])
                         .map(str::to_owned)
                         .collect(),
                     Arc::new(move || {
@@ -501,7 +501,8 @@ enum Answers {
     },
     Conclusion(u64),
     EvaluationFailed(u64),
-    Fact,
+    Interrupt,
+    Evaluated,
 }
 
 impl Answers {
@@ -557,7 +558,7 @@ impl State {
             }
             Answers::Conclusion(evaluation) => !self.fold.conclusion_decides(after, evaluation),
             Answers::EvaluationFailed(evaluation) => !self.fold.pauses_at_failure(evaluation),
-            Answers::Fact => false,
+            Answers::Interrupt | Answers::Evaluated => false,
         }
     }
 }
@@ -787,8 +788,13 @@ impl Owner {
                         operation, objective, state, judge, None,
                     ))
                 };
-                let Some(events) =
-                    self.append_business_if_head(vec![record, trigger], business, Some(1), head)?
+                let Some(events) = self.append_business_if_head(
+                    vec![record, trigger],
+                    business,
+                    Some(1),
+                    head,
+                    None,
+                )?
                 else {
                     continue;
                 };
@@ -1030,6 +1036,7 @@ impl Owner {
         mut business: Option<recovery::BusinessState>,
         trigger: Option<usize>,
         head: u64,
+        answers: Option<Answers>,
     ) -> Result<Option<Vec<Arc<AgentEvent>>>, AgentError> {
         let admitted = if trigger.is_some() {
             Some(self.tree.line(self.branch_id.clone())?)
@@ -1062,7 +1069,7 @@ impl Owner {
         // lock held across the write.
         let mut state = self.state.lock().unwrap();
         if let Some(business) = &business
-            && let Some(stop) = state.runs.stop(business)?
+            && let Some(stop) = state.runs.stop(business, &state.fold, answers)?
         {
             drafts.insert(0, stop);
         }
@@ -1119,6 +1126,7 @@ impl Owner {
             )),
             None,
             head,
+            None,
         )?
         else {
             return Ok(());
@@ -1312,9 +1320,10 @@ impl Owner {
         };
         let turn_start = {
             let mut state = self.state.lock().unwrap();
-            state.runs.observe(event, batch_end);
-            let turn_start = state.fold.turn_start;
-            state.fold.apply(event);
+            let State { fold, runs, .. } = &mut *state;
+            let turn_start = fold.turn_start;
+            fold.apply(event);
+            runs.observe(event, batch_end, fold)?;
             if fold::is_opening(&event.kind) {
                 state.start = Some(sequence);
             }
@@ -1461,7 +1470,7 @@ impl Owner {
                     .record(
                         at,
                         Some(text::State::Paused(reason.to_owned())),
-                        Answers::Fact,
+                        Answers::Interrupt,
                     )
                     .await
                     .map(|_| ())
@@ -1612,7 +1621,7 @@ impl Owner {
             )
             .await;
             if self
-                .append_business_if_head(vec![input], Some(business), None, through)?
+                .append_business_if_head(vec![input], Some(business), None, through, Some(answers))?
                 .is_none()
             {
                 continue;
@@ -1789,7 +1798,9 @@ impl Owner {
                 .map(|request| request.summary.clone())
                 .expect("an evaluation decision names a pending request");
             let objective = state.fold.objective.clone().unwrap_or_default();
-            state.fold.start_evaluation(after);
+            let State { fold, runs, .. } = &mut *state;
+            runs.evaluating(fold.turn_end.as_ref().expect("evaluated turn"));
+            fold.start_evaluation(after);
             return Ok(Some((summary, objective)));
         }
     }
@@ -2250,8 +2261,8 @@ impl Owner {
     fn report_record(&self, sequence: u64, conclusion: &Conclusion) -> Option<DeferredRecord> {
         let state = self.state.lock().unwrap();
         let (status, answers) = match fold::decide_conclusion(&state.fold, sequence, conclusion)? {
-            ConclusionAction::Completed(text) => (text::State::Completed(text), Answers::Fact),
-            ConclusionAction::Blocked(text) => (text::State::Blocked(text), Answers::Fact),
+            ConclusionAction::Completed(text) => (text::State::Completed(text), Answers::Evaluated),
+            ConclusionAction::Blocked(text) => (text::State::Blocked(text), Answers::Evaluated),
             ConclusionAction::Failed => (
                 text::State::Paused("evaluation_failed".to_owned()),
                 Answers::Conclusion(conclusion.evaluation),
@@ -2293,12 +2304,20 @@ impl Owner {
                 .await?;
             }
             ConclusionAction::Completed(text) => {
-                self.record(sequence, Some(text::State::Completed(text)), Answers::Fact)
-                    .await?;
+                self.record(
+                    sequence,
+                    Some(text::State::Completed(text)),
+                    Answers::Evaluated,
+                )
+                .await?;
             }
             ConclusionAction::Blocked(text) => {
-                self.record(sequence, Some(text::State::Blocked(text)), Answers::Fact)
-                    .await?;
+                self.record(
+                    sequence,
+                    Some(text::State::Blocked(text)),
+                    Answers::Evaluated,
+                )
+                .await?;
             }
             ConclusionAction::Continue => {
                 #[cfg(feature = "testing")]

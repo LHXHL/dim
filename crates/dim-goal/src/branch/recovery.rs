@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) const KEY: &str = "goal/state";
+pub(crate) const RUN_KEY: &str = "goal/run";
 const SCHEMA: &str = "goal-state/v1";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,11 +128,19 @@ pub(crate) enum RunRecord {
     },
 }
 
+impl RunRecord {
+    pub(crate) fn decode(data: Value) -> Result<Self, AgentError> {
+        serde_json::from_value(data).map_err(|error| AgentError::fault("Goal", error.to_string()))
+    }
+}
+
 struct ActiveRun {
     sequence: u64,
     input_id: String,
     turn_id: Option<String>,
     pending: Option<String>,
+    interrupted: Option<String>,
+    evaluated: Option<String>,
 }
 
 #[derive(Default)]
@@ -158,13 +167,46 @@ impl Runs {
         })
     }
 
-    pub(super) fn stop(&self, business: &BusinessState) -> Result<Option<EventDraft>, AgentError> {
+    pub(super) fn evaluating(&mut self, end: &TurnEnd) {
+        if let Some(run) = &mut self.active {
+            run.evaluated = Some(end.turn_id.clone());
+        }
+    }
+
+    pub(super) fn stop(
+        &self,
+        business: &BusinessState,
+        fold: &Fold,
+        answers: Option<Answers>,
+    ) -> Result<Option<EventDraft>, AgentError> {
         let Some(run) = self.active.as_ref().filter(|_| business.ends_run()) else {
             return Ok(None);
         };
+        let cause = match answers {
+            Some(Answers::TurnEnd { .. }) => fold
+                .turn_end
+                .as_ref()
+                .filter(|end| end.turn_start > run.sequence)
+                .map(|end| &end.turn_id),
+            Some(Answers::Interrupt) => run.interrupted.as_ref(),
+            Some(
+                Answers::Evaluated
+                | Answers::Conclusion(_)
+                | Answers::EvaluationFailed(_)
+                | Answers::EvaluatedContinuation { .. },
+            ) => run.evaluated.as_ref(),
+            None if matches!(
+                business.state,
+                text::State::Completed(_) | text::State::Blocked(_)
+            ) =>
+            {
+                self.open_turn.as_ref()
+            }
+            _ => None,
+        };
         let data = serde_json::to_value(RunRecord::Stopped {
             input_id: run.input_id.clone(),
-            turn_id: run.turn_id.clone(),
+            turn_id: cause.or(run.turn_id.as_ref()).cloned(),
         })
         .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
         Ok(Some(
@@ -174,38 +216,48 @@ impl Runs {
     }
 
     pub(super) fn change(&mut self, sequence: u64, business: &BusinessState) {
-        if business.ends_run()
-            && let Some(run) = self.active.take()
-        {
-            self.last = Some((run.sequence, run.turn_id));
-        }
         if let Some(input) = business.trigger() {
             self.active = Some(ActiveRun {
                 sequence: sequence - 1,
                 input_id: input.to_owned(),
                 turn_id: None,
-                pending: self.open_turn.as_ref().map(|_| input.to_owned()),
+                pending: Some(input.to_owned()),
+                interrupted: None,
+                evaluated: None,
             });
         }
     }
 
-    pub(super) fn observe(&mut self, event: &AgentEvent, batch_end: u64) {
+    pub(super) fn observe(
+        &mut self,
+        event: &AgentEvent,
+        batch_end: u64,
+        fold: &Fold,
+    ) -> Result<(), AgentError> {
         match &event.kind {
             EventKind::TurnStart(start) => self.open_turn = Some(start.turn_id.clone()),
             EventKind::TurnEnd(_) => self.open_turn = None,
+            EventKind::Extension(data) if data.key() == RUN_KEY => {
+                let RunRecord::Stopped { input_id, turn_id } =
+                    RunRecord::decode(data.data().clone())?;
+                if let Some(run) = self.active.take_if(|run| run.input_id == input_id) {
+                    self.last = Some((run.sequence, turn_id));
+                }
+            }
             kind if fold::is_opening(kind) => *self = Self::default(),
             _ => {}
         }
-        let Some(run) = &mut self.active else { return };
+        let Some(run) = &mut self.active else {
+            return Ok(());
+        };
         match &event.kind {
-            EventKind::TurnStart(_) => {
-                run.turn_id.clone_from(&self.open_turn);
-                run.pending = None;
+            EventKind::InputMessage(_) if fold.continuation_inputs.contains(&event.id) => {
+                run.pending = Some(event.id.clone());
             }
             EventKind::StopInterrupt(stop)
-                if stop.scope == InterruptScope::Turn && self.open_turn.is_some() =>
+                if stop.scope == InterruptScope::Turn && fold.turn_start > run.sequence =>
             {
-                run.turn_id.clone_from(&self.open_turn);
+                run.interrupted.clone_from(&self.open_turn);
             }
             EventKind::InputConsumed(data) if run.pending.as_ref() == Some(&data.input_id) => {
                 run.turn_id.clone_from(&self.open_turn);
@@ -228,5 +280,6 @@ impl Runs {
             }
             _ => {}
         }
+        Ok(())
     }
 }

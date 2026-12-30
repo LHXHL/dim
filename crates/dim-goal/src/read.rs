@@ -179,7 +179,13 @@ pub(crate) async fn history(
     let Some(input_id) = business.trigger() else {
         return Ok(None);
     };
-    let mut stop = recovery::request(branch, Some(at), current.through, &["goal/run"], &["data"]);
+    let mut stop = recovery::request(
+        branch,
+        Some(at),
+        current.through,
+        &[recovery::RUN_KEY],
+        &["data"],
+    );
     stop.query.filter = Some(QueryFilter::And {
         conditions: vec![
             stop.query.filter.take().expect("run kind"),
@@ -194,8 +200,7 @@ pub(crate) async fn history(
     let Some(data) = datum(query, stop).await? else {
         return Ok(Some(GoalRun::Unknown));
     };
-    let recovery::RunRecord::Stopped { turn_id, .. } = serde_json::from_value(data)
-        .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+    let recovery::RunRecord::Stopped { turn_id, .. } = recovery::RunRecord::decode(data)?;
     Ok(Some(GoalRun::Stopped { turn_id }))
 }
 
