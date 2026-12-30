@@ -2477,3 +2477,35 @@ async fn live_tool_image_sends_only_the_result_patch_for_a_visible_card() {
     );
     h.finish().await;
 }
+
+#[tokio::test]
+async fn hidden_tool_image_restores_the_card_when_the_read_finishes() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    h.reload(&mut c, "child", 8).await;
+    c.event(
+        "main",
+        result(
+            12,
+            json!([{"type":"image",
+            "source":{"type":"file","fileId":"photo","mediaType":"image/png"}}]),
+            false,
+        ),
+    );
+    c.answer("attachment.read", json!({"data":"AQID","eof":false}))
+        .await;
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let card = update(&mut h, "tool_call_update").await;
+    assert_eq!(card["toolCallId"], id);
+    assert_eq!(card["name"], "exec");
+    assert_eq!(card["rawInput"]["command"], "build");
+    assert_eq!(card["status"], "completed");
+    assert_eq!(card["content"][0]["content"]["data"], "AQID");
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}

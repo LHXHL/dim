@@ -1806,6 +1806,11 @@ impl Encoded {
             && let Some(s) = &mut session
             && let Update::ToolCallUpdate(call) = &mut self.notification.update
             && s.images.reads.contains_key(call.tool_call_id.0.as_ref())
+            && s.v2
+                .delivery
+                .shown
+                .tools
+                .contains_key(call.tool_call_id.0.as_ref())
             && !s.prepare_card(call)
         {
             return Ok(());
