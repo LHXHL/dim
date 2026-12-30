@@ -5532,6 +5532,62 @@ async fn definitive_submit_rejection_does_not_trigger_another_stop() {
 mod interactions;
 mod tool_live;
 
+fn active_goal() -> Value {
+    json!({"objective":"Reach Venus","status":{"kind":"active"},"evaluator":false})
+}
+
+async fn v1_goal_session(runs: bool, busy: bool) -> (Harness, Controls) {
+    let (mut h, mut c) = start(Daemon::GoalRuns(runs)).await;
+    h.initialize(1, json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1}}}}})).await;
+    h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+        .await;
+    c.answer("session.create", json!({"sessionId":"session"}))
+        .await;
+    v1_attach(&mut c, 8, busy, &[]).await;
+    let plain = c.call("session.goal.get").await;
+    assert_eq!(
+        plain["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.ok(
+        &plain,
+        json!({"branchId":"main","through":8,"goal":busy.then(active_goal)}),
+    );
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    (h, c)
+}
+
+async fn v1_goal_running(runs: bool) -> (Harness, Controls) {
+    let (mut h, mut c) = v1_goal_session(runs, false).await;
+    h.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[],
+            "_meta":{"lody":{"goalControl":{"version":1,"action":"set","objective":"Reach Venus"}}}
+        }),
+    )
+    .await;
+    c.answer("session.goal.set", json!({"sequence":9})).await;
+    let mut params = json!({"sessionId":"session","branchId":"main"});
+    let mut snapshot = json!({"branchId":"main","through":10,
+            "goal":active_goal()});
+    if runs {
+        params["run"] = json!(9);
+        snapshot["run"] = json!({"status":"active"});
+    }
+    let get = c.call("session.goal.get").await;
+    assert_eq!(get["params"], params);
+    c.ok(&get, snapshot.clone());
+    loop {
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        if frame["params"]["update"]["_meta"]["lody"]["goal"]["status"] == "active" {
+            break;
+        }
+    }
+    (h, c)
+}
+
 #[tokio::test]
 async fn v1_reconnected_goal_distinguishes_unknown_outcomes_from_legacy_recovery() {
     for result in [
@@ -5540,51 +5596,22 @@ async fn v1_reconnected_goal_distinguishes_unknown_outcomes_from_legacy_recovery
         Some(json!({"status":"stopped","turnId":null})),
         None,
     ] {
-        let (mut h, mut c) = start(Daemon::GoalRuns(result.is_some())).await;
-        h.initialize(1, json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1}}}}})).await;
-        h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
-            .await;
-        c.answer("session.create", json!({"sessionId":"session"}))
-            .await;
-        v1_attach(&mut c, 8, false, &[]).await;
+        let (mut h, mut c) = v1_goal_running(result.is_some()).await;
+        c.frames.send(json!("fixture")).unwrap();
+        v1_attach(&mut c, 20, false, &[]).await;
         let plain = c.call("session.goal.get").await;
         assert_eq!(
             plain["params"],
             json!({"sessionId":"session","branchId":"main"})
         );
-        c.ok(&plain, json!({"branchId":"main","through":8,"goal":null}));
-        assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
-        h.request(3, "session/prompt", json!({"sessionId":"session","prompt":[],
-            "_meta":{"lody":{"goalControl":{"version":1,"action":"set","objective":"Reach Venus"}}}
-        })).await;
-        c.answer("session.goal.set", json!({"sequence":9})).await;
-        let mut params = plain["params"].clone();
-        let mut snapshot = json!({"branchId":"main","through":10,
-            "goal":{"objective":"Reach Venus","status":{"kind":"active"},"evaluator":false}});
-        if result.is_some() {
-            params["run"] = json!(9);
-            snapshot["run"] = json!({"status":"active"});
-        }
-        let get = c.call("session.goal.get").await;
-        assert_eq!(get["params"], params);
-        c.ok(&get, snapshot.clone());
-        loop {
-            let frame = h.frame().await;
-            assert_eq!(frame["method"], "session/update", "{frame}");
-            if frame["params"]["update"]["_meta"]["lody"]["goal"]["status"] == "active" {
-                break;
-            }
-        }
-        c.frames.send(json!("fixture")).unwrap();
-        v1_attach(&mut c, 20, false, &[]).await;
-        let get = c.call("session.goal.get").await;
-        assert_eq!(get["params"], params);
-        snapshot["through"] = json!(20);
-        snapshot["goal"] = json!(null);
+        let mut snapshot = json!({"branchId":"main","through":20,"goal":null});
+        c.ok(&plain, snapshot.clone());
         if let Some(run) = &result {
+            let get = c.call("session.goal.get").await;
+            assert_eq!(get["params"]["run"], 9);
             snapshot["run"] = run.clone();
+            c.ok(&get, snapshot);
         }
-        c.ok(&get, snapshot);
         let reply = h.reply(3).await;
         if result.is_some() {
             assert_eq!(reply["error"]["code"], -32001, "{reply}");
@@ -5595,6 +5622,173 @@ async fn v1_reconnected_goal_distinguishes_unknown_outcomes_from_legacy_recovery
         } else {
             assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
         }
+        h.finish().await;
+    }
+}
+
+async fn stalled_goal_lookup(stall_turn: bool) {
+    let (mut h, mut c) = v1_goal_running(true).await;
+    c.frames.send(json!("fixture")).unwrap();
+    v1_attach(&mut c, 20, false, &[]).await;
+    let mut get = c.call("session.goal.get").await;
+    if get["params"].get("run").is_none() {
+        c.ok(&get, json!({"branchId":"main","through":20,"goal":null}));
+        get = c.call("session.goal.get").await;
+    }
+    for attempt in 0..2 {
+        if attempt == 1 {
+            get = c.call("session.goal.get").await;
+        }
+        assert_eq!(get["params"]["run"], 9);
+        if stall_turn {
+            c.ok(
+                &get,
+                json!({"branchId":"main","through":20,"goal":null,
+                "run":{"status":"stopped","turnId":"mine"}}),
+            );
+            let read = c.call("session.turn.get").await;
+            assert_eq!(read["params"]["turnId"], "mine");
+        }
+        advance_close_clock(&mut h, &mut c, 3).await;
+    }
+    let result = h.reply(3).await;
+    assert_eq!(result["error"]["code"], -32001, "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Timed out")
+    );
+    h.request(
+        4,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[],
+        "_meta":{"lody":{"goalControl":{"version":1,"action":"set","objective":"Next"}}}}),
+    )
+    .await;
+    let next = c.call("session.goal.set").await;
+    c.reject(&next, "cancelled");
+    h.reply(4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_reconnected_goal_times_out_a_stalled_run_read() {
+    stalled_goal_lookup(false).await;
+}
+
+#[tokio::test]
+async fn v1_reconnected_goal_times_out_a_stalled_turn_read() {
+    stalled_goal_lookup(true).await;
+}
+
+#[tokio::test]
+async fn v1_reconnected_goal_clears_the_snapshot_on_a_default_branch_switch() {
+    let (mut h, mut c) = v1_goal_running(true).await;
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer(
+        "session.attach",
+        json!({"defaultBranch":{"branchId":"other","sequence":8}}),
+    )
+    .await;
+    c.directory("other").await;
+    c.answer(
+        "session.history",
+        json!({"through":8,"events":[],"nextAfter":8,"done":true}),
+    )
+    .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"other","through":8,"turn":null,"output":null}),
+    )
+    .await;
+    c.deadline = Instant::now() + Duration::from_secs(5);
+    let get = c.call("session.goal.get").await;
+    assert_eq!(
+        get["params"],
+        json!({"sessionId":"session","branchId":"other"})
+    );
+    c.ok(&get, json!({"branchId":"other","through":8,"goal":null}));
+    let mut cleared = false;
+    let mut unknown = false;
+    while !cleared || !unknown {
+        let frame = h.frame().await;
+        if frame["id"] == 3 {
+            assert_eq!(frame["error"]["data"]["code"], "submission_unknown");
+            unknown = true;
+        }
+        cleared |= frame["params"]["update"]["_meta"]["lody"].get("goal") == Some(&Value::Null);
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_reconnected_goal_legacy_keeps_the_replayed_continuation_failure() {
+    let (mut h, mut c) = v1_goal_running(false).await;
+    c.event("main",json!({"id":"goal","sequence":9,"create_at":1,"type":"input","name":"message","data":{"mode":"queue","blocks":[{"type":"raw","key":"goal:state","text":"state"}]}}));
+    c.event("main", turn("first", 10, None));
+    c.event("main", terminal("goal", 11, "consumed"));
+    c.event("main", turn("first", 12, Some("end_turn")));
+    c.answer(
+        "session.goal.get",
+        json!({"branchId":"main","through":12,"goal":active_goal()}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    h.reply(4).await;
+    c.frames.send(json!("fixture")).unwrap();
+    let mut failure = turn("second", 16, Some("stop"));
+    failure["data"] = json!({"turn_id":"second","status":"failed","error":"offline failure"});
+    let continuation = json!({"id":"next","sequence":13,"create_at":1,"type":"input","name":"message","data":{"mode":"queue","blocks":[{"type":"raw","text":"<dim-goal kind=\"continuation\">"}]}});
+    c.deadline = Instant::now() + Duration::from_secs(6);
+    c.answer("session.attach", json!({"sequence":16})).await;
+    c.directory("main").await;
+    let events = json!([
+        continuation,
+        turn("second", 14, None),
+        terminal("next", 15, "consumed"),
+        failure
+    ]);
+    c.answer(
+        "session.history",
+        json!({"through":16,"events":events,"nextBefore":1,"nextAfter":16,"done":true}),
+    )
+    .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":16,"turn":null,"output":null}),
+    )
+    .await;
+    let read = c.call("session.goal.get").await;
+    assert!(read["params"].get("run").is_none());
+    let mut paused = active_goal();
+    paused["status"] = json!({"kind":"paused","reason":"turn_failed"});
+    c.ok(&read, json!({"branchId":"main","through":16,"goal":paused}));
+    let result = h.reply(3).await;
+    assert_eq!(result["error"]["data"]["code"], "turn_failed", "{result}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_reconnected_goal_capability_does_not_change_pause_or_clear() {
+    for action in ["pause", "clear"] {
+        let (mut h, mut c) = v1_goal_session(true, true).await;
+        h.request(
+            3,
+            "session/prompt",
+            json!({"sessionId":"session","prompt":[],
+            "_meta":{"lody":{"goalControl":{"version":1,"action":action}}}}),
+        )
+        .await;
+        c.answer(&format!("session.goal.{action}"), json!({"sequence":9}))
+            .await;
+        let get = c.call("session.goal.get").await;
+        assert!(get["params"].get("run").is_none());
+        c.event("main", turn("other", 10, Some("cancelled")));
+        c.ok(&get, json!({"branchId":"main","through":10,"goal":null}));
+        let result = h.reply(3).await;
+        assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
         h.finish().await;
     }
 }

@@ -1479,8 +1479,17 @@ fn recovering_goal(case: RecoveryCase) {
         let get = wire.read("session.goal.get");
         assert_eq!(get["params"]["branchId"], branch);
         if case == RecoveryCase::Buffered {
-            notify(&mut wire, ended(13, "active-turn"));
-            marker(&mut wire, 14, "queue");
+            notify(
+                &mut wire,
+                event(
+                    13,
+                    "ordinary",
+                    "input",
+                    "message",
+                    json!({"mode":"queue","user":{"content":[{"type":"text","text":"Later"}]}}),
+                ),
+            );
+            notify(&mut wire, ended(14, "active-turn"));
             notify(
                 &mut wire,
                 event(15, "other", "turn", "start", json!({"turn_id":"other"})),
@@ -1492,7 +1501,7 @@ fn recovering_goal(case: RecoveryCase) {
                     "used",
                     "input",
                     "consumed",
-                    json!({"input_id":"goal-14"}),
+                    json!({"input_id":"ordinary"}),
                 ),
             );
         }
@@ -1501,11 +1510,7 @@ fn recovering_goal(case: RecoveryCase) {
         } else {
             through
         };
-        assert!(get["params"].get("run").is_none());
-        let mut goal = view(if branch == "main" { "active" } else { "clear" });
-        if case == RecoveryCase::Buffered {
-            goal["objective"] = json!("Reach Pluto");
-        }
+        let goal = view(if branch == "main" { "active" } else { "clear" });
         wire.reply(
             &get,
             json!({"branchId":branch,"through":through,"goal":goal}),
@@ -1834,8 +1839,7 @@ fn recover_with_newer_snapshot(resume: bool) {
     let (forwarded, events) = mpsc::channel();
     let daemon = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
-        tx.send(stream.try_clone().unwrap()).unwrap();
-        bridge(stream, &endpoint);
+        goal_bridge(stream, &endpoint, false, Some(tx));
         let stream = listener.accept().unwrap().0;
         let mut server = UnixStream::connect(endpoint).unwrap();
         let mut client = stream.try_clone().unwrap();
@@ -1878,6 +1882,7 @@ fn recover_with_newer_snapshot(resume: bool) {
     wait_status(&mut b, 0, "active");
     rx.recv_timeout(PATIENCE)
         .unwrap()
+        .0
         .shutdown(Shutdown::Both)
         .unwrap();
     held.recv_timeout(PATIENCE).unwrap();
@@ -1940,11 +1945,64 @@ fn fail(request: oneshot::Sender<String>, message: &str) {
         .unwrap();
 }
 
-fn reconnect_proxy(
+fn goal_bridge(
+    stream: UnixStream,
+    endpoint: &std::path::Path,
+    legacy: bool,
+    receipt: Option<mpsc::SyncSender<(UnixStream, u64)>>,
+) {
+    let mut server = UnixStream::connect(endpoint).unwrap();
+    let mut client = stream.try_clone().unwrap();
+    let replies = server.try_clone().unwrap();
+    let set = std::sync::Mutex::new(None);
+    thread::scope(|scope| {
+        let request = &set;
+        scope.spawn(move || {
+            for line in BufReader::new(replies).lines().map_while(Result::ok) {
+                let mut frame: Value = serde_json::from_str(&line).unwrap();
+                let line = if legacy
+                    && let Some(Value::Array(features)) = frame.pointer_mut("/result/features")
+                {
+                    features.retain(|f| f != "session.goal.get.run");
+                    frame.to_string()
+                } else {
+                    line
+                };
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                if let Some(tx) = &receipt
+                    && let Some(id) = frame["id"].as_u64()
+                    && Some(id) == *request.lock().unwrap()
+                {
+                    let sequence = frame["result"]["sequence"].as_u64().unwrap();
+                    tx.send((client.try_clone().unwrap(), sequence)).unwrap();
+                }
+            }
+            let _ = client.shutdown(Shutdown::Both);
+        });
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["method"] == "session.goal.set" {
+                *set.lock().unwrap() = frame["id"].as_u64();
+            }
+            if legacy && frame["method"] == "session.goal.get" {
+                assert!(frame["params"].get("run").is_none());
+            }
+            if writeln!(server, "{line}").is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(Shutdown::Both);
+    });
+}
+
+fn goal_proxy(
     home: &Home,
     proxy: &Home,
+    legacy: bool,
 ) -> (
-    Receiver<UnixStream>,
+    Receiver<(UnixStream, u64)>,
     mpsc::SyncSender<()>,
     thread::JoinHandle<()>,
 ) {
@@ -1953,14 +2011,69 @@ fn reconnect_proxy(
     let (tx, rx) = mpsc::sync_channel(1);
     let (go, ready) = mpsc::sync_channel(0);
     let daemon = thread::spawn(move || {
-        let stream = listener.accept().unwrap().0;
-        tx.send(stream.try_clone().unwrap()).unwrap();
-        bridge(stream, &endpoint);
+        goal_bridge(listener.accept().unwrap().0, &endpoint, legacy, Some(tx));
         let stream = listener.accept().unwrap().0;
         ready.recv_timeout(PATIENCE).unwrap();
-        bridge(stream, &endpoint);
+        if legacy {
+            goal_bridge(stream, &endpoint, true, None);
+        } else {
+            bridge(stream, &endpoint);
+        }
     });
     (rx, go, daemon)
+}
+
+#[test]
+fn legacy_recovery_cannot_stop_a_replacement_goals_continuation() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, true);
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let first = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    let (connection, original) = rx.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut b, 4);
+    connection.shutdown(Shutdown::Both).unwrap();
+    let replacement = native(
+        &model,
+        &mut c,
+        "session.goal.set",
+        &id,
+        json!({"objective":"Reach Pluto"}),
+    );
+    assert!(replacement["sequence"].as_u64().unwrap() > original);
+    answer(first, "At Venus");
+    answer(model.next("Reach Pluto"), "First orbit");
+    let continuation = model.next("continuation");
+    let before = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(before["turn"]["ended"], false);
+    go.send(()).unwrap();
+    b.wait_update("replacement", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == "Reach Pluto")
+    });
+    cancel(&mut b, &id);
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    assert_eq!(
+        reply["result"]["_meta"]["dim"]["nativeCancellation"],
+        "unconfirmed"
+    );
+    let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(running["turn"]["turnId"], before["turn"]["turnId"]);
+    assert_eq!(running["turn"]["ended"], false);
+    answer(continuation, "Still running");
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    let end = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(end["turn"]["turnId"], before["turn"]["turnId"]);
+    assert_eq!(end["turn"]["outcome"]["status"], "completed");
+    close(b);
+    daemon.join().unwrap();
+    close(host);
 }
 
 enum AfterGoal {
@@ -1977,13 +2090,14 @@ fn recover_goal_outcome(after: AfterGoal) {
     let id = open(&mut host, &home);
     let mut c = observer(&home, &model, &id);
     let proxy = Home::new();
-    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, false);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     let running = model.next("Reach Venus");
     wait_status(&mut b, 0, "active");
     rx.recv_timeout(PATIENCE)
         .unwrap()
+        .0
         .shutdown(Shutdown::Both)
         .unwrap();
     let success = matches!(after, AfterGoal::FailedTurn);
@@ -2096,7 +2210,7 @@ fn recovery_gap(replaced: bool) {
     let id = open(&mut host, &home);
     let mut c = observer(&home, &model, &id);
     let proxy = Home::new();
-    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, false);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     let first = model.next("Reach Venus");
@@ -2115,6 +2229,7 @@ fn recovery_gap(replaced: bool) {
     }
     rx.recv_timeout(PATIENCE)
         .unwrap()
+        .0
         .shutdown(Shutdown::Both)
         .unwrap();
     let mut request = first;
@@ -2366,7 +2481,7 @@ fn revision_approval_does_not_block_cancel_after_withdrawal() {
 }
 
 #[test]
-fn legacy_recovery_cannot_claim_a_replacement_goals_buffered_continuation() {
+fn revision_replay_includes_buffered_events_before_cancelling() {
     recovering_goal(RecoveryCase::Buffered);
 }
 
@@ -3110,7 +3225,7 @@ fn recovered_goal_outcome_survives_daemon_restart_after_a_failed_continuation() 
     let id = open(&mut host, &home);
     let mut c = observer(&home, &model, &id);
     let proxy = Home::new();
-    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, false);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     answer(model.next("Reach Venus"), "First orbit");
@@ -3118,6 +3233,7 @@ fn recovered_goal_outcome_survives_daemon_restart_after_a_failed_continuation() 
     wait_status(&mut b, 0, "active");
     rx.recv_timeout(PATIENCE)
         .unwrap()
+        .0
         .shutdown(Shutdown::Both)
         .unwrap();
     fail(continuation, "Orbit refused");
