@@ -1411,11 +1411,13 @@ async fn prepare(
     let active_questions = active_match.as_ref().is_some_and(|entry| entry.questions);
     let live = replay.is_none() && delivered.is_some();
     if live {
+        let delivered = delivered.unwrap_or(0);
         let through = dim_client::wire::resume_cursor(
             attached.default_branch.as_ref(),
             attached.sequence,
             branch,
         )
+        .filter(|&through| through >= delivered)
         .or_else(|| {
             tree.branches
                 .iter()
@@ -1424,7 +1426,7 @@ async fn prepare(
         });
         receipts
             .interrupted
-            .lookup(rpc, id, branch, delivered.unwrap_or(0), through, turn_ids)
+            .lookup(rpc, id, branch, delivered, through, turn_ids)
             .await?;
     }
     let configuring = !args.config_options.is_empty();

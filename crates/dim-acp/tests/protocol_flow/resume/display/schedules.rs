@@ -3157,3 +3157,30 @@ async fn pending_card_precedes_held_state_on_first_attach() {
 async fn pending_card_precedes_held_state_on_reconnect() {
     pending_card_before_held_turn(true).await;
 }
+
+#[tokio::test]
+async fn stale_attach_cursor_uses_the_directory_for_interrupted_calls() {
+    for attached in [json!({}), json!({"sequence":8})] {
+        let (mut h, mut c, id) = switch_with_old_page(false).await;
+        h.request(
+            4,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", attached).await;
+        c.answer(
+            "session.branches",
+            json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":18,"state":"open"}]}),
+        )
+        .await;
+        let read = lookup_page(&mut c, 18).await;
+        c.ok(&read, page(18, json!([result(11, json!("saved"), false)])));
+        let card = update(&mut h, "tool_call_update").await;
+        assert_eq!(card["toolCallId"], id);
+        assert_eq!(card["status"], "completed");
+        assert_eq!(card["content"][0]["content"]["text"], "saved");
+        assert!(h.answer(4).await["result"].is_object());
+        h.finish().await;
+    }
+}
