@@ -975,6 +975,10 @@ impl ContextPreparationOwner {
     ) -> std::result::Result<(Arc<ModelRequest>, Option<Arc<AppendedBasis>>), HostError> {
         let projection = self.take_projection(&source);
         crate::context::policy::check_cancel(&cancel)?;
+        let ignored = crate::context::usage::IgnoredExtensions::new(
+            self.host.0.bookkeeping_extensions(),
+            &source.request,
+        );
         let request = self
             .host
             .0
@@ -1035,6 +1039,7 @@ impl ContextPreparationOwner {
                 &source,
                 projection,
                 exact_prefix.then_some(self.usage.as_ref()),
+                &ignored,
                 &self.appended,
                 cancel,
                 &cancelled,
