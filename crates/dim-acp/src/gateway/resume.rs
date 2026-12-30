@@ -20,6 +20,7 @@ pub(super) struct Pending {
     phase: Phase,
     stop: CancellationToken,
     pub(super) held: Held,
+    replay: bool,
 }
 
 enum Phase {
@@ -233,6 +234,15 @@ fn is_title_notice(method: &str, params: &Value) -> bool {
 }
 
 impl Held {
+    fn start_replay(&mut self, session: Option<&mut Session>) -> &mut Shown {
+        self.replayed.get_or_insert_with(|| {
+            if let Some(s) = session {
+                s.v2.tools.reset_delivery();
+            }
+            Shown::default()
+        })
+    }
+
     fn take_title(&mut self) -> Option<HeldTitle> {
         let mut latest = None;
         let mut i = 0;
@@ -373,6 +383,15 @@ pub(super) struct Delivery {
     last: Option<v2::StateUpdate>,
     through: Option<u64>,
     replay_markers: Option<HashSet<String>>,
+}
+
+impl Delivery {
+    fn background(&self) -> &[v2::BackgroundWork] {
+        self.last
+            .as_ref()
+            .and_then(v2::StateUpdate::background)
+            .unwrap_or_default()
+    }
 }
 
 impl Session {
@@ -867,7 +886,12 @@ impl<'a> Read<'a> {
                     }
                 }
             }
-            s.v2.tools.sync(&s.projection.branch, &tasks, s.turn_ids)
+            s.v2.tools.sync(
+                &s.projection.branch,
+                &tasks,
+                s.projection.through,
+                s.turn_ids,
+            )
         } else {
             Vec::new()
         };
@@ -895,6 +919,7 @@ impl<'a> Read<'a> {
             .filter(|turn| !turn.ended)
             .map(|turn| turn.turn_id);
         loop {
+            s.v2.tools.begin_snapshot();
             let result = async {
                 let from = if reading_previous {
                     #[derive(Deserialize)]
@@ -1640,7 +1665,9 @@ impl Encoded {
                 Update::UserMessage(message) if message.content.is_value() => {
                     s.images.reads.remove(message.message_id.0.as_ref());
                 }
-                Update::StateUpdate(state) => s.v2.delivery.last = Some(state),
+                Update::StateUpdate(state) if state.background().is_some() => {
+                    s.v2.delivery.last = Some(state)
+                }
                 _ => {}
             }
         }
@@ -1995,6 +2022,14 @@ impl Gateway {
         }
     }
 
+    pub(super) fn update_v2(&mut self, id: &str, update: Update) -> Result<(), Error> {
+        let session = match self.sessions.get_mut(id) {
+            Some(Slot::Ready(s)) => Some(s.as_mut()),
+            _ => None,
+        };
+        Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session)
+    }
+
     pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
         let mut replayed = None;
         match &frame.source {
@@ -2016,7 +2051,7 @@ impl Gateway {
                     let _ = frame.ack.send(Err(Error::request_cancelled()));
                     return Ok(());
                 }
-                replayed = pending.held.replayed.as_mut();
+                replayed = Some(&mut pending.held);
             }
             Source::Image(stop) => {
                 if stop.is_cancelled() {
@@ -2043,17 +2078,17 @@ impl Gateway {
             }
         }
         let retry = if self.outbox.replay_fits(frame.data.size) {
-            if !frame.data.child
-                && let Some(shown) = replayed
-                && shown.duplicate(&frame.data.notification.update)
-            {
-                let _ = frame.ack.send(Ok(None));
-                return Ok(());
-            }
-            let session = match self.sessions.get_mut(id) {
+            let mut session = match self.sessions.get_mut(id) {
                 Some(Slot::Ready(s)) => Some(s.as_mut()),
                 _ => None,
             };
+            if let Some(held) = replayed {
+                let shown = held.start_replay(session.as_deref_mut());
+                if !frame.data.child && shown.duplicate(&frame.data.notification.update) {
+                    let _ = frame.ack.send(Ok(None));
+                    return Ok(());
+                }
+            }
             frame.data.publish(&self.cx, &self.outbox, session)?;
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
@@ -2490,8 +2525,11 @@ impl Gateway {
                         for event in &held_compactions {
                             old.extend(s.activity_v2(event, &mut images));
                         }
-                        s.v2.tools
-                            .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        s.v2.tools.adopt(
+                            &session.projection.branch,
+                            std::mem::take(&mut session.v2.tools),
+                            &mut updates,
+                        );
                         updates
                             .extend(session.active_compactions(None, Some(&s.v2.compaction_ended)));
                         old.extend(if moved {
@@ -2518,20 +2556,20 @@ impl Gateway {
                                 InteractionChange::Snapshot,
                             );
                         }
-                        let current = s.snapshot(None);
-                        let current = if old_settled {
-                            (s.active_v2() || !updates.is_empty() || !subagent_sent.is_empty())
-                                .then_some(current)
-                        } else {
-                            (reopening || before != current).then_some(current)
-                        };
+                        let announced = !updates.is_empty() || !subagent_sent.is_empty();
                         for update in old.into_iter().chain(updates) {
                             s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         for sent in subagent_sent {
                             s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                         }
-                        if let Some(update) = current.flatten() {
+                        let current = s.snapshot(None);
+                        let report = if old_settled {
+                            s.active_v2() || announced
+                        } else {
+                            reopening || before != current
+                        };
+                        if report && let Some(update) = current {
                             s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         if configured {
@@ -2716,10 +2754,8 @@ impl Gateway {
                 reply,
                 phase: Phase::Preparing(staged.clone()),
                 stop: stop.clone(),
-                held: Held {
-                    replayed: args.replay_from.as_ref().map(|_| Shown::default()),
-                    ..Default::default()
-                },
+                held: Held::default(),
+                replay: args.replay_from.is_some(),
             },
         );
         let rpc = self.rpc.clone();
@@ -2804,7 +2840,22 @@ impl Gateway {
     }
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
+        let partial = held.replayed.is_some();
+        if partial && let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            for update in s.v2.tools.restore_background(s.v2.delivery.background()) {
+                s.send_update(&self.cx, &self.outbox, id, update)?;
+            }
+        }
         let (requests, member_approvals) = self.drain_held(id, held).await?;
+        if partial
+            && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
+            && let Some(Update::StateUpdate(current)) = s.snapshot(None)
+            && current
+                .background()
+                .is_some_and(|list| list != s.v2.delivery.background())
+        {
+            s.send_update(&self.cx, &self.outbox, id, Update::StateUpdate(current))?;
+        }
         for request in requests {
             self.spawn(request);
         }
@@ -2885,7 +2936,7 @@ impl Gateway {
                         if let Some(list) = list {
                             list.retain(|item| match item {
                                 v2::BackgroundWork::ToolCall(t) => {
-                                    !s.v2.tools.covered(t.tool_call_id.0.as_ref(), u64::MAX)
+                                    s.v2.tools.shown(t.tool_call_id.0.as_ref())
                                 }
                                 v2::BackgroundWork::Subagent(_) => false,
                                 _ => true,
@@ -3140,8 +3191,11 @@ impl Gateway {
             ResumeState::Live(_) => HashMap::new(),
         };
         let mut markers_sent = HashSet::new();
-        let replay = pending.held.replayed.is_some();
+        let replay = pending.replay;
         if replay {
+            if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+                pending.held.start_replay(Some(s));
+            }
             self.update_v2(&id, Update::ReplayComplete(v2::ReplayComplete::new()))?;
         }
         let mut requests = Vec::new();
@@ -3234,10 +3288,11 @@ impl Gateway {
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
                     if !replay {
-                        previous
-                            .v2
-                            .tools
-                            .adopt(std::mem::take(&mut session.v2.tools), &mut updates);
+                        previous.v2.tools.adopt(
+                            &session.projection.branch,
+                            std::mem::take(&mut session.v2.tools),
+                            &mut updates,
+                        );
                         updates.extend(
                             session.active_compactions(None, Some(&previous.v2.compaction_ended)),
                         );

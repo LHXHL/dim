@@ -2456,14 +2456,14 @@ impl Gateway {
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
                         if let Some(running) = s.waiting_v2(false) {
-                            notify(running)?;
+                            s.send_update(&self.cx, &self.outbox, &id, running)?;
                         }
                         if let Some(update) = update {
                             notify(update)?;
                         }
                         s.v2.finish(i, Ok(mid))?;
                         if !active && let Some(update) = s.snapshot(None) {
-                            notify(update)?;
+                            s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         if first {
                             self.start_command(id.clone());

@@ -37,7 +37,7 @@ pub(in crate::gateway) struct Record {
     turn: String,
     task: Option<String>,
     sequence: u64,
-    delivered: u64,
+    delivered: Option<u64>,
     deferred: bool,
     before_history: Option<Box<Call>>,
     history: History,
@@ -50,9 +50,17 @@ pub(in crate::gateway) fn terminal(call: &Call) -> bool {
     )
 }
 
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Live,
+    Replay,
+    Snapshot(Option<u64>),
+}
+
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
-    replay: bool,
+    mode: Mode,
     preparing: Vec<(Arc<OnceLock<bool>>, Record)>,
     records: BTreeMap<String, Record>,
     finished: HashMap<String, Status>,
@@ -330,7 +338,9 @@ impl Tools {
     pub(in crate::gateway) fn background(&self) -> Vec<v2::BackgroundWork> {
         self.records
             .values()
-            .filter(|r| r.task.is_some() && !r.deferred && !terminal(&r.call))
+            .filter(|r| {
+                r.delivered.is_some() && r.task.is_some() && !r.deferred && !terminal(&r.call)
+            })
             .map(|r| {
                 v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
                     r.call.tool_call_id.clone(),
@@ -339,16 +349,52 @@ impl Tools {
             .collect()
     }
 
+    pub(in crate::gateway) fn reset_delivery(&mut self) {
+        for record in self.records.values_mut() {
+            record.delivered = None;
+        }
+    }
+
+    pub(in crate::gateway) fn restore_background(
+        &self,
+        previous: &[v2::BackgroundWork],
+    ) -> Vec<Update> {
+        previous
+            .iter()
+            .filter_map(|item| {
+                let v2::BackgroundWork::ToolCall(tool) = item else {
+                    return None;
+                };
+                let r = self.records.get(tool.tool_call_id.0.as_ref())?;
+                (r.delivered.is_none() && !terminal(&r.call))
+                    .then(|| Update::ToolCallUpdate(r.call.clone()))
+            })
+            .collect()
+    }
+
+    pub(in crate::gateway) fn shown(&self, id: &str) -> bool {
+        self.records.get(id).is_some_and(|r| r.delivered.is_some())
+    }
+
     pub(in crate::gateway) fn begin_replay(&mut self) {
-        self.replay = true;
+        self.mode = Mode::Replay;
     }
 
     pub(in crate::gateway) fn finish_replay(&mut self) -> Vec<Record> {
-        self.replay = false;
+        self.mode = Mode::Live;
+        for record in self.records.values_mut() {
+            record.delivered = Some(record.sequence);
+        }
         self.records.values().cloned().collect()
     }
 
+    pub(in crate::gateway) fn begin_snapshot(&mut self) {
+        self.mode = Mode::Snapshot(None);
+    }
+
     pub(in crate::gateway) fn discard_snapshot_results(&mut self) {
+        self.mode = Mode::Live;
+        self.exits.clear();
         let finished: Vec<_> = self
             .records
             .iter()
@@ -397,9 +443,41 @@ impl Tools {
         current
     }
 
-    pub(in crate::gateway) fn adopt(&mut self, snapshot: Self, updates: &mut Vec<Update>) {
+    pub(in crate::gateway) fn adopt(
+        &mut self,
+        branch: &str,
+        mut snapshot: Self,
+        updates: &mut Vec<Update>,
+    ) {
         self.sent_approvals();
         updates.clear();
+        self.records.retain(|id, r| {
+            if r.branch != branch || r.task.is_none() || terminal(&r.call) {
+                return true;
+            }
+            snapshot.match_exit(r);
+            if terminal(&r.call) {
+                if r.delivered.is_some() {
+                    updates.push(Update::ToolCallUpdate(r.call.clone()));
+                    return true;
+                }
+                self.finished
+                    .insert(id.clone(), r.call.status.value().unwrap().clone());
+                return false;
+            }
+            if let Some(read) = snapshot.records.get(id) {
+                return !terminal(&read.call) || r.delivered.is_some();
+            }
+            if let Mode::Snapshot(Some(through)) = snapshot.mode
+                && r.sequence <= through
+            {
+                return false;
+            }
+            if r.delivered.is_none() {
+                updates.push(Update::ToolCallUpdate(r.call.clone()));
+            }
+            true
+        });
         for (id, mut r) in snapshot.records {
             if self.finished.contains_key(&id)
                 || self
@@ -410,6 +488,7 @@ impl Tools {
                 continue;
             }
             self.match_exit(&mut r);
+            r.delivered = None;
             let current = self.merge(id, r);
             current.deferred = false;
             updates.push(Update::ToolCallUpdate(current.call.clone()));
@@ -434,7 +513,7 @@ impl Tools {
             || self
                 .records
                 .get(id)
-                .is_some_and(|r| r.delivered >= sequence)
+                .is_some_and(|r| r.delivered >= Some(sequence))
     }
 
     pub(in crate::gateway) fn historical(
@@ -481,9 +560,11 @@ impl Tools {
             }
             let seq = r.sequence;
             let current = self.merge(id, r);
-            current.delivered = current.delivered.max(seq);
+            current.delivered = current.delivered.max(Some(seq));
         } else if terminal(call) {
             self.finish(id, call.status.value().unwrap().clone());
+        } else if let Some(record) = self.records.get_mut(&id) {
+            record.delivered.get_or_insert(0);
         }
     }
 
@@ -551,7 +632,7 @@ impl Tools {
                 || Call::new(r.call.tool_call_id.clone()).status(status.clone()),
                 |call| *call,
             );
-            updates.extend(r.change(call, self.replay, turn_ids));
+            updates.extend(r.change(call, self.mode == Mode::Replay, turn_ids));
         }
         updates
     }
@@ -565,7 +646,7 @@ impl Tools {
     ) -> Vec<Update> {
         let updates =
             self.finish_foreground(Some((branch, turn)), unfinished_status(outcome), turn_ids);
-        if !self.pending_exec(branch) {
+        if !matches!(self.mode, Mode::Snapshot(_)) && !self.pending_exec(branch) {
             self.exits.retain(|(b, _), _| b != branch);
         }
         updates
@@ -581,8 +662,16 @@ impl Tools {
         &mut self,
         branch: &str,
         tasks: &[PendingExec],
+        through: u64,
         turn_ids: bool,
     ) -> Vec<Update> {
+        if let Mode::Snapshot(pending_through) = &mut self.mode {
+            *pending_through = Some(through);
+            let pending: HashSet<_> = tasks.iter().map(|t| &t.task_id).collect();
+            self.records.retain(|_, r| {
+                terminal(&r.call) || r.task.as_ref().is_none_or(|id| pending.contains(id))
+            });
+        }
         let mut updates = Vec::new();
         for t in tasks {
             let id = tool_id(branch, &t.request_id, &t.call_id);
@@ -737,7 +826,11 @@ impl Tools {
                     r.sequence = r.sequence.max(sequence);
                     r.before_history = None;
                     r.call.apply_update(patch.clone());
-                    let call = if self.replay { r.call.clone() } else { patch };
+                    let call = if self.mode == Mode::Replay {
+                        r.call.clone()
+                    } else {
+                        patch
+                    };
                     r.call = r.call.clone().content(output.content.clone());
                     images.push((key, ImageRead::Tool(Box::new(call), output)));
                     return;
@@ -755,9 +848,10 @@ impl Tools {
                 r.before_history = None;
             }
             r.sequence = r.sequence.max(sequence);
-            if let Some(update) = r.change(patch, self.replay, turn_ids)
+            if let Some(update) = r.change(patch, self.mode == Mode::Replay, turn_ids)
                 && (!r.deferred || terminal(&r.call))
             {
+                r.delivered.get_or_insert(0);
                 updates.push(update);
             }
         };
@@ -822,7 +916,7 @@ impl Tools {
                 };
                 if let Some((id, turn)) = ending {
                     apply(&turn, Call::new(id).status(status), Some(&d.result));
-                } else if self.pending_exec(branch) {
+                } else if matches!(self.mode, Mode::Snapshot(_)) || self.pending_exec(branch) {
                     let task = (branch.to_owned(), d.task_id.clone());
                     if !self.finished_tasks.contains(&task) {
                         self.exits.insert(task, (status, d.result.clone()));
@@ -849,7 +943,7 @@ impl Record {
             turn: turn.into(),
             task: None,
             sequence: 0,
-            delivered: 0,
+            delivered: None,
             deferred: false,
             before_history: None,
             history: History::Current,
