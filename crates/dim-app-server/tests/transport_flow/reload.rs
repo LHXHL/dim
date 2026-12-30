@@ -86,9 +86,10 @@ async fn app_error(client: &mut Client, method: &str) -> Value {
     client.rpc(method, json!({})).await["error"]["data"]["appError"].clone()
 }
 
-struct HoldTool {
-    started: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
+#[derive(Default)]
+pub(super) struct HoldTool {
+    pub(super) started: Arc<tokio::sync::Notify>,
+    pub(super) release: Arc<tokio::sync::Notify>,
 }
 impl ToolDriver for HoldTool {
     fn definitions(&self) -> Vec<ToolDefinition> {

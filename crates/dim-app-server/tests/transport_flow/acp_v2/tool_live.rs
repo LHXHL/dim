@@ -448,6 +448,107 @@ async fn tool_and_question_batch_reports_requires_action_before_batch_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_reload_reopens_a_rejected_question_on_the_same_connection() {
+    let store = Store::new();
+    let tool = Arc::new(super::super::reload::HoldTool::default());
+    let model = Arc::new(TurnBatchesModel::new(vec![
+        vec![ToolCall {
+            id: "hold-1".into(),
+            name: "hold".into(),
+            input: Default::default(),
+        }],
+        vec![question_call("q-1", "Proceed?")],
+    ]));
+    let server = launch_inner_with_model(
+        tool.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        dim_agent_questions::install,
+    )
+    .await
+    .unwrap();
+    let mut other = Client::new_version(&server, false, 3).await;
+    let held = create_live_session(&mut other, &store.0, json!(["hold"]), json!(["hold"])).await;
+    assert_ok(
+        &other
+            .rpc(
+                "session.submit",
+                json!({"sessionId":held,"branchId":"main","text":"hold","mode":"queue"}),
+            )
+            .await,
+    );
+    within("the blocking tool", tool.started.notified()).await;
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["ask_user"]),
+        json!(["ask_user"]),
+    )
+    .await;
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "ask"}]}),
+    )
+    .await;
+    let form = peer.wait_request("elicitation/create", |_| true).await;
+    peer.wait_state("requires_action").await;
+    peer.peer.updates.clear();
+    let before = read_live_snapshot(&mut native, &sid, "main").await;
+    assert_eq!(before.waiting.len(), 1);
+
+    let stop = other
+        .send("session.stop", json!({"sessionId":held,"branchId":"main"}))
+        .await;
+    assert_ok(&other.rpc("daemon.ping", json!({})).await);
+    let mut restart = Box::pin(server.restart("Rpc"));
+    within("RPC dispatch to pause", async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut restart => panic!("reload ended early: {result:?}"),
+                ping = native.rpc("daemon.ping", json!({})) => {
+                    if ping["error"]["data"]["appError"] == "service_reloading" {
+                        break;
+                    }
+                    assert_ok(&ping);
+                }
+            }
+        }
+    })
+    .await;
+    peer.respond(&form, json!({"action":"accept","content":{"q0":"Yes"}}))
+        .await;
+    let retry = peer.wait_request("elicitation/create", |_| true).await;
+    assert_ne!(retry["id"], form["id"]);
+    assert_eq!(retry["params"], form["params"]);
+    tool.release.notify_one();
+    within("RPC reload", restart).await.unwrap();
+    assert_ok(&other.response(stop).await);
+    peer.barrier().await;
+    let after = read_live_snapshot(&mut native, &sid, "main").await;
+    assert_eq!(after.waiting, before.waiting);
+    peer.respond(&retry, json!({"action":"accept","content":{"q0":"No"}}))
+        .await;
+    assert_eq!(peer.wait_state("idle").await["stopReason"], "end_turn");
+    peer.barrier().await;
+    assert!(peer.requests.is_empty(), "{:?}", peer.requests);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_questions_two_clients_withdraws_only_answered_without_flashing() {
     let store = Store::new();
     let model = Arc::new(TurnBatchesModel::new(vec![vec![

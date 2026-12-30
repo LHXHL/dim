@@ -146,6 +146,7 @@ pub(crate) enum Work {
     },
     Cancelled {
         cancel: Cancel,
+        turn: Option<String>,
         paused: Option<u64>,
         id: String,
         submission: Option<String>,
@@ -776,6 +777,7 @@ pub(crate) struct Gateway {
     sessions: HashMap<String, Slot>,
     interactions: HashMap<String, Interaction>,
     refused: HashMap<String, (String, String)>,
+    replaying_notices: bool,
     form: bool,
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
@@ -1077,6 +1079,7 @@ impl Gateway {
             sessions: HashMap::new(),
             interactions: HashMap::new(),
             refused: HashMap::new(),
+            replaying_notices: false,
             form: false,
             login,
             auth_methods: Vec::new(),
@@ -1311,31 +1314,6 @@ impl Gateway {
             }
         });
         Ok(())
-    }
-
-    fn ask_refused(&mut self, id: &str) {
-        if !matches!(self.sessions.get(id), Some(Slot::Ready(_))) {
-            return;
-        }
-        let approvals: Vec<_> = self
-            .interactions
-            .iter()
-            .filter_map(|(key, interaction)| {
-                (interaction.session == id
-                    && interaction
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.retry.is_none())
-                    && self.refused.contains_key(key))
-                .then(|| interaction.approval.clone())
-                .flatten()
-            })
-            .collect();
-        for approval in approvals {
-            self.interactions
-                .remove(&crate::interaction::approval_key(&approval));
-            self.request_approval(approval);
-        }
     }
 
     async fn replay_update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
@@ -3047,6 +3025,7 @@ impl Gateway {
             None => (None, Cancel::Stop),
         };
         session.stopping = true;
+        let turn = session.projection.turn.clone();
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let mut paused = None;
@@ -3075,6 +3054,7 @@ impl Gateway {
             };
             Work::Cancelled {
                 cancel,
+                turn,
                 paused,
                 id,
                 submission,
@@ -3652,13 +3632,10 @@ impl Gateway {
                             }
                         }
                         self.apply_live_set(&id, loading.live);
-                        for (method, params) in loading.buffered {
-                            self.notice(method, params).await?;
-                        }
+                        self.replay_notices(loading.buffered).await?;
                         self.interaction_state(&id)?;
                         self.questions(&id);
                         self.usage(&id);
-                        self.ask_refused(&id);
                     }
                     Err(mut error) => {
                         let buffered = loading.buffered;
@@ -3701,10 +3678,8 @@ impl Gateway {
                         for waiter in loading.waiters {
                             waiter.reply.respond_with_error(error.clone())?;
                         }
-                        for (method, params) in buffered {
-                            self.notice(method, params).await?;
-                        }
-                        self.ask_refused(&id);
+                        self.replay_notices(buffered).await?;
+                        self.questions(&id);
                     }
                 }
             }
@@ -3807,6 +3782,7 @@ impl Gateway {
             }
             Work::Cancelled {
                 cancel,
+                turn,
                 paused,
                 id,
                 submission,
@@ -3816,6 +3792,19 @@ impl Gateway {
                     return Ok(());
                 };
                 session.stopping = false;
+                if matches!(cancel, Cancel::Stop)
+                    && result.as_ref().is_ok_and(|reply| reply["stopped"] != false)
+                    && let Some(turn) = turn
+                    && session.projection.turn.as_ref() == Some(&turn)
+                {
+                    Self::end_turn_interactions(
+                        &mut session.questions,
+                        &mut self.interactions,
+                        &id,
+                        &session.projection.branch,
+                        &turn,
+                    );
+                }
                 if let Some(prompt) = &mut session.prompt
                     && submission.as_ref() == Some(&prompt.submission)
                 {
@@ -3847,6 +3836,7 @@ impl Gateway {
                     self.goal_read(&id, None)?;
                 }
                 self.remove(&id);
+                self.questions(&id);
             }
             Work::CloseDeadline(id, deadline) => {
                 let Some(close) = self.closing.get_mut(&id) else {
@@ -4053,29 +4043,28 @@ impl Gateway {
                 }
             }
             Work::AnswerResult { stop, key, result } => {
-                if let Err(error) = result
-                    && !stop.is_cancelled()
+                let Err(error) = result else {
+                    return Ok(());
+                };
+                #[cfg(feature = "testing")]
+                let gate = format!("answer:{}", error.message);
+                if !stop.is_cancelled()
                     && crate::interaction::retryable(&error)
                     && let Some(interaction) = self.interactions.get_mut(&key)
                     && interaction.token.sent.get() == Some(&true)
                 {
                     let session = interaction.session.clone();
-                    if let Some(Slot::Ready(s)) = self.sessions.get(&session)
-                        && s.stopping
-                        && s.projection.branch == interaction.branch
-                    {
-                        return Ok(());
-                    }
                     interaction.token.cancel();
                     if let Some(approval) = &mut interaction.approval {
                         approval.retry = None;
                         self.refused.insert(key, (session.clone(), error.message));
-                        self.ask_refused(&session);
                     } else {
                         self.interactions.remove(&key);
-                        self.questions(&session);
                     }
+                    self.questions(&session);
                 }
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(&gate).await;
             }
             Work::Command {
                 id,
@@ -4441,9 +4430,7 @@ impl Gateway {
                         None
                     }
                 };
-                for (method, params) in buffered {
-                    self.notice(method, params).await?;
-                }
+                self.replay_notices(buffered).await?;
                 self.goal_read(&id, goal)?;
                 self.questions(&id);
                 self.finish_recovery();
@@ -4687,6 +4674,15 @@ impl Gateway {
             self.resume_cleaned(&id, token).await?;
         }
         self.deliver_notice(method, params).await
+    }
+
+    async fn replay_notices(&mut self, buffered: Vec<(String, Value)>) -> Result<(), Error> {
+        self.replaying_notices = true;
+        for (method, params) in buffered {
+            self.notice(method, params).await?;
+        }
+        self.replaying_notices = false;
+        Ok(())
     }
 
     async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
@@ -5236,6 +5232,23 @@ impl Gateway {
         self.project_event(notice).await
     }
 
+    fn end_turn_interactions(
+        questions: &mut dim_client::question::Pending,
+        interactions: &mut HashMap<String, Interaction>,
+        id: &str,
+        branch: &str,
+        turn: &str,
+    ) {
+        questions.clear_branch(branch);
+        interactions.retain(|_, interaction| {
+            if interaction.foreground(id, branch, turn) {
+                interaction.token.cancel();
+                return false;
+            }
+            true
+        });
+    }
+
     fn observe_interactions(
         session: &mut Session,
         interactions: &mut HashMap<String, Interaction>,
@@ -5243,49 +5256,42 @@ impl Gateway {
         v2: bool,
     ) {
         let mut completed = None;
-        if v2 {
-            match &notice.event.content {
-                EventContent::TurnEnd(end)
-                    if notice.event.sequence
-                        > if notice.branch_id == session.projection.branch {
-                            session.projection.through
-                        } else {
-                            session
-                                .question_through
-                                .get(&notice.branch_id)
-                                .copied()
-                                .unwrap_or(0)
-                        } =>
-                {
-                    session.questions.clear_branch(&notice.branch_id);
-                    interactions.retain(|_, interaction| {
-                        if interaction.foreground(
-                            &notice.session_id,
-                            &notice.branch_id,
-                            &end.turn_id,
-                        ) {
-                            interaction.token.cancel();
-                            return false;
-                        }
-                        true
-                    });
-                }
-                EventContent::ToolCompleted(data) => {
-                    completed = session
-                        .questions
-                        .calls()
-                        .find(|call| {
-                            call.branch_id == notice.branch_id
-                                && call.request_id == data.request_id
-                                && call.call_id == data.call_id
-                        })
-                        .cloned();
-                    if let Some(call) = &completed {
-                        session.questions.remove(call);
-                    }
-                }
-                _ => {}
+        match &notice.event.content {
+            EventContent::TurnEnd(end)
+                if notice.event.sequence
+                    > if notice.branch_id == session.projection.branch {
+                        session.projection.through
+                    } else {
+                        session
+                            .question_through
+                            .get(&notice.branch_id)
+                            .copied()
+                            .unwrap_or(0)
+                    } =>
+            {
+                Self::end_turn_interactions(
+                    &mut session.questions,
+                    interactions,
+                    &notice.session_id,
+                    &notice.branch_id,
+                    &end.turn_id,
+                );
             }
+            EventContent::ToolCompleted(data) if v2 => {
+                completed = session
+                    .questions
+                    .calls()
+                    .find(|call| {
+                        call.branch_id == notice.branch_id
+                            && call.request_id == data.request_id
+                            && call.call_id == data.call_id
+                    })
+                    .cloned();
+                if let Some(call) = &completed {
+                    session.questions.remove(call);
+                }
+            }
+            _ => {}
         }
         let settled = if notice.event.sequence
             > session
@@ -5806,7 +5812,8 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
         };
-        if session.removal == Some(Removal::Closed)
+        if self.replaying_notices
+            || session.removal == Some(Removal::Closed)
             || self.closing.contains_key(id)
             || session.config_delivery != resume::ConfigDelivery::Live
             || session
@@ -5814,11 +5821,34 @@ impl Gateway {
                 .switching
                 .as_ref()
                 .is_some_and(|sw| sw.reconnecting())
-            || !self.form
-            || !session.config.methods.contains("session.question.respond")
         {
             return;
         }
+        let mut approvals = Vec::new();
+        if !self.refused.is_empty() {
+            let pending = self.interactions.extract_if(|key, interaction| {
+                interaction.session == id
+                    && !(session.stopping && interaction.branch == session.projection.branch)
+                    && self.refused.contains_key(key)
+                    && interaction
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| a.retry.is_none())
+            });
+            approvals.extend(pending.filter_map(|(_, interaction)| interaction.approval));
+        }
+        if self.form && session.config.methods.contains("session.question.respond") {
+            self.ask_questions(id);
+        }
+        for approval in approvals {
+            self.request_approval(approval);
+        }
+    }
+
+    fn ask_questions(&mut self, id: &str) {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return;
+        };
         let live_questions = self.protocol == ProtocolVersion::V2
             && session
                 .config
@@ -5840,6 +5870,7 @@ impl Gateway {
                 &call.call_id,
             );
             if self.interactions.contains_key(&key)
+                || session.stopping && call.branch_id == session.projection.branch
                 || session
                     .stopping_turns()
                     .any(|(branch, _)| branch == call.branch_id)

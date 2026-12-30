@@ -1197,7 +1197,7 @@ async fn held_withdrawal_prevents_reopening_a_rejected_answer_during_switch() {
     let read = c.call("session.turn.get").await;
     send_live(&c, live_snapshot("main", 2, &[], None));
     expect_no_frames(&mut h, &mut c, 11).await;
-    c.reject(&answer, "question_not_pending");
+    c.reject_answer(&answer, "question_not_pending").await;
     expect_no_frames(&mut h, &mut c, 12).await;
     finish_child_switch(h, c, read).await;
 }
@@ -1277,7 +1277,7 @@ async fn rejected_v2_question_answer_does_not_reopen_after_withdrawal() {
     send_live(&c, live_snapshot("main", 2, &[], None));
     expect_no_frames(&mut h, &mut c, 3).await;
 
-    c.reject(&answer, "connection_busy");
+    c.reject_answer(&answer, "connection_busy").await;
     expect_no_frames(&mut h, &mut c, 4).await;
     h.finish().await;
 }
