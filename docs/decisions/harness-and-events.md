@@ -140,3 +140,13 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
 - **Rejected alternatives:**
   - Reusing `v73`/`v13` or leaving the store format markers unchanged (lets builds from commits without in-place Skill selection updates open the store, ignore the persisted update, re-offer removed Skills, and overwrite the stored selection on a subsequent host-configuration write).
   - Mutating the Session's persisted creation configuration in place (breaks append-only history and corrupts forks cut before the update).
+
+## 13. Turn-Scoped Approvals and Store Format Markers (`SQLite v75` / `PostgreSQL v15`)
+
+**Proposed** for `#3527`, pending maintainer acceptance.
+
+An external driver can request a decision before any tool call exists. Recording a made-up call ID gives readers a reference they cannot resolve. Inferring the source from the absence of a matching call would make the answer depend on which part of the history a reader has seen.
+
+Record the turn as the source of such approvals. Keep branch sources unchanged. Preserve earlier approval records as written, including synthetic identifiers. Readers associate approvals with tools only when the recorded identifiers match a real call.
+
+Older readers reject an unfamiliar approval source. Advance the SQLite marker from `v74` to `v75` and the PostgreSQL marker from `v14` to `v15` without changing business tables. The first open upgrades supported stores in place, even if no Session has used turn approvals. Older builds then refuse the store before reading Sessions and leave it intact. Returning to an older build requires a pre-upgrade backup. The portable Session archive version stays at `1` because older readers already reject an unfamiliar source before import.

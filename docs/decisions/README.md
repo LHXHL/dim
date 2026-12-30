@@ -18,7 +18,7 @@ Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-prima
 | Document | Scope | Status |
 | --- | --- | --- |
 | [documentation-and-governance.md](documentation-and-governance.md) | Code-primary boundary, orthogonal `docs/`, living decision lifecycle (028) | Accepted |
-| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers, pluggable blob storage (030, 037 and 038 Proposed, 031 and 036 Accepted) | Accepted (030, 037, 038 Proposed) |
+| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers, pluggable blob storage (030, 037, 038 and 039 Proposed, 031 and 036 Accepted) | Accepted (030, 037, 038, 039 Proposed) |
 | [plugin-model-and-routing.md](plugin-model-and-routing.md) | Language-neutral plugin model, PluginManager vs runtime ownership, Session MCP/settings, by-ID cross-scope access | Accepted |
 | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, default-on write-isolated sandbox, file facts/session+workspace grants/outputs, direct-human grant widening, web-fetch address policy, tool consolidation (032 Proposed) | Accepted (032 Proposed) |
 | [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
@@ -69,6 +69,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 036 | In-place instruction source reopening and store format markers (`SQLite v73` / `PostgreSQL v13`) | New | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §10 |
 | 037 | Pluggable payload blob storage and additive `blob:` output references | New | **Proposed** | Pending maintainer (`#3265`) | [harness-and-events.md](harness-and-events.md) §11 |
 | 038 | In-place Session Skill selection updates and store format markers (`SQLite v74` / `PostgreSQL v14`) | New | **Proposed** | Pending maintainer (`#3223`) | [harness-and-events.md](harness-and-events.md) §12 |
+| 039 | Turn-scoped approvals and store format markers (`SQLite v75` / `PostgreSQL v15`) | New | **Proposed** | Pending maintainer (`#3527`) | [harness-and-events.md](harness-and-events.md) §13 |
 
 ## Revision and Supersession Log
 
