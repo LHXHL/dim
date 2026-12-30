@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -3362,13 +3362,6 @@ async fn the_startup_note_reports_assembly_progress_until_the_server_opens() {
     server.join().await.unwrap();
 }
 
-fn epoch_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn assembly_counter(path: &std::path::Path) -> u64 {
     std::fs::read_to_string(path)
         .ok()
@@ -3384,10 +3377,7 @@ fn assembly_counter(path: &std::path::Path) -> u64 {
 
 struct BurstAssemblyRow {
     storage: rutis::host::Key<dim_app_server::storage::SqliteStorage>,
-    note: std::path::PathBuf,
-    in_apply: Arc<AtomicBool>,
-    second_report: Arc<AtomicU64>,
-    counter_at_second: Arc<AtomicU64>,
+    started: tokio::sync::mpsc::UnboundedSender<rutis::Ctx>,
 }
 impl rutis::host::DynPlugin for BurstAssemblyRow {
     fn name(&self) -> &str {
@@ -3401,21 +3391,14 @@ impl rutis::host::DynPlugin for BurstAssemblyRow {
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            self.in_apply.store(true, Ordering::SeqCst);
-            dim_agent_runtime::opening_advanced(ctx);
-            tokio::time::sleep(dim_app_server::storage::assembly_report_interval() / 10).await;
-            self.counter_at_second
-                .store(assembly_counter(&self.note), Ordering::SeqCst);
-            dim_agent_runtime::opening_advanced(ctx);
-            self.second_report.store(epoch_millis(), Ordering::SeqCst);
-            tokio::time::sleep(dim_app_server::storage::assembly_report_interval() * 3).await;
-            self.in_apply.store(false, Ordering::SeqCst);
+            self.started.send(ctx.clone()).unwrap();
+            self.started.closed().await;
             Ok(rutis::host::Effect::Done)
         })
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn the_startup_note_writes_progress_after_the_interval_ends() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("dimcode.sqlite");
@@ -3423,9 +3406,7 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
     note.push(".startup");
     let note = std::path::PathBuf::from(note);
     let hold = Arc::new(dim_app_server::PublicationHold::default());
-    let in_apply = Arc::new(AtomicBool::new(false));
-    let second_report = Arc::new(AtomicU64::new(0));
-    let counter_at_second = Arc::new(AtomicU64::new(0));
+    let (started, mut row) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(launch_with(
         Arc::new(MockTools),
         ServerConfig {
@@ -3433,51 +3414,44 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
             publication_hold: Some(hold.clone()),
             ..Default::default()
         },
-        {
-            let note = note.clone();
-            let in_apply = in_apply.clone();
-            let second_report = second_report.clone();
-            let counter_at_second = counter_at_second.clone();
-            move |builder| {
-                builder.plugin(move |names| {
-                    Ok(Box::new(BurstAssemblyRow {
-                        storage: names.key::<dim_app_server::storage::SqliteStorage>()?,
-                        note: note.clone(),
-                        in_apply: in_apply.clone(),
-                        second_report: second_report.clone(),
-                        counter_at_second: counter_at_second.clone(),
-                    }))
-                });
-            }
+        move |builder| {
+            builder.plugin(move |names| {
+                Ok(Box::new(BurstAssemblyRow {
+                    storage: names.key::<dim_app_server::storage::SqliteStorage>()?,
+                    started: started.clone(),
+                }))
+            });
         },
     ));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if second_report.load(Ordering::SeqCst) != 0
-            && assembly_counter(&note) > counter_at_second.load(Ordering::SeqCst)
-        {
-            break;
+    let ctx = settled("the row started", row.recv()).await.unwrap();
+    let interval = dim_app_server::storage::assembly_report_interval();
+    tokio::time::pause();
+    tokio::time::sleep(interval * 2).await;
+    let poll = interval / 10;
+    let before = assembly_counter(&note);
+    let due = tokio::time::Instant::now() + interval;
+    dim_agent_runtime::opening_advanced(&ctx);
+    let first = settled("the first report was written", async {
+        loop {
+            let current = assembly_counter(&note);
+            if current > before {
+                break current;
+            }
+            tokio::time::sleep(poll).await;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the note stayed at {} after the second report",
-            counter_at_second.load(Ordering::SeqCst)
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let seen = epoch_millis();
-    let reported = second_report.load(Ordering::SeqCst);
+    })
+    .await;
+    dim_agent_runtime::opening_advanced(&ctx);
+    tokio::time::sleep_until(due - Duration::from_millis(2)).await;
+    assert_eq!(assembly_counter(&note), first, "progress was written early");
+    tokio::time::sleep_until(due + poll).await;
     assert!(
-        seen - reported
-            <= dim_app_server::storage::assembly_report_interval().as_millis() as u64 + 300,
-        "the note took {} ms after the second report",
-        seen - reported
+        assembly_counter(&note) > first,
+        "progress was not written within one poll of the interval ending"
     );
-    assert!(
-        in_apply.load(Ordering::SeqCst),
-        "the row finished before the note caught up"
-    );
+    tokio::time::resume();
+    drop(row);
 
     settled(
         "the assembly reached the publication hold",
@@ -3491,10 +3465,9 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
     hold.release.notify_one();
     let (server, _agent) = server.await.unwrap();
     assert!(!note.exists(), "opening removes the startup note");
-    tokio::time::sleep(
-        dim_app_server::storage::assembly_report_interval() + Duration::from_millis(200),
-    )
-    .await;
+    tokio::time::pause();
+    tokio::time::sleep(interval * 2).await;
+    tokio::time::resume();
     assert!(
         !note.exists(),
         "no trailing write recreates the note after opening"
