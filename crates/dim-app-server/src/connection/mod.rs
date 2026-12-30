@@ -181,6 +181,10 @@ struct CreateLaunchFingerprint<'a> {
     append_system_prompt_sha256: Option<String>,
     #[serde(flatten)]
     instructions: dim_agent_runtime::InstructionSources,
+    #[serde(skip_serializing_if = "dim_agent_runtime::InstructionMode::is_auto")]
+    environment_context: dim_agent_runtime::InstructionMode,
+    #[serde(skip_serializing_if = "dim_agent_runtime::InstructionMode::is_auto")]
+    input_guide: dim_agent_runtime::InstructionMode,
     tools: &'a Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: &'a Option<Vec<String>>,
@@ -260,6 +264,8 @@ pub(crate) fn create_launch_fingerprint(
         system_prompt_sha256: params.system_prompt.as_deref().map(sha256_hex),
         append_system_prompt_sha256: params.append_system_prompt.as_deref().map(sha256_hex),
         instructions: params.instructions(),
+        environment_context: params.environment_context.unwrap_or_default(),
+        input_guide: params.input_guide.unwrap_or_default(),
         tools: &params.tools,
         skills: &params.skills,
         permission_policy: &params.permission_policy,
@@ -1682,6 +1688,8 @@ impl Connection {
                 append_system_prompt: None,
                 project_instructions: None,
                 user_instructions: None,
+                environment_context: None,
+                input_guide: None,
                 tools: None,
                 skills: None,
                 permission_policy: None,
@@ -3170,6 +3178,8 @@ impl Connection {
         let mut config = crate::agents::session_config(&host_profile, &rpc.config.session_defaults);
         config.cwd = envs_plan.pre_provision_cwd();
         config.instructions = params.instructions();
+        config.environment_context = params.environment_context.unwrap_or_default();
+        config.input_guide = params.input_guide.unwrap_or_default();
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }

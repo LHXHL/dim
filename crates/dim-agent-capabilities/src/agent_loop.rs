@@ -1971,12 +1971,14 @@ impl NativeAgentLoop {
                                     .prepare(&turn_id, &request_id, &history, tools)
                                     .map_err(|error| AgentError::fault("Loop", error.to_string()))
                             })?;
-                        settings.system = Some(owner.guide.compose(
-                            crate::prompt::guide::GuideComposeRequest {
-                                branch: owner.branch.clone(),
-                                base: settings.system,
-                            },
-                        ));
+                        if !crate::prompt::guide::is_off(&owner.guide) {
+                            settings.system = Some(owner.guide.compose(
+                                crate::prompt::guide::GuideComposeRequest {
+                                    branch: owner.branch.clone(),
+                                    base: settings.system,
+                                },
+                            ));
+                        }
                         settings
                     }
                 };
