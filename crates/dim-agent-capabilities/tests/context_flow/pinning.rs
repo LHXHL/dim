@@ -1276,20 +1276,20 @@ async fn over_half_resident_preserves_the_last_tool_pair() {
 
 #[tokio::test]
 async fn recovery_resizes_excerpts_to_the_written_summary() {
-    for (standing, estimate, summary, latest) in [
-        (14_800, 1_600., "short", "continue".to_owned()),
-        (
-            12_000,
-            1_600.,
-            std::str::from_utf8(&[b's'; 1800]).unwrap(),
-            format!("head{}tail", "x".repeat(4200)),
-        ),
+    let long = std::str::from_utf8(&[b's'; 1800]).unwrap();
+    let large = format!("head{}tail", "x".repeat(4200));
+    for (standing, summary, latest, whole_request_only) in [
+        (14_800, "short", "continue", false),
+        (12_000, long, large.as_str(), false),
+        (12_000, long, large.as_str(), true),
+        (12_001, long, large.as_str(), true),
     ] {
         let context = Context {
             window: 32_000.,
             output: 16_000.,
             threshold: Some(16_000.),
-            replacement: Some(estimate),
+            replacement: Some(1_600.),
+            whole_request_only,
             summary: Some(summary),
             ..Context::default()
         };
@@ -1300,7 +1300,7 @@ async fn recovery_resizes_excerpts_to_the_written_summary() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let mut input = InputMessageData::text(&latest, Some(InputMode::Queue));
+        let mut input = InputMessageData::text(latest, Some(InputMode::Queue));
         input.blocks = vec![
             context_block::raw("k".repeat(standing), Some("state".into())),
             context_block::raw("d".repeat(2100), None),
@@ -1323,7 +1323,7 @@ async fn recovery_resizes_excerpts_to_the_written_summary() {
             assert!(
                 pins.contains("head")
                     && pins.contains("tail")
-                    && pins.contains(&format!("[input {}]", queued(&events, &latest)))
+                    && pins.contains(&format!("[input {}]", queued(&events, latest)))
             );
         }
         let sent = events

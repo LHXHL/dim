@@ -46,6 +46,7 @@ const FLOW_GUARD: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Default)]
 struct Context {
     foreign_cursor: bool,
+    whole_request_only: bool,
     threshold: Option<f64>,
     replacement: Option<f64>,
     summary: Option<&'static str>,
@@ -88,7 +89,7 @@ impl ContextModel for Context {
         serde_json::to_vec(&request.messages).unwrap().len() as f64
     }
     fn contribution_counter(&self) -> Option<&dyn ContextCounter> {
-        Some(self)
+        (!self.whole_request_only).then_some(self)
     }
 }
 impl ContextCounter for Context {

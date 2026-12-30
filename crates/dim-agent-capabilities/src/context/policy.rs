@@ -2053,16 +2053,16 @@ impl<'a> Retention<'a> {
         })
     }
 
-    fn tokens(&self, messages: &[Message]) -> f64 {
-        self.model
-            .count_tokens(&ModelRequest::new("", "", messages.to_vec()))
-            - self.empty
-    }
-
     fn cost(&self, message: &Message) -> f64 {
         match self.model.contribution_counter() {
             Some(counter) => counter.estimate(counter.message(message)),
-            None => self.tokens(std::slice::from_ref(message)),
+            None => {
+                let mut request =
+                    ModelRequest::new("", "", vec![Message::text(Role::User, HANDOFF)]);
+                let frame = self.model.count_tokens(&request);
+                request.messages.insert(0, Arc::new(message.clone()));
+                self.model.count_tokens(&request) - frame
+            }
         }
     }
 
