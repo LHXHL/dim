@@ -195,10 +195,11 @@ impl Runs {
                 | Answers::EvaluationFailed(_)
                 | Answers::EvaluatedContinuation { .. },
             ) => run.evaluated.as_ref(),
-            None if matches!(
-                business.state,
-                text::State::Completed(_) | text::State::Blocked(_)
-            ) =>
+            None if fold.turn_start > run.sequence
+                && matches!(
+                    business.state,
+                    text::State::Completed(_) | text::State::Blocked(_)
+                ) =>
             {
                 self.open_turn.as_ref()
             }
