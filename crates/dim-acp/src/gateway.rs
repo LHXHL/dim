@@ -3145,7 +3145,8 @@ impl Gateway {
             Work::Goal(id, owner, reply, result) => {
                 let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
                 if let Ok(read) = result
-                    && matches!(self.sessions.get(&id), Some(Slot::Ready(s)) if s.goal.owner == owner)
+                    && let Some(Slot::Ready(session)) = self.sessions.get(&id)
+                    && session.goal.owner == owner
                 {
                     self.goal_read(&id, Some(read))?;
                 }
