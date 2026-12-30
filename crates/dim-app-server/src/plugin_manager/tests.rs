@@ -197,6 +197,7 @@ fn outside_instance_diagnostic_explains_part_registry_registration() {
 fn row_value_forwards_provides_when_non_empty() {
     let dir = Path::new("/plugins/sample");
     let empty = record::Code {
+        runtime: record::CodeRuntime::Node,
         entry: dir.join("index.mjs"),
         inject: vec!["toolRegistry".into()],
         provides: Map::new(),
@@ -204,7 +205,7 @@ fn row_value_forwards_provides_when_non_empty() {
         config: json!({}),
         isolated: false,
     };
-    let omitted = row_value("sample", "sample", dir, &empty, json!({}));
+    let omitted = row_value("sample", "sample", dir, "sample", &empty, json!({}));
     assert!(omitted.get("provides").is_none(), "{omitted}");
 
     let mut provides = Map::new();
@@ -213,6 +214,6 @@ fn row_value_forwards_provides_when_non_empty() {
         provides: provides.clone(),
         ..empty
     };
-    let emitted = row_value("sample", "sample", dir, &with_provides, json!({}));
+    let emitted = row_value("sample", "sample", dir, "sample", &with_provides, json!({}));
     assert_eq!(emitted.get("provides"), Some(&Value::Object(provides)));
 }

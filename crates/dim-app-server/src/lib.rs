@@ -2095,18 +2095,34 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         None => None,
     };
-    let sessions = session_parts.map(|parts| {
-        let (sessions, snapshots) = parts.resolver(builder.catalog());
-        let rows: Vec<_> = parts.runtimes().map(|foreign| foreign.row).collect();
-        (sessions, snapshots, rows)
-    });
+    let (sessions, snapshots, session_runtime_rows) = match session_parts {
+        Some(parts) => {
+            let (sessions, snapshots) = parts.resolver(builder.catalog());
+            let rows: Vec<_> = parts.runtimes().map(|foreign| foreign.row).collect();
+            (Some(sessions), Some(snapshots), rows)
+        }
+        None if plugins.is_some() => (
+            Some(rutis_loader::runtime::SessionResolver::new(
+                builder.catalog(),
+            )),
+            None,
+            Vec::new(),
+        ),
+        None => (None, None, Vec::new()),
+    };
     let mut resolver = rutis_loader::Chain::new()
         .with(builtins)
         .with_shared(go_resolver);
-    if let Some((_, snapshots, _)) = &sessions {
-        resolver = resolver
-            .with(plugin_manager::session_typescript::IsolatedNodeResolver)
-            .with_shared(snapshots.clone());
+    if snapshots.is_some() {
+        resolver = resolver.with(plugin_manager::session_typescript::IsolatedNodeResolver);
+    }
+    if plugins.is_some() {
+        resolver = resolver.with(plugin_manager::session_typescript::BinaryPluginResolver);
+    }
+    if let Some(snapshots) = &snapshots {
+        resolver = resolver.with_shared(snapshots.clone());
+    } else if let Some(sessions) = &sessions {
+        resolver = resolver.with(sessions.clone());
     }
     let plugin = rutis_loader::LoaderPlugin::new(
         resolver,
@@ -2116,7 +2132,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         },
     );
     let loader = plugin.handle();
-    if let Some((sessions, _, _)) = &sessions {
+    if let Some(sessions) = &sessions {
         sessions.attach(&loader);
     }
     let loader_view = root.plugin(plugin);
@@ -2152,8 +2168,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     &CancellationToken::new(),
                 )
                 .await?;
-                if let Some((sessions, _, rows)) = &sessions {
-                    for row in rows {
+                if let Some(sessions) = &sessions {
+                    for row in &session_runtime_rows {
                         sessions.follow_row(row);
                     }
                 }
