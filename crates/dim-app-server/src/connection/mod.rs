@@ -1154,9 +1154,7 @@ impl Connection {
                                             }
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
-                                                if params.protocol_version >= 4 {
-                                                    features.push("session.fork.branch");
-                                                }
+                                                features.push("session.fork.branch");
                                                 features.push("session.fork.expectedConfig");
                                                 features.push("session.import");
                                                 features.push("session.history.latestTurn");
