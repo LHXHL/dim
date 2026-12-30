@@ -1098,7 +1098,7 @@ impl State {
         }
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
-            if p.operation().is_some() {
+            if p.operation().is_some() || self.awaiting_receipt.contains_key(&p.token) {
                 if matches!(p.stage, Stage::Sending(..)) && p.written() {
                     self.awaiting_receipt.insert(
                         p.token,

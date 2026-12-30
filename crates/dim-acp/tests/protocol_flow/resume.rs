@@ -2394,6 +2394,53 @@ async fn cancellation_backs_off_each_failed_lookup_after_an_unconfirmed_stop() {
 }
 
 #[tokio::test]
+async fn close_deadline_answers_an_edited_prompt_still_waiting_for_its_receipt_once() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("foreign", 9, None));
+    h.state("running").await;
+    h.prompt(3, "slow").await;
+    c.unseen().await;
+    let write = c.call("session.submit").await;
+    let queued = input(&write, "queued", 10);
+    c.event("main", queued.clone());
+    c.event("main", message("edit", 11));
+    c.event("main", replaced("queued", "edit", 12));
+    h.barrier(&mut c, 5).await;
+    h.request(4, "session/close", json!({"sessionId":"session"}))
+        .await;
+    h.barrier(&mut c, 6).await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        write["params"]["submissionId"]
+    );
+    h.request(7, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let mut prompt = None;
+    let mut close = None;
+    loop {
+        let frame = h.frame().await;
+        match frame["id"].as_u64() {
+            Some(3) => assert!(prompt.replace(frame).is_none()),
+            Some(4) => assert!(close.replace(frame).is_none()),
+            Some(7) => break,
+            _ => assert_eq!(frame["method"], "session/update", "{frame}"),
+        }
+    }
+    assert_eq!(close.unwrap()["error"]["code"], -32001);
+    assert_eq!(
+        prompt.expect("missing prompt reply at close deadline")["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    c.event("main", terminal("edit", 13, "deleted"));
+    c.ok(&stop, withdrawn(13));
+    c.ok(&write, inserted(&write, queued));
+    h.barrier(&mut c, 8).await;
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn close_deadline_stops_a_promoted_keyed_prompt_already_answered_without_a_receipt() {
     let (mut h, mut c) = open(false).await;
     c.event("main", compact_command(9));
