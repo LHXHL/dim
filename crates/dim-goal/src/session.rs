@@ -107,13 +107,9 @@ impl DynPlugin for GoalSession {
                             let run = params
                                 .get("run")
                                 .map(|run| {
-                                    run.as_u64()
-                                        .filter(|n| {
-                                            (1..=dim_agent_types::JS_MAX_SAFE_INTEGER).contains(n)
-                                        })
-                                        .ok_or_else(|| {
-                                            RpcError::invalid("run must be a positive safe integer")
-                                        })
+                                    dim_agent_types::deserialize_event_sequence(run).map_err(|_| {
+                                        RpcError::invalid("run must be a positive safe integer")
+                                    })
                                 })
                                 .transpose()?;
                             let read = read_goal(&owner.tree, &owner.identity, id, run, &cancel);
