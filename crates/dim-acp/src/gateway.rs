@@ -6123,7 +6123,7 @@ impl Gateway {
                         }
                     }
                 }
-                lookup = Some((sequence, prompt.ended.keys().cloned().collect()));
+                lookup = Some((sequence, &prompt.ended));
             } else if session.projection.turn.is_none() && run.finished(&session.goal) {
                 let mut prompt = session.prompt.take().unwrap();
                 let end = acp::PromptResponse::new(acp::StopReason::EndTurn);
@@ -6134,6 +6134,8 @@ impl Gateway {
         if (lookup.is_some() || session.goal.stale() || session.goal.retry)
             && session.goal.reading.is_none()
         {
+            let lookup =
+                lookup.map(|(sequence, ended)| (sequence, ended.keys().cloned().collect()));
             let at = session.goal.dirty;
             let owner = session.goal.owner;
             session.goal.reading = Some(at);
