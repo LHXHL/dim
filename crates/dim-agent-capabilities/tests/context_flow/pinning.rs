@@ -1011,20 +1011,6 @@ async fn a_compacted_image_from_an_earlier_turn_is_not_the_current_input() {
     ))
     .await
     .unwrap();
-    let session = agent
-        .create_session(
-            SessionConfig {
-                tools: Some(vec!["wait".into()]),
-                permission_policy: dim_agent_runtime::PermissionPolicy {
-                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .await
-        .unwrap();
     let mut original = InputMessageData::text("image", Some(InputMode::Queue));
     original
         .user
@@ -1040,36 +1026,78 @@ async fn a_compacted_image_from_an_earlier_turn_is_not_the_current_input() {
                 url: None,
             },
         });
-    session.input(original, "main").await.unwrap();
-    session.idle("main").await.unwrap();
-    driver.calls.store(0, Ordering::SeqCst);
-    session
-        .input(
-            InputMessageData {
-                blocks: vec![context_block::raw("background update".into(), None)],
-                ..Default::default()
-            },
-            "main",
-        )
-        .await
-        .unwrap();
-    session.idle("main").await.unwrap();
-    let events = chain_events(&session, "main", ..).await.unwrap();
-    let (_, replacement, _) = completed(&events);
-    assert!(replacement.iter().any(|message| matches!(&message.content,
+    original
+        .user
+        .as_mut()
+        .unwrap()
+        .content
+        .push(ContentBlock::Text {
+            text: "<dim-skill>extra</dim-skill>".into(),
+        });
+    for current in [false, true] {
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    tools: Some(vec!["wait".into()]),
+                    permission_policy: dim_agent_runtime::PermissionPolicy {
+                        preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let input = if current {
+            original.clone()
+        } else {
+            session.input(original.clone(), "main").await.unwrap();
+            session.idle("main").await.unwrap();
+            transcript_input("background update")
+        };
+        driver.calls.store(0, Ordering::SeqCst);
+        session.input(input, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let (_, replacement, _) = completed(&events);
+        assert!(replacement.iter().any(|message| matches!(&message.content,
         MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image {..})))));
-    let next = events
-        .iter()
-        .skip_while(|e| !matches!(&e.kind, EventKind::ContextCompaction(_)))
-        .find_map(|e| match &e.kind {
-            EventKind::ContextPrepare(data) => Some(&data.request),
-            _ => None,
-        })
-        .expect("a later step rebuilds from the compaction");
-    assert_eq!(
-        next.metadata.as_ref().unwrap().turn_input,
-        Some(TurnInput::Background)
-    );
+        let next = events
+            .iter()
+            .skip_while(|e| !matches!(&e.kind, EventKind::ContextCompaction(_)))
+            .find_map(|e| match &e.kind {
+                EventKind::ContextPrepare(data) => Some(&data.request),
+                _ => None,
+            })
+            .expect("a later step rebuilds from the compaction");
+        let sent = events
+            .iter()
+            .skip_while(|e| !matches!(&e.kind, EventKind::ContextCompaction(_)))
+            .find_map(|e| match &e.kind {
+                EventKind::ModelCall(data) => Some(&data.request),
+                _ => None,
+            })
+            .unwrap();
+        for request in [sent, next] {
+            let input = request.metadata.as_ref().unwrap().turn_input;
+            if current {
+                let Some(TurnInput::Operator(index)) = input else {
+                    panic!("the current image belongs to the operator")
+                };
+                assert_eq!(request.messages[index].role, Role::User);
+                let MessageContent::Parts(parts) = &request.messages[index].content else {
+                    panic!("the original image is present")
+                };
+                assert!(matches!(
+                    parts.as_slice(),
+                    [MessagePart::Text { .. }, MessagePart::Image { .. }]
+                ));
+            } else {
+                assert_eq!(input, Some(TurnInput::Background));
+            }
+        }
+    }
     agent.close().await.unwrap();
 }
 

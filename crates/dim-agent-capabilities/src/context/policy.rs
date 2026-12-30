@@ -275,7 +275,7 @@ pub(super) struct PreparedRequest {
 struct Composed {
     retain_from: String,
     replacement: Vec<Message>,
-    parts: Option<ReplacementParts>,
+    parts: ReplacementParts,
     digest: Option<DigestEntries>,
     ids: Option<Vec<String>>,
     baseline: Arc<[ContextBaselineEntry]>,
@@ -340,10 +340,10 @@ impl Pass<'_> {
             ids,
             digest,
         } = self.rule.retained(kept);
-        let parts = Some(ReplacementParts {
+        let parts = ReplacementParts {
             strategy: strategy_messages.len() as u64,
             digest: (messages.len() - ids.len()) as u64,
-        });
+        };
         let mut replacement = strategy_messages;
         replacement.extend(messages);
         let baseline = self.rule.view.history[kept - 1].baseline.clone();
@@ -1237,7 +1237,7 @@ impl ContextPolicy {
                         model.as_ref(),
                         &composed.baseline,
                         &composed.replacement,
-                        composed.parts,
+                        Some(composed.parts),
                     ),
                     composed.tokens,
                     BOUND_SHARE * budget,
@@ -1255,7 +1255,7 @@ impl ContextPolicy {
                         mark,
                     ),
                     context_baseline: composed.baseline.to_vec(),
-                    replacement_parts: composed.parts,
+                    replacement_parts: Some(composed.parts),
                     pinned_inputs: composed.ids,
                     digest_entries: composed.digest,
                 }
@@ -1324,7 +1324,7 @@ impl ContextPolicy {
                                         retain_from: composed.retain_from.clone(),
                                         replacement: composed.replacement.clone().into(),
                                         context_baseline: composed.baseline.clone(),
-                                        replacement_parts: composed.parts,
+                                        replacement_parts: Some(composed.parts),
                                     }),
                                     redo_limit.clone(),
                                     redo.cuts.clone(),
@@ -1712,7 +1712,6 @@ struct Pin {
     message: Message,
 }
 
-#[derive(Default)]
 struct Retained {
     messages: Vec<Message>,
     ids: Vec<String>,
@@ -1975,19 +1974,18 @@ impl<'a> Retention<'a> {
     }
 
     fn retained(&self, kept: usize) -> Retained {
-        let (entries, digest) = self.digest(kept);
-        let mut result = Retained {
-            digest: entries,
-            ..Default::default()
-        };
-        let mut notes: Vec<_> = digest.into_iter().collect();
-        notes.push(Message::text(Role::User, HANDOFF));
+        let (digest, note) = self.digest(kept);
+        let mut messages = Vec::new();
+        messages.extend(note);
+        messages.push(Message::text(Role::User, HANDOFF));
+        let first_pin = messages.len();
+        let mut ids = Vec::new();
         let frame = self
             .view
             .compacted(
                 self.model,
                 self.view.history.len(),
-                &notes,
+                &messages,
                 &[],
                 &self.view.history[kept - 1].baseline,
             )
@@ -2005,14 +2003,11 @@ impl<'a> Retention<'a> {
             .or_else(|| self.view.request.messages.get(self.view.prefix_len));
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
-            if reply
-                && result.messages.is_empty()
-                && next.is_some_and(|m| m.role == Role::Assistant)
-            {
+            if reply && ids.is_empty() && next.is_some_and(|m| m.role == Role::Assistant) {
                 continue;
             }
             let cost = self.cost(&pin.message);
-            let share = if reply && result.messages.is_empty() && pins.len() > 1 {
+            let share = if reply && ids.is_empty() && pins.len() > 1 {
                 let user = self.cost(&pins[pins.len() - 2].message);
                 remaining - user.min(limit / 2.)
             } else {
@@ -2030,16 +2025,19 @@ impl<'a> Retention<'a> {
                 message
             };
             remaining -= self.cost(&message);
-            result.ids.push(pin.id.clone());
-            result.messages.push(message);
+            ids.push(pin.id.clone());
+            messages.push(message);
             if remaining <= 0. {
                 break;
             }
         }
-        result.ids.reverse();
-        result.messages.reverse();
-        result.messages.splice(..0, notes);
-        result
+        ids.reverse();
+        messages[first_pin..].reverse();
+        Retained {
+            messages,
+            ids,
+            digest,
+        }
     }
 
     fn digest(&self, kept: usize) -> (Option<DigestEntries>, Option<Message>) {
@@ -2150,14 +2148,8 @@ struct Replan {
 fn replanned(rule: &Retention<'_>, first: &Composed) -> Option<Replan> {
     let history = &rule.view.history[first.kept..];
     let mut cuts = legal_cuts(rule.order, history);
-    let strategy = first
-        .parts
-        .map_or(first.replacement.len(), |parts| parts.strategy as usize)
-        .min(first.replacement.len());
+    let strategy = first.parts.strategy as usize;
     let limit = rule.limit(history, &cuts, rule.tokens(&first.replacement[..strategy]))?;
-    if cuts[limit].entry == 0 {
-        return None;
-    }
     for cut in &mut cuts[..=limit] {
         cut.within_limit = true;
     }
