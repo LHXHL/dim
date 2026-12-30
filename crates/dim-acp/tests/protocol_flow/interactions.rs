@@ -2228,3 +2228,70 @@ async fn recovery_other_branch_resolves_before_permission_is_sent() {
         "No subject was ever sent on this connection: {first}"
     );
 }
+
+fn turn_approval(id: &str) -> Value {
+    let mut params = approval(id, "shell", json!({"command":"echo hi"}));
+    params["source"] = json!({"kind":"turn","turn_id":"turn"});
+    params
+}
+
+#[tokio::test]
+async fn v1_turn_permission_keeps_the_same_payload_as_a_synthetic_tool() {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        method: String,
+        params: Box<serde_json::value::RawValue>,
+    }
+    let mut payloads = Vec::new();
+    for params in [
+        approval("external", "shell", json!({"command":"echo hi"})),
+        turn_approval("external"),
+    ] {
+        let (mut h, c) = client(false, json!({})).await;
+        c.notice("approval.request", params);
+        let mut line = String::new();
+        timeout_at(h.deadline, h.peer.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let request: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.method, PERMISSION);
+        let params: Value = serde_json::from_str(request.params.get()).unwrap();
+        assert_eq!(
+            params["toolCall"]["toolCallId"],
+            json!(["approval", "session", "main", "approval-external", ""]).to_string()
+        );
+        payloads.push(request.params);
+        h.finish().await;
+    }
+    assert_eq!(payloads[0].get().as_bytes(), payloads[1].get().as_bytes());
+}
+
+#[tokio::test]
+async fn turn_permissions_wait_for_the_last_decision_and_withdraw_at_turn_end() {
+    for decision in ["allow", "deny", "end"] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        c.notice("approval.request", turn_approval("first"));
+        let first = h.blocked(PERMISSION).await;
+        assert!(first["params"].get("subject").is_none(), "{first}");
+        c.notice("approval.request", turn_approval("second"));
+        let second = h.frame().await;
+        assert_eq!(second["method"], PERMISSION, "{second}");
+        c.resolve("approval-first", "allow");
+        h.withdrawn(&first).await;
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        if decision == "end" {
+            c.event("main", turn("turn", 10, Some("done")));
+            h.withdrawn(&second).await;
+            h.state("idle").await;
+        } else {
+            c.resolve("approval-second", decision);
+            h.withdrawn(&second).await;
+            h.state("running").await;
+        }
+        h.barrier(&mut c, 5).await;
+        h.finish().await;
+    }
+}

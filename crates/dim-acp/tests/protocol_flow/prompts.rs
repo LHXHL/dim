@@ -630,6 +630,7 @@ async fn only_v2_requires_cross_branch_receipts_and_targeted_stops() {
         "session.input.acrossBranches",
         "session.stop.turnId",
         "session.stop.submissionId",
+        dim_agent_types::APPROVAL_TURN_FEATURE,
         dim_agent_types::TOOL_LIVE_FEATURE,
     ] {
         for v2 in [false, true] {

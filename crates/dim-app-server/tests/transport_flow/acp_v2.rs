@@ -1,8 +1,6 @@
 use super::model_startup::{reasoning_provider, start_configured};
 use super::*;
 use dim_acp::{AcpGateway, Io};
-use rutis::host::FiberView;
-use tokio::io::DuplexStream;
 use tokio::sync::oneshot;
 
 #[path = "acp_v2/tool_live.rs"]
@@ -13,145 +11,11 @@ mod usage;
 const BASE: &str = "http://127.0.0.1:1/v1";
 const ROUTE: &str = "http://127.0.0.1:2/routed/v1";
 
-pub(super) struct Peer {
-    stream: BufReader<DuplexStream>,
-    root: rutis::Ctx,
-    mounted: FiberView,
-    finished: oneshot::Receiver<dim_client::Result<()>>,
-    updates: Vec<Value>,
-    next_id: u64,
-}
+#[path = "../fixtures/acp_peer.rs"]
+mod peer;
+pub(super) use peer::Peer;
 
 impl Peer {
-    async fn connect(server: &RunningServer) -> Self {
-        Self::connect_as(server, None).await
-    }
-
-    async fn connect_as(server: &RunningServer, agent_id: Option<String>) -> Self {
-        Self::connect_to(server.unix_path.clone().unwrap(), agent_id).await
-    }
-
-    async fn connect_to(endpoint: std::path::PathBuf, agent_id: Option<String>) -> Self {
-        let native = dim_client::Client::connect_with_features(
-            &dim_client::ConnectionConfig {
-                endpoint,
-                server: dim_client::Server {
-                    program: "unused".into(),
-                    embedded: false,
-                },
-                profile: None,
-                client_kind: "other",
-                client_name: "AcpGateway",
-                protocol_version: 3,
-            },
-            &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
-        )
-        .await
-        .unwrap();
-        Self::mount(native, agent_id).await
-    }
-
-    async fn mount(native: dim_client::Client, agent_id: Option<String>) -> Self {
-        let (peer, gateway) = tokio::io::duplex(65536);
-        let (reader, writer) = tokio::io::split(gateway);
-        let (gateway, finished) = AcpGateway::new(
-            native,
-            Io {
-                reader: Box::new(reader),
-                writer: Box::new(writer),
-            },
-            agent_id,
-            env!("CARGO_PKG_VERSION").into(),
-        );
-        let root = rutis::Ctx::root().unwrap();
-        let mounted = root.plugin(
-            gateway
-                .login(dim_acp::auth::Login {
-                    directory: String::new(),
-                    redirect_uri: String::new(),
-                    open_browser: Some(|_| panic!("no browser login expected")),
-                    terminal_args: None,
-                })
-                .protocol_v2(),
-        );
-        (&mounted).await.unwrap();
-        Self {
-            stream: BufReader::new(peer),
-            root,
-            mounted,
-            finished,
-            updates: Vec::new(),
-            next_id: 0,
-        }
-    }
-
-    async fn initialize(&mut self) -> Value {
-        let init = self
-            .ok(
-                "initialize",
-                json!({"protocolVersion":2,"info":{"name":"test","version":"1"}}),
-            )
-            .await;
-        assert_eq!(init["protocolVersion"], 2);
-        init
-    }
-
-    async fn send(&mut self, method: &str, params: Value) -> u64 {
-        self.next_id += 1;
-        let frame = json!({"jsonrpc":"2.0","method":method,"id":self.next_id,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-        self.next_id
-    }
-
-    async fn notify(&mut self, method: &str, params: Value) {
-        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-
-    async fn read(&mut self) -> Value {
-        let mut line = String::new();
-        let count = settled("ACP frame", self.stream.read_line(&mut line))
-            .await
-            .unwrap();
-        assert_ne!(count, 0, "unexpected ACP EOF");
-        serde_json::from_str(&line).unwrap()
-    }
-
-    fn update(&mut self, frame: Value) {
-        assert_eq!(frame["method"], "session/update", "{frame}");
-        let update = &frame["params"]["update"];
-        assert_ne!(update["sessionUpdate"], "current_mode_update");
-        self.updates.push(update.clone());
-    }
-
-    async fn reply(&mut self, id: u64) -> Value {
-        loop {
-            let frame = self.read().await;
-            if frame["id"] == id {
-                return frame;
-            }
-            self.update(frame);
-        }
-    }
-
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
-        let id = self.send(method, params).await;
-        let frame = self.reply(id).await;
-        assert!(frame["result"].is_object(), "{method}: {frame}");
-        frame["result"].clone()
-    }
-
     async fn error(&mut self, method: &str, params: Value, code: i32) -> Value {
         let id = self.send(method, params).await;
         let frame = self.reply(id).await;
@@ -205,31 +69,6 @@ impl Peer {
             .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed")
             .map(|u| u["content"][1].clone())
             .collect()
-    }
-
-    pub(super) async fn finish(mut self) {
-        self.stream.get_mut().shutdown().await.unwrap();
-        settled("gateway shutdown", self.finished)
-            .await
-            .unwrap()
-            .unwrap();
-        self.mounted.dispose().await.unwrap();
-        self.root.shutdown().await.unwrap();
-        loop {
-            let mut trailing = String::new();
-            if settled("ACP EOF", self.stream.read_line(&mut trailing))
-                .await
-                .unwrap()
-                == 0
-            {
-                break;
-            }
-            let frame: Value = serde_json::from_str(&trailing).unwrap();
-            assert_eq!(
-                frame["params"]["update"]["sessionUpdate"], "usage_update",
-                "unexpected trailing frame {trailing}"
-            );
-        }
     }
 }
 
@@ -2827,4 +2666,84 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
     server.shutdown();
     server.join().await.unwrap();
     mock_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_unmatched_permission_stays_out_of_history_and_load() {
+    use dim_agent_capabilities::permission::approval::{Approval, PromptRequest};
+    use dim_agent_types::{ApprovalCallData, ApprovalSource};
+
+    let store = super::deletion::Store::new();
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        None,
+        store.config(),
+        dim_app_server::collaboration::install,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let created = native.rpc("session.create", json!({"cwd":store.0})).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let target = json!({"sessionId":id,"branchId":"main"});
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let approval = session.line("main").unwrap().service::<Approval>().unwrap();
+    let prompt = tokio::spawn(async move {
+        approval
+            .prompt(
+                PromptRequest {
+                    source: ApprovalSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "synthetic".into(),
+                        call_id: "invented".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "phantom".into(),
+                        input: Default::default(),
+                    },
+                    reason: "confirm".into(),
+                    risk: None,
+                    env: None,
+                },
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await
+    });
+    let request = native.notice("approval.request").await;
+    assert_eq!(request["params"]["source"]["call_id"], "invented");
+    let mut answer = target.clone();
+    answer["requestId"] = request["params"]["requestId"].clone();
+    answer["decision"] = json!("allow");
+    assert_ok(&native.rpc("approval.respond", answer).await);
+    prompt.await.unwrap().unwrap();
+    let history = native.rpc("session.history", target).await;
+    assert_ok(&history);
+    let events = history["result"]["events"].as_array().unwrap();
+    assert!(
+        events.iter().all(|event| event["type"] != "approval"
+            && !(event["type"] == "step" && event["name"] == "tool-call")),
+        "{events:?}"
+    );
+    let (mut peer, _) = tool_live::mount_gateway(server.unix_path.as_ref().unwrap(), false).await;
+    peer.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    peer.ok(
+        "session/load",
+        json!({"sessionId":id,"cwd":store.0,"mcpServers":[]}),
+    )
+    .await;
+    assert!(
+        peer.updates
+            .iter()
+            .all(|u| u["sessionUpdate"] != "tool_call" && u["sessionUpdate"] != "tool_call_update")
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
 }

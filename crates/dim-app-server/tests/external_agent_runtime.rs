@@ -7558,3 +7558,7 @@ async fn external_question_attention_matches_pre_live_behavior_while_waiting_wai
     server.shutdown();
     server.join().await.expect("server shutdown");
 }
+
+#[cfg(unix)]
+#[path = "transport_flow/acp_v2/external.rs"]
+mod acp_v2;

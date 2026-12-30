@@ -253,6 +253,7 @@ const V2_REQUIRED_FEATURES: &[&str] = &[
     "session.input.acrossBranches",
     "session.stop.turnId",
     "session.stop.submissionId",
+    dim_agent_types::APPROVAL_TURN_FEATURE,
     dim_agent_types::TOOL_LIVE_FEATURE,
     "session.submit.requireDefault",
     "session.branches",
@@ -665,11 +666,8 @@ impl Interaction {
             && self
                 .approval
                 .as_ref()
-                .is_none_or(|approval| match &approval.source {
-                    Some(dim_agent_types::BranchSource::Tool { turn_id, .. }) => turn_id == turn,
-                    Some(_) => false,
-                    None => true,
-                })
+                .and_then(|approval| approval.source.as_ref())
+                .is_none_or(|source| source.turn_id() == Some(turn))
     }
 }
 

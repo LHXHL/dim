@@ -2,7 +2,7 @@ use crate::outbox::ClientRequest;
 use crate::projection::{approval_presentation, argument, presentation, tool_id};
 use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
-    ApprovalCallView, ApprovalToolMeta, BranchSource, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
+    ApprovalCallView, ApprovalSource, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
     MemberApprovalDetail, grant::SessionGrant,
 };
 use dim_client::question::{self, Answer, Call};
@@ -19,7 +19,7 @@ pub(crate) struct Approval {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: String,
-    pub source: Option<BranchSource>,
+    pub source: Option<ApprovalSource>,
     pub call: ApprovalCallView,
     pub reason: String,
     #[serde(default)]
@@ -33,14 +33,21 @@ pub(crate) struct Approval {
 }
 
 impl Approval {
+    pub(crate) fn turn_permission(&self, branch: &str, turn: &str) -> bool {
+        self.branch_id == branch
+            && matches!(&self.source, Some(ApprovalSource::Turn { turn_id }) if turn_id == turn)
+    }
+
     pub(crate) fn source_tool(&self) -> Option<(&str, String)> {
         match self.source.as_ref()? {
-            BranchSource::Tool {
+            ApprovalSource::Tool {
                 turn_id,
                 request_id,
                 call_id,
             } => Some((turn_id, tool_id(&self.branch_id, request_id, call_id))),
-            BranchSource::Host { .. } | BranchSource::User { .. } => None,
+            ApprovalSource::Turn { .. }
+            | ApprovalSource::Host { .. }
+            | ApprovalSource::User { .. } => None,
         }
     }
 
