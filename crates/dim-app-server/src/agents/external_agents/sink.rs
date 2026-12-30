@@ -693,6 +693,7 @@ impl ExternalTurnSink {
                 .and_then(|value| value.as_object().cloned());
                 let tool_result = ToolResult {
                     structured_content: structured,
+                    is_error: reply.is_error,
                     ..ToolResult::text(reply.result_text)
                 };
                 append_question_tool_result(
