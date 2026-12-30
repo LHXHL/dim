@@ -2917,6 +2917,62 @@ pub(super) fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: 
     result["steer"]["inputId"].clone()
 }
 
+#[test]
+fn interrupted_steered_goal_releases_the_prompt_after_tool_wait() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, _) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let mut b = real(&home, true);
+    b.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(b.response(2)["error"].is_null());
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    let queue = native(&model, &mut c, "session.input.pending", &id, json!({}));
+    let input = queue["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mode"] == "queue")
+        .unwrap();
+    let new = steer(&model, &mut c, &id, &input["inputId"]);
+    model._runtime.block_on(async {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let dim_client::Message::Notice { method, params } = c.next().await.unwrap()
+                    && method == "session.event"
+                    && params["event"]["name"] == "applied"
+                    && params["event"]["data"]["input_id"] == new
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("steered input applied during question");
+    });
+    native(&model, &mut c, "session.stop", &id, json!({}));
+    expect_stop(&mut a, 3, "cancelled");
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(
+        reply["error"]["data"]["code"], "goal_outcome_unknown",
+        "{reply}"
+    );
+    b.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Next message"}]}),
+    );
+    answer(model.next("Next message"), "Accepted");
+    expect_stop(&mut b, 4, "end_turn");
+    close(b);
+    close(a);
+}
+
 fn race_withdrawal(reply_first: bool) {
     let home = Home::new();
     let model = Model::new(&home);
