@@ -23,7 +23,7 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    async fn connect(server: &RunningServer) -> Self {
+    pub(super) async fn connect(server: &RunningServer) -> Self {
         Self::connect_as(server, None).await
     }
 
@@ -44,10 +44,7 @@ impl Peer {
                 client_name: "AcpGateway",
                 protocol_version: 3,
             },
-            &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
+            dim_acp::NATIVE_FEATURES,
         )
         .await
         .unwrap();
@@ -75,7 +72,7 @@ impl Peer {
                     open_browser: Some(|_| panic!("no browser login expected")),
                     terminal_args: None,
                 })
-                .protocol_v2(),
+                .protocols(dim_acp::Protocols::Auto),
         );
         (&mounted).await.unwrap();
         Self {
@@ -88,7 +85,7 @@ impl Peer {
         }
     }
 
-    async fn initialize(&mut self) -> Value {
+    pub(super) async fn initialize(&mut self) -> Value {
         let init = self
             .ok(
                 "initialize",
@@ -145,7 +142,7 @@ impl Peer {
         }
     }
 
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn ok(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         let frame = self.reply(id).await;
         assert!(frame["result"].is_object(), "{method}: {frame}");
@@ -159,7 +156,7 @@ impl Peer {
         frame["error"]["data"].clone()
     }
 
-    async fn wait_update(&mut self, matches: impl Fn(&Value) -> bool) {
+    pub(super) async fn wait_update(&mut self, matches: impl Fn(&Value) -> bool) {
         while !self.updates.iter().any(&matches) {
             let frame = self.read().await;
             self.update(frame);
@@ -291,6 +288,21 @@ async fn session_configuration_title_listing_close_and_delete() {
         .await;
     peer.error("session/new", json!({"cwd":"relative"}), -32602)
         .await;
+    let extra = temp_dir("dim-acp-v2-extra-");
+    let data = peer
+        .error(
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":[extra.path()]}),
+            -32602,
+        )
+        .await;
+    assert_eq!(data["code"], "unsupported_additional_directories");
+    assert_eq!(
+        native
+            .rpc("session.summaries", json!({"includeClosed":true}))
+            .await["result"],
+        json!([])
+    );
     let mode = json!({"configId":"mode","type":"id","value":"workspace-write"});
     peer.error(
         "session/new",
@@ -715,10 +727,7 @@ async fn shutdown_while_waiting_for_detach_answers_once() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        &[
-            dim_agent_types::USAGE_SOURCE_FEATURE,
-            dim_agent_types::TOOL_LIVE_FEATURE,
-        ],
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();
@@ -868,6 +877,22 @@ async fn temporary_stdio_capability_follows_server_policy_before_creation() {
         let init = peer.initialize().await;
         let mcp = &init["capabilities"]["session"]["mcp"];
         assert_eq!(mcp["http"], json!({}), "{init}");
+        assert!(mcp.get("sse").is_none(), "{init}");
+        peer.error(
+            "session/new",
+            json!({
+                "cwd":home.path(),
+                "mcpServers":[{"type":"sse","name":"events","url":"http://127.0.0.1:9/sse","headers":[]}]
+            }),
+            -32602,
+        )
+        .await;
+        assert_eq!(
+            native
+                .rpc("session.summaries", json!({"includeClosed":true}))
+                .await["result"],
+            json!([])
+        );
         if disabled {
             peer.error(
                 "session/new",
@@ -948,6 +973,116 @@ async fn explicit_model_bypasses_a_disabled_default_route() {
         plain
     );
     assert!(adopted["result"]["configuration"]["modelPreferences"]["reasoningEffort"].is_null());
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_model_options_apply_only_mode_on_create_resume_and_fork() {
+    let home = temp_dir("dim-acp-fixed-");
+    let cwd = home.path().canonicalize().unwrap();
+    let mut config = ServerConfig::default();
+    let models = super::agent_models::configured_models();
+    config.session_defaults.model.provider_id = models.default_model().provider_id.clone();
+    config.session_defaults.model.model_id = models.default_model().model_id.clone();
+    config.model_catalog = Some(models);
+    config.target_home = Some(cwd.join("native"));
+    config.session_defaults.permission_policy.preset =
+        dim_agent_types::PermissionPreset::WorkspaceWrite;
+    config.session_defaults.permission_policy.disallowed_tools = vec!["write".into()];
+    let server = launch(Arc::new(MockTools), config).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let features = native.features.as_array().unwrap();
+    assert!(!features.contains(&json!("provider.models.query")));
+    for method in [
+        "session.model.preview",
+        "session.permission.get",
+        "session.permission.update",
+    ] {
+        assert!(features.contains(&json!(method)), "{method}");
+    }
+    let args = json!({"cwd":cwd});
+    let defaults = native.rpc("session.model.preview", args.clone()).await;
+    assert_eq!(
+        defaults["result"]["permissionPolicy"]["preset"], "workspace-write",
+        "{defaults}"
+    );
+
+    let mut peer = Peer::connect(&server).await;
+    let init = peer.initialize().await;
+    assert_eq!(
+        init["capabilities"]["session"]["options"],
+        json!({}),
+        "{init}"
+    );
+    let preview = peer.ok("session/options", args.clone()).await;
+    assert_eq!(preview["configOptions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        option(&preview, "mode")["currentValue"],
+        defaults["result"]["permissionPolicy"]["preset"]
+    );
+    let mode = json!({"configId":"mode","type":"id","value":"read-only"});
+    peer.error(
+        "session/new",
+        json!({"cwd":cwd,"configOptions":[mode,mode]}),
+        -32602,
+    )
+    .await;
+    assert_eq!(
+        peer.ok("session/list", json!({})).await["sessions"],
+        json!([])
+    );
+
+    let opened = peer.ok("session/new", args).await;
+    assert_eq!(preview["configOptions"], opened["configOptions"]);
+    let options = json!([
+        {"configId":"model","type":"id","value":"missing/model"},
+        {"configId":"effort","type":"id","value":"high"}, mode
+    ]);
+    let id = &opened["sessionId"];
+    let original = native
+        .rpc(
+            "session.permission.get",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(
+        original["result"]["policy"],
+        defaults["result"]["permissionPolicy"]
+    );
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    for method in ["session/new", "session/fork", "session/resume"] {
+        let mut params = json!({"cwd":cwd,"configOptions":options});
+        if method != "session/new" {
+            params["sessionId"] = id.clone();
+        }
+        let result = peer.ok(method, params).await;
+        assert_eq!(result["configOptions"].as_array().unwrap().len(), 1);
+        assert_eq!(option(&result, "mode")["currentValue"], "read-only");
+        let target = if method == "session/resume" {
+            id
+        } else {
+            &result["sessionId"]
+        };
+        let policy = native
+            .rpc(
+                "session.permission.get",
+                json!({"sessionId":target,"branchId":"main"}),
+            )
+            .await;
+        assert_eq!(
+            policy["result"]["policy"]["preset"], "read-only",
+            "{method}: {policy}"
+        );
+        assert_eq!(
+            policy["result"]["policy"]["disallowedTools"],
+            json!(["write"])
+        );
+        if method == "session/new" {
+            assert_eq!(policy["result"]["version"], original["result"]["version"]);
+        }
+    }
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
@@ -1391,10 +1526,7 @@ async fn previewed_model_survives_a_project_change_before_create() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        &[
-            dim_agent_types::USAGE_SOURCE_FEATURE,
-            dim_agent_types::TOOL_LIVE_FEATURE,
-        ],
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();

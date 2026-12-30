@@ -16,7 +16,10 @@ Commands:
   tui [-p TEXT] [--image PATH ...]
                                   Open the interactive scrollback client;
                                   -p sends TEXT as its first message
-  acp [--agent ID]                Serve ACP over stdin/stdout
+  acp [--agent ID] [--protocol v1|auto]
+                                  Serve ACP over stdin/stdout (default v1)
+                                  auto lets clients request v1 or v2 (preview)
+                                  For v1 only, reconnect without --protocol auto
   exec [-p TEXT] [--image PATH ...] [--json] [--permission PRESET]
                                   Run text and/or local images and exit
   exec resume SESSION_ID [-p TEXT] [--image PATH ...] [--json]
@@ -418,17 +421,18 @@ Exit codes:
   3 interactive approval or answer required, 130 interrupted.
 "#;
 
-pub const ACP_HELP: &str = r#"Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]
+pub const ACP_HELP: &str = r#"Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID] [--protocol v1|auto]
 
 Run the Agent Client Protocol (ACP) stdio NDJSON gateway for editors and IDEs.
 
 Protocol & framing:
   - Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout (logs go to stderr only)
-  - Negotiated version: ACP v1 (initialize -> session/new or session/load -> session/prompt)
+  - Negotiated version: ACP v1 by default. With auto, the client selects v1 or v2 (preview).
   - Max single frame size: 16 MiB (oversized lines return JSON-RPC -32600 frame_too_large)
 
 Options:
   --agent ID             Default agent profile ID for new ACP sessions
+  --protocol v1|auto     Use v1 (default) or negotiate during initialize
   --home PATH            Isolated Dim state directory (defaults to ~/.dimcode)
   --model-config PATH    Explicit model configuration JSON for this daemon profile
 "#;
@@ -528,6 +532,7 @@ pub enum Action {
     Import(ImportCommand),
     Acp {
         agent_id: Option<String>,
+        protocols: Option<dim_acp::Protocols>,
         auth_setup: Option<String>,
     },
     Export {
@@ -1162,6 +1167,7 @@ impl Options {
                 "acp" if matches!(options.action, Action::Chat) => {
                     options.action = Action::Acp {
                         agent_id: None,
+                        protocols: None,
                         auth_setup: None,
                     };
                 }
@@ -1172,6 +1178,19 @@ impl Options {
                     if agent_id.replace(value(&mut args)?).is_some() {
                         return Err("Supply --agent only once".into());
                     }
+                }
+                "--protocol" => {
+                    let Action::Acp { protocols, .. } = &mut options.action else {
+                        return Err("--protocol requires acp".into());
+                    };
+                    if protocols.is_some() {
+                        return Err("Supply --protocol only once".into());
+                    }
+                    *protocols = Some(match value(&mut args)?.as_str() {
+                        "v1" => dim_acp::Protocols::V1,
+                        "auto" => dim_acp::Protocols::Auto,
+                        raw => return Err(format!("--protocol is v1 or auto, not {raw}").into()),
+                    });
                 }
                 "--auth-setup" => {
                     let Action::Acp { auth_setup, .. } = &mut options.action else {
@@ -3682,6 +3701,8 @@ mod worktree_tests {
                 "acp",
                 "--agent",
                 "ops",
+                "--protocol",
+                "auto",
                 "--help",
             ])
             .unwrap()
@@ -3694,10 +3715,13 @@ mod worktree_tests {
         ));
         assert!(
             ACP_HELP.starts_with(
-                "Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID]\n"
+                "Usage: dimcode [--home PATH] [--model-config PATH] acp [--agent ID] [--protocol v1|auto]\n"
             )
         );
         assert!(ACP_HELP.contains("Protocol & framing:"));
+        assert!(ACP_HELP.contains("Negotiated version: ACP v1 by default"));
+        assert!(ACP_HELP.contains("the client selects v1 or v2 (preview)"));
+        assert!(ACP_HELP.contains("\n  --protocol v1|auto "));
         assert!(ACP_HELP.contains("Max single frame size: 16 MiB"));
         assert!(ACP_HELP.contains("frame_too_large"));
         assert!(ACP_HELP.contains("--agent ID"));

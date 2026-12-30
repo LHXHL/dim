@@ -793,7 +793,7 @@ async fn v1_offers_tool_live_on_initial_connection_and_reconnect() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        &[dim_agent_types::USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE],
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();
