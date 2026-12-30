@@ -408,6 +408,16 @@ async fn expire_submission(
 ) -> (Value, oneshot::Sender<()>, Value) {
     let req = f.send(key).await;
     let (submit, discard_submit) = relay.next("session.submit").await;
+    let stop = expire_close(f, relay, req, &submit).await;
+    (submit, discard_submit, stop)
+}
+
+async fn expire_close(
+    f: &mut Fixture,
+    relay: &mut OrderedRelay,
+    req: u64,
+    submit: &Value,
+) -> Value {
     let close = f
         .peer
         .send("session/close", json!({"sessionId":f.id}))
@@ -432,7 +442,72 @@ async fn expire_submission(
     f.peer.ok("session/list", json!({})).await;
     assert!(relay.calls.try_recv().is_err());
     drop(discard_stop);
-    (submit, discard_submit, stop)
+    stop
+}
+
+#[tokio::test]
+async fn same_key_retry_follows_two_edits_before_the_original_receipt() {
+    let mut f = Fixture::start().await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+    let busy = json!({"sessionId":f.id,"branchId":"main","text":"busy"});
+    assert_ok(&other.rpc("session.submit", busy).await);
+    let running = f.call().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let key = "edited";
+    let req = f.send(key).await;
+    let (submit, send) = relay.next("session.submit").await;
+    relay.delay_until_lookup.store(true, Ordering::SeqCst);
+    let first = other.rpc("session.submit", submit["params"].clone()).await;
+    assert_ok(&first);
+    let mut mid = first["result"]["event"]["id"].clone();
+    let mut send = Some(send);
+    for text in ["middle", "last"] {
+        let edit = other
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId":f.id,"branchId":"main","inputId":mid,
+                    "user":{"content":[{"type":"text","text":text}]}
+                }),
+            )
+            .await;
+        assert_eq!(edit["result"]["status"], "updated", "{edit}");
+        mid = edit["result"]["inputId"].clone();
+        if let Some(send) = send.take() {
+            expire_close(&mut f, &mut relay, req, &submit).await;
+            relay.hold_receipt.store(true, Ordering::SeqCst);
+            send.send(()).unwrap();
+            assert_eq!(
+                relay.response_for(&submit["id"]).await["result"]["replacedBy"],
+                mid
+            );
+        }
+    }
+    let retry = f.send(key).await;
+    let lookup = settled("retry lookup", async {
+        loop {
+            let frame = relay.responses.recv().await.unwrap();
+            if frame["result"]["status"] == "accepted" {
+                break frame;
+            }
+        }
+    })
+    .await;
+    assert_eq!(lookup["result"]["replacedBy"], mid);
+    relay.hold_receipt.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+    relay.delay_until_lookup.store(false, Ordering::SeqCst);
+    running.send(Ok(())).unwrap();
+    f.call().await.send(Ok(())).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), f.peer.accepted(retry)).await;
+    assert_eq!(answer.expect("retry after the second edit"), mid);
+    let again = f.send(key).await;
+    assert_eq!(f.peer.accepted(again).await, mid);
+    f.peer.ended(2).await;
+    f.finish().await;
+    relay.forward.await.unwrap();
 }
 
 #[tokio::test]

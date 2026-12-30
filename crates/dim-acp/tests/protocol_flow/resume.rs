@@ -2583,6 +2583,58 @@ async fn failed_stop_before_an_unknown_private_write_allows_cancelling_its_late_
 }
 
 #[tokio::test]
+async fn same_key_retry_keeps_the_latest_edit_before_notices_arrive() {
+    for timeout in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        h.prompt(3, "delayed").await;
+        c.unseen().await;
+        let submit = c.call("session.submit").await;
+        h.request(4, "session/close", json!({"sessionId":"session"}))
+            .await;
+        h.barrier(&mut c, 5).await;
+        advance_close_clock(&mut h, &mut c, 31).await;
+        let stop = c.stop_submission().await;
+        check_close_deadline(&mut h, &mut c).await;
+        if timeout {
+            c.frames
+                .send(json!({
+                    "jsonrpc":"2.0", "id":stop["id"],
+                    "error":{"code":-32001,"message":"Session stop timed out"}
+                }))
+                .unwrap();
+        } else {
+            c.reject(&stop, "operation_interrupted");
+        }
+        h.prompt(9, "delayed").await;
+        let lookup = c.call("session.input_lookup").await;
+        let original = input(&submit, "first", 9);
+        let mut latest = accepted("main", original.clone(), "queued");
+        latest["replacedBy"] = json!("last");
+        c.ok(&lookup, latest.clone());
+        h.barrier(&mut c, 10).await;
+        let mut late = receipt("main", original.clone(), "queued");
+        late["replacedBy"] = json!("middle");
+        c.ok(&submit, late);
+        let check = c.call("session.input_lookup").await;
+        assert_eq!(
+            check["params"]["submissionId"],
+            submit["params"]["submissionId"]
+        );
+        c.ok(&check, latest);
+        h.barrier(&mut c, 12).await;
+        c.event("main", original);
+        c.event("main", replaced("first", "middle", 10));
+        c.event("main", replaced("middle", "last", 11));
+        c.event("main", terminal("last", 12, "applied"));
+        h.request(11, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.answer(9).await["result"]["messageId"], "last");
+        h.answer(11).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn same_key_retry_follows_edits_past_stale_receipts_and_lookups() {
     for (latest, late_edit) in [
         ("first", false),
@@ -2624,7 +2676,8 @@ async fn same_key_retry_follows_edits_past_stale_receipts_and_lookups() {
             h.barrier(&mut c, 11).await;
             let mut late = accepted("main", original, "queued");
             late["replacedBy"] = json!("newer");
-            c.ok(&submit, late);
+            c.ok(&submit, late.clone());
+            c.answer("session.input_lookup", late).await;
             h.barrier(&mut c, 12).await;
         }
         let expected = if late_edit || latest == "newer" {

@@ -259,13 +259,13 @@ impl Submission {
         }
     }
 
-    fn receipt(&mut self, r: &Receipt) {
+    fn receipt(&mut self, r: &Receipt, queried: Option<&str>) {
         let mid = r.input();
         if matches!(self.phase, Phase::Unbound) {
             self.branch.clone_from(&r.branch_id);
             self.phase = Phase::Queued(mid.to_owned(), r.event.sequence);
         }
-        if r.replaced_by.is_some() {
+        if r.replaced_by.is_some() && queried.is_some() && self.phase.input() == queried {
             self.superseded.insert(r.event.id.clone());
             self.replace(mid, r.event.sequence);
         }
@@ -356,7 +356,7 @@ pub(crate) enum Action {
         Option<GoalOutcome>,
     ),
     Stopped(Uuid, Result<(), Error>),
-    Delivered(Uuid, Result<Delivery, Error>),
+    Delivered(Uuid, Option<String>, Result<Delivery, Error>),
     Retry(Uuid),
 }
 pub(crate) enum Delivery {
@@ -1516,6 +1516,11 @@ impl Gateway {
                     _cancel: done.clone().drop_guard(),
                 };
                 let sid = v.pending[i].sid.clone();
+                let known = v
+                    .submissions
+                    .get(&sid)
+                    .and_then(|r| r.phase.input())
+                    .map(str::to_owned);
                 v.pending[i].stage = Stage::Reading(op);
                 let session = id.clone();
                 self.spawn(async move {
@@ -1524,7 +1529,7 @@ impl Gateway {
                         _ = done.cancelled() => Ok(Delivery::Aborted),
                         result = lookup(&rpc, &session, &sid) => result,
                     };
-                    Work::PromptV2(session, Action::Delivered(token, result))
+                    Work::PromptV2(session, Action::Delivered(token, known, result))
                 });
                 continue 'drive;
             }
@@ -1564,6 +1569,7 @@ impl Gateway {
                 let sid = sid.clone();
                 let op = Uuid::new_v4();
                 let done = CancellationToken::new();
+                let known = v.submissions[i].phase.input().map(str::to_owned);
                 v.submissions[i].stop = SubmissionStop::InFlight {
                     op: Operation {
                         id: op,
@@ -1578,7 +1584,7 @@ impl Gateway {
                         _ = done.cancelled() => Ok(Delivery::Aborted),
                         result = stop_submission(&rpc, &session, &sid, pending_done) => result,
                     };
-                    Work::PromptV2(session, Action::Delivered(op, result))
+                    Work::PromptV2(session, Action::Delivered(op, known, result))
                 });
                 continue 'drive;
             }
@@ -1685,9 +1691,13 @@ impl Gateway {
                     timed_out: false,
                 },
             );
-            v.submissions
+            let known = v
+                .submissions
                 .entry(sid.clone())
-                .or_insert_with(|| Submission::new(branch.clone()));
+                .or_insert_with(|| Submission::new(branch.clone()))
+                .phase
+                .input()
+                .map(str::to_owned);
             let managed = self.managed();
             let mcp = self.mcp.clone();
             self.spawn(async move {
@@ -1740,7 +1750,7 @@ impl Gateway {
                     submit(&rpc, &id, &sid, &branch, user, &sent, redirected).await
                 }
                 .await;
-                Work::PromptV2(id, Action::Delivered(token, result))
+                Work::PromptV2(id, Action::Delivered(token, known, result))
             });
             return Ok(());
         }
@@ -1873,7 +1883,7 @@ impl Gateway {
                     p.stage = Stage::Held;
                 }
             }
-            Action::Delivered(op, mut result) => {
+            Action::Delivered(op, known, mut result) => {
                 let mut stopped_pending = None;
                 if let Some((sid, r)) = v.submissions.iter_mut().find(|(_, r)| {
                     matches!(&r.stop, SubmissionStop::InFlight { op: stop, .. } if stop.id == op)
@@ -1889,7 +1899,7 @@ impl Gateway {
                             && matches!(p.stage, Stage::Held | Stage::Retry(_))
                     });
                     if let Ok(Delivery::Found(receipt)) = &result {
-                        r.receipt(receipt);
+                        r.receipt(receipt, known.as_deref());
                     }
                     result = match result {
                         Ok(Delivery::Removed(_)) => {
@@ -1969,6 +1979,9 @@ impl Gateway {
                         }
                     }
                 }
+                let queried = matches!(result, Ok(Delivery::Found(_)))
+                    .then_some(known)
+                    .flatten();
                 if let Ok(Delivery::Found(r) | Delivery::Submitted(r)) = &mut result {
                     if pending.is_some() && r.state == Some(Disposition::Queued) {
                         v.submissions
@@ -1977,10 +1990,19 @@ impl Gateway {
                     }
                     if let Some(row) = v.submissions.get_mut(&sid) {
                         let previous = row.phase.input().map(str::to_owned);
-                        row.receipt(r);
+                        row.receipt(r, queried.as_deref());
                         if let Some(mid) = row.phase.latest()
                             && mid != r.input()
                         {
+                            if r.replaced_by.is_some() && !row.superseded.contains(r.input()) {
+                                if let Some(i) = pending {
+                                    v.pending[i].recheck = true;
+                                } else if let Some(p) = v.pending.iter_mut().find(|p| p.sid == sid)
+                                    && let Some(input) = p.input.as_mut()
+                                {
+                                    input.unchecked = true;
+                                }
+                            }
                             r.replaced_by = Some(mid.to_owned());
                             r.state = Some(Disposition::Queued);
                         }

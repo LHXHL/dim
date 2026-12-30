@@ -720,7 +720,9 @@ impl OrderedRelay {
                             .unwrap();
                     }
                     if hold.load(Ordering::SeqCst) {
-                        if frame["result"]["inserted"] == true {
+                        if frame["result"]["inserted"].is_boolean()
+                            && frame["result"].get("status").is_none()
+                        {
                             assert!(held.replace(line).is_none());
                             resp_tx.send(frame).unwrap();
                             continue;
