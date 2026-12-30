@@ -110,26 +110,17 @@ impl ModelDriver for FlowModel {
             && messages[end - 1].role == Role::User
             && said(&messages[end - 1]).starts_with("tool:");
         let current = command && Some(end - 1) == request.operator_message();
-        let answered = if current {
-            let mut earlier = end - 1;
-            let mut summary = None;
-            while earlier > 0 {
-                earlier -= 1;
-                let text = said(&messages[earlier]);
-                if text.starts_with("<dim-digest>") {
-                    continue;
-                }
-                summary = (text.starts_with("<dim-summary>") && text.contains(ANSWERED_OPERATOR))
-                    .then_some(earlier);
-                break;
-            }
-            summary
-        } else {
-            None
-        };
-        if let Some(summary) = answered {
+        if current
+            && messages[..end - 1]
+                .iter()
+                .all(|message| matches!(message.content, MessageContent::Text(_)))
+            && messages.first().is_some_and(|message| {
+                let text = said(message);
+                text.starts_with("<dim-summary>") && text.contains(ANSWERED_OPERATOR)
+            })
+        {
             let mut echo = (*request).clone();
-            echo.messages.truncate(summary + 1);
+            echo.messages.truncate(1);
             return EchoModel.invoke(Arc::new(echo), connection, cancel);
         }
         if !current {
@@ -7835,7 +7826,7 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
             MemoryTimelineStore::default(),
         )))
         .session_value(Arc::new(HistoryRenderer::default()))
-        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
         .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
