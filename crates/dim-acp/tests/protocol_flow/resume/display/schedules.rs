@@ -3184,3 +3184,76 @@ async fn stale_attach_cursor_uses_the_directory_for_interrupted_calls() {
         h.finish().await;
     }
 }
+
+async fn refresh_compaction(after_replay: bool, outcome: Option<&str>) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    let start = update(&mut h, "compaction_update").await;
+    h.state("running").await;
+    if after_replay {
+        let read = begin(&mut h, &mut c, 3).await;
+        c.event("main", changed("child", 11));
+        c.reject(&read, "fixture_error");
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 3, "{reply}");
+        assert!(reply["error"].is_object());
+    } else {
+        c.event("main", changed("child", 11));
+    }
+    let child = c.call("session.turn.get").await;
+    assert_eq!(child["params"]["branchId"], "child");
+    c.event(
+        "main",
+        json!({"sequence":12,"create_at":1,"id":"config",
+        "type":"context","name":"configured","data":{"provider_id":"test","model_id":"model"}}),
+    );
+    c.event("main", changed("main", 14));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":14,"turn":null}),
+    )
+    .await;
+    let mut events = Vec::new();
+    if let Some(status) = outcome {
+        events.extend([compacting(10), compacted(13, 10, status)]);
+    }
+    events.push(changed("main", 14));
+    c.answer("session.history", page(14, json!(events))).await;
+    c.directory("main").await;
+    c.ok(&child, json!({"branchId":"child","through":0,"turn":null}));
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["sessionUpdate"] == "compaction_update").await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let mut ends = updates
+        .iter()
+        .filter(|u| u["compactionId"] == start["compactionId"]);
+    let end = ends.next().unwrap();
+    assert_eq!(end["status"], outcome.unwrap_or("cancelled"), "{updates:?}");
+    if outcome == Some("failed") {
+        assert_eq!(end["error"], "compaction failed");
+    }
+    assert!(ends.next().is_none(), "{updates:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn same_branch_refresh_prefers_a_recorded_compaction_outcome() {
+    for status in ["completed", "failed"] {
+        refresh_compaction(false, Some(status)).await;
+    }
+}
+
+#[tokio::test]
+async fn same_branch_refresh_cancels_a_missing_compaction() {
+    refresh_compaction(false, None).await;
+}
+
+#[tokio::test]
+async fn same_branch_refresh_after_failed_replay_uses_the_known_outcome() {
+    refresh_compaction(true, Some("completed")).await;
+}
+
+#[tokio::test]
+async fn same_branch_refresh_after_failed_replay_cancels_a_missing_compaction() {
+    refresh_compaction(true, None).await;
+}

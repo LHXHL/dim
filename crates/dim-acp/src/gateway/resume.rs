@@ -776,7 +776,7 @@ fn default_changed(method: &str, params: &Value) -> bool {
 }
 
 impl Session {
-    fn adopt_tools(&mut self, session: &mut Session, replay: bool) {
+    fn adopt_outcomes(&mut self, session: &mut Session, replay: bool) {
         self.v2
             .tools
             .recover(std::mem::take(&mut session.v2.interrupted));
@@ -785,6 +785,16 @@ impl Session {
                 &session.projection.branch,
                 std::mem::take(&mut session.v2.tools),
             );
+        }
+        for (id, update) in std::mem::take(&mut session.v2.compactions) {
+            if self
+                .v2
+                .compactions
+                .get(&id)
+                .is_none_or(|old| old.status.value() == Some(&v2::CompactionStatus::InProgress))
+            {
+                self.v2.compactions.insert(id, update);
+            }
         }
     }
 
@@ -801,16 +811,6 @@ impl Session {
         }
         self.v2.observe_default(&session.projection.branch);
         self.v2.reconcile(&session.v2);
-        for (id, update) in session.v2.compactions {
-            if self
-                .v2
-                .compactions
-                .get(&id)
-                .is_none_or(|old| old.status.value() == Some(&v2::CompactionStatus::InProgress))
-            {
-                self.v2.compactions.insert(id, update);
-            }
-        }
         self.v2.activity = session.v2.activity;
         self.v2.adopt_progress(&session.projection);
         self.v2.reset_turn();
@@ -2757,7 +2757,7 @@ impl Gateway {
                         for event in &held_compactions {
                             old.extend(s.activity_v2(event, &mut images));
                         }
-                        s.adopt_tools(&mut session, false);
+                        s.adopt_outcomes(&mut session, false);
                         old.extend(if moved {
                             s.switch_v2()
                         } else {
@@ -3536,7 +3536,7 @@ impl Gateway {
                         );
                     }
                     previous.v2.submitted.extend(session.v2.submitted.drain());
-                    previous.adopt_tools(&mut session, replay);
+                    previous.adopt_outcomes(&mut session, replay);
                     previous.adopt(*session, questions);
                     previous.title_revision = None;
                 } else {
