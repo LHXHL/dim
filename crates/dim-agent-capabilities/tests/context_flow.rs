@@ -2264,7 +2264,7 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
         )
         .await
         .unwrap();
-    let command = "use the tool".to_owned();
+    let command = "run once".to_owned();
     session
         .submit(command, InputMode::Queue, "main")
         .await
@@ -2304,7 +2304,19 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
             _ => None,
         })
         .unwrap();
-    assert!(last_call.messages.len() >= 2);
+    assert_eq!(
+        last_call
+            .messages
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>(),
+        [
+            &summary_message("short"),
+            &handoff(),
+            &Message::text(Role::User, "run once"),
+            &Message::text(Role::Assistant, "Checking now")
+        ]
+    );
     agent.close().await.unwrap();
 }
 

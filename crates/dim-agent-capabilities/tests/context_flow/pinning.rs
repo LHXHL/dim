@@ -247,6 +247,13 @@ async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
     agent.close().await.unwrap();
 }
 
+pub(super) fn one_tool_call() -> Arc<dyn ModelDriver> {
+    Arc::new(WaitOnInput {
+        text: "y".repeat(1_000),
+        ..Default::default()
+    })
+}
+
 #[derive(Default)]
 struct WaitOnInput {
     text: String,
@@ -275,6 +282,12 @@ impl ModelDriver for WaitOnInput {
                 Ok(ModelChunk::MessageStart {
                     message_id: "tool".into(),
                 }),
+                Ok(ModelChunk::Thinking("private notes".into())),
+                Ok(ModelChunk::ThinkingEnd {
+                    thinking: "private notes".into(),
+                }),
+                Ok(ModelChunk::Text("Checking now".into())),
+                Ok(ModelChunk::TextEnd),
                 Ok(ModelChunk::ToolStart {
                     id: "wait-call".into(),
                     name: "wait".into(),
@@ -503,14 +516,6 @@ async fn an_idle_compaction_keeps_earlier_requests_and_the_complete_latest_turn(
 }
 
 const MARKED: &str = "MARKED-INPUT-0001";
-
-pub(super) fn one_tool_call() -> Arc<dyn ModelDriver> {
-    Arc::new(WaitCycles {
-        cycles: 1,
-        calls: AtomicUsize::new(0),
-        text: "y".repeat(1_000),
-    })
-}
 
 struct WaitCycles {
     cycles: usize,
@@ -944,16 +949,19 @@ async fn planning_counts_cross_turn_inputs_at_both_window_sizes() {
             .await
             .unwrap();
         let long = format!("begin{}end", "字".repeat(limit as usize / 2));
-        for input in [
-            &long,
-            &"tail".repeat((context.compaction_budget() * 0.027) as usize),
-        ] {
-            session
-                .submit(input.clone(), InputMode::Queue, "main")
-                .await
-                .unwrap();
-            session.idle("main").await.unwrap();
-        }
+        let mut original = InputMessageData::text(&long, Some(InputMode::Queue));
+        original.blocks.push(context_block::raw(
+            "k".repeat((context.compaction_budget() * 0.08) as usize),
+            Some("state".into()),
+        ));
+        session.input(original, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        let tail = "tail".repeat((context.compaction_budget() * 0.027) as usize);
+        session
+            .submit(tail.clone(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
         let command = session
             .line("main")
             .unwrap()
@@ -974,6 +982,7 @@ async fn planning_counts_cross_turn_inputs_at_both_window_sizes() {
         assert!(diagnostics.estimated_output_tokens.unwrap() <= context.compaction_budget() / 2.);
         let parts = parts.unwrap();
         let kept = &replacement[(parts.strategy + parts.digest) as usize..];
+        assert_eq!(kept.last(), Some(&Message::text(Role::User, tail)));
         let tokens = context.count_tokens(&ModelRequest::new("", "", kept.to_vec())) - 2.;
         assert!(tokens <= limit && tokens > limit - 16., "{tokens}");
         let pin = text(kept);
@@ -1061,5 +1070,38 @@ async fn a_compacted_image_from_an_earlier_turn_is_not_the_current_input() {
         next.metadata.as_ref().unwrap().turn_input,
         Some(TurnInput::Background)
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_automatic_cut_with_no_gain_after_retention_skips_the_summary() {
+    let agent = MinimalHost::start(&configured(
+        Arc::new(EchoModel),
+        Context {
+            threshold: Some(500.),
+            ..Context::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let input = "x".repeat(900);
+    session
+        .submit(input.clone(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(
+        |e| matches!(&e.kind, EventKind::ContextCompaction(ContextCompactionData {
+        outcome: ContextCompactionResult::Skipped {reason, diagnostics}, ..
+    }) if reason == "nothing_to_compact" && diagnostics.model_call_count == 0)
+    ));
+    let projected = super::manual_compaction::projected(&session, "main").await;
+    assert_eq!(projected[0], Message::text(Role::User, input));
+    assert!(!projected.contains(&handoff()));
     agent.close().await.unwrap();
 }
