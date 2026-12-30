@@ -170,6 +170,7 @@ enum StopStage {
     Recovering,
 }
 
+#[derive(PartialEq)]
 enum FailedStop {
     Turn(String, String),
     Submission(String),
@@ -1192,6 +1193,24 @@ impl State {
         }
         Ok(())
     }
+
+    fn warn_missed_cancel(&mut self, visible: &Projection) {
+        let target = if let Some(turn) = &visible.turn {
+            FailedStop::Turn(visible.branch.clone(), turn.clone())
+        } else if let Some((sid, _)) = self
+            .submissions
+            .iter()
+            .find(|(_, r)| r.branch == visible.branch && matches!(r.phase, Phase::Released(..)))
+        {
+            FailedStop::Submission(sid.clone())
+        } else {
+            return;
+        };
+        if !self.cancellation_warnings.contains(&target) {
+            self.cancellation_warnings.push(target);
+        }
+    }
+
     pub(super) fn take_cancellation_warnings(&mut self, recovery_failed: bool) -> usize {
         let mut count =
             self.cancellation_warnings
@@ -1360,8 +1379,12 @@ impl Session {
 
     pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
-        let branch = &self.projection.branch;
         v.cancel_pending();
+        let visible = &self.projection.branch;
+        let branch = v.selected.as_ref().map_or(visible, |(_, id)| id);
+        let progress = v.branches.get(branch);
+        let include_released = progress.is_none_or(|b| b.turn.is_none() || b.turn_unverified);
+        let mut targeted = false;
         for (sid, r) in &mut v.submissions {
             if matches!(r.phase, Phase::Queued(..))
                 || matches!(r.phase, Phase::Unbound)
@@ -1369,39 +1392,26 @@ impl Session {
                         || v.writes
                             .values()
                             .any(|w| w.sid == *sid && w.sent.get() == Some(&true)))
+                || include_released && r.branch == *branch && matches!(r.phase, Phase::Released(..))
             {
                 r.request_stop();
-            }
-        }
-        let selected = v.selected_branch().map(str::to_owned);
-        if selected.as_ref().is_some_and(|next| next != branch) {
-            v.cancel_branch(branch, false);
-        }
-        v.cancel_branch(selected.as_ref().unwrap_or(branch), self.removal.is_none());
-    }
-}
-
-impl State {
-    fn cancel_branch(&mut self, branch: &str, allow_compaction: bool) {
-        let progress = self.branches.get(branch);
-        if progress.is_none_or(|b| b.turn.is_none() || b.turn_unverified) {
-            for r in self.submissions.values_mut() {
-                if matches!(r.phase, Phase::Released(..)) && r.branch == branch {
-                    r.request_stop();
-                }
+                targeted |= r.branch == *branch;
             }
         }
         let target = if let Some(turn) = progress.and_then(|b| b.turn.as_ref()) {
             StopTarget::Turn(turn.clone())
         } else {
-            if !allow_compaction {
+            if self.removal.is_some() {
                 return;
             }
-            let command = self
+            let command = v
                 .commands
                 .front()
                 .and_then(|local| local.sent_compaction(branch));
             if command.is_none() && progress.is_none_or(|b| b.compacting.is_empty()) {
+                if !targeted && branch != visible {
+                    v.warn_missed_cancel(&self.projection);
+                }
                 return;
             }
             StopTarget::Compaction {
@@ -1409,13 +1419,13 @@ impl State {
                 command,
             }
         };
-        let waiting = self
+        let waiting = v
             .pending
             .iter()
             .filter(|p| p.queued_on(branch))
             .map(|p| p.token)
             .collect();
-        for stop in self.stops.iter_mut().filter(|s| s.branch == branch) {
+        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
             use StopTarget::Compaction;
             if matches!(stop.stage, StopStage::Waiting(_))
                 && (stop.target == target
@@ -1446,9 +1456,9 @@ impl State {
                 _ => {}
             }
         }
-        self.stops.push(Stop {
+        v.stops.push(Stop {
             warned: false,
-            branch: branch.to_owned(),
+            branch: branch.clone(),
             target,
             stage: StopStage::Waiting(waiting),
         });

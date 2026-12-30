@@ -551,9 +551,17 @@ impl prompts::State {
                 self.observe_default(&change.branch);
                 self.select_branch(&change.branch, notice.event.sequence);
             }
-        } else if matches!(event["type"].as_str(), Some("turn" | "context" | "display")) {
+        } else if matches!(event["type"].as_str(), Some("turn" | "context" | "display"))
+            || event["type"] == "input" && event["name"] == "consumed"
+        {
             let notice = decode_event(method, params)?;
             self.observe_progress(&notice);
+            if matches!(
+                notice.event.content,
+                EventContent::InputConsumed(_) | EventContent::TurnEnd(_)
+            ) {
+                self.observe_submission(&notice.branch_id, &notice.event);
+            }
         }
         let switch = self.switching.as_mut().unwrap();
         if !switch.reconnecting()
