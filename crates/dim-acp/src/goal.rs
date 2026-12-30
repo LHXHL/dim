@@ -7,12 +7,17 @@ pub(crate) struct State {
     pub dirty: u64,
     pub floor: u64,
     pub owner: u64,
-    pub reading: Option<u64>,
+    pub reading: Option<Reading>,
     pub retry: bool,
 }
 
+pub(crate) struct Reading {
+    pub token: u64,
+    pub at: u64,
+    pub run: Option<u64>,
+}
+
 pub(crate) struct Observation {
-    pub sequence: u64,
     pub through: u64,
     pub status: GoalRun,
     pub outcome: Option<TurnOutcome>,
@@ -21,6 +26,7 @@ pub(crate) struct Observation {
 #[derive(Default)]
 pub(crate) struct Run {
     pub observation: Option<Observation>,
+    pub retry: bool,
     pub sequence: Option<u64>,
     trigger: u64,
     inputs: std::collections::HashMap<String, (u64, Input)>,

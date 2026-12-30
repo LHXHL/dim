@@ -184,10 +184,10 @@ pub(crate) enum Work {
         token: u64,
         result: Result<Value, Error>,
     },
-    Goal(
+    Goal(String, u64, Responder, Result<GoalRead, Error>),
+    GoalRefresh(
         String,
         u64,
-        Option<Responder>,
         Result<(GoalRead, Option<goal::Observation>), Error>,
     ),
     RateLimits {
@@ -2762,7 +2762,7 @@ impl Gateway {
                         read_goal_for(v2, &rpc, &id, &branch, at).await
                     }
                     .await;
-                    Work::Goal(id, owner, Some(reply), result.map(|read| (read, None)))
+                    Work::Goal(id, owner, reply, result)
                 });
                 Ok(())
             }
@@ -3090,7 +3090,7 @@ impl Gateway {
                     return reply.respond_with_error(rpc::unavailable());
                 }
                 Work::Authenticated { reply, .. }
-                | Work::Goal(_, _, Some(reply), _)
+                | Work::Goal(_, _, reply, _)
                 | Work::Providers { reply, .. }
                 | Work::Response { reply, .. }
                 | Work::Listed { reply, .. }
@@ -3141,41 +3141,60 @@ impl Gateway {
                 suggestion::Update::Reply(accepted),
             )?,
             Work::Goal(id, owner, reply, result) => {
-                let mut slot = self.sessions.get_mut(&id);
-                let result = result.map(|(read, observation)| {
-                    if let Some(observation) = observation
-                        && let Some(Slot::Ready(session)) = &mut slot
-                        && session.goal.owner == owner
-                        && let Some(prompt) = &mut session.prompt
-                        && let Some(run) = &mut prompt.goal
-                        && run.sequence == Some(observation.sequence)
-                    {
-                        if observation.status == GoalRun::Active
-                            && session.goal.dirty <= observation.through
-                        {
-                            prompt.ended.clear();
-                        }
-                        run.observation = Some(observation);
-                    }
-                    read
-                });
-                if let Some(reply) = reply {
-                    let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
-                    if let Ok(read) = result
-                        && matches!(slot, Some(Slot::Ready(s)) if s.goal.owner == owner)
-                    {
-                        self.goal_read(&id, Some(read))?;
-                    }
-                    return reply.respond_with_result(response);
+                let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
+                if let Ok(read) = result
+                    && matches!(self.sessions.get(&id), Some(Slot::Ready(s)) if s.goal.owner == owner)
+                {
+                    self.goal_read(&id, Some(read))?;
                 }
-                let session = match slot {
-                    Some(Slot::Ready(s)) if s.goal.owner == owner => s,
-                    _ => return Ok(()),
-                };
-                let state = &mut session.goal;
-                let Some(at) = state.reading.take() else {
+                return reply.respond_with_result(response);
+            }
+            Work::GoalRefresh(id, token, result) => {
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
                     return Ok(());
                 };
+                let state = &mut session.goal;
+                let Some(reading) = state.reading.take_if(|read| read.token == token) else {
+                    return Ok(());
+                };
+                let at = reading.at;
+                if let Some(sequence) = reading.run {
+                    let Some(prompt) = &mut session.prompt else {
+                        return Ok(());
+                    };
+                    let Some(run) = prompt
+                        .goal
+                        .as_mut()
+                        .filter(|run| run.sequence == Some(sequence))
+                    else {
+                        return Ok(());
+                    };
+                    match result {
+                        Ok((read, observation)) => {
+                            if observation.as_ref().is_some_and(|o| {
+                                o.status == GoalRun::Active && state.dirty <= o.through
+                            }) {
+                                prompt.ended.clear();
+                            }
+                            run.retry = false;
+                            run.observation = observation;
+                            return self.goal_read(&id, Some(read));
+                        }
+                        Err(error) if !prompt.cancelled && run.retry => {
+                            return session
+                                .prompt
+                                .take()
+                                .unwrap()
+                                .reply
+                                .respond_with_error(error);
+                        }
+                        Err(_) => {
+                            run.retry = true;
+                            return self.goal_read(&id, None);
+                        }
+                    }
+                }
+                let result = result.map(|(read, _)| read);
                 if self.protocol == ProtocolVersion::V2 {
                     if session.v2.switching.is_none()
                         && !self.resumes.contains_key(&id)
@@ -3186,13 +3205,7 @@ impl Gateway {
                     return Ok(());
                 }
                 if let Err(error) = &result
-                    && (state.stale()
-                        || state.retry
-                        || session
-                            .prompt
-                            .as_ref()
-                            .and_then(|p| p.goal_lookup(&self.rpc))
-                            .is_some())
+                    && (state.stale() || state.retry)
                 {
                     state.floor = state.floor.max(state.dirty);
                     state.read = None;
@@ -4329,6 +4342,7 @@ impl Gateway {
                             if let Some(run) = &mut prompt.goal {
                                 run.recovered = true;
                                 run.observation = None;
+                                run.retry = false;
                                 if run.turn != current_turn {
                                     run.turn = None;
                                 }
@@ -6130,14 +6144,20 @@ impl Gateway {
                 return self.reply_prompt(id, prompt, result);
             }
         }
-        if (lookup.is_some() || session.goal.stale() || session.goal.retry)
-            && session.goal.reading.is_none()
+        let run = lookup.map(|(sequence, _)| sequence);
+        if (run.is_some() || session.goal.stale() || session.goal.retry)
+            && session
+                .goal
+                .reading
+                .as_ref()
+                .is_none_or(|read| read.run != run)
         {
             let lookup =
                 lookup.map(|(sequence, ended)| (sequence, ended.keys().cloned().collect()));
             let at = session.goal.dirty;
-            let owner = session.goal.owner;
-            session.goal.reading = Some(at);
+            self.next_preparation += 1;
+            let token = self.next_preparation;
+            session.goal.reading = Some(goal::Reading { token, at, run });
             let rpc = self.rpc.clone();
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
@@ -6150,7 +6170,7 @@ impl Gateway {
                         .await
                         .map(|read| (read, None))
                 };
-                Work::Goal(id, owner, None, result)
+                Work::GoalRefresh(id, token, result)
             });
         }
         Ok(())
@@ -6880,7 +6900,6 @@ async fn read_goal_run(
         }
     }
     let observation = goal::Observation {
-        sequence,
         through: current.through,
         status,
         outcome,
