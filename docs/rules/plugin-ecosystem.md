@@ -53,7 +53,7 @@ Never lump all frontend-bearing plugins into one "UI compatibility" bucket. Clas
 
 | Category | Actual intent | Rule |
 | --- | --- | --- |
-| **1. Pseudo-UI (settings and status forms)** | Forms for toggling options, entering parameters/credentials, or viewing simple state written only because the foreign host lacked generic settings UI | **Drop the custom frontend:** collapse into Dim declarative plugin settings rendered uniformly across clients |
+| **1. Pseudo-UI (settings and status forms)** | Forms for toggling options, entering parameters/credentials, or viewing simple state written only because the foreign host lacked generic settings UI | **Drop the custom frontend:** collapse into schema-backed declarative plugin settings managed through Dim's settings sources (`dimcode settings` and the in-session `plugin config` tool); treat automatic graphical settings rendering in TUI, Web, and desktop clients as a separate client requirement rather than duplicating custom forms per plugin |
 | **2. Host ergonomic patches** | Local fixes for a foreign host's sidebar, list behavior, layout, keybindings, or rendering lag | **Never port as a plugin:** check whether Dim clients share the friction and fix the client itself if needed |
 | **3. Themes and visual skins** | Cohesive visual restyling covering palettes, typography, wallpapers, or complete skins | **Dedicated theme/skin extension layer:** serve through declarative client theme/skin contracts, separate from business-plugin script injection |
 | **4. New functional display and interaction surfaces** | New business views and interactive controls absent from the base UI (session side panels, dedicated navigation views, composer docks, custom tool-result views, global overlays) | **Non-kernel client UI extensions:** target existing session side panels or MCP Apps views when they fit; plan additional placements as client UI extension surfaces strictly decoupled from the kernel |
@@ -64,7 +64,7 @@ Additional constraint:
 
 ## 5. Extension Surface Stability and Ecosystem Stewardship
 
-- **Experimental vs Stable extension surfaces:** explicitly separate `Experimental` extension surfaces from `Stable` ones. `Experimental` surfaces may iterate freely and must not be depended on by public catalog listings. Once an extension surface is marked `Stable`, breaking changes require explicit migration notes and automated compatibility checks against active catalog plugins before release so ecosystem breakage is surfaced rather than discovered silently by users.
+- **Experimental vs Stable extension surfaces:** outward developer documentation and extension contracts classify each public surface as `Experimental` or `Stable`, owned by Dim core maintainers. `Experimental` surfaces may iterate freely and must not be depended on by public catalog listings. Once a surface is marked `Stable`, breaking changes require explicit migration notes, and public catalog CI runs compatibility checks against active listings so ecosystem breakage is surfaced rather than discovered silently by users.
 - **Anti-Sherlocking stewardship:** core engineering focuses on shared platform plumbing while leaving specialized vertical workflows to the ecosystem. When Dim adopts a capability natively that substantially overlaps an active community plugin, give affected creators an early heads-up, credit the original plugin and author publicly in release and migration notes, and avoid abrupt surprise displacement.
 
 ## 6. Open-Source Onboarding, Forking, and Catalog Maintenance

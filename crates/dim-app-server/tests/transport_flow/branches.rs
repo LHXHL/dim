@@ -2801,6 +2801,252 @@ async fn background_instruction_checks_only_read_enabled_sources() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_context_off_skips_adoption_periodic_ticks_and_refresh() {
+    use dim_agent_capabilities::prompt::{
+        Prompt,
+        sources::{DATE, ENVIRONMENT, refresh},
+        state::PromptSnapshot,
+    };
+
+    let store = Store::new();
+    let today = Arc::new(std::sync::Mutex::new("2026-12-19".to_owned()));
+    let (server, agent, _) = launch_prompt_sources(&store, today.clone()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+
+    let default_created = client.rpc("session.create", json!({"cwd": store.0})).await;
+    assert_ok(&default_created);
+    let default_sid = default_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let default_session = agent.get_session(&default_sid).unwrap();
+    let default_prompts = default_session
+        .line("main")
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert!(
+        default_prompts
+            .entries
+            .keys()
+            .any(|(source, _)| source == ENVIRONMENT),
+        "default session must adopt environment context"
+    );
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": store.0, "environmentContext": "off"}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&sid).unwrap();
+    let line = session.line("main").unwrap();
+    let initial = line.get::<PromptSnapshot>().unwrap();
+    assert!(
+        !initial
+            .entries
+            .keys()
+            .any(|(source, _)| source == ENVIRONMENT),
+        "environmentContext=off must skip initial adoption: {:?}",
+        initial.entries.keys().collect::<Vec<_>>()
+    );
+    assert!(initial.entries.keys().any(|(source, _)| source == DATE));
+
+    let mut watch = session.dispatch_watch("main").unwrap();
+    *today.lock().unwrap() = "2026-12-20".to_owned();
+    settled("the periodic tick adopted the new date", async {
+        loop {
+            let prompts = line.get::<PromptSnapshot>().unwrap();
+            assert!(
+                !prompts
+                    .entries
+                    .keys()
+                    .any(|(source, _)| source == ENVIRONMENT)
+            );
+            if prompts
+                .entries
+                .values()
+                .any(|entry| entry.source == DATE && entry.body == "2026-12-20")
+            {
+                break;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await;
+
+    line.service::<Prompt>()
+        .unwrap()
+        .configure(refresh())
+        .await
+        .unwrap();
+
+    let after_refresh = line.get::<PromptSnapshot>().unwrap();
+    assert!(
+        !after_refresh
+            .entries
+            .keys()
+            .any(|(source, _)| source == ENVIRONMENT),
+        "explicit refresh must not adopt environment context"
+    );
+
+    let child = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid,
+                "parentBranchId": "main",
+                "at": line.timeline().committed(),
+                "prompt": "child check",
+            }),
+        )
+        .await;
+    assert_ok(&child);
+    let child_id = child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": child_id}),
+            )
+            .await,
+    );
+    let child_prompts = session
+        .line(&child_id)
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert!(
+        !child_prompts
+            .entries
+            .keys()
+            .any(|(source, _)| source == ENVIRONMENT),
+        "child branch must preserve environmentContext=off"
+    );
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let history_text = history["result"]["events"].to_string();
+    assert!(
+        !history_text.contains("dim/environment/context"),
+        "unexpected environment state block in history: {history_text}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_guide_off_omits_framing_for_exact_system_prompt() {
+    use dim_agent_capabilities::prompt::sources::{PromptSourcesConfig, install_with_config};
+
+    let store = Store::new();
+    let home_dir = private_temp_dir("dp-guide-");
+    let home = home_dir.path().to_path_buf();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
+    defaults::mock_model_hosts(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    install_with_config(
+        &mut builder,
+        Arc::new(|| "2026-12-20".to_owned()),
+        Duration::from_secs(60),
+        PromptSourcesConfig {
+            base: Some(Arc::from("HOST_BASE")),
+            ..Default::default()
+        },
+    );
+    let platform = Arc::new(prompt_platform(&home));
+    builder.plugin(move |_| Ok(Box::new(PromptPlatform(platform.clone()))));
+    let mut config = store.config();
+    config.unix_path = Some(home.join("server.sock"));
+    let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(home_dir);
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 4).await;
+
+    for field in ["environmentContext", "inputGuide"] {
+        for bad in [
+            json!(null),
+            json!(false),
+            json!(1),
+            json!("enabled"),
+            json!({}),
+            json!(["off"]),
+        ] {
+            let reply = client
+                .rpc("session.create", json!({"cwd": store.0, field: bad}))
+                .await;
+            assert_eq!(reply["error"]["code"], -32602, "{field}={bad}: {reply}");
+        }
+    }
+
+    let exact_prompt = "You are a host-controlled agent with an exact prompt.";
+    let default_created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": store.0, "systemPrompt": exact_prompt}),
+        )
+        .await;
+    assert_ok(&default_created);
+    let default_sid = default_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    turn_on(&mut client, &default_sid, "main", "default turn").await;
+    let default_system =
+        super::reload::last_system(&agent.get_session(&default_sid).unwrap(), "main").await;
+    assert!(
+        default_system.starts_with(&format!(
+            "HOST_BASE\n\n{exact_prompt}\n\n# How to read your input"
+        )),
+        "default session must append PromptGuide framing: {default_system:?}"
+    );
+
+    let off_created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": store.0,
+                "systemPrompt": exact_prompt,
+                "inputGuide": "off",
+            }),
+        )
+        .await;
+    assert_ok(&off_created);
+    let off_sid = off_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    turn_on(&mut client, &off_sid, "main", "off turn").await;
+    let off_system =
+        super::reload::last_system(&agent.get_session(&off_sid).unwrap(), "main").await;
+    assert_eq!(off_system, format!("HOST_BASE\n\n{exact_prompt}"));
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branch_creation_before_file_paste_image_or_plain_messages_starts_after_the_previous_batch()
 {
     let store = Store::new();

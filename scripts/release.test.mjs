@@ -1138,9 +1138,13 @@ test('stages public native payload, packs it and rejects modified content', {ski
     assert.deepEqual(JSON.parse(declared.stdout).storeFormats,manifest.storeFormats);
     assert.equal(spawnSync('tar',['-xOzf',archive,`${prefix}/licenses/RUST-THIRD-PARTY-NOTICES.txt`],{encoding:'utf8'}).stdout,
       'Rust dependency license fixture');
+    for (const file of ['LICENSE','NOTICE']) {
+      const extracted=spawnSync('tar',['-xOzf',archive,`${prefix}/${file}`]);
+      assert.equal(extracted.status,0,extracted.stderr.toString());
+      assert.deepEqual(extracted.stdout,readFileSync(path.join(root,file)),`${prefix}/${file}`);
+    }
+    assert.deepEqual(entries(archive).filter((name)=>name.startsWith(`${prefix}/licenses/aimux/`)),[]);
   }
-  assert.equal(spawnSync('tar',['-xOzf',npm,'package/licenses/aimux/LICENSE'],{encoding:'utf8'}).stdout,
-    readFileSync(path.join(root,'licenses/aimux/LICENSE'),'utf8'));
   for (const file of ['LICENSE','NOTICE','xai-ratatui-inline/NOTICE','xai-ratatui-textarea/NOTICE']) {
     const source=readFileSync(path.join(root,'vendor/grok-build',file),'utf8');
     for (const [archive,prefix] of [[native,`dimcode-${manifest.platform}`],[npm,'package']]) {
@@ -1465,12 +1469,12 @@ describe('native package staging',()=>{
       'setting the extended attribute must succeed before packing');
     const manifest=JSON.parse(readFileSync(path.join(stage,'release-manifest.json')));
     assert.equal(manifest.account,true);
-    assert.deepEqual(Object.keys(manifest.files).sort(),['default-plugins.json','LICENSE','NOTICE','bin/dimcode','licenses/aimux/LICENSE','licenses/RUST-THIRD-PARTY-NOTICES.txt',...['LICENSE','NOTICE','xai-ratatui-inline/NOTICE','xai-ratatui-textarea/NOTICE'].map((file)=>`licenses/grok-build/${file}`)].sort());
+    assert.deepEqual(Object.keys(manifest.files).sort(),['default-plugins.json','LICENSE','NOTICE','bin/dimcode','licenses/RUST-THIRD-PARTY-NOTICES.txt',...['LICENSE','NOTICE','xai-ratatui-inline/NOTICE','xai-ratatui-textarea/NOTICE'].map((file)=>`licenses/grok-build/${file}`)].sort());
     const packed=run('pack-release.mjs',[stage,path.join(temporary,'packed')]);
     assert.equal(packed.status,0,packed.stderr);
     const npmFile=JSON.parse(readFileSync(path.join(temporary,'packed/release-manifest.json'))).npmPackages[0].file;
     assert.deepEqual(entries(path.join(temporary,'packed',npmFile)).filter((name)=>!name.endsWith('/')).sort(),
-      ['package/default-plugins.json','package/LICENSE','package/NOTICE','package/bin/dimcode','package/package.json','package/release-manifest.json','package/licenses/aimux/LICENSE','package/licenses/RUST-THIRD-PARTY-NOTICES.txt',...['LICENSE','NOTICE','xai-ratatui-inline/NOTICE','xai-ratatui-textarea/NOTICE'].map((file)=>`package/licenses/grok-build/${file}`)].sort());
+      ['package/default-plugins.json','package/LICENSE','package/NOTICE','package/bin/dimcode','package/package.json','package/release-manifest.json','package/licenses/RUST-THIRD-PARTY-NOTICES.txt',...['LICENSE','NOTICE','xai-ratatui-inline/NOTICE','xai-ratatui-textarea/NOTICE'].map((file)=>`package/licenses/grok-build/${file}`)].sort());
   });
 
   test('stages cross-built executables without running them and rejects the wrong architecture', (t)=>{

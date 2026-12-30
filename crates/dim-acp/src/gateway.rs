@@ -1,4 +1,5 @@
 mod close;
+mod fork;
 mod prompts;
 mod resume;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
@@ -206,6 +207,7 @@ pub(crate) enum Work {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Created {
     session_id: String,
+    sequence: Option<u64>,
 }
 
 pub(crate) enum Submission {
@@ -224,6 +226,13 @@ pub(crate) struct SessionInfo {
     cwd: String,
     title: Option<String>,
     updated_at: Option<u64>,
+    branches: Option<BranchSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchSummary {
+    default_branch_id: String,
 }
 
 #[derive(serde::Serialize)]
@@ -243,6 +252,7 @@ const V2_REQUIRED_FEATURES: &[&str] = &[
     "session.history.latestTurn",
     "session.input.acrossBranches",
     "session.stop.turnId",
+    "session.stop.submissionId",
     dim_agent_types::TOOL_LIVE_FEATURE,
     "session.submit.requireDefault",
     "session.branches",
@@ -776,6 +786,7 @@ pub(crate) struct Gateway {
     sessions: HashMap<String, Slot>,
     interactions: HashMap<String, Interaction>,
     refused: HashMap<String, (String, String)>,
+    replaying_notices: bool,
     form: bool,
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
@@ -1077,6 +1088,7 @@ impl Gateway {
             sessions: HashMap::new(),
             interactions: HashMap::new(),
             refused: HashMap::new(),
+            replaying_notices: false,
             form: false,
             login,
             auth_methods: Vec::new(),
@@ -1311,31 +1323,6 @@ impl Gateway {
             }
         });
         Ok(())
-    }
-
-    fn ask_refused(&mut self, id: &str) {
-        if !matches!(self.sessions.get(id), Some(Slot::Ready(_))) {
-            return;
-        }
-        let approvals: Vec<_> = self
-            .interactions
-            .iter()
-            .filter_map(|(key, interaction)| {
-                (interaction.session == id
-                    && interaction
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.retry.is_none())
-                    && self.refused.contains_key(key))
-                .then(|| interaction.approval.clone())
-                .flatten()
-            })
-            .collect();
-        for approval in approvals {
-            self.interactions
-                .remove(&crate::interaction::approval_key(&approval));
-            self.request_approval(approval);
-        }
     }
 
     async fn replay_update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
@@ -2189,6 +2176,8 @@ impl Gateway {
                 }
                 self.creating += 1;
                 let admission = self.provider_route_admission.clone();
+                let source = args.session_id.to_string();
+                let viewed = self.fork_branch(&source);
                 self.spawn(async move {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
@@ -2198,7 +2187,6 @@ impl Gateway {
                             .into_os_string()
                             .into_string()
                             .map_err(|_| Error::invalid_params())?;
-                        let source = args.session_id.to_string();
                         let listed: Vec<SessionInfo> = rpc
                             .typed(
                                 if rpc.supports("session.summaries") {
@@ -2209,49 +2197,19 @@ impl Gateway {
                                 json!({}),
                             )
                             .await?;
-                        if !listed
-                            .iter()
-                            .any(|session| session.session_id == source && session.cwd == cwd)
-                        {
-                            return Err(Error::invalid_params());
-                        }
-                        let mut params = json!({"sessionId":source,"branchId":ROOT_BRANCH_ID});
-                        if let Some(turn) = &controls.fork_turn {
-                            params["turnId"] = json!(turn);
-                        }
-                        let state: Value = rpc.call("session.turn.get", params).await?;
-                        let at = if controls.fork_turn.is_some() {
-                            if state["turn"]["ended"] != true {
-                                return Err(Error::invalid_params());
-                            }
-                            state["turn"]["sequence"]
-                                .as_u64()
-                                .ok_or_else(Error::invalid_params)?
-                        } else {
-                            state["through"]
-                                .as_u64()
-                                .ok_or_else(Error::internal_error)?
-                        };
-                        #[derive(Serialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct Fork {
-                            session_id: String,
-                            at: u64,
-                            #[serde(skip_serializing_if = "Option::is_none")]
-                            expected_config: Option<SessionConfigExpectation>,
-                        }
-                        let route_admission = admission.read_owned().await;
-                        let created = rpc
-                            .typed(
-                                "session.fork",
-                                encode_native(Fork {
-                                    session_id: source,
-                                    at,
-                                    expected_config,
-                                })?,
-                            )
-                            .await?;
-                        Ok((created, route_admission))
+                        let found = listed
+                            .into_iter()
+                            .find(|session| session.session_id == source && session.cwd == cwd)
+                            .ok_or_else(Error::invalid_params)?;
+                        fork::create(
+                            &rpc,
+                            found,
+                            viewed,
+                            controls.fork_turn.as_deref(),
+                            expected_config,
+                            admission,
+                        )
+                        .await
                     }
                     .await;
                     Work::Created {
@@ -2461,7 +2419,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         session.removal = Some(Removal::Requested);
-                        session.v2.close();
+                        session.v2.close(&session.projection);
                         for (queued, reply) in session.v2.after_fork.drain(..) {
                             let error = if reply.cancellation().is_cancelled() {
                                 Error::request_cancelled()
@@ -3652,13 +3610,10 @@ impl Gateway {
                             }
                         }
                         self.apply_live_set(&id, loading.live);
-                        for (method, params) in loading.buffered {
-                            self.notice(method, params).await?;
-                        }
+                        self.replay_notices(loading.buffered).await?;
                         self.interaction_state(&id)?;
                         self.questions(&id);
                         self.usage(&id);
-                        self.ask_refused(&id);
                     }
                     Err(mut error) => {
                         let buffered = loading.buffered;
@@ -3701,10 +3656,8 @@ impl Gateway {
                         for waiter in loading.waiters {
                             waiter.reply.respond_with_error(error.clone())?;
                         }
-                        for (method, params) in buffered {
-                            self.notice(method, params).await?;
-                        }
-                        self.ask_refused(&id);
+                        self.replay_notices(buffered).await?;
+                        self.questions(&id);
                     }
                 }
             }
@@ -3847,6 +3800,7 @@ impl Gateway {
                     self.goal_read(&id, None)?;
                 }
                 self.remove(&id);
+                self.questions(&id);
             }
             Work::CloseDeadline(id, deadline) => {
                 let Some(close) = self.closing.get_mut(&id) else {
@@ -4038,57 +3992,43 @@ impl Gateway {
                 method,
                 args,
             } => {
-                if let Some(interaction) = self.interactions.get(&key)
+                if self.interactions.contains_key(&key)
                     && !stop.is_cancelled()
                     && let Some(args) = args
                 {
                     let rpc = self.rpc.clone();
-                    if (method == "approval.respond"
-                        && args.get("grantScope").and_then(Value::as_str) == Some("session"))
-                        || (self.protocol == ProtocolVersion::V2
-                            && method == "session.question.respond")
-                    {
-                        self.spawn_generation(generation, async move {
-                            Work::AnswerResult {
-                                stop,
-                                key,
-                                result: rpc.call(method, args).await,
-                            }
-                        });
-                    } else {
-                        interaction.token.cancel();
-                        self.tasks.spawn(async move {
-                            let _ = rpc.call(method, args).await;
-                        });
-                    }
+                    self.spawn_generation(generation, async move {
+                        Work::AnswerResult {
+                            stop,
+                            key,
+                            result: rpc.call(method, args).await,
+                        }
+                    });
                 }
             }
             Work::AnswerResult { stop, key, result } => {
-                if let Err(error) = result
-                    && !stop.is_cancelled()
+                let Err(error) = result else {
+                    return Ok(());
+                };
+                #[cfg(feature = "testing")]
+                let gate = format!("answer:{}", error.message);
+                if !stop.is_cancelled()
+                    && crate::interaction::retryable(&error)
+                    && let Some(interaction) = self.interactions.get_mut(&key)
+                    && interaction.token.sent.get() == Some(&true)
                 {
-                    if self
-                        .interactions
-                        .get(&key)
-                        .is_some_and(|interaction| interaction.question.is_some())
-                    {
-                        if error
-                            .data
-                            .as_ref()
-                            .is_some_and(|data| data["code"] == "native_error")
-                            && let Some(interaction) = self.interactions.remove(&key)
-                        {
-                            interaction.token.cancel();
-                            self.questions(&interaction.session);
-                        }
-                    } else if crate::interaction::retryable(&error)
-                        && let Some(interaction) = self.interactions.get(&key)
-                    {
-                        let session = interaction.session.clone();
+                    let session = interaction.session.clone();
+                    interaction.token.cancel();
+                    if let Some(approval) = &mut interaction.approval {
+                        approval.retry = None;
                         self.refused.insert(key, (session.clone(), error.message));
-                        self.ask_refused(&session);
+                    } else {
+                        self.interactions.remove(&key);
                     }
+                    self.questions(&session);
                 }
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(&gate).await;
             }
             Work::Command {
                 id,
@@ -4454,9 +4394,7 @@ impl Gateway {
                         None
                     }
                 };
-                for (method, params) in buffered {
-                    self.notice(method, params).await?;
-                }
+                self.replay_notices(buffered).await?;
                 self.goal_read(&id, goal)?;
                 self.questions(&id);
                 self.finish_recovery();
@@ -4700,6 +4638,15 @@ impl Gateway {
             self.resume_cleaned(&id, token).await?;
         }
         self.deliver_notice(method, params).await
+    }
+
+    async fn replay_notices(&mut self, buffered: Vec<(String, Value)>) -> Result<(), Error> {
+        self.replaying_notices = true;
+        for (method, params) in buffered {
+            self.notice(method, params).await?;
+        }
+        self.replaying_notices = false;
+        Ok(())
     }
 
     async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
@@ -5819,7 +5766,8 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get(id) else {
             return;
         };
-        if session.removal == Some(Removal::Closed)
+        if self.replaying_notices
+            || session.removal == Some(Removal::Closed)
             || self.closing.contains_key(id)
             || session.config_delivery != resume::ConfigDelivery::Live
             || session
@@ -5827,11 +5775,34 @@ impl Gateway {
                 .switching
                 .as_ref()
                 .is_some_and(|sw| sw.reconnecting())
-            || !self.form
-            || !session.config.methods.contains("session.question.respond")
         {
             return;
         }
+        let mut approvals = Vec::new();
+        if !self.refused.is_empty() {
+            let pending = self.interactions.extract_if(|key, interaction| {
+                interaction.session == id
+                    && !(session.stopping && interaction.branch == session.projection.branch)
+                    && self.refused.contains_key(key)
+                    && interaction
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| a.retry.is_none())
+            });
+            approvals.extend(pending.filter_map(|(_, interaction)| interaction.approval));
+        }
+        if self.form && session.config.methods.contains("session.question.respond") {
+            self.ask_questions(id);
+        }
+        for approval in approvals {
+            self.request_approval(approval);
+        }
+    }
+
+    fn ask_questions(&mut self, id: &str) {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return;
+        };
         let live_questions = self.protocol == ProtocolVersion::V2
             && session
                 .config
@@ -5853,6 +5824,7 @@ impl Gateway {
                 &call.call_id,
             );
             if self.interactions.contains_key(&key)
+                || session.stopping && call.branch_id == session.projection.branch
                 || session
                     .stopping_turns()
                     .any(|(branch, _)| branch == call.branch_id)

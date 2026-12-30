@@ -71,50 +71,74 @@ pub(super) async fn lookup_after_reload(rpc: &Rpc, id: &str, sid: &str) -> Resul
     }
 }
 
-pub(super) async fn withdraw(
+pub(super) fn stop_timed_out() -> Error {
+    Error::new(-32001, "Session stop timed out")
+}
+
+pub(super) async fn stop_submission(
     rpc: &Rpc,
     id: &str,
     sid: &str,
-    branch: &str,
-    input: &str,
+    pending_done: Option<CancellationToken>,
 ) -> Result<Delivery, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Withdraw<'a> {
-        #[serde(flatten)]
-        target: Target<'a>,
-        input_id: &'a str,
+    struct Stop<'a> {
+        session_id: &'a str,
+        submission_id: &'a str,
     }
-    let args = encode_native(Withdraw {
-        target: Target {
-            session_id: id,
-            branch_id: branch,
-        },
-        input_id: input,
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum Outcome {
+        Refused,
+        Withdrawn,
+        TurnStopped,
+        None,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        stopped: bool,
+        outcome: Outcome,
+        sequence: Option<u64>,
+    }
+    let args = encode_native(Stop {
+        session_id: id,
+        submission_id: sid,
     })?;
-    let mut unchecked = false;
-    for retry in [false, true] {
-        let result = rpc.call("session.input.withdraw", args.clone()).await;
-        if result.as_ref().is_ok_and(|r| r["status"] == "deleted") {
-            return Ok(Delivery::Removed);
-        }
-        if retry && let Err(error) = result {
-            return Ok(Delivery::FailedWithdrawal(error, unchecked));
-        }
-        match lookup(rpc, id, sid).await {
-            Ok(Delivery::Found(r))
-                if r.input() != input || r.state != Some(Disposition::Queued) =>
-            {
-                return Ok(Delivery::Found(r));
+    let call = async {
+        let mut unchecked = false;
+        for retry in [false, true] {
+            let result = rpc.typed::<Reply>("session.stop", args.clone()).await;
+            let live = pending_done
+                .as_ref()
+                .is_some_and(|done| !done.is_cancelled());
+            let error = match result {
+                Ok(r) if r.stopped && !matches!(r.outcome, Outcome::None) => {
+                    return Ok(Delivery::Removed(r.sequence));
+                }
+                Ok(_) if !live => return Ok(Delivery::Missing),
+                Ok(_) => None,
+                Err(error) if !degradable(&error) || !live => return Err(error),
+                Err(error) if retry => return Ok(Delivery::FailedWithdrawal(error, unchecked)),
+                Err(error) => Some(error),
+            };
+            match lookup(rpc, id, sid).await {
+                Ok(Delivery::Found(r))
+                    if error.is_none() || r.state != Some(Disposition::Queued) =>
+                {
+                    return Ok(Delivery::Found(r));
+                }
+                Err(read) if !degradable(&read) => return Err(read),
+                Ok(Delivery::Found(_)) => unchecked = false,
+                _ if error.is_none() => return Ok(Delivery::Missing),
+                _ => unchecked = true,
             }
-            Ok(Delivery::Found(_)) => unchecked = false,
-            _ => unchecked = true,
         }
-    }
-    Ok(Delivery::FailedWithdrawal(
-        submission_unknown(id, sid),
-        unchecked,
-    ))
+        unreachable!()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .unwrap_or_else(|_| Err(stop_timed_out()))
 }
 
 pub(super) async fn submit(
@@ -151,8 +175,14 @@ pub(super) async fn submit(
         return Ok(Delivery::Aborted);
     }
     match rpc.typed::<Receipt>("session.submit", args).await {
-        Ok(r) if r.state == Some(Disposition::Deleted) => Ok(Delivery::DeletedSlot),
         Ok(r) => Ok(Delivery::Submitted(r)),
+        Err(e)
+            if e.data
+                .as_ref()
+                .is_some_and(|d| d["nativeAppError"] == "submission_cancelled") =>
+        {
+            Ok(Delivery::Refused(e))
+        }
         Err(e) if submission_rejected(&e) => Ok(Delivery::Rejected(e)),
         Err(e) if !degradable(&e) => Err(e),
         Err(e)

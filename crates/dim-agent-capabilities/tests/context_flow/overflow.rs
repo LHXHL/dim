@@ -79,16 +79,19 @@ struct Call {
     tokens: f64,
 }
 
-struct Rejecting {
+pub(super) struct Rejecting {
     cap: f64,
     calls: std::sync::Mutex<Vec<Call>>,
 }
 impl Rejecting {
-    fn new(cap: f64) -> Arc<Self> {
+    pub(super) fn new(cap: f64) -> Arc<Self> {
         Arc::new(Self {
             cap,
             calls: Default::default(),
         })
+    }
+    pub(super) fn counts(&self) -> Vec<f64> {
+        self.conversation().iter().map(|call| call.tokens).collect()
     }
     fn conversation(&self) -> Vec<Call> {
         self.calls
@@ -219,16 +222,22 @@ impl ModelDriver for TextThenReject {
     }
 }
 
-struct Honest {
+pub(super) struct Honest {
     window: f64,
     calls: std::sync::Mutex<Vec<Call>>,
 }
 impl Honest {
-    fn new(window: f64) -> Arc<Self> {
+    pub(super) fn new(window: f64) -> Arc<Self> {
         Arc::new(Self {
             window,
             calls: Default::default(),
         })
+    }
+    pub(super) fn counts(&self) -> Vec<f64> {
+        self.conversation()
+            .iter()
+            .map(|call| 2. * call.tokens)
+            .collect()
     }
     fn conversation(&self) -> Vec<Call> {
         self.calls
