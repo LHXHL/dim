@@ -1,18 +1,30 @@
 use super::{WINDOW_PAGE_EVENTS, rising_chain};
 use crate::host::HostError;
-use dim_agent_runtime::{QueryOutput, QueryPage, QuerySelect, Timeline, TimelineQueryScope};
+use dim_agent_runtime::{
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, Timeline, TimelineQueryScope,
+};
 use dim_agent_types::*;
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Running {
-    commands: BTreeMap<String, ExecStartedData>,
-    members: BTreeMap<String, String>,
+    lines: Vec<(u64, String, String)>,
+    commands: HashSet<(String, usize)>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Delegate {
+    agent_id: String,
+    session_id: String,
+    status: String,
 }
 
 impl Running {
     pub(super) async fn read(timeline: &Timeline, through: u64) -> Result<Self, HostError> {
-        let mut running = Self::default();
+        let mut commands = HashMap::new();
+        let mut requests = HashMap::new();
+        let mut delivered = HashMap::new();
         let mut query = rising_chain(
             None,
             through,
@@ -38,97 +50,171 @@ impl Running {
                 .await
                 .map_err(|e| HostError::failed(e.to_string()))?;
             let QueryOutput::Events { events } = page.result else {
-                unreachable!("running work events")
+                unreachable!("lifecycle events")
             };
             for row in events {
                 match &row.event.kind {
                     EventKind::ExecStarted(data) => {
-                        running.commands.insert(data.task_id.clone(), data.clone());
-                    }
-                    EventKind::ExecEnded(data) => {
-                        running.commands.remove(&data.task_id);
-                    }
-                    EventKind::CollaborationRequest(data) => {
-                        let target = match &data.target {
-                            CollaborationTarget::Agent { agent_id } => {
-                                format!("agentId={agent_id}")
-                            }
-                            CollaborationTarget::Member {
-                                agent_id,
-                                session_id,
-                            } => format!("agentId={agent_id} sessionId={session_id}"),
-                            CollaborationTarget::Temporary { profile } => {
-                                format!("name={}", profile.name)
-                            }
-                        };
-                        running.members.insert(
-                            row.event.id.clone(),
-                            format!("starting delegate {target} requestId={}", row.event.id),
+                        commands.insert(
+                            data.task_id.clone(),
+                            (data.request_id.clone(), data.call_id.clone()),
                         );
                     }
-                    EventKind::CollaborationDelivered(data) => match &data.delivery {
-                        CollaborationDelivery::Ok {
-                            agent_id,
-                            session_id,
-                            ..
-                        } => {
-                            if let Some(line) = running.members.get_mut(&data.op_event_id) {
-                                *line = format!(
-                                    "running delegate agentId={agent_id} sessionId={session_id}"
-                                );
-                            }
+                    EventKind::ExecEnded(data) => {
+                        commands.remove(&data.task_id);
+                    }
+                    EventKind::CollaborationRequest(data) => {
+                        requests.insert(
+                            row.event.id.clone(),
+                            (data.request_id.clone(), data.call_id.clone()),
+                        );
+                    }
+                    EventKind::CollaborationDelivered(data) => {
+                        if let Some(key) = requests.remove(&data.op_event_id)
+                            && let CollaborationDelivery::Ok {
+                                agent_id,
+                                session_id,
+                                ..
+                            } = &data.delivery
+                        {
+                            delivered.insert(
+                                data.op_event_id.clone(),
+                                (key, (agent_id.clone(), session_id.clone())),
+                            );
                         }
-                        CollaborationDelivery::Error { .. } => {
-                            running.members.remove(&data.op_event_id);
-                        }
-                    },
+                    }
                     EventKind::CollaborationResult(data) => {
-                        running.members.remove(&data.request_event_id);
+                        delivered.remove(&data.request_event_id);
                     }
                     EventKind::SessionForked(_) | EventKind::Extension(_) => {
-                        running = Self::default()
+                        commands.clear();
+                        requests.clear();
+                        delivered.clear();
                     }
-                    _ => unreachable!("only selected lifecycle events"),
+                    _ => unreachable!("selected lifecycle events"),
                 }
             }
             let Some(next) = page.next else { break };
             query.page.as_mut().unwrap().after = Some(next);
         }
+        let commands: HashMap<_, _> = commands
+            .into_iter()
+            .map(|(task, key)| (key, task))
+            .collect();
+        let members: HashMap<_, _> = delivered.into_values().collect();
+        let mut ids: Vec<_> = commands
+            .keys()
+            .chain(members.keys())
+            .map(|key| &key.0)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut running = Self::default();
+        for chunk in ids.chunks(WINDOW_PAGE_EVENTS.get() as usize) {
+            let mut query = rising_chain(
+                None,
+                through,
+                &["step/tool-result"],
+                QuerySelect::Events,
+                QueryPage {
+                    limit: WINDOW_PAGE_EVENTS,
+                    after: None,
+                },
+            );
+            query.scope = TimelineQueryScope::Branch;
+            query.query.filter = Some(QueryFilter::And {
+                conditions: vec![
+                    query.query.filter.take().unwrap(),
+                    QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "data.request_id".into(),
+                        },
+                        values: chunk.iter().map(|id| id.as_str().into()).collect(),
+                    },
+                ],
+            });
+            loop {
+                let page = timeline
+                    .query(query.clone())
+                    .await
+                    .map_err(|e| HostError::failed(e.to_string()))?;
+                let QueryOutput::Events { events } = page.result else {
+                    unreachable!("tool results")
+                };
+                for row in events {
+                    let EventKind::ToolResult(data) = &row.event.kind else {
+                        unreachable!("tool result")
+                    };
+                    for (index, item) in data.results.iter().enumerate() {
+                        let key = (data.request_id.clone(), item.call_id.clone());
+                        let ToolContent::Text(text) = &item.result.content else {
+                            continue;
+                        };
+                        if let Some(task) = commands.get(&key)
+                            && let Some(id) = text.lines().find_map(|s| s.strip_prefix("Task ID: "))
+                            && id == task
+                        {
+                            let brief = format!("running command taskId={id}");
+                            let full = match item.result.effects.as_deref() {
+                                Some(
+                                    [
+                                        effect @ ToolEffect::CommandRun {
+                                            exit_code: None,
+                                            signal: None,
+                                            ..
+                                        },
+                                    ],
+                                ) => {
+                                    let ToolEffect::CommandRun { command, .. } = effect.shortened()
+                                    else {
+                                        unreachable!()
+                                    };
+                                    running.commands.insert((row.event.id.clone(), index));
+                                    format!("{brief}: {command}")
+                                }
+                                _ => brief.clone(),
+                            };
+                            running.lines.push((row.position.sequence, brief, full));
+                        }
+                        if let Some((agent, session)) = members.get(&key)
+                            && let Ok(reply) = serde_json::from_str::<Delegate>(text)
+                            && reply.status == "running"
+                            && reply.agent_id == *agent
+                            && reply.session_id == *session
+                        {
+                            let line = format!(
+                                "running delegate agentId={} sessionId={}",
+                                reply.agent_id, reply.session_id
+                            );
+                            running
+                                .lines
+                                .push((row.position.sequence, line.clone(), line));
+                        }
+                    }
+                }
+                let Some(next) = page.next else { break };
+                query.page.as_mut().unwrap().after = Some(next);
+            }
+        }
+        running.lines.sort_by_key(|line| line.0);
         Ok(running)
     }
 
-    pub(super) fn lines(&self, brief: bool) -> Vec<String> {
-        self.commands
-            .values()
-            .map(|data| {
+    pub(super) fn lines(&self, through: u64, brief: bool) -> Vec<String> {
+        self.lines
+            .iter()
+            .take_while(|line| line.0 <= through)
+            .map(|line| {
                 if brief {
-                    return format!("running command taskId={}", data.task_id);
+                    line.1.clone()
+                } else {
+                    line.2.clone()
                 }
-                let env = data
-                    .env
-                    .as_ref()
-                    .map_or_else(String::new, |env| format!(" env={env}"));
-                format!(
-                    "running command taskId={} output={}{env}: {}",
-                    data.task_id, data.output_path, data.description
-                )
             })
-            .chain(self.members.values().cloned())
             .collect()
     }
 
-    pub(super) fn covers(&self, effect: &ToolEffect) -> bool {
-        let ToolEffect::CommandRun {
-            command,
-            exit_code: None,
-            signal: None,
-        } = effect
-        else {
-            return false;
-        };
-        let first = command.lines().next().unwrap_or_default();
-        self.commands.values().any(|data| {
-            first == data.description || first.strip_suffix('…') == Some(&data.description)
-        })
+    pub(super) fn covers(&self, id: &str, index: usize) -> bool {
+        self.commands.contains(&(id.to_owned(), index))
     }
 }

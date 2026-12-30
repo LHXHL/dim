@@ -1942,7 +1942,7 @@ pub(crate) fn digest_with_running<'a>(
     let mut lines = Vec::new();
     if !running.is_empty() {
         lines.push(
-            "Work in progress at compaction. Later messages supersede these statuses.".into(),
+            "Work in progress in the original session and branch only. Later messages supersede these statuses.".into(),
         );
         lines.extend(running.iter().map(|line| digest_text(line)));
     }

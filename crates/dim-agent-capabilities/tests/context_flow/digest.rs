@@ -18,7 +18,14 @@ impl Effects {
         if name == "plain" {
             return Ok(ToolResult::text("plain done"));
         }
-        let result = declared(input, format!("{name} done"))?;
+        let result = declared(
+            input,
+            input
+                .get("reply")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{name} done")),
+        )?;
         Ok(if name == "declare_error" {
             ToolResult {
                 is_error: Some(true),
@@ -1000,23 +1007,38 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
     let line = session.line_of("main").unwrap();
     let timeline = line.timeline();
     let append = |kind: EventKind| timeline.append(kind.into()).unwrap();
-    let start = |id: &str| {
+    turn(&script, &session, &"x".repeat(10_000), vec![
+        Step::Calls(vec![
+            ("declare",json!({"reply":"Task ID: done","effects":[{"kind":"commandRun","command":"cd repo\nbuild"}]})),
+            ("declare",json!({"reply":"Task ID: live","effects":[{"kind":"commandRun","command":"cd repo\ntest"}]})),
+            ("declare",json!({"reply":r#"{"status":"running","agentId":"check","sessionId":"s-41"}"#})),
+            ("declare",json!({"reply":"started","effects":[{"kind":"commandRun","command":"cd repo\nprivate"}]})),
+        ]),Step::Says("done")]).await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let call = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCall(data) => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    let start = |id: &str, index: usize| {
         append(EventKind::ExecStarted(ExecStartedData {
-            turn_id: "turn".into(),
-            request_id: "request".into(),
-            call_id: id.into(),
+            turn_id: call.turn_id.clone(),
+            request_id: call.request_id.clone(),
+            call_id: format!("call-{index}"),
             task_id: id.into(),
-            description: "build".into(),
+            description: "cd repo".into(),
             title: None,
-            output_path: format!("logs/{id}"),
+            output_path: format!("hidden/{id}"),
             env: Some("remote".into()),
         }))
     };
-    let delegate = |name: &str| {
+    let delegate = |name: &str, index: usize| {
         append(EventKind::CollaborationRequest(CollaborationRequestData {
-            turn_id: "turn".into(),
-            request_id: "request".into(),
-            call_id: name.into(),
+            turn_id: call.turn_id.clone(),
+            request_id: call.request_id.clone(),
+            call_id: format!("call-{index}"),
             target: CollaborationTarget::Agent {
                 agent_id: name.into(),
             },
@@ -1024,12 +1046,19 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
             title: None,
         }))
     };
-    start("before-fork");
-    delegate("before-fork");
+    start("before-fork", 1);
+    delegate("before-fork", 2);
     append(EventKind::SessionForked(SessionForkedData {}));
-    start("live");
-    let pending = delegate("pending");
-    let request = delegate("check");
+    start("done", 0);
+    append(EventKind::ExecEnded(ExecEndedData {
+        task_id: "done".into(),
+        status: ExecStatus::Completed,
+        result: ToolResult::text("ok"),
+    }));
+    start("live", 1);
+    start("unseen", 3);
+    let pending = delegate("pending", 4);
+    let request = delegate("check", 2);
     append(EventKind::CollaborationDelivered(
         CollaborationDeliveredData {
             op_event_id: request.id.clone(),
@@ -1041,7 +1070,7 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
             },
         },
     ));
-    let failed = delegate("failed");
+    let failed = delegate("failed", 5);
     append(EventKind::CollaborationDelivered(
         CollaborationDeliveredData {
             op_event_id: failed.id.clone(),
@@ -1050,37 +1079,35 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
             },
         },
     ));
-    turn(
-        &script,
-        &session,
-        &"x".repeat(10_000),
-        vec![
-            Step::Calls(vec![(
-                "declare",
-                json!({"effects":[{"kind":"commandRun","command":"build\ntest"}]}),
-            )]),
-            Step::Says("done"),
-        ],
-    )
-    .await;
     turn(&script, &session, "next", vec![Step::Says("ok")]).await;
     let (command, events) = compact_now(&session).await;
     let (_, entries, replacement) = parts(&completed(&events, command));
     let digest = text(&replacement[1]);
     assert!(
-        digest.contains("taskId=live")
-            && digest.contains("output=logs/live")
-            && digest.contains("env=remote"),
+        digest.contains("taskId=live") && digest.contains(r"cd repo\ntest"),
         "{digest}"
     );
     assert!(digest.contains("agentId=check sessionId=s-41"), "{digest}");
     assert!(
-        !digest.contains("before-fork")
-            && !digest.contains("failed")
-            && !digest.contains("exit not observed")
+        digest.contains(r"cd repo\nbuild") && digest.contains(r"cd repo\nprivate"),
+        "{digest}"
     );
-    assert!(digest.contains("Later messages"));
-    assert!(digest.contains(&format!("agentId=pending requestId={}", pending.id)));
+    assert_eq!(digest.matches("exit not observed").count(), 2, "{digest}");
+    assert_eq!(digest.matches("taskId=").count(), 1);
+    for hidden in [
+        "before-fork",
+        "failed",
+        "pending",
+        "unseen",
+        "hidden/",
+        "remote",
+    ] {
+        assert!(!digest.contains(hidden), "{digest}");
+    }
+    assert!(
+        digest.contains("Later messages") && digest.contains("original session"),
+        "{digest}"
+    );
     append(EventKind::CollaborationDelivered(
         CollaborationDeliveredData {
             op_event_id: pending.id.clone(),
@@ -1131,12 +1158,12 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
     let (_, _, replacement) = parts(&completed(&events, command));
     assert!(!text(&replacement[1]).contains("taskId="));
     assert!(!text(&replacement[1]).contains("agentId="));
-    start("before-import");
-    delegate("before-import");
+    start("before-import", 1);
+    delegate("before-import", 2);
     append(EventKind::Extension(
         ExtensionEvent::new("import", "imported", json!({})).unwrap(),
     ));
-    start("after-import");
+    start("after-import", 6);
     turn(
         &script,
         &session,
@@ -1148,6 +1175,6 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
     let (command, events) = compact_now(&session).await;
     let (_, _, replacement) = parts(&completed(&events, command));
     assert!(!text(&replacement[1]).contains("before-import"));
-    assert!(text(&replacement[1]).contains("taskId=after-import"));
+    assert!(!text(&replacement[1]).contains("taskId=after-import"));
     agent.close().await.unwrap();
 }

@@ -1155,9 +1155,16 @@ impl ContextPolicy {
             model.as_ref(),
             &view.prepared,
         );
-        let rule = Retention::new(self, view, model.as_ref(), &step, &order, budget).await?;
+        let mut rule = Retention::new(self, view, model.as_ref(), &step, &order, budget).await?;
         let replacement_size = rule.summary_estimate;
         let mut cuts = legal_cuts(&order, &view.history);
+        let could_shrink = step.trigger != CompactionTrigger::Threshold
+            || cuts.iter().rev().any(|cut| {
+                rule.planned(cut.entry, replacement_size) < model.count_tokens(&view.prepared)
+            });
+        if could_shrink {
+            rule.running = running::Running::read(&self.timeline, view.through).await?;
+        }
         let limit = rule.limit(&view.history, &cuts, replacement_size);
         if let Some(limit) = limit {
             for cut in &mut cuts[..=limit] {
@@ -1803,7 +1810,7 @@ struct Retention<'a> {
     empty: f64,
     summary_estimate: f64,
     pins: Vec<Pin>,
-    effects: Vec<(usize, ToolEffect)>,
+    effects: Vec<(usize, usize, ToolEffect)>,
     running: running::Running,
 }
 
@@ -1905,9 +1912,13 @@ impl<'a> Retention<'a> {
                         }
                     }
                     EventKind::ToolResult(data) if tools.contains_key(row.event.id.as_str()) => {
-                        for result in &data.results {
+                        for (result_index, result) in data.results.iter().enumerate() {
                             for effect in result.result.effects.iter().flatten() {
-                                effects.push((tools[row.event.id.as_str()], effect.shortened()));
+                                effects.push((
+                                    tools[row.event.id.as_str()],
+                                    result_index,
+                                    effect.shortened(),
+                                ));
                             }
                         }
                     }
@@ -1945,7 +1956,7 @@ impl<'a> Retention<'a> {
                 reply.id.clone_from(id);
             }
         }
-        effects.sort_by_key(|(entry, _)| *entry);
+        effects.sort_by_key(|(entry, _, _)| *entry);
         let mut pins = Vec::new();
         for (id, message) in prior_pins(view) {
             let saved = match message.role {
@@ -1988,7 +1999,7 @@ impl<'a> Retention<'a> {
             summary_estimate: policy.strategy.replacement_size(model, budget),
             pins,
             effects,
-            running: running::Running::read(&policy.timeline, view.through).await?,
+            running: running::Running::default(),
         })
     }
 
@@ -2109,26 +2120,44 @@ impl<'a> Retention<'a> {
             }
             _ => None,
         };
-        let mut entries = prior.map(|d| d.entries.clone()).unwrap_or_default();
         let mut dropped = prior.is_some_and(|d| d.dropped);
-        for (_, effect) in self.effects.iter().take_while(|(entry, _)| *entry <= kept) {
-            entries.retain(|existing| digest_key(existing) != digest_key(effect));
-            entries.push(effect.clone());
-        }
-        let mut running = self.running.lines(false);
+        let mut seen = std::collections::HashSet::new();
+        let mut entries: Vec<_> = self
+            .effects
+            .iter()
+            .rev()
+            .filter(|(entry, index, _)| {
+                *entry <= kept
+                    && !self
+                        .running
+                        .covers(&self.view.history[*entry - 1].event_id, *index)
+            })
+            .map(|(_, _, effect)| effect)
+            .chain(
+                prior
+                    .into_iter()
+                    .flat_map(|prior| prior.entries.iter().rev()),
+            )
+            .filter(|effect| seen.insert(digest_key(effect)))
+            .cloned()
+            .collect();
+        entries.reverse();
+        let position = &self.view.history[kept - 1].position;
+        let through = if self.order.branches.last() == Some(&position.branch_id) {
+            position.sequence
+        } else {
+            0
+        };
+        let mut running = self.running.lines(through, false);
         if !dropped && entries.is_empty() && running.is_empty() {
             return (None, None);
         }
         let render = |entries: &[ToolEffect], dropped, running: &[String]| {
-            digest_with_running(
-                entries.iter().filter(|entry| !self.running.covers(entry)),
-                dropped,
-                running,
-            )
+            digest_with_running(entries.iter(), dropped, running)
         };
         let limit = DIGEST_SHARE * self.budget;
         if !running.is_empty() && self.cost(&render(&[], false, &running)) > limit {
-            running = self.running.lines(true);
+            running = self.running.lines(through, true);
         }
         if self.cost(&render(&entries, dropped, &running)) > limit {
             let (mut low, mut high) = (0, entries.len() + running.len());
