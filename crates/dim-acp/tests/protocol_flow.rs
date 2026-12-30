@@ -206,6 +206,7 @@ async fn greeted(
             if daemon == Daemon::V2Parity {
                 features.extend([
                     "session.fork",
+                    "session.branch_set_default",
                     "session.summaries",
                     "session.model.get",
                     "session.model.update.requireExpiredRoute",

@@ -3293,6 +3293,7 @@ impl Gateway {
         let mcp = self.mcp.clone();
         let turn_ids = self.declarations.fork_at_turn;
         let source = args.session_id.to_string();
+        let viewed = self.fork_branch(&source);
         let path = args.cwd.into_inner();
         let options = args.config_options;
         self.spawn(async move {
@@ -3321,7 +3322,8 @@ impl Gateway {
                     return Err(Error::invalid_params());
                 }
                 let (created, _route_admission) =
-                    fork::create(&rpc, found, fork_turn.as_deref(), None, admission).await?;
+                    fork::create(&rpc, found, viewed, fork_turn.as_deref(), None, admission)
+                        .await?;
                 let id = created.session_id;
                 created_id = Some(id.clone());
                 let attached = attach_session(&rpc, &id, None, None).await?;

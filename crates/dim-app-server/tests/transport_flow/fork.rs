@@ -2164,7 +2164,7 @@ async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect(
     server.join().await.unwrap();
 }
 
-async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -> u64 {
+pub(super) async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -> u64 {
     let reply = client
         .rpc(
             "session.submit",
@@ -2184,7 +2184,7 @@ async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -
     sequence
 }
 
-async fn replace_message(
+pub(super) async fn replace_message(
     client: &mut Client,
     session: &str,
     parent: &str,

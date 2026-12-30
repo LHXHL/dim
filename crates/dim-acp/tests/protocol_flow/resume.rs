@@ -5958,7 +5958,7 @@ async fn fork_until_mcp() -> (Harness, Controls, Value) {
 }
 
 #[tokio::test]
-async fn v2_fork_refuses_a_default_child_without_branch_support() {
+async fn v2_fork_refuses_an_unknown_default_or_an_unsupported_child() {
     let (mut h, mut c, _) = parity_client(false).await;
     let cwd = std::fs::canonicalize("/tmp").unwrap();
     h.request(2, "session/fork", json!({"sessionId":"src","cwd":cwd}))
@@ -5973,6 +5973,19 @@ async fn v2_fork_refuses_a_default_child_without_branch_support() {
             .as_str()
             .unwrap()
             .contains("session.fork.branch")
+    );
+    h.request(3, "session/fork", json!({"sessionId":"src","cwd":cwd}))
+        .await;
+    c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
+        .await;
+    c.answer("session.branches", json!({"branches":[]})).await;
+    let reply = h.answer(3).await;
+    assert_eq!(reply["error"]["code"], -32001, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("default branch")
     );
     h.finish().await;
 }
@@ -6054,7 +6067,7 @@ async fn v2_fork_at_turn_capability_validation_and_legacy_fallback() {
     .await;
     c.answer("session.summaries", json!([{"sessionId":"src","cwd":cwd}]))
         .await;
-    c.answer("session.branches", json!({"branches":[]})).await;
+    c.directory("main").await;
     let turn_read = c.call("session.turn.get").await;
     assert!(
         turn_read["params"].get("turnId").is_none(),

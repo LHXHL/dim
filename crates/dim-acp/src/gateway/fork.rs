@@ -41,69 +41,64 @@ async fn cut(rpc: &Rpc, query: TurnQuery<'_>) -> Result<Option<u64>, Error> {
     Ok(Some(turn.sequence))
 }
 
+impl Gateway {
+    pub(super) fn fork_branch(&self, id: &str) -> Option<String> {
+        if !self.rpc.supports("session.branch_set_default") {
+            return Some(ROOT_BRANCH_ID.to_owned());
+        }
+        let session = match self.sessions.get(id)? {
+            Slot::Ready(session) => session.as_ref(),
+            Slot::Loading(loading) => loading.previous.as_deref()?,
+        };
+        Some(session.projection.branch.clone())
+    }
+}
+
 pub(super) async fn create(
     rpc: &Rpc,
     source: SessionInfo,
+    viewed: Option<String>,
     turn_id: Option<&str>,
     expected_config: Option<SessionConfigExpectation>,
     admission: Arc<RwLock<()>>,
 ) -> Result<(Created, OwnedRwLockReadGuard<()>), Error> {
     let session_id = source.session_id.as_str();
-    let tree = if source.branches.is_none() && rpc.supports("session.branches") {
+    let branch = viewed.or_else(|| source.branches.map(|summary| summary.default_branch_id));
+    let tree = if branch.is_none() && rpc.supports("session.branches") {
         Some(resume::directory(rpc, session_id).await?)
     } else {
         None
     };
-    let default = source
-        .branches
-        .map(|summary| summary.default_branch_id)
-        .or_else(|| tree.as_ref()?.default_branch_id.clone());
-    let default = match default {
-        Some(id) => id,
-        None if !rpc.supports("session.branch_set_default")
-            && tree.as_ref().is_none_or(|directory| {
-                directory
-                    .branches
-                    .iter()
-                    .all(|b| b.branch_id == ROOT_BRANCH_ID)
-            }) =>
-        {
-            ROOT_BRANCH_ID.to_owned()
-        }
-        None => {
-            return Err(Error::new(
-                -32001,
-                "App Server did not identify the default branch",
-            ));
-        }
-    };
-    if default != ROOT_BRANCH_ID && !rpc.supports("session.fork.branch") {
+    let branch = branch
+        .or_else(|| tree.as_ref()?.default_branch_id.clone())
+        .ok_or_else(|| Error::new(-32001, "App Server did not identify the default branch"))?;
+    if branch != ROOT_BRANCH_ID && !rpc.supports("session.fork.branch") {
         return Err(Error::new(
             -32001,
-            "App Server lacks session.fork.branch required to fork the default branch",
+            "App Server lacks session.fork.branch required to fork the selected branch",
         ));
     }
     let at = cut(
         rpc,
         TurnQuery {
             session_id,
-            branch_id: &default,
+            branch_id: &branch,
             turn_id,
             through: None,
         },
     )
     .await?;
     let (branch, at) = if let Some(at) = at {
-        (default, at)
+        (branch, at)
     } else {
-        if default == ROOT_BRANCH_ID {
+        if branch == ROOT_BRANCH_ID {
             return Err(Error::invalid_params());
         }
         let directory = match tree {
             Some(tree) => tree,
             None => resume::directory(rpc, session_id).await?,
         };
-        let (ancestors, _) = ancestor_segments(&directory, &default);
+        let (ancestors, _) = ancestor_segments(&directory, &branch);
         let mut found = None;
         for segment in ancestors {
             if let Some(at) = cut(

@@ -2198,6 +2198,8 @@ impl Gateway {
                 }
                 self.creating += 1;
                 let admission = self.provider_route_admission.clone();
+                let source = args.session_id.to_string();
+                let viewed = self.fork_branch(&source);
                 self.spawn(async move {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
@@ -2207,7 +2209,6 @@ impl Gateway {
                             .into_os_string()
                             .into_string()
                             .map_err(|_| Error::invalid_params())?;
-                        let source = args.session_id.to_string();
                         let listed: Vec<SessionInfo> = rpc
                             .typed(
                                 if rpc.supports("session.summaries") {
@@ -2225,6 +2226,7 @@ impl Gateway {
                         fork::create(
                             &rpc,
                             found,
+                            viewed,
                             controls.fork_turn.as_deref(),
                             expected_config,
                             admission,

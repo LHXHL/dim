@@ -1,4 +1,142 @@
 use super::*;
+use crate::fork::{replace_message, turn_on};
+use std::path::Path;
+
+async fn readers(f: &Fixture) -> (Peer, Peer, Peer) {
+    let cwd = f.store.0.canonicalize().unwrap();
+    let id = &f.id;
+    let mut v2 = Peer::connect(&f.server).await;
+    let init = json!({
+        "protocolVersion":2,"info":{"name":"test","version":"1"},
+        "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}
+    });
+    v2.ok("initialize", init.clone()).await;
+    v2.ok(
+        "session/resume",
+        json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    let (mut v1, _) = tool_live::mount_v1(&f.server, false).await;
+    v1.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}}),
+    )
+    .await;
+    v1.ok(
+        "session/load",
+        json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+    )
+    .await;
+    let mut replay = Peer::connect(&f.server).await;
+    replay.ok("initialize", init).await;
+    (v1, v2, replay)
+}
+
+async fn assert_copy(
+    replay: &mut Peer,
+    cwd: &Path,
+    copy: Value,
+    messages: &[&str],
+    turns: &[String],
+) {
+    replay.updates.clear();
+    replay
+        .ok(
+            "session/resume",
+            json!({
+                "sessionId":copy["sessionId"],"cwd":cwd,"replayFrom":{"type":"start"}
+            }),
+        )
+        .await;
+    let texts: Vec<_> = replay
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message" && u.get("content").is_some())
+        .map(|u| u["content"][0]["text"].as_str().unwrap())
+        .collect();
+    let copied: Vec<_> = replay
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message")
+        .map(|u| u["_meta"]["ai.lody/turn_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, messages);
+    assert_eq!(copied, turns);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_keeps_each_loaded_conversation_after_an_external_edit() {
+    let mut f = Fixture::start().await;
+    let cwd = f.store.0.canonicalize().unwrap();
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    let id = f.id.clone();
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    f.peer.ok("session/close", json!({"sessionId":id})).await;
+    f.model.1.store(false, Ordering::SeqCst);
+    let at = turn_on(&mut native, &id, "main", "original").await;
+    let (mut v1, mut v2, mut replay) = readers(&f).await;
+    let original = v1
+        .updates
+        .iter()
+        .find_map(|u| u["_meta"]["lody"]["turnId"].as_str())
+        .unwrap()
+        .to_owned();
+    assert!(
+        v2.updates
+            .iter()
+            .any(|u| u["_meta"]["ai.lody/turn_id"] == original)
+    );
+    v2.updates.clear();
+    f.model.1.store(true, Ordering::SeqCst);
+    let (child, _) = replace_message(&mut native, &id, "main", at, "edited").await;
+    let model = f.call().await;
+    v2.wait_update(|u| u["state"] == "running").await;
+    model.send(Ok(())).unwrap();
+    v2.ended(1).await;
+    f.session().idle(&child).await.unwrap();
+    let edited = v2
+        .updates
+        .iter()
+        .find_map(|u| u["_meta"]["ai.lody/turn_id"].as_str())
+        .unwrap()
+        .to_owned();
+    assert_ne!(original, edited);
+    for with_turn in [false, true] {
+        let mut one = json!({"sessionId":id,"cwd":cwd,"mcpServers":[]});
+        let mut two = json!({"sessionId":id,"cwd":cwd});
+        if with_turn {
+            one["_meta"] = json!({"lody":{"forkAtTurn":{"version":1,"turnId":original}}});
+            two["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":edited}});
+        }
+        let copy = v2.ok("session/fork", two).await;
+        assert_copy(
+            &mut replay,
+            &cwd,
+            copy,
+            &["edited"],
+            std::slice::from_ref(&edited),
+        )
+        .await;
+        let copy = v1.ok("session/fork", one).await;
+        assert!(
+            !v1.updates
+                .iter()
+                .any(|u| u["_meta"]["lody"]["turnId"] == edited)
+        );
+        assert_copy(
+            &mut replay,
+            &cwd,
+            copy,
+            &["original"],
+            std::slice::from_ref(&original),
+        )
+        .await;
+    }
+    replay.finish().await;
+    v1.finish().await;
+    v2.finish().await;
+    f.finish().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_versions() {
@@ -49,17 +187,7 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
     );
     session.idle(&child).await.unwrap();
 
-    let mut v2 = Peer::connect(&f.server).await;
-    let init = json!({
-        "protocolVersion":2,"info":{"name":"test","version":"1"},
-        "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}
-    });
-    v2.ok("initialize", init.clone()).await;
-    v2.ok(
-        "session/resume",
-        json!({"sessionId":id,"cwd":cwd,"replayFrom":{"type":"start"}}),
-    )
-    .await;
+    let (mut v1, mut v2, mut replay) = readers(&f).await;
     let turns: Vec<_> = v2
         .updates
         .iter()
@@ -68,19 +196,10 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
         .collect();
     let messages = ["first", "middle", "child", "last"];
     assert_eq!(turns.len(), messages.len());
-    let (mut v1, _) = tool_live::mount_v1(&f.server, false).await;
-    v1.ok(
-        "initialize",
-        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}}),
-    )
-    .await;
-    v1.ok(
-        "session/load",
-        json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
-    )
-    .await;
-    let mut replay = Peer::connect(&f.server).await;
-    replay.ok("initialize", init).await;
+    let unopened = replay
+        .ok("session/fork", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    assert_copy(&mut v2, &cwd, unopened, &messages, &turns).await;
     for index in 0..=turns.len() {
         let mut one = json!({"sessionId":id,"cwd":cwd,"mcpServers":[]});
         let mut two = json!({"sessionId":id,"cwd":cwd});
@@ -97,32 +216,26 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
             v1.ok("session/fork", one).await,
             v2.ok("session/fork", two).await,
         ] {
-            replay.updates.clear();
-            replay
-                .ok(
-                    "session/resume",
-                    json!({
-                        "sessionId":copy["sessionId"],"cwd":cwd,"replayFrom":{"type":"start"}
-                    }),
-                )
-                .await;
-            let texts: Vec<_> = replay
-                .updates
-                .iter()
-                .filter(|u| u["sessionUpdate"] == "user_message" && u.get("content").is_some())
-                .map(|u| u["content"][0]["text"].as_str().unwrap())
-                .collect();
-            let copied: Vec<_> = replay
-                .updates
-                .iter()
-                .filter(|u| u["sessionUpdate"] == "agent_message")
-                .map(|u| u["_meta"]["ai.lody/turn_id"].as_str().unwrap())
-                .collect();
             let end = (index + 1).min(messages.len());
-            assert_eq!(texts, messages[..end]);
-            assert_eq!(copied, turns[..end]);
+            assert_copy(&mut replay, &cwd, copy, &messages[..end], &turns[..end]).await;
         }
     }
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":id,"branchId":"main"}),
+            )
+            .await,
+    );
+    let error = v1
+        .error(
+            "session/fork",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+            -32602,
+        )
+        .await;
+    assert_eq!(error["nativeAppError"], "invalid_params");
     replay.finish().await;
     v1.finish().await;
     v2.finish().await;
