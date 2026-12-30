@@ -3086,15 +3086,14 @@ async fn returning_to_compacting_branch_does_not_reopen_cancelled_compaction_on_
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_goal_controls_work_end_to_end_on_real_server() {
+async fn goal_fixture() -> (Fixture, Client) {
     let store = super::super::deletion::Store::new();
     let home = store.0.join("home");
-    let (tx, mut calls) = mpsc::unbounded_channel();
+    let (tx, calls) = mpsc::unbounded_channel();
     let model = Arc::new(Model(tx, AtomicBool::new(true)));
     let server = launch_inner_with_model(
         Arc::new(MockTools),
-        Some(model),
+        Some(model.clone()),
         ServerConfig {
             product_home: Some(home),
             ..store.config()
@@ -3144,6 +3143,32 @@ async fn v2_goal_controls_work_end_to_end_on_real_server() {
     let opened = peer.ok("session/new", json!({"cwd": store.0})).await;
     let id = opened["sessionId"].as_str().unwrap().to_owned();
 
+    (
+        Fixture {
+            store,
+            model,
+            calls,
+            server,
+            peer,
+            id,
+        },
+        native,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_goal_controls_work_end_to_end_on_real_server() {
+    let (
+        Fixture {
+            mut peer,
+            id,
+            mut calls,
+            server,
+            store: _store,
+            ..
+        },
+        _native,
+    ) = goal_fixture().await;
     let set_params = json!({
         "sessionId": id,
         "idempotencyKey": "goal-set-1",
@@ -3552,4 +3577,104 @@ async fn v2_unconsumed_append_gets_turn_id_only_when_consumed_on_real_server() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_queued_goal_clear_stays_on_the_viewed_branch() {
+    let (mut f, mut native) = goal_fixture().await;
+    let session = f.session();
+    let id = f.id.clone();
+    let target = |branch: &str| json!({"sessionId":id,"branchId":branch});
+    f.model.1.store(false, Ordering::SeqCst);
+    let branch = native
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main",
+        "at":session.sequence("main").unwrap(),"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    f.model.1.store(true, Ordering::SeqCst);
+    for branch in ["main", child] {
+        let mut args = target(branch);
+        args["objective"] = json!(format!("Keep {branch}"));
+        if branch == "main" {
+            f.peer
+                .ok("session/prompt", prompt(&id, "/goal set Keep main"))
+                .await;
+        } else {
+            assert_ok(&native.rpc("session.goal.set", args).await);
+        }
+        let call = f.call().await;
+        assert_ok(&native.rpc("session.goal.pause", target(branch)).await);
+        let _ = call.send(Ok(()));
+        session.idle(branch).await.unwrap();
+    }
+    f.peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    f.peer.updates.clear();
+    let (ready, release) = dim_acp::lookup_gate::install(format!("slash-result:{id}"));
+    f.peer.ok("session/prompt", prompt(&id, "/goal")).await;
+    settled("first goal command", ready).await.unwrap();
+    f.peer.updates.clear();
+    let clear = prompt(&id, "/goal clear");
+    let queued = f.peer.ok("session/prompt", clear.clone()).await;
+    let (switched, finish) = dim_acp::lookup_gate::install(format!("switched:{id}"));
+    assert_ok(
+        &native
+            .rpc("session.branch_set_default", target(child))
+            .await,
+    );
+    settled("child selected", switched).await.unwrap();
+    finish.send(()).unwrap();
+    release.send(()).unwrap();
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.ok("session/prompt", clear).await, queued);
+    let reason: Vec<_> = f
+        .peer
+        .updates
+        .iter()
+        .filter_map(|u| u["stopReason"].as_str())
+        .collect();
+    assert_eq!(reason, ["cancelled"]);
+    let control = json!({"sessionId":id,"prompt":[],
+        "_meta":{"ai.lody/goal_control":{"version":1,"action":"clear"}}});
+    for (method, args) in [
+        ("session/prompt", control),
+        (
+            "_lody/session/goal",
+            json!({"sessionId":id,"action":"clear"}),
+        ),
+    ] {
+        assert_eq!(
+            f.peer.error(method, args, -32001).await,
+            json!({"code":"conversation_changed","sessionId":id})
+        );
+    }
+    for branch in ["main", child] {
+        let current = native.rpc("session.goal.get", target(branch)).await;
+        assert_eq!(
+            current["result"]["goal"]["objective"],
+            format!("Keep {branch}"),
+            "{current}"
+        );
+    }
+    f.peer.ok("session/resume", f.replay_request()).await;
+    f.peer.updates.clear();
+    let mut fresh = prompt(&id, "/goal clear");
+    fresh["idempotencyKey"] = json!("fresh");
+    f.peer.ok("session/prompt", fresh).await;
+    f.peer.ended(1).await;
+    assert_eq!(f.peer.updates.last().unwrap()["stopReason"], "end_turn");
+    f.peer
+        .wait_update(|u| {
+            u["sessionUpdate"] == "session_info_update"
+                && u["_meta"].get("ai.lody/goal") == Some(&Value::Null)
+        })
+        .await;
+    let current = native.rpc("session.goal.get", target(child)).await;
+    assert_ok(&current);
+    assert!(current["result"]["goal"].is_null());
+    f.finish().await;
 }

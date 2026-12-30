@@ -118,20 +118,15 @@ pub(super) struct StopRequest<'a> {
 }
 
 pub(crate) enum LocalKind {
-    Slash {
-        name: String,
-        words: String,
-    },
-    Goal {
-        control: crate::lody::Action,
-        branch: String,
-    },
+    Slash { name: String, words: String },
+    Goal(crate::lody::Action),
 }
 
 struct Local {
     token: Uuid,
     kind: LocalKind,
-    compact: Option<ManualCompaction>,
+    branch: String,
+    sent: Arc<OnceLock<bool>>,
     cancel: CancellationToken,
 }
 
@@ -141,24 +136,24 @@ pub(crate) struct GoalOutcome {
     read: Option<GoalRead>,
 }
 
-struct ManualCompaction {
-    sent: Arc<OnceLock<bool>>,
-    branch: String,
-}
-
 impl Local {
     fn cancel(&self) {
-        if let Some(compact) = &self.compact
-            && *compact.sent.get_or_init(|| false)
-        {
-            return;
+        if !*self.sent.get_or_init(|| false) || self.sent_compaction(&self.branch).is_none() {
+            self.cancel.cancel();
         }
-        self.cancel.cancel();
+    }
+
+    fn invalidate(&self) {
+        if !*self.sent.get_or_init(|| false) {
+            self.cancel.cancel();
+        }
     }
 
     fn sent_compaction(&self, branch: &str) -> Option<Uuid> {
-        let c = self.compact.as_ref()?;
-        (c.branch == branch && c.sent.get() == Some(&true)).then_some(self.token)
+        (self.branch == branch
+            && matches!(&self.kind, LocalKind::Slash { name, .. } if name == "compact")
+            && self.sent.get() == Some(&true))
+        .then_some(self.token)
     }
 }
 
@@ -180,7 +175,7 @@ struct Pending {
     key: Option<v2::IdempotencyKey>,
     attempt: u32,
     blocks: Vec<Block>,
-    goal: Option<(crate::lody::Action, String)>,
+    goal: Option<crate::lody::Action>,
     replies: Vec<Responder>,
     done: CancellationToken,
     stage: Stage,
@@ -435,6 +430,9 @@ impl State {
 
     fn invalidate(&mut self) {
         self.view = View::Changed;
+        for local in &self.commands {
+            local.invalidate();
+        }
         for pending in &mut self.pending {
             pending.branch = None;
             pending.abort_preparation();
@@ -1385,7 +1383,6 @@ impl Gateway {
             let token = Uuid::new_v4();
             let done = CancellationToken::new();
             let blocks = if goal.is_some() { Vec::new() } else { r.prompt };
-            let goal = goal.map(|action| (action, s.projection.branch.clone()));
             s.v2.pending.push(Pending {
                 token,
                 sid: key
@@ -1433,27 +1430,26 @@ impl Gateway {
         if s.removal == Some(Removal::Closed) {
             return;
         }
-        let Some(local) = s.v2.commands.front_mut() else {
+        let Some(local) = s.v2.commands.front() else {
             return;
         };
         let token = local.token;
+        if s.v2.viewed() != Some(&local.branch) || local.branch != s.projection.branch {
+            local.invalidate();
+        }
+        let sent = local.sent.clone();
         let cancel = local.cancel.clone();
         let config = s.config.clone();
-        let branch = s.projection.branch.clone();
+        let branch = local.branch.clone();
         let rpc = self.rpc.clone();
         match &local.kind {
             LocalKind::Slash { name, words } => {
                 let server_compact = name == "compact"
                     && words.is_empty()
                     && s.config.methods.contains("session.context.compact");
-                local.compact = server_compact.then(|| ManualCompaction {
-                    sent: Arc::default(),
-                    branch: branch.clone(),
-                });
-                let sent = local.compact.as_ref().map(|c| c.sent.clone());
                 let (name, words) = (name.clone(), words.clone());
                 self.spawn(async move {
-                    let (result, through) = if let Some(sent) = sent {
+                    let (result, through) = if server_compact {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&format!("compact:{id}")).await;
                         if !cancel.is_cancelled() && sent.set(true).is_ok() {
@@ -1469,7 +1465,8 @@ impl Gateway {
                             biased;
                             _ = cancel.cancelled() => Err(Error::request_cancelled()),
                             result = crate::commands::run(
-                                &rpc, &id, &branch, &config, &name, &words, &cancel
+                                &rpc, &id, &branch, &config, &name, &words,
+                                crate::commands::Execution { cancel: &cancel, sent: Some(&sent) }
                             ) => result,
                         };
                         (result, None)
@@ -1479,20 +1476,7 @@ impl Gateway {
                     Work::PromptV2(id, Action::Command(token, result, through, None))
                 });
             }
-            LocalKind::Goal {
-                control,
-                branch: target,
-            } => {
-                if *target != branch {
-                    local.cancel();
-                    self.spawn(async move {
-                        Work::PromptV2(
-                            id,
-                            Action::Command(token, Err(Error::request_cancelled()), None, None),
-                        )
-                    });
-                    return;
-                }
+            LocalKind::Goal(control) => {
                 let control = control.clone();
                 let owner = s.goal.owner;
                 self.spawn(async move {
@@ -1521,7 +1505,7 @@ impl Gateway {
                                 return Err(Error::invalid_params());
                             }
                         }
-                        if cancel.is_cancelled() {
+                        if sent.set(true).is_err() {
                             return Err(Error::request_cancelled());
                         }
                         let at = super::change_goal(
@@ -1838,8 +1822,8 @@ impl Gateway {
                     if abort.is_cancelled() {
                         return Ok(Delivery::Aborted);
                     }
-                    if let Some((control, branch)) = goal {
-                        return Ok(Delivery::Command(LocalKind::Goal { control, branch }));
+                    if let Some(control) = goal {
+                        return Ok(Delivery::Command(LocalKind::Goal(control)));
                     }
                     if let [Block::Text(t)] = blocks.as_slice()
                         && let Some((name, words)) = crate::commands::parse_text(&t.text)
@@ -1906,14 +1890,11 @@ impl Gateway {
                     return Ok(());
                 }
                 let local = v.commands.pop_front().unwrap();
-                let sent = local
-                    .compact
-                    .as_ref()
-                    .filter(|c| c.sent.get() == Some(&true));
+                let sent = local.sent_compaction(&local.branch).is_some();
                 let mut output = None;
                 let compact_cmd =
                     matches!(&local.kind, LocalKind::Slash { name, .. } if name == "compact");
-                let reason = if sent.is_none() && local.cancel.is_cancelled() {
+                let reason = if !sent && local.cancel.is_cancelled() {
                     v2::StopReason::Cancelled
                 } else {
                     match result {
@@ -1932,10 +1913,7 @@ impl Gateway {
                                 {
                                     Some("compaction_cancelled" | "session_closed") => true,
                                     Some("compaction_failed") => false,
-                                    _ => {
-                                        sent.is_some()
-                                            && v.command_cancelled(&local, s.removal.is_some())
-                                    }
+                                    _ => sent && v.command_cancelled(&local, s.removal.is_some()),
                                 } =>
                         {
                             v2::StopReason::Cancelled
@@ -1946,9 +1924,9 @@ impl Gateway {
                         ),
                     }
                 };
-                if let Some(compact) = sent {
+                if sent {
                     if let Some(end) = through {
-                        v.observe_through(compact.branch.clone(), end);
+                        v.observe_through(local.branch, end);
                     }
                     v.compact_reply(token, through);
                 }
@@ -2210,7 +2188,8 @@ impl Gateway {
                         let token = p.token;
                         let echo = matches!(kind, LocalKind::Slash { .. });
                         let local = Local {
-                            compact: None,
+                            branch: p.branch.take().unwrap(),
+                            sent: Arc::default(),
                             token,
                             kind,
                             cancel: CancellationToken::new(),
