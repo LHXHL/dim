@@ -51,7 +51,68 @@ pub(super) fn cancellation_warning() -> v2::SessionUpdate {
 #[derive(Default)]
 struct BranchProgress {
     turn_at: u64,
+    turn_unverified: bool,
     turn: Option<String>,
+    manual_at: u64,
+    pending_manual: Option<u64>,
+    compacting: HashMap<u64, u64>,
+}
+
+impl BranchProgress {
+    fn manual(&self) -> Option<u64> {
+        self.compacting
+            .values()
+            .copied()
+            .max()
+            .or(self.pending_manual)
+    }
+
+    fn observe(&mut self, event: &Event) {
+        match &event.content {
+            EventContent::TurnStart(start) if event.sequence > self.turn_at => {
+                self.turn_at = event.sequence;
+                self.turn_unverified = false;
+                self.turn = Some(start.turn_id.clone());
+            }
+            EventContent::TurnEnd(_) if event.sequence > self.turn_at => {
+                self.turn_at = event.sequence;
+                self.turn_unverified = false;
+                self.turn = None;
+            }
+            _ if event.sequence <= self.manual_at => {}
+            EventContent::Compact => {
+                self.pending_manual = Some(event.sequence);
+                self.manual_at = event.sequence;
+            }
+            EventContent::CompactionStart(start)
+                if start.trigger == dim_agent_types::CompactionTrigger::Manual =>
+            {
+                let command = start
+                    .command
+                    .or(self.pending_manual.take())
+                    .unwrap_or(event.sequence);
+                self.compacting.insert(event.sequence, command);
+                self.manual_at = event.sequence;
+            }
+            EventContent::Compaction(end) => {
+                self.finish_manual(event.sequence, end.start, end.command);
+            }
+            EventContent::CompactionSummary(end) => {
+                self.finish_manual(event.sequence, end.start, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_manual(&mut self, at: u64, start: Option<u64>, command: Option<u64>) {
+        if let Some(start) = start {
+            self.compacting.remove(&start);
+        }
+        if command == self.pending_manual {
+            self.pending_manual = None;
+        }
+        self.manual_at = at;
+    }
 }
 
 #[derive(Default)]
@@ -70,7 +131,8 @@ pub(super) struct State {
     pub(super) after_fork_configuring: bool,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
-    pub(super) destination: Option<resume::Destination>,
+    pub(super) selected: Option<(u64, String)>,
+    pub(super) switch_pending: bool,
     pub(super) submitted: HashSet<String>,
     pub(super) turn_inputs: Vec<String>,
     pub(super) turn_opening: bool,
@@ -436,15 +498,28 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 
 impl State {
     pub(super) fn observe_progress(&mut self, notice: &EventNotice) {
-        let turn = match &notice.event.content {
-            EventContent::TurnStart(start) => Some(start.turn_id.clone()),
-            EventContent::TurnEnd(_) => None,
-            _ => return,
-        };
-        let progress = self.branches.entry(notice.branch_id.clone()).or_default();
-        if notice.event.sequence > progress.turn_at {
-            progress.turn_at = notice.event.sequence;
-            progress.turn = turn;
+        if matches!(
+            notice.event.content,
+            EventContent::TurnStart(_)
+                | EventContent::TurnEnd(_)
+                | EventContent::Compact
+                | EventContent::CompactionStart(_)
+                | EventContent::Compaction(_)
+                | EventContent::CompactionSummary(_)
+        ) {
+            self.branches
+                .entry(notice.branch_id.clone())
+                .or_default()
+                .observe(&notice.event);
+        }
+    }
+
+    pub(super) fn restart(&mut self) {
+        self.stops
+            .retain(|stop| matches!(stop.target, StopTarget::Turn(_)));
+        for progress in self.branches.values_mut() {
+            progress.pending_manual = None;
+            progress.compacting.clear();
         }
     }
 
@@ -452,7 +527,18 @@ impl State {
         let progress = self.branches.entry(projection.branch.clone()).or_default();
         if projection.through >= progress.turn_at {
             progress.turn_at = projection.through;
+            progress.turn_unverified = false;
             progress.turn.clone_from(&projection.turn);
+        }
+        if projection.through >= progress.manual_at {
+            progress.manual_at = projection.through;
+            progress.pending_manual = self.activity.pending_manual;
+            progress.compacting = self
+                .activity
+                .compacting
+                .iter()
+                .filter_map(|(&start, active)| Some((start, active.manual?)))
+                .collect();
         }
     }
 
@@ -465,6 +551,16 @@ impl State {
 
     pub(super) fn bind_view(&mut self, branch: &str) {
         self.view = View::Current(branch.to_owned());
+    }
+
+    pub(super) fn select_branch(&mut self, branch: &str, through: u64) {
+        if self.selected.as_ref().is_none_or(|(at, _)| *at <= through) {
+            self.selected = Some((through, branch.to_owned()));
+        }
+    }
+
+    pub(super) fn selected_branch(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(_, branch)| branch.as_str())
     }
 
     pub(super) fn observe_default(&mut self, branch: &str) {
@@ -640,7 +736,7 @@ impl State {
         projection: &Projection,
         received: u64,
     ) -> Option<(Uuid, StopRequest<'a>)> {
-        let switching = self.switching.is_some() || self.destination.is_some();
+        let switching = self.switching.is_some() || self.switch_pending;
         let manual = self.activity.manual().or(self.activity.pending_manual);
         let cmd = self
             .commands
@@ -737,6 +833,9 @@ impl State {
 
     fn lost(&mut self) {
         self.switching = None;
+        for progress in self.branches.values_mut() {
+            progress.turn_unverified = true;
+        }
         self.live.clear();
         self.after_fork_configuring = false;
         self.reset_turn();
@@ -1250,10 +1349,8 @@ impl Session {
     }
 
     fn active_turn(&self) -> Option<(&str, &str)> {
-        if let Some(next) = &self.v2.destination {
-            return Some((next.branch.as_deref()?, next.turn.as_deref()?));
-        }
-        Some((&self.projection.branch, self.projection.turn.as_deref()?))
+        let branch = self.v2.selected_branch().unwrap_or(&self.projection.branch);
+        Some((branch, self.v2.branches.get(branch)?.turn.as_deref()?))
     }
 
     pub(super) fn cancelling_turn(&self) -> Option<(&str, &str)> {
@@ -1276,52 +1373,49 @@ impl Session {
                 r.request_stop();
             }
         }
-        let (branch, turn, manual, command) = if let Some(next) = &v.destination {
-            let Some(branch) = &next.branch else {
-                return;
-            };
-            (branch, next.turn.as_ref(), next.manual, None)
-        } else {
-            if v.switching
-                .as_ref()
-                .is_some_and(|switch| !switch.reconnecting())
-            {
-                return;
-            }
-            let command = v
-                .commands
-                .front()
-                .and_then(|local| local.sent_compaction(branch));
-            (
-                branch,
-                self.projection.turn.as_ref(),
-                v.activity.manual(),
-                command,
-            )
-        };
-        let target = if let Some(turn) = turn {
-            StopTarget::Turn(turn.clone())
-        } else {
-            for r in v.submissions.values_mut() {
-                if matches!(r.phase, Phase::Released(..)) && r.branch == *branch {
+        let selected = v.selected_branch().map(str::to_owned);
+        if selected.as_ref().is_some_and(|next| next != branch) {
+            v.cancel_branch(branch, false);
+        }
+        v.cancel_branch(selected.as_ref().unwrap_or(branch), self.removal.is_none());
+    }
+}
+
+impl State {
+    fn cancel_branch(&mut self, branch: &str, allow_compaction: bool) {
+        let progress = self.branches.get(branch);
+        if progress.is_none_or(|b| b.turn.is_none() || b.turn_unverified) {
+            for r in self.submissions.values_mut() {
+                if matches!(r.phase, Phase::Released(..)) && r.branch == branch {
                     r.request_stop();
                 }
             }
-            if self.removal.is_some() || command.is_none() && manual.is_none() {
+        }
+        let target = if let Some(turn) = progress.and_then(|b| b.turn.as_ref()) {
+            StopTarget::Turn(turn.clone())
+        } else {
+            if !allow_compaction {
+                return;
+            }
+            let command = self
+                .commands
+                .front()
+                .and_then(|local| local.sent_compaction(branch));
+            if command.is_none() && progress.is_none_or(|b| b.compacting.is_empty()) {
                 return;
             }
             StopTarget::Compaction {
-                operation: manual.or(v.activity.pending_manual),
+                operation: progress.and_then(BranchProgress::manual),
                 command,
             }
         };
-        let waiting = v
+        let waiting = self
             .pending
             .iter()
             .filter(|p| p.queued_on(branch))
             .map(|p| p.token)
             .collect();
-        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
+        for stop in self.stops.iter_mut().filter(|s| s.branch == branch) {
             use StopTarget::Compaction;
             if matches!(stop.stage, StopStage::Waiting(_))
                 && (stop.target == target
@@ -1352,14 +1446,16 @@ impl Session {
                 _ => {}
             }
         }
-        v.stops.push(Stop {
+        self.stops.push(Stop {
             warned: false,
-            branch: branch.clone(),
+            branch: branch.to_owned(),
             target,
             stage: StopStage::Waiting(waiting),
         });
     }
+}
 
+impl Session {
     pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
         let mut updates = self.v2.tools.calls(true);
         let background = self.v2.tools.release();
@@ -1660,7 +1756,9 @@ impl Gateway {
             let v = &mut s.v2;
             if v.switching.is_none() && !self.resumes.contains_key(&id) {
                 v.branches.retain(|branch, progress| {
-                    *branch == s.projection.branch || progress.turn.is_some()
+                    *branch == s.projection.branch
+                        || progress.turn.is_some()
+                        || progress.manual().is_some()
                 });
             }
             v.prune();
@@ -2310,7 +2408,7 @@ impl Gateway {
                                 if s.config_delivery == resume::ConfigDelivery::Live {
                                     self.begin_switch(id.clone(), None);
                                 } else {
-                                    v.destination.get_or_insert_default();
+                                    v.switch_pending = true;
                                 }
                             }
                         }

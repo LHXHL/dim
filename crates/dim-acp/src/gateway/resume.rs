@@ -23,46 +23,6 @@ pub(super) struct Pending {
     replay: bool,
 }
 
-#[derive(Default)]
-pub(super) struct Destination {
-    pub(super) branch: Option<String>,
-    through: u64,
-    pub(super) turn: Option<String>,
-    pub(super) manual: Option<u64>,
-}
-
-impl Destination {
-    pub(super) fn new(branch: String) -> Self {
-        Self {
-            branch: Some(branch),
-            ..Default::default()
-        }
-    }
-
-    pub(super) fn observe(&mut self, notice: &EventNotice) {
-        if self.branch.as_ref() == Some(&notice.branch_id) && notice.event.sequence > self.through {
-            self.through = notice.event.sequence;
-            match &notice.event.content {
-                EventContent::TurnStart(d) => {
-                    self.turn = Some(d.turn_id.clone());
-                    self.manual = None;
-                }
-                EventContent::CompactionStart(d)
-                    if d.trigger == dim_agent_types::CompactionTrigger::Manual =>
-                {
-                    self.manual = Some(d.command.unwrap_or(notice.event.sequence));
-                }
-                EventContent::Compaction(_) | EventContent::CompactionSummary(_) => {
-                    self.manual = None
-                }
-
-                EventContent::TurnEnd(_) => self.turn = None,
-                _ => {}
-            }
-        }
-    }
-}
-
 enum Phase {
     Preparing(crate::mcp::Bindings),
     Cleaning(Error),
@@ -109,7 +69,8 @@ impl Pending {
                 if seq > s.v2.default_through {
                     s.v2.default_through = seq;
                     s.v2.observe_default(&change.branch);
-                    s.v2.destination = Some(Destination::new(change.branch.clone()));
+                    s.v2.select_branch(&change.branch, seq);
+                    s.v2.switch_pending = true;
                 }
                 return Ok(true);
             }
@@ -123,9 +84,6 @@ impl Pending {
         {
             self.held.bytes += size(&update)?;
             self.held.output.push_back(Output::Usage(update));
-        }
-        if let Some(next) = &mut s.v2.destination {
-            next.observe(&notice);
         }
         Gateway::observe_interactions(s, interactions, &notice, true);
         s.v2.event(&notice)?;
@@ -591,14 +549,11 @@ impl prompts::State {
                 && let EventContent::BranchDefault(change) = notice.event.content
             {
                 self.observe_default(&change.branch);
-                self.destination = Some(Destination::new(change.branch));
+                self.select_branch(&change.branch, notice.event.sequence);
             }
-        } else if matches!(event["type"].as_str(), Some("turn" | "context")) {
+        } else if matches!(event["type"].as_str(), Some("turn" | "context" | "display")) {
             let notice = decode_event(method, params)?;
             self.observe_progress(&notice);
-            if let Some(next) = &mut self.destination {
-                next.observe(&notice);
-            }
         }
         let switch = self.switching.as_mut().unwrap();
         if !switch.reconnecting()
@@ -696,10 +651,10 @@ impl Session {
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
         self.v2.observe_default(&session.projection.branch);
-        self.v2.adopt_progress(&session.projection);
         self.v2.reconcile(&session.v2);
         self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
+        self.v2.adopt_progress(&session.projection);
         self.v2.reset_turn();
         self.usage_pending = None;
         self.usage_again = false;
@@ -2131,13 +2086,9 @@ impl Gateway {
             if let Some(scope) = &mut s.usage_scope {
                 scope.resume(None, &s.projection.branch, s.projection.through);
             }
-            let through = s.received_through();
-            s.v2.destination.get_or_insert_with(|| Destination {
-                branch: Some(s.projection.branch.clone()),
-                through,
-                turn: s.projection.turn.clone(),
-                manual: s.v2.activity.manual(),
-            });
+            if !same_instance {
+                s.v2.restart();
+            }
             let switch = s.v2.switching.get_or_insert_default();
             switch.reconnect = Some(Reconnect::Attach(same_instance));
             switch.quiet_config = false;
@@ -2148,28 +2099,10 @@ impl Gateway {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
             if let Some(branch) = &branch {
                 s.v2.observe_default(branch);
+                s.v2.select_branch(branch, s.v2.default_through);
             }
             if let Some(switch) = &mut s.v2.switching {
                 switch.refresh |= switch.reconnect.take().is_some();
-            }
-            if let Some(branch) = &branch
-                && s.v2.destination.as_ref().and_then(|d| d.branch.as_ref()) != Some(branch)
-            {
-                let mut next = Destination::new(branch.clone());
-                if let Some(switch) = &s.v2.switching {
-                    for item in &switch.held.output {
-                        if let Output::Notice(method, params) = item
-                            && matches!(
-                                notice_event(method, params)["type"].as_str(),
-                                Some("turn" | "context")
-                            )
-                            && let Ok(notice) = decode_event(method, params)
-                        {
-                            next.observe(&notice);
-                        }
-                    }
-                }
-                s.v2.destination = Some(next);
             }
         }
         let retry = branch.is_none();
@@ -2335,7 +2268,7 @@ impl Gateway {
         }
         let switch = s.v2.switching.as_mut().unwrap();
         if s.removal.is_some() && !switch.reconnecting() {
-            s.v2.destination.get_or_insert_default();
+            s.v2.switch_pending = true;
         } else if switch.stale && !switch.reconnecting() {
             let branch = match result {
                 Ok(SyncResult::Snapshot(snapshot)) => snapshot.default,
@@ -2369,6 +2302,7 @@ impl Gateway {
                     s.agent_id = attached.agent_id;
                     let moved = branch != s.projection.branch;
                     switch.reconnect = Some(Reconnect::History(None));
+                    s.v2.select_branch(&branch, confirmed);
                     if moved {
                         s.questions = Default::default();
                         s.question_through.clear();
@@ -2606,7 +2540,8 @@ impl Gateway {
             let reload_images = finished.reconnecting() || finished.refresh;
             quiet_config = finished.quiet_config;
             if s.removal.is_none() {
-                s.v2.destination = None;
+                s.v2.selected = None;
+                s.v2.switch_pending = false;
             }
             self.apply_live_set(&id, finished.held.live);
             let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
@@ -3019,9 +2954,9 @@ impl Gateway {
         self.release_held(id, pending.held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
             && s.removal.is_none()
-            && let Some(next) = &s.v2.destination
+            && s.v2.switch_pending
         {
-            let branch = next.branch.clone();
+            let branch = s.v2.selected_branch().map(str::to_owned);
             self.begin_switch(id.into(), branch);
         }
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
@@ -3070,7 +3005,7 @@ impl Gateway {
             Err(Error::request_cancelled())
         } else if matches!(
             self.sessions.get(&id),
-            Some(Slot::Ready(s)) if s.v2.destination.is_some()
+            Some(Slot::Ready(s)) if s.v2.switch_pending
         ) || pending.held.output.iter().any(|item| match item {
             Output::Notice(method, params) => default_changed(method, params),
             _ => false,

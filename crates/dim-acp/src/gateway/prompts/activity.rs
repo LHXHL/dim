@@ -103,7 +103,7 @@ pub(in crate::gateway) enum InteractionChange<'a> {
 
 #[derive(Clone)]
 pub(super) struct ActiveCompaction {
-    manual: Option<u64>,
+    pub(super) manual: Option<u64>,
     turn: Option<String>,
 }
 
