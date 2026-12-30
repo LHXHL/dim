@@ -118,6 +118,8 @@ pub struct ServerConfig {
     #[cfg(feature = "testing")]
     pub assembly_probe: Option<Arc<AssemblyProbe>>,
     #[cfg(feature = "testing")]
+    pub submission_probe: Option<Arc<SubmissionProbe>>,
+    #[cfg(feature = "testing")]
     pub write_failure: Option<std::io::ErrorKind>,
     #[cfg(feature = "testing")]
     pub testing_migration_fault: Option<fn(&str) -> dim_agent_runtime::Result<()>>,
@@ -180,6 +182,8 @@ impl Default for ServerConfig {
             publication_hold: None,
             #[cfg(feature = "testing")]
             assembly_probe: None,
+            #[cfg(feature = "testing")]
+            submission_probe: None,
             #[cfg(feature = "testing")]
             write_failure: None,
             #[cfg(feature = "testing")]
@@ -263,6 +267,15 @@ pub struct WorktreeCreationHold {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
     pub abandon: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Default)]
+pub struct SubmissionProbe {
+    pub hold_search: std::sync::atomic::AtomicBool,
+    pub searching: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+    pub matched: tokio::sync::Notify,
 }
 
 #[cfg(feature = "testing")]

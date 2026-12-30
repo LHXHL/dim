@@ -6036,6 +6036,7 @@ async fn a_parent_disable_around_the_turn_seed_read_keeps_the_rule_out() {
 
     let lead_version =
         client.rpc(GET, json!({"sessionId":lead})).await["result"]["version"].clone();
+    let mut preparation = hold_first_preparation(&member, "main");
     let mut read = hold_inheritance_read(&member, "turn-start");
     let mut blocked = hold_inheritance_blocked(&member);
     let mut lead_blocked = hold_inheritance_blocked(&lead);
@@ -6073,6 +6074,12 @@ async fn a_parent_disable_around_the_turn_seed_read_keeps_the_rule_out() {
     if !returned {
         assert_ok(&disable.await);
     }
+    settled(
+        "the member reached its first preparation",
+        preparation.arrived(),
+    )
+    .await;
+    preparation.release();
     assert_ok(&client.response(submit).await);
     assert_ok(
         &client
@@ -6087,6 +6094,11 @@ async fn a_parent_disable_around_the_turn_seed_read_keeps_the_rule_out() {
         !body.contains("PROJECT_RULE_SEED_WINDOW"),
         "a parent disable around the seed read still keeps the reopened body out: {body}"
     );
+    assert_eq!(instruction_reads(&project), reads);
+
+    let after = turn_messages(&mut client, &model, &member, "main", "after disable").await;
+    assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
+    assert!(!after.contains("PROJECT_RULE_SEED_WINDOW"), "{after}");
     assert_eq!(instruction_reads(&project), reads);
 
     server.shutdown();

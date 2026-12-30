@@ -2406,6 +2406,7 @@ async fn a_url_only_client_sees_the_question_wait_until_another_client_answers()
             break event["data"].clone();
         }
     };
+    peer.wait_update(|u| u["state"] == "requires_action").await;
     assert_ok(&native.rpc("session.question.respond",json!({
         "sessionId":id,"branchId":"main","requestId":data["request_id"],"callId":data["calls"][0]["id"],
         "answers":[{"questionId":"1","selected":["A"]}]
