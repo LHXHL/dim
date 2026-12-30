@@ -62,6 +62,7 @@ enum Daemon {
     V2Extensions,
     Subagents,
     Script,
+    GoalRuns(bool),
     PendingInputs,
     HoldFirstDetach,
     Missing(&'static str),
@@ -143,6 +144,7 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::GoalRuns(_)
             | Daemon::PendingInputs
             | Daemon::ResumeConfig
             | Daemon::V2Parity { .. }
@@ -165,6 +167,7 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
@@ -223,6 +226,12 @@ async fn greeted(
                     "account.providers",
                     "account.usage",
                 ]);
+            }
+            if let Daemon::GoalRuns(runs) = daemon {
+                features.push("session.goal");
+                if runs {
+                    features.push("session.goal.get.run");
+                }
             }
             if daemon == Daemon::V2Extensions {
                 features.extend([
@@ -302,6 +311,7 @@ async fn start_with(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::GoalRuns(_)
                 | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
@@ -345,6 +355,10 @@ async fn start_with(
                                 "session.context.compact",
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_)) {
+                            let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
+                                .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;

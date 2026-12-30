@@ -5531,3 +5531,70 @@ async fn definitive_submit_rejection_does_not_trigger_another_stop() {
 
 mod interactions;
 mod tool_live;
+
+#[tokio::test]
+async fn v1_reconnected_goal_distinguishes_unknown_outcomes_from_legacy_recovery() {
+    for result in [
+        Some(json!(null)),
+        Some(json!({"status":"unknown"})),
+        Some(json!({"status":"stopped","turnId":null})),
+        None,
+    ] {
+        let (mut h, mut c) = start(Daemon::GoalRuns(result.is_some())).await;
+        h.initialize(1, json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1}}}}})).await;
+        h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
+            .await;
+        c.answer("session.create", json!({"sessionId":"session"}))
+            .await;
+        v1_attach(&mut c, 8, false, &[]).await;
+        let plain = c.call("session.goal.get").await;
+        assert_eq!(
+            plain["params"],
+            json!({"sessionId":"session","branchId":"main"})
+        );
+        c.ok(&plain, json!({"branchId":"main","through":8,"goal":null}));
+        assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+        h.request(3, "session/prompt", json!({"sessionId":"session","prompt":[],
+            "_meta":{"lody":{"goalControl":{"version":1,"action":"set","objective":"Reach Venus"}}}
+        })).await;
+        c.answer("session.goal.set", json!({"sequence":9})).await;
+        let mut params = plain["params"].clone();
+        let mut snapshot = json!({"branchId":"main","through":10,
+            "goal":{"objective":"Reach Venus","status":{"kind":"active"},"evaluator":false}});
+        if result.is_some() {
+            params["run"] = json!(9);
+            snapshot["run"] = json!({"status":"active"});
+        }
+        let get = c.call("session.goal.get").await;
+        assert_eq!(get["params"], params);
+        c.ok(&get, snapshot.clone());
+        loop {
+            let frame = h.frame().await;
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            if frame["params"]["update"]["_meta"]["lody"]["goal"]["status"] == "active" {
+                break;
+            }
+        }
+        c.frames.send(json!("fixture")).unwrap();
+        v1_attach(&mut c, 20, false, &[]).await;
+        let get = c.call("session.goal.get").await;
+        assert_eq!(get["params"], params);
+        snapshot["through"] = json!(20);
+        snapshot["goal"] = json!(null);
+        if let Some(run) = &result {
+            snapshot["run"] = run.clone();
+        }
+        c.ok(&get, snapshot);
+        let reply = h.reply(3).await;
+        if result.is_some() {
+            assert_eq!(reply["error"]["code"], -32001, "{reply}");
+            assert_eq!(
+                reply["error"]["data"],
+                json!({"code":"goal_outcome_unknown","sessionId":"session","run":9})
+            );
+        } else {
+            assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+        }
+        h.finish().await;
+    }
+}

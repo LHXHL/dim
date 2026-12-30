@@ -15,8 +15,9 @@ use agent_client_protocol::{
     v1::schema as acp, v2::schema as v2,
 };
 use dim_agent_types::{
-    GoalRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate, PreferenceUpdate,
-    ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome, UserInput,
+    GoalRead, GoalRun, GoalRunRead, ModelFailureKind, ModelOutputOutcome, ModelPreferenceUpdate,
+    PreferenceUpdate, ROOT_BRANCH_ID, SessionConfigExpectation, ToolCallView, TurnOutcome,
+    UserInput,
 };
 use dim_client::window::{
     DisplayMode, EARLIER_ENTRIES_LIMIT, INITIAL_ENTRIES_LIMIT, LOAD_ROW_IDENTITY_LIMIT, Window,
@@ -183,7 +184,12 @@ pub(crate) enum Work {
         token: u64,
         result: Result<Value, Error>,
     },
-    Goal(String, u64, Option<Responder>, Result<GoalRead, Error>),
+    Goal(
+        String,
+        u64,
+        Option<Responder>,
+        Result<(GoalRead, Option<goal::Observation>), Error>,
+    ),
     RateLimits {
         reply: Option<Responder>,
         result: Result<crate::lody::Snapshot, Error>,
@@ -536,6 +542,13 @@ fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> 
     Some((error.as_str(), reason))
 }
 impl Prompt {
+    fn goal_lookup(&self, rpc: &Rpc) -> Option<u64> {
+        self.goal
+            .as_ref()?
+            .driving_sequence()
+            .filter(|_| rpc.supports("session.goal.get.run"))
+    }
+
     fn accepted(&mut self, mut input: String, projection: &mut Projection) -> Option<PromptResult> {
         while let Some(replacement) = self.deleted.remove(&input) {
             let Some(next) = replacement else {
@@ -2745,7 +2758,7 @@ impl Gateway {
                         read_goal_for(v2, &rpc, &id, &branch, at).await
                     }
                     .await;
-                    Work::Goal(id, owner, Some(reply), result)
+                    Work::Goal(id, owner, Some(reply), result.map(|read| (read, None)))
                 });
                 Ok(())
             }
@@ -3124,7 +3137,24 @@ impl Gateway {
                 suggestion::Update::Reply(accepted),
             )?,
             Work::Goal(id, owner, reply, result) => {
-                let slot = self.sessions.get_mut(&id);
+                let mut slot = self.sessions.get_mut(&id);
+                let result = result.map(|(read, observation)| {
+                    if let Some(observation) = observation
+                        && let Some(Slot::Ready(session)) = &mut slot
+                        && session.goal.owner == owner
+                        && let Some(prompt) = &mut session.prompt
+                        && let Some(run) = &mut prompt.goal
+                        && run.sequence == Some(observation.sequence)
+                    {
+                        if observation.status == GoalRun::Active
+                            && session.goal.dirty <= observation.through
+                        {
+                            prompt.ended.clear();
+                        }
+                        run.observation = Some(observation);
+                    }
+                    read
+                });
                 if let Some(reply) = reply {
                     let response = result.as_ref().map(crate::lody::goal).map_err(Clone::clone);
                     if let Ok(read) = result
@@ -3152,7 +3182,13 @@ impl Gateway {
                     return Ok(());
                 }
                 if let Err(error) = &result
-                    && (state.stale() || state.retry)
+                    && (state.stale()
+                        || state.retry
+                        || session
+                            .prompt
+                            .as_ref()
+                            .and_then(|p| p.goal_lookup(&self.rpc))
+                            .is_some())
                 {
                     state.floor = state.floor.max(state.dirty);
                     state.read = None;
@@ -4288,12 +4324,15 @@ impl Gateway {
                         if let Some(prompt) = &mut session.prompt {
                             if let Some(run) = &mut prompt.goal {
                                 run.recovered = true;
+                                run.observation = None;
                                 if run.turn != current_turn {
                                     run.turn = None;
                                 }
                                 session.projection.turn = current_turn.clone();
                                 session.goal.dirty = run.sequence.unwrap_or_default();
-                                session.goal.retry = prepared.goal.is_none();
+                                session.goal.retry = prepared.goal.is_none()
+                                    && !(run.driving_sequence().is_some()
+                                        && self.rpc.supports("session.goal.get.run"));
                             } else {
                                 prompt.recovered = true;
                             }
@@ -5121,6 +5160,11 @@ impl Gateway {
                     session
                         .prompt
                         .as_ref()
+                        .and_then(|p| p.goal_lookup(&self.rpc))
+                        .is_some(),
+                    session
+                        .prompt
+                        .as_ref()
                         .filter(|p| !p.cancel_uncertain)
                         .and_then(|p| p.goal.as_ref())
                         .filter(|run| run.sequence.is_some())
@@ -5135,7 +5179,9 @@ impl Gateway {
             self.recovering = false;
         }
         let capabilities = self.history_capabilities();
-        for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
+        for (id, cwd, conversation, submission, accepted_input, turn_id, run_lookup, pending) in
+            sessions
+        {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
             self.spawn_generation(generation, async move {
@@ -5176,7 +5222,10 @@ impl Gateway {
                         attached,
                         directory,
                         Some(deadline),
-                        capabilities,
+                        HistoryCapabilities {
+                            goals: capabilities.goals && !run_lookup,
+                            ..capabilities
+                        },
                         None,
                     )
                     .await?;
@@ -5453,7 +5502,21 @@ impl Gateway {
             match &notice.event.content {
                 EventContent::TurnEnd(data) if prompt.goal.is_some() => {
                     let failure = prompt.model.failure(&data.turn_id, &data.outcome);
-                    prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
+                    if self.rpc.supports("session.goal.get.run") {
+                        prompt.ended.insert(
+                            data.turn_id.clone(),
+                            EndedTurn {
+                                outcome: data.outcome.clone(),
+                                failure,
+                            },
+                        );
+                    } else if prompt
+                        .goal
+                        .as_ref()
+                        .is_some_and(|run| run.accepts_end(&data.turn_id))
+                    {
+                        prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
+                    }
                 }
                 _ if prompt.goal.is_some() => {}
                 EventContent::Input(data)
@@ -6025,6 +6088,7 @@ impl Gateway {
                 }
             }
         }
+        let mut lookup = None;
         if let Some(prompt) = &session.prompt
             && let Some(run) = &prompt.goal
         {
@@ -6034,14 +6098,57 @@ impl Gateway {
                 }
                 return Ok(());
             }
-            if session.projection.turn.is_none() && run.finished(&session.goal) {
+            if let Some(sequence) = prompt.goal_lookup(&self.rpc) {
+                if let Some(observation) = &run.observation
+                    && (observation.through >= session.goal.dirty
+                        || matches!(
+                            &observation.status,
+                            GoalRun::Stopped { turn_id: Some(id) } if prompt.ended.contains_key(id)
+                        ))
+                {
+                    match &observation.status {
+                        GoalRun::Active => return Ok(()),
+                        GoalRun::Stopped {
+                            turn_id: Some(turn),
+                        } => {
+                            let result = if let Some(end) = prompt.ended.get(turn) {
+                                prompt_outcome(false, &end.outcome, end.failure)
+                            } else if let Some(outcome) = &observation.outcome {
+                                prompt_outcome(false, outcome, prompt.model.failure(turn, outcome))
+                            } else {
+                                return Ok(());
+                            };
+                            let turn = turn.clone();
+                            let mut prompt = session.prompt.take().unwrap();
+                            prompt.turn = Some(turn);
+                            return self.reply_prompt(id, prompt, result);
+                        }
+                        GoalRun::Unknown | GoalRun::Stopped { turn_id: None } => {
+                            if !run.recovered && !run.unconsumed().is_empty() {
+                                return Ok(());
+                            }
+                            let error = Error::new(-32001, "The goal run's outcome is unknown")
+                                .data(json!({"code":"goal_outcome_unknown","sessionId":id,"run":sequence}));
+                            return session
+                                .prompt
+                                .take()
+                                .unwrap()
+                                .reply
+                                .respond_with_error(error);
+                        }
+                    }
+                }
+                lookup = Some((sequence, prompt.ended.keys().cloned().collect()));
+            } else if session.projection.turn.is_none() && run.finished(&session.goal) {
                 let mut prompt = session.prompt.take().unwrap();
                 let end = acp::PromptResponse::new(acp::StopReason::EndTurn);
                 let result = prompt.terminal.take().unwrap_or(Ok(end));
                 return self.reply_prompt(id, prompt, result);
             }
         }
-        if (session.goal.stale() || session.goal.retry) && session.goal.reading.is_none() {
+        if (lookup.is_some() || session.goal.stale() || session.goal.retry)
+            && session.goal.reading.is_none()
+        {
             let at = session.goal.dirty;
             let owner = session.goal.owner;
             session.goal.reading = Some(at);
@@ -6050,7 +6157,13 @@ impl Gateway {
             let id = id.to_owned();
             let v2 = self.protocol == ProtocolVersion::V2;
             self.spawn(async move {
-                let result = read_goal_for(v2, &rpc, &id, &branch, at).await;
+                let result = if let Some((sequence, ended)) = lookup {
+                    read_goal_run(&rpc, &id, &branch, at, sequence, ended).await
+                } else {
+                    read_goal_for(v2, &rpc, &id, &branch, at)
+                        .await
+                        .map(|read| (read, None))
+                };
                 Work::Goal(id, owner, None, result)
             });
         }
@@ -6650,6 +6763,7 @@ pub(super) async fn change_goal(
         session_id: id,
         branch_id: branch,
         objective,
+        run: None,
     };
     let result: Changed = rpc.typed(action.method(), encode_native(query)?).await?;
     Ok(result.sequence)
@@ -6662,6 +6776,19 @@ struct GoalQuery<'a> {
     branch_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnQuery<'a> {
+    session_id: &'a str,
+    branch_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u64>,
 }
 
 async fn input_turn(
@@ -6703,12 +6830,66 @@ pub(super) async fn read_goal(
         session_id: id,
         branch_id: branch,
         objective: None,
+        run: None,
     };
     let read: GoalRead = rpc.typed("session.goal.get", encode_native(query)?).await?;
     if read.branch_id != branch || read.through < at {
         return Err(Error::new(-32001, "Invalid goal snapshot position"));
     }
     Ok(read)
+}
+
+async fn read_goal_run(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    at: u64,
+    sequence: u64,
+    ended: HashSet<String>,
+) -> Result<(GoalRead, Option<goal::Observation>), Error> {
+    let query = GoalQuery {
+        session_id: id,
+        branch_id: branch,
+        objective: None,
+        run: Some(sequence),
+    };
+    let GoalRunRead { current, run } = rpc.typed("session.goal.get", encode_native(query)?).await?;
+    if current.branch_id != branch || current.through < at {
+        return Err(Error::new(-32001, "Invalid goal snapshot position"));
+    }
+    let status = run.unwrap_or(GoalRun::Unknown);
+    let mut outcome = None;
+    if let GoalRun::Stopped {
+        turn_id: Some(turn_id),
+    } = &status
+        && !ended.contains(turn_id)
+    {
+        let query = TurnQuery {
+            session_id: id,
+            branch_id: branch,
+            turn_id: Some(turn_id),
+            through: None,
+        };
+        let read: TurnRead = rpc.typed("session.turn.get", encode_native(query)?).await?;
+        let unavailable = || {
+            Error::new(-32001, "The goal turn's outcome is unavailable")
+                .data(json!({"code":"turn_outcome_unavailable","turnId":turn_id}))
+        };
+        let turn = read
+            .turn
+            .filter(|t| read.branch_id == branch && t.turn_id == *turn_id)
+            .ok_or_else(unavailable)?;
+        if turn.ended {
+            outcome = Some(turn.outcome.ok_or_else(unavailable)?);
+        }
+    }
+    let observation = goal::Observation {
+        sequence,
+        through: current.through,
+        status,
+        outcome,
+    };
+    Ok((current, Some(observation)))
 }
 
 pub(super) async fn read_goal_for(

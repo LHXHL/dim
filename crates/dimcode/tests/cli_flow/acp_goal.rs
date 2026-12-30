@@ -1475,17 +1475,8 @@ fn recovering_goal(case: RecoveryCase) {
         let get = wire.read("session.goal.get");
         assert_eq!(get["params"]["branchId"], branch);
         if case == RecoveryCase::Buffered {
-            notify(
-                &mut wire,
-                event(
-                    13,
-                    "ordinary",
-                    "input",
-                    "message",
-                    json!({"mode":"queue","user":{"content":[{"type":"text","text":"Later"}]}}),
-                ),
-            );
-            notify(&mut wire, ended(14, "active-turn"));
+            notify(&mut wire, ended(13, "active-turn"));
+            marker(&mut wire, 14, "queue");
             notify(
                 &mut wire,
                 event(15, "other", "turn", "start", json!({"turn_id":"other"})),
@@ -1497,7 +1488,7 @@ fn recovering_goal(case: RecoveryCase) {
                     "used",
                     "input",
                     "consumed",
-                    json!({"input_id":"ordinary"}),
+                    json!({"input_id":"goal-14"}),
                 ),
             );
         }
@@ -1506,7 +1497,11 @@ fn recovering_goal(case: RecoveryCase) {
         } else {
             through
         };
-        let goal = view(if branch == "main" { "active" } else { "clear" });
+        assert!(get["params"].get("run").is_none());
+        let mut goal = view(if branch == "main" { "active" } else { "clear" });
+        if case == RecoveryCase::Buffered {
+            goal["objective"] = json!("Reach Pluto");
+        }
         wire.reply(
             &get,
             json!({"branchId":branch,"through":through,"goal":goal}),
@@ -1816,7 +1811,7 @@ fn recovered_goal_waits_for_a_buffered_continuation() {
 }
 
 #[test]
-fn recovered_goal_waits_for_a_buffered_resume_after_idle() {
+fn recovered_goal_ends_before_a_buffered_resume_finishes() {
     recover_with_newer_snapshot(true);
 }
 
@@ -1907,6 +1902,9 @@ fn recover_with_newer_snapshot(resume: bool) {
     {}
     release.send(()).unwrap();
     wait_status(&mut b, 0, "paused");
+    if resume {
+        expect_stop(&mut b, 3, "end_turn");
+    }
     barrier(&mut b, 4);
     let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
     assert_eq!(turn["turn"]["ended"], false, "{turn}");
@@ -1914,7 +1912,9 @@ fn recover_with_newer_snapshot(resume: bool) {
     b.wait_update("second turn text before prompt reply", &|f| {
         f["params"]["update"]["content"]["text"] == "Second orbit"
     });
-    expect_stop(&mut b, 3, "end_turn");
+    if !resume {
+        expect_stop(&mut b, 3, "end_turn");
+    }
     close(b);
     daemon.join().unwrap();
     close(host);
@@ -1926,7 +1926,7 @@ fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
 }
 
 #[test]
-fn recovery_cannot_claim_a_replacement_goals_continuation() {
+fn recovery_reports_the_original_turn_before_the_replacement_continues() {
     recovery_gap(true);
 }
 
@@ -2148,48 +2148,30 @@ fn recovery_gap(replaced: bool) {
     b.wait_update("recovered objective", &|f| {
         snapshot(f).is_some_and(|g| g["objective"] == "Orbit 9")
     });
-    let before = if replaced {
+    if replaced {
+        barrier(&mut b, 4);
         let recovered = native(&model, &mut c, "session.turn.get", &id, json!({}));
         assert_eq!(recovered["turn"]["turnId"], before["turn"]["turnId"]);
         answer(request, "First orbit");
-        answer(model.next("Reach Pluto"), "Pluto");
-        answer(model.next("Later"), "Later reply");
-        request = model.next("continuation");
-        native(
-            &model,
-            &mut c,
-            "session.goal.edit",
-            &id,
-            json!({"objective":"Running Pluto"}),
-        );
-        b.wait_update("replacement turn", &|f| {
-            snapshot(f).is_some_and(|g| g["objective"] == "Running Pluto")
-        });
+        request = model.next("Reach Pluto");
+        expect_stop(&mut b, 3, "end_turn");
         let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
         assert_ne!(running["turn"]["turnId"], before["turn"]["turnId"]);
         assert_eq!(running["turn"]["ended"], false);
-        running
+        let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+        assert_eq!(goal["goal"]["status"]["kind"], "active");
+        native(&model, &mut c, "session.stop", &id, json!({}));
     } else {
-        before
-    };
-    cancel(&mut b, &id);
-    let result = response_within(&mut b, 3, PATIENCE);
-    assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
-    let after = native(&model, &mut c, "session.turn.get", &id, json!({}));
-    assert_eq!(after["turn"]["turnId"], before["turn"]["turnId"]);
-    assert_eq!(after["turn"]["ended"], false);
-    assert_eq!(
-        result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
-        "{result}"
-    );
-    if replaced {
-        let paused = native(&model, &mut c, "session.goal.get", &id, json!({}));
-        assert_eq!(paused["goal"]["status"]["reason"], "user", "{paused}");
         cancel(&mut b, &id);
-        native(&model, &mut c, "session.idle", &id, json!({}));
-        let stopped = native(&model, &mut c, "session.turn.get", &id, json!({}));
-        assert_eq!(stopped["turn"]["turnId"], before["turn"]["turnId"]);
-        assert_eq!(stopped["turn"]["ended"], true);
+        let result = response_within(&mut b, 3, PATIENCE);
+        assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+        let after = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(after["turn"]["turnId"], before["turn"]["turnId"]);
+        assert_eq!(after["turn"]["ended"], false);
+        assert_eq!(
+            result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+            "{result}"
+        );
     }
     drop(request);
     close(b);
@@ -2380,7 +2362,7 @@ fn revision_approval_does_not_block_cancel_after_withdrawal() {
 }
 
 #[test]
-fn revision_replay_includes_buffered_events_before_cancelling() {
+fn legacy_recovery_cannot_claim_a_replacement_goals_buffered_continuation() {
     recovering_goal(RecoveryCase::Buffered);
 }
 

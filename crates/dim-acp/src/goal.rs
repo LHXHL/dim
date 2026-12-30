@@ -1,4 +1,4 @@
-use dim_agent_types::{GoalRead, GoalViewStatus, InputBlock, InputMode};
+use dim_agent_types::{GoalRead, GoalRun, GoalViewStatus, InputBlock, InputMode, TurnOutcome};
 use dim_client::wire::{Event, EventContent, TurnRead};
 
 #[derive(Default)]
@@ -11,8 +11,16 @@ pub(crate) struct State {
     pub retry: bool,
 }
 
+pub(crate) struct Observation {
+    pub sequence: u64,
+    pub through: u64,
+    pub status: GoalRun,
+    pub outcome: Option<TurnOutcome>,
+}
+
 #[derive(Default)]
 pub(crate) struct Run {
+    pub observation: Option<Observation>,
     pub sequence: Option<u64>,
     trigger: u64,
     inputs: std::collections::HashMap<String, (u64, Input)>,
@@ -64,6 +72,10 @@ impl Run {
             driving,
             ..Self::default()
         }
+    }
+
+    pub fn driving_sequence(&self) -> Option<u64> {
+        self.sequence.filter(|_| self.driving)
     }
 
     pub fn accept(&mut self, sequence: u64) {
@@ -148,6 +160,13 @@ impl Run {
         .then_some(Cancel::Finish(self.recovered || !self.inputs.is_empty()))
     }
 
+    pub fn accepts_end(&self, turn: &str) -> bool {
+        self.turn
+            .as_deref()
+            .or_else(|| self.ended.as_ref().map(|(id, _)| id.as_str()))
+            .is_none_or(|id| id == turn)
+    }
+
     pub fn suggestion_turn(self) -> Option<String> {
         let (turn, trigger) = self.ended?;
         (self.driving && self.sequence == Some(trigger)).then_some(turn)
@@ -218,8 +237,7 @@ impl State {
                 return;
             }
             (EventContent::TurnEnd(data), Some(run)) => {
-                run.ended = None;
-                if let Some(turn) = run.turn.take().filter(|id| *id == data.turn_id)
+                if let Some(turn) = run.turn.take_if(|id| *id == data.turn_id)
                     && let Some((trigger, _)) =
                         run.inputs.values().find(|(_, s)| *s == Input::Consumed)
                 {
