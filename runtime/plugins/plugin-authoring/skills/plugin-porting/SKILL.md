@@ -37,14 +37,14 @@ Never start with 1:1 foreign-API translation. Judge from the **original creator'
 
 ## Stage 2: Non-Invasive Adaptation & Verification Loop
 
-Confirm the upstream repo is reachable and carries an open-source license permitting modification and redistribution before writing code. Keep every upstream source file untouched—add only `dim-plugin.json` and `dim/` for declarative packs, plus root `package.json` and `package-lock.json` only when `"dependencies": "npm"` is required for TypeScript code plugins. Always isolate Dim state with `DIMCODE_HOME` (never `~/.dimcode`):
+Confirm the upstream repo is reachable and carries an open-source license permitting modification and redistribution before writing code. Keep every upstream source file untouched—add only `dim-plugin.json` and `dim/` for declarative packs and zero-dependency TypeScript adapters (Dim's Node runtime resolves `@arcships/rutis` automatically), plus root `package.json` and `package-lock.json` only when `"dependencies": "npm"` is needed for third-party npm packages. Always isolate Dim state with `DIMCODE_HOME` (never `~/.dimcode`):
 
 ```sh
 git ls-remote --exit-code https://github.com/OWNER/REPO.git HEAD
 export DIMCODE_HOME=/tmp/dim-port-dev
 dimcode runtime install node                      # only when dim-plugin.json declares "code"
 dimcode plugin check "$PWD" --json
-git status --short                                # declarative: dim-plugin.json & dim/ only; code+npm: also package.json & package-lock.json
+git status --short                                # dim-plugin.json & dim/ only (plus package.json/package-lock.json if "dependencies": "npm")
 ```
 
 Expected output from `dimcode plugin check .`:

@@ -1,6 +1,6 @@
 # Adaptation Patterns & Real Failure Modes
 
-Every pattern below preserves a **zero-invasive single-repo multi-host layout**: upstream source files stay unchanged (`git status --short` lists only `dim-plugin.json` and `dim/` for declarative packs, plus root `package.json` and `package-lock.json` when `"dependencies": "npm"` is required), so the same additive commit serves both a maintained fork and a clean upstream PR.
+Every pattern below preserves a **zero-invasive single-repo multi-host layout**: upstream source files stay unchanged (`git status --short` lists only `dim-plugin.json` and `dim/` for declarative packs and zero-dependency TypeScript adapters, plus root `package.json` and `package-lock.json` only when `"dependencies": "npm"` is needed for third-party npm packages), so the same additive commit serves both a maintained fork and a clean upstream PR.
 
 ```text
 upstream-repo/
@@ -74,12 +74,12 @@ if (!resolved.workspace) return { content: `path escapes workspace: ${rawPath}`,
 - Keep prompt-scope separation explicit: use `guideEntries` in **`session`** scope for dynamic Session instructions; use `promptSources` (`session` scope) together with `prompt.configure` (**`branch`** scope) only when replacing or reloading prompt sources. Injecting `prompt` in a `session` part fails with `outside_instance_scope`.
 - Enforce strict JSON Schema on every registered tool `inputSchema`: top-level `type: "object"` with `additionalProperties: false`, no top-level `oneOf` / `anyOf` / `allOf` / `enum` / `const` / `not`, no mixing `type` with combinators, and no boolean `required` inside individual property objects.
 
-## Pattern 3: Non-npm Repos (`pnpm` / `bun` / `yarn`) & Dependency Boundaries
+## Pattern 3: Non-npm Repos (`pnpm` / `bun` / `yarn`) & Zero-Dependency TypeScript Adapters
 
-Dim's Git installer supports `"dependencies": "npm"` only when both `package.json` and `package-lock.json` exist at the plugin root.
+Dim's Node plugin runtime (`session-node` and isolated `iso-node-*`) resolves bare `@arcships/rutis` and `@arcships/rutis/*` imports from the host runtime automatically whenever the plugin does not ship its own `node_modules/@arcships/rutis` (without exposing unrelated host dependencies).
 
-- **Declarative packs (`skills`, `hooks`, `mcp` with zero extra runtime packages):** require no `"dependencies"` field and no lockfile changes, so non-npm repos stay 100% untouched.
-- **Executable TypeScript `"code"` plugins:** Dim's supported public contract is `import { definePlugin } from '@arcships/rutis'` pinned to the exact version in [../../plugin-authoring/SKILL.md](../../plugin-authoring/SKILL.md), declared in `package.json` `dependencies` (not `devDependencies`, because Git installs run `npm ci --ignore-scripts --omit=dev`), locked in `package-lock.json`, and enabled via `"dependencies": "npm"`. If an upstream non-npm repo refuses adding `package.json` / `package-lock.json` beside `pnpm-lock.yaml` or `bun.lock`, either stay on a declarative layer or host the thin Dim wrapper in a dedicated repository rather than hardcoding private internal runtime symbols (which bypass version checks and break silently on runtime upgrades).
+- **Declarative packs and zero-dependency TypeScript `"code"` adapters:** import `definePlugin` directly from `'@arcships/rutis'` with **no** `package.json` edits, **no** `package-lock.json`, and **no** `"dependencies": "npm"`, leaving `pnpm-lock.yaml` / `bun.lock` / lockfile-free upstream repos 100% untouched. Do not hardcode private internal runtime symbols (`Symbol.for('rutis.leaf-plugin')`).
+- **Adapters requiring third-party npm packages:** declare `"dependencies": "npm"` in `dim-plugin.json` with root `package.json` and `package-lock.json` (Git installs run `npm ci --ignore-scripts --omit=dev`). If a plugin also pins `@arcships/rutis` in its own `package.json`, match the exact version in [../../plugin-authoring/SKILL.md](../../plugin-authoring/SKILL.md).
 
 ## Pattern 4: Third-Party npm Dependencies + Declarative MCP Server
 
@@ -140,7 +140,7 @@ await ctx.use('sessionMethods').register(
 | Observed symptom or error | Cause | Fix |
 | --- | --- | --- |
 | `directory contains both dim-plugin.json and a Codex/Claude manifest` | Multi-host repo also has `.claude-plugin/` or `.codex-plugin/` | Pass `--format native` on `dimcode plugin install` |
-| `Cannot find package '@arcships/rutis'` on load | Code plugin lacks `node_modules` or `"dependencies": "npm"` + `package-lock.json` | Pin `@arcships/rutis` per `plugin-authoring`, run `npm ci --ignore-scripts` locally, and set `"dependencies": "npm"` for Git installs |
+| `Cannot find package '<third-party-pkg>'` on load | Code plugin imports a third-party npm package without `"dependencies": "npm"` + `package-lock.json` (host runtime resolves `@arcships/rutis` only) | Declare the package in `package.json` `dependencies`, commit `package-lock.json`, set `"dependencies": "npm"`, and run `npm ci --ignore-scripts` locally |
 | MCP server registers in `mcp list` but exposes 0 tools locally | Local path install skips `npm ci`, leaving `node_modules` missing, or turn queried before async discovery | Run `npm ci --ignore-scripts` locally and probe with `dimcode mcp test <plugin>:<server>` |
 | `Plugin acquisition failed (RPC -32000, acquire_failed)` with `--ref <40-char-sha>` | Dim acquires Git plugins via `git clone --branch <ref>`, which rejects raw commit SHAs | Pin `--ref` to an immutable Git tag or branch name (record commit SHA separately for audit) |
 | `unknown_method` or missing `sessionId` inside `sessionMethods` | Called `sessionLifecycle.identity()` or omitted `<namespace>.` prefix in method names | Read `call.params.sessionId` directly and prefix every method with `<namespace>.` |
