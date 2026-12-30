@@ -596,9 +596,11 @@ impl Prompt {
                 Some(Cancel::Withdraw(id.clone()))
             }
             goal::Input::Withdrawing => self.recovered.then_some(Cancel::Finish(true)),
-            goal::Input::AppliedDuringTurn | goal::Input::StartingTurn | goal::Input::Consumed => {
-                Some(Cancel::Finish(true))
-            }
+            goal::Input::AppliedDuringTurn
+            | goal::Input::Interrupting
+            | goal::Input::Interrupted
+            | goal::Input::StartingTurn
+            | goal::Input::Consumed => Some(Cancel::Finish(true)),
         }
     }
 }
@@ -6122,7 +6124,7 @@ impl Gateway {
                             return self.reply_prompt(id, prompt, result);
                         }
                         GoalRun::Unknown | GoalRun::Stopped { turn_id: None } => {
-                            if !run.recovered && !run.unconsumed().is_empty() {
+                            if run.awaiting_input(session.projection.through) {
                                 return Ok(());
                             }
                             let error = Error::new(-32001, "The goal run's outcome is unknown")

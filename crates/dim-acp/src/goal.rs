@@ -44,6 +44,8 @@ pub(crate) enum Input {
     Withdrawing,
     StartingTurn,
     AppliedDuringTurn,
+    Interrupting,
+    Interrupted,
     Consumed,
 }
 
@@ -95,6 +97,15 @@ impl Run {
             self.inputs
                 .insert(next.to_owned(), (trigger, Input::Queued));
         }
+    }
+
+    pub fn awaiting_input(&self, through: u64) -> bool {
+        !self.recovered
+            && (self.sequence.is_some_and(|at| through < at)
+                || self
+                    .inputs
+                    .values()
+                    .any(|(_, status)| !matches!(status, Input::Consumed | Input::Interrupted)))
     }
 
     pub fn unconsumed(&self) -> Vec<String> {
@@ -155,10 +166,12 @@ impl Run {
             }
         }
         (self.recovered
-            || self
-                .inputs
-                .values()
-                .all(|(_, s)| *s == Input::AppliedDuringTurn))
+            || self.inputs.values().all(|(_, s)| {
+                matches!(
+                    s,
+                    Input::AppliedDuringTurn | Input::Interrupting | Input::Interrupted
+                )
+            }))
         .then_some(Cancel::Finish(self.recovered || !self.inputs.is_empty()))
     }
 
@@ -236,6 +249,14 @@ impl State {
                 }
                 return;
             }
+            (EventContent::StopInterrupt, Some(run)) if turn.is_some() => {
+                for (_, status) in run.inputs.values_mut() {
+                    if *status == Input::AppliedDuringTurn {
+                        *status = Input::Interrupting;
+                    }
+                }
+                return;
+            }
             (EventContent::TurnEnd(data), Some(run)) => {
                 run.ended = None;
                 if let Some(turn) = run.turn.take().filter(|id| *id == data.turn_id)
@@ -244,7 +265,12 @@ impl State {
                 {
                     run.ended = Some((turn, *trigger));
                 }
-                run.inputs.retain(|_, (_, s)| *s != Input::Consumed);
+                run.inputs.retain(|_, (_, status)| {
+                    if *status == Input::Interrupting {
+                        *status = Input::Interrupted;
+                    }
+                    *status != Input::Consumed
+                });
             }
             (EventContent::InputDeleted(data), run) => {
                 if let Some(run) = run {
