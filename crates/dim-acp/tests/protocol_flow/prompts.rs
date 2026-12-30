@@ -5944,3 +5944,73 @@ async fn v1_goal_outcome_is_not_blocked_by_a_stalled_refresh() {
 async fn v1_goal_outcome_retries_even_if_the_superseded_refresh_fails() {
     goal_read_overtakes_refresh(true).await;
 }
+
+async fn expect_completed_goal(h: &mut Harness) {
+    loop {
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        if frame["params"]["update"]["_meta"]["lody"]["goal"]["status"] == "complete" {
+            return;
+        }
+    }
+}
+
+async fn final_goal_read_errors(turn_error: bool) {
+    let (mut h, mut c) = v1_goal_running(true).await;
+    c.event("main", queued_goal());
+    c.event("main", turn("mine", 10, None));
+    c.event("main", terminal("goal", 11, "consumed"));
+    c.event("main", turn("mine", 12, Some("end_turn")));
+    let active = c.call("session.goal.get").await;
+    assert_eq!(active["params"]["run"], 9);
+    c.ok(
+        &active,
+        json!({"branchId":"main","through":12,"goal":active_goal(),"run":{"status":"active"}}),
+    );
+    goal_still_pending(&mut h, &mut c, 4).await;
+    let mut marker = queued_goal();
+    marker["id"] = json!("done");
+    marker["sequence"] = json!(13);
+    marker["data"]["mode"] = json!("append");
+    c.event("main", marker);
+    let mut completed = active_goal();
+    completed["status"] = json!({"kind":"completed"});
+    for attempt in 0..2 {
+        let read = c.call("session.goal.get").await;
+        assert_eq!(read["params"]["run"], 9);
+        if turn_error {
+            c.ok(&read, json!({"branchId":"main","through":13,"goal":completed,"run":{"status":"stopped","turnId":"mine"}}));
+            let turn = c.call("session.turn.get").await;
+            assert_eq!(turn["params"]["turnId"], "mine");
+            if attempt == 0 {
+                expect_completed_goal(&mut h).await;
+            }
+            c.reject(&turn, "busy");
+        } else {
+            c.reject(&read, "busy");
+        }
+    }
+    let reply = h.reply(3).await;
+    assert_eq!(reply["error"]["message"], "busy", "{reply}");
+    if !turn_error {
+        let plain = c.call("session.goal.get").await;
+        assert!(plain["params"].get("run").is_none());
+        c.ok(
+            &plain,
+            json!({"branchId":"main","through":13,"goal":completed}),
+        );
+        expect_completed_goal(&mut h).await;
+    }
+    goal_still_pending(&mut h, &mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_goal_display_updates_before_the_turn_lookup_can_fail() {
+    final_goal_read_errors(true).await;
+}
+
+#[tokio::test]
+async fn v1_goal_display_recovers_after_both_run_reads_fail() {
+    final_goal_read_errors(false).await;
+}

@@ -185,11 +185,8 @@ pub(crate) enum Work {
         result: Result<Value, Error>,
     },
     Goal(String, u64, Responder, Result<GoalRead, Error>),
-    GoalRefresh(
-        String,
-        u64,
-        Result<(GoalRead, Option<goal::Observation>), Error>,
-    ),
+    GoalRefresh(String, u64, Result<GoalRunRead, Error>),
+    GoalTurn(String, u64, goal::Observation),
     RateLimits {
         reply: Option<Responder>,
         result: Result<crate::lody::Snapshot, Error>,
@@ -3152,6 +3149,17 @@ impl Gateway {
                 }
                 return reply.respond_with_result(response);
             }
+            Work::GoalTurn(id, token, observation) => {
+                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
+                    && let Some(reading) = session.goal.reading.take_if(|r| r.token == token)
+                    && let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
+                    && run.sequence == reading.run
+                {
+                    run.retry = false;
+                    run.observation = Some(observation);
+                    self.goal_read(&id, None)?;
+                }
+            }
             Work::GoalRefresh(id, token, result) => {
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
                     return Ok(());
@@ -3173,23 +3181,50 @@ impl Gateway {
                         return Ok(());
                     };
                     match result {
-                        Ok((read, observation)) => {
-                            if observation.as_ref().is_some_and(|o| {
-                                o.status == GoalRun::Active && state.dirty <= o.through
-                            }) {
+                        Ok(read) => {
+                            let mut observation = goal::Observation {
+                                through: read.current.through,
+                                status: read.run.unwrap_or(GoalRun::Unknown),
+                                outcome: None,
+                            };
+                            if let GoalRun::Stopped {
+                                turn_id: Some(turn),
+                            } = &observation.status
+                                && !prompt.ended.contains_key(turn)
+                            {
+                                let turn = turn.clone();
+                                let rpc = self.rpc.clone();
+                                let branch = read.current.branch_id.clone();
+                                state.reading = Some(reading);
+                                self.goal_read(&id, Some(read.current))?;
+                                self.spawn(async move {
+                                    match read_goal_turn(&rpc, &id, &branch, &turn).await {
+                                        Ok(outcome) => {
+                                            observation.outcome = outcome;
+                                            Work::GoalTurn(id, token, observation)
+                                        }
+                                        Err(error) => Work::GoalRefresh(id, token, Err(error)),
+                                    }
+                                });
+                                return Ok(());
+                            }
+                            if observation.status == GoalRun::Active
+                                && state.dirty <= observation.through
+                            {
                                 prompt.ended.clear();
                             }
                             run.retry = false;
-                            run.observation = observation;
-                            return self.goal_read(&id, Some(read));
+                            run.observation = Some(observation);
+                            return self.goal_read(&id, Some(read.current));
                         }
                         Err(error) if !prompt.cancelled && run.retry => {
-                            return session
+                            session
                                 .prompt
                                 .take()
                                 .unwrap()
                                 .reply
-                                .respond_with_error(error);
+                                .respond_with_error(error)?;
+                            return self.goal_read(&id, None);
                         }
                         Err(_) => {
                             run.retry = true;
@@ -3197,7 +3232,7 @@ impl Gateway {
                         }
                     }
                 }
-                let result = result.map(|(read, _)| read);
+                let result = result.map(|read| read.current);
                 if self.protocol == ProtocolVersion::V2 {
                     if session.v2.switching.is_none()
                         && !self.resumes.contains_key(&id)
@@ -6139,7 +6174,7 @@ impl Gateway {
                         }
                     }
                 }
-                lookup = Some((sequence, &prompt.ended));
+                lookup = Some(sequence);
             } else if session.projection.turn.is_none() && run.finished(&session.goal) {
                 let mut prompt = session.prompt.take().unwrap();
                 let end = acp::PromptResponse::new(acp::StopReason::EndTurn);
@@ -6147,31 +6182,32 @@ impl Gateway {
                 return self.reply_prompt(id, prompt, result);
             }
         }
-        let run = lookup.map(|(sequence, _)| sequence);
-        if (run.is_some() || session.goal.stale() || session.goal.retry)
+        if (lookup.is_some() || session.goal.stale() || session.goal.retry)
             && session
                 .goal
                 .reading
                 .as_ref()
-                .is_none_or(|read| read.run != run)
+                .is_none_or(|read| read.run != lookup)
         {
-            let lookup =
-                lookup.map(|(sequence, ended)| (sequence, ended.keys().cloned().collect()));
             let at = session.goal.dirty;
             self.next_preparation += 1;
             let token = self.next_preparation;
-            session.goal.reading = Some(goal::Reading { token, at, run });
+            session.goal.reading = Some(goal::Reading {
+                token,
+                at,
+                run: lookup,
+            });
             let rpc = self.rpc.clone();
             let branch = session.projection.branch.clone();
             let id = id.to_owned();
             let v2 = self.protocol == ProtocolVersion::V2;
             self.spawn(async move {
-                let result = if let Some((sequence, ended)) = lookup {
-                    read_goal_run(&rpc, &id, &branch, at, sequence, ended).await
+                let result = if let Some(sequence) = lookup {
+                    read_goal_run(&rpc, &id, &branch, at, sequence).await
                 } else {
                     read_goal_for(v2, &rpc, &id, &branch, at)
                         .await
-                        .map(|read| (read, None))
+                        .map(|current| GoalRunRead { current, run: None })
                 };
                 Work::GoalRefresh(id, token, result)
             });
@@ -6854,60 +6890,54 @@ async fn read_goal_run(
     branch: &str,
     at: u64,
     sequence: u64,
-    ended: HashSet<String>,
-) -> Result<(GoalRead, Option<goal::Observation>), Error> {
+) -> Result<GoalRunRead, Error> {
     let query = GoalQuery {
         session_id: id,
         branch_id: branch,
         objective: None,
         run: Some(sequence),
     };
-    let GoalRunRead { current, run } = tokio::time::timeout(
+    let read: GoalRunRead = tokio::time::timeout(
         OPTIONAL_GOAL_TIMEOUT,
         rpc.typed("session.goal.get", encode_native(query)?),
     )
     .await
     .map_err(|_| Error::new(-32001, "Timed out reading goal run"))??;
-    if current.branch_id != branch || current.through < at {
+    if read.current.branch_id != branch || read.current.through < at {
         return Err(Error::new(-32001, "Invalid goal snapshot position"));
     }
-    let status = run.unwrap_or(GoalRun::Unknown);
-    let mut outcome = None;
-    if let GoalRun::Stopped {
+    Ok(read)
+}
+
+async fn read_goal_turn(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    turn_id: &str,
+) -> Result<Option<TurnOutcome>, Error> {
+    let query = TurnQuery {
+        session_id: id,
+        branch_id: branch,
         turn_id: Some(turn_id),
-    } = &status
-        && !ended.contains(turn_id)
-    {
-        let query = TurnQuery {
-            session_id: id,
-            branch_id: branch,
-            turn_id: Some(turn_id),
-            through: None,
-        };
-        let read: TurnRead = tokio::time::timeout(
-            OPTIONAL_GOAL_TIMEOUT,
-            rpc.typed("session.turn.get", encode_native(query)?),
-        )
-        .await
-        .map_err(|_| Error::new(-32001, "Timed out reading goal turn"))??;
-        let unavailable = || {
-            Error::new(-32001, "The goal turn's outcome is unavailable")
-                .data(json!({"code":"turn_outcome_unavailable","turnId":turn_id}))
-        };
-        let turn = read
-            .turn
-            .filter(|t| read.branch_id == branch && t.turn_id == *turn_id)
-            .ok_or_else(unavailable)?;
-        if turn.ended {
-            outcome = Some(turn.outcome.ok_or_else(unavailable)?);
-        }
-    }
-    let observation = goal::Observation {
-        through: current.through,
-        status,
-        outcome,
+        through: None,
     };
-    Ok((current, Some(observation)))
+    let read: TurnRead = tokio::time::timeout(
+        OPTIONAL_GOAL_TIMEOUT,
+        rpc.typed("session.turn.get", encode_native(query)?),
+    )
+    .await
+    .map_err(|_| Error::new(-32001, "Timed out reading goal turn"))??;
+    let unavailable = || {
+        Error::new(-32001, "The goal turn's outcome is unavailable")
+            .data(json!({"code":"turn_outcome_unavailable","turnId":turn_id}))
+    };
+    let turn = read
+        .turn
+        .filter(|t| read.branch_id == branch && t.turn_id == turn_id)
+        .ok_or_else(unavailable)?;
+    turn.ended
+        .then(|| turn.outcome.ok_or_else(unavailable))
+        .transpose()
 }
 
 pub(super) async fn read_goal_for(
