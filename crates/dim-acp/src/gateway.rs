@@ -286,6 +286,7 @@ pub(crate) struct Prepared {
     title_revision: u64,
     title_source: Option<String>,
     questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
+    question_live: Vec<dim_agent_types::ToolLiveSnapshot>,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
     inputs: Vec<dim_agent_types::PendingInput>,
@@ -442,6 +443,12 @@ struct LiveReads {
     incoming: mpsc::Sender<Incoming>,
     generation: u64,
     token: u64,
+}
+
+#[derive(Clone, Copy)]
+struct HistoryCapabilities {
+    goals: bool,
+    form: bool,
 }
 
 struct Loading {
@@ -786,6 +793,7 @@ pub(crate) struct Gateway {
     sessions: HashMap<String, Slot>,
     interactions: HashMap<String, Interaction>,
     refused: HashMap<String, (String, String)>,
+    replaying_notices: bool,
     form: bool,
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
@@ -1082,6 +1090,7 @@ impl Gateway {
             sessions: HashMap::new(),
             interactions: HashMap::new(),
             refused: HashMap::new(),
+            replaying_notices: false,
             form: false,
             login,
             auth_methods: Vec::new(),
@@ -1318,31 +1327,6 @@ impl Gateway {
         Ok(())
     }
 
-    fn ask_refused(&mut self, id: &str) {
-        if !matches!(self.sessions.get(id), Some(Slot::Ready(_))) {
-            return;
-        }
-        let approvals: Vec<_> = self
-            .interactions
-            .iter()
-            .filter_map(|(key, interaction)| {
-                (interaction.session == id
-                    && interaction
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.retry.is_none())
-                    && self.refused.contains_key(key))
-                .then(|| interaction.approval.clone())
-                .flatten()
-            })
-            .collect();
-        for approval in approvals {
-            self.interactions
-                .remove(&crate::interaction::approval_key(&approval));
-            self.request_approval(approval);
-        }
-    }
-
     async fn replay_update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
         let update = self.attach_update(id, update).await?;
         let params = crate::projection::notification(id, update);
@@ -1491,7 +1475,7 @@ impl Gateway {
         self.next_preparation += 1;
         let preparation = self.next_preparation;
         let rpc = self.rpc.clone();
-        let goals = self.goals();
+        let capabilities = self.history_capabilities();
         let v2 = self.protocol == ProtocolVersion::V2;
         let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
         let mcp = self.mcp.clone();
@@ -1530,7 +1514,7 @@ impl Gateway {
                     attached,
                     directory,
                     None,
-                    goals,
+                    capabilities,
                     v2.then_some(&reads),
                 )
                 .await?;
@@ -3491,6 +3475,9 @@ impl Gateway {
                             }
                         }
                         session.questions.clear_branch(&branch);
+                        for snapshot in prepared.question_live {
+                            session.v2.live.accept(snapshot);
+                        }
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -3628,13 +3615,10 @@ impl Gateway {
                             }
                         }
                         self.apply_live_set(&id, loading.live);
-                        for (method, params) in loading.buffered {
-                            self.notice(method, params).await?;
-                        }
+                        self.replay_notices(loading.buffered).await?;
                         self.interaction_state(&id)?;
                         self.questions(&id);
                         self.usage(&id);
-                        self.ask_refused(&id);
                     }
                     Err(mut error) => {
                         let buffered = loading.buffered;
@@ -3677,10 +3661,8 @@ impl Gateway {
                         for waiter in loading.waiters {
                             waiter.reply.respond_with_error(error.clone())?;
                         }
-                        for (method, params) in buffered {
-                            self.notice(method, params).await?;
-                        }
-                        self.ask_refused(&id);
+                        self.replay_notices(buffered).await?;
+                        self.questions(&id);
                     }
                 }
             }
@@ -3823,6 +3805,7 @@ impl Gateway {
                     self.goal_read(&id, None)?;
                 }
                 self.remove(&id);
+                self.questions(&id);
             }
             Work::CloseDeadline(id, deadline) => {
                 let Some(close) = self.closing.get_mut(&id) else {
@@ -4014,57 +3997,43 @@ impl Gateway {
                 method,
                 args,
             } => {
-                if let Some(interaction) = self.interactions.get(&key)
+                if self.interactions.contains_key(&key)
                     && !stop.is_cancelled()
                     && let Some(args) = args
                 {
                     let rpc = self.rpc.clone();
-                    if (method == "approval.respond"
-                        && args.get("grantScope").and_then(Value::as_str) == Some("session"))
-                        || (self.protocol == ProtocolVersion::V2
-                            && method == "session.question.respond")
-                    {
-                        self.spawn_generation(generation, async move {
-                            Work::AnswerResult {
-                                stop,
-                                key,
-                                result: rpc.call(method, args).await,
-                            }
-                        });
-                    } else {
-                        interaction.token.cancel();
-                        self.tasks.spawn(async move {
-                            let _ = rpc.call(method, args).await;
-                        });
-                    }
+                    self.spawn_generation(generation, async move {
+                        Work::AnswerResult {
+                            stop,
+                            key,
+                            result: rpc.call(method, args).await,
+                        }
+                    });
                 }
             }
             Work::AnswerResult { stop, key, result } => {
-                if let Err(error) = result
-                    && !stop.is_cancelled()
+                let Err(error) = result else {
+                    return Ok(());
+                };
+                #[cfg(feature = "testing")]
+                let gate = format!("answer:{}", error.message);
+                if !stop.is_cancelled()
+                    && crate::interaction::retryable(&error)
+                    && let Some(interaction) = self.interactions.get_mut(&key)
+                    && interaction.token.sent.get() == Some(&true)
                 {
-                    if self
-                        .interactions
-                        .get(&key)
-                        .is_some_and(|interaction| interaction.question.is_some())
-                    {
-                        if error
-                            .data
-                            .as_ref()
-                            .is_some_and(|data| data["code"] == "native_error")
-                            && let Some(interaction) = self.interactions.remove(&key)
-                        {
-                            interaction.token.cancel();
-                            self.questions(&interaction.session);
-                        }
-                    } else if crate::interaction::retryable(&error)
-                        && let Some(interaction) = self.interactions.get(&key)
-                    {
-                        let session = interaction.session.clone();
+                    let session = interaction.session.clone();
+                    interaction.token.cancel();
+                    if let Some(approval) = &mut interaction.approval {
+                        approval.retry = None;
                         self.refused.insert(key, (session.clone(), error.message));
-                        self.ask_refused(&session);
+                    } else {
+                        self.interactions.remove(&key);
                     }
+                    self.questions(&session);
                 }
+                #[cfg(feature = "testing")]
+                crate::lookup_gate::pause(&gate).await;
             }
             Work::Command {
                 id,
@@ -4227,6 +4196,9 @@ impl Gateway {
                             .into_iter()
                             .next_back()
                             .expect("a history window");
+                        for snapshot in prepared.question_live {
+                            session.v2.live.accept(snapshot);
+                        }
                         for (branch, (cut, batches)) in prepared.questions {
                             session.questions.clear_branch(&branch);
                             session.question_through.insert(branch.clone(), cut);
@@ -4430,9 +4402,7 @@ impl Gateway {
                         None
                     }
                 };
-                for (method, params) in buffered {
-                    self.notice(method, params).await?;
-                }
+                self.replay_notices(buffered).await?;
                 self.goal_read(&id, goal)?;
                 self.questions(&id);
                 self.finish_recovery();
@@ -4676,6 +4646,15 @@ impl Gateway {
             self.resume_cleaned(&id, token).await?;
         }
         self.deliver_notice(method, params).await
+    }
+
+    async fn replay_notices(&mut self, buffered: Vec<(String, Value)>) -> Result<(), Error> {
+        self.replaying_notices = true;
+        for (method, params) in buffered {
+            self.notice(method, params).await?;
+        }
+        self.replaying_notices = false;
+        Ok(())
     }
 
     async fn deliver_notice(&mut self, method: String, params: Value) -> Result<(), Error> {
@@ -5066,6 +5045,7 @@ impl Gateway {
                 self.outbox.suggestion(&self.cx, &id, &turn, None)?;
             }
             if self.protocol != ProtocolVersion::V2 {
+                session.v2.live.clear();
                 session.recovery = Some(Vec::new());
             }
             for snapshot in session.subagents.disconnected(&id) {
@@ -5134,7 +5114,7 @@ impl Gateway {
         if sessions.is_empty() {
             self.recovering = false;
         }
-        let goals = self.goals();
+        let capabilities = self.history_capabilities();
         for (id, cwd, conversation, submission, accepted_input, turn_id, pending) in sessions {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
@@ -5170,9 +5150,16 @@ impl Gateway {
                     }
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
-                    let prepared =
-                        read_history(&rpc, &id, attached, directory, Some(deadline), goals, None)
-                            .await?;
+                    let prepared = read_history(
+                        &rpc,
+                        &id,
+                        attached,
+                        directory,
+                        Some(deadline),
+                        capabilities,
+                        None,
+                    )
+                    .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -5774,6 +5761,12 @@ impl Gateway {
             (_, Some(Slot::Ready(session))) => match &mut session.v2.switching {
                 Some(switch) if switch.closed() => return Ok(()),
                 Some(switch) => &mut switch.held.live,
+                None if self.protocol == ProtocolVersion::V1 => {
+                    if session.v2.live.accept(snapshot).is_some() {
+                        self.ask_questions(id);
+                    }
+                    return Ok(());
+                }
                 None => {
                     if session.adopt_tool_live(snapshot) {
                         self.revoke_withdrawn(id);
@@ -5791,11 +5784,9 @@ impl Gateway {
         Ok(())
     }
 
-    fn questions(&mut self, id: &str) {
-        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
-            return;
-        };
-        if session.removal == Some(Removal::Closed)
+    fn interactions_paused(&self, id: &str, session: &Session) -> bool {
+        self.replaying_notices
+            || session.removal == Some(Removal::Closed)
             || self.closing.contains_key(id)
             || session.config_delivery != resume::ConfigDelivery::Live
             || session
@@ -5803,16 +5794,48 @@ impl Gateway {
                 .switching
                 .as_ref()
                 .is_some_and(|sw| sw.reconnecting())
-            || !self.form
+    }
+
+    fn questions(&mut self, id: &str) {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return;
+        };
+        let mut approvals = Vec::new();
+        if !self.refused.is_empty() && !self.interactions_paused(id, session) {
+            let pending = self.interactions.extract_if(|key, interaction| {
+                interaction.session == id
+                    && !(session.stopping && interaction.branch == session.projection.branch)
+                    && self.refused.contains_key(key)
+                    && interaction
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| a.retry.is_none())
+            });
+            approvals.extend(pending.filter_map(|(_, interaction)| interaction.approval));
+        }
+        self.ask_questions(id);
+        for approval in approvals {
+            self.request_approval(approval);
+        }
+    }
+
+    fn ask_questions(&mut self, id: &str) {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return;
+        };
+        if !self.form
             || !session.config.methods.contains("session.question.respond")
+            || self.interactions_paused(id, session)
         {
             return;
         }
-        let live_questions = self.protocol == ProtocolVersion::V2
-            && session
-                .config
-                .methods
-                .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        let live_questions = session
+            .config
+            .methods
+            .contains(dim_agent_types::TOOL_LIVE_FEATURE);
+        if live_questions && session.recovery.is_some() {
+            return;
+        }
         let held = session.v2.switching.as_ref().map(|sw| &sw.held.live);
         let calls: Vec<_> = session
             .questions
@@ -5829,6 +5852,7 @@ impl Gateway {
                 &call.call_id,
             );
             if self.interactions.contains_key(&key)
+                || session.stopping && call.branch_id == session.projection.branch
                 || session
                     .stopping_turns()
                     .any(|(branch, _)| branch == call.branch_id)
@@ -5906,6 +5930,13 @@ impl Gateway {
 
     fn goals(&self) -> bool {
         self.declarations.goal && self.rpc.supports("session.goal")
+    }
+
+    fn history_capabilities(&self) -> HistoryCapabilities {
+        HistoryCapabilities {
+            goals: self.goals(),
+            form: self.form,
+        }
     }
 
     fn goal_settle(&mut self, id: &str, read: Option<GoalRead>) -> Result<(), Error> {
@@ -6759,7 +6790,7 @@ async fn read_history(
     attached: Attached,
     directory: Option<dim_client::wire::BranchDirectory>,
     ancestor_deadline: Option<tokio::time::Instant>,
-    goals: bool,
+    capabilities: HistoryCapabilities,
     live_reads: Option<&LiveReads>,
 ) -> Result<Prepared, Error> {
     let grantable = attached
@@ -7029,7 +7060,7 @@ async fn read_history(
         .await?;
     let output = turn.output;
     let turn = turn.turn.filter(|t| !t.ended);
-    let goal = if goals && config.methods.contains("session.goal.get") {
+    let goal = if capabilities.goals && config.methods.contains("session.goal.get") {
         if live_reads.is_some() {
             read_goal_optional(rpc, id, &conversation, through).await
         } else {
@@ -7038,20 +7069,28 @@ async fn read_history(
     } else {
         None
     };
-    if let Some(reads) = live_reads
-        && config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE)
-    {
-        resume::read_open_live(
-            rpc,
-            id,
-            Some(&conversation),
-            directory.as_ref(),
-            config.methods.contains("session.question.pending"),
-            reads,
-        )
-        .await?;
+    let mut question_live = Vec::new();
+    if config.methods.contains(dim_agent_types::TOOL_LIVE_FEATURE) {
+        if let Some(reads) = live_reads {
+            resume::read_open_live(
+                rpc,
+                id,
+                Some(&conversation),
+                directory.as_ref(),
+                config.methods.contains("session.question.pending"),
+                reads,
+            )
+            .await?;
+        } else if capabilities.form && config.methods.contains("session.question.respond") {
+            for (branch, (_, batches)) in &questions {
+                if !batches.is_empty() {
+                    question_live.push(resume::read_live(rpc, id, branch).await?);
+                }
+            }
+        }
     }
     Ok(Prepared {
+        question_live,
         directory,
         goal,
         branch: conversation,

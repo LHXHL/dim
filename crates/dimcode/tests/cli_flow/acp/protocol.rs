@@ -72,11 +72,12 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
             let daemon =
                 home.daemon(move |wire| {
                     let hello = wire.read("hello");
-                    let mut offered = vec![
+                    let offered = [
                         "session.mcp.identity",
                         "session.approval.tool",
                         "session.approval.grant",
                         "session.usage.source",
+                        "session.tool.live",
                     ];
                     let mut features = METHODS.to_vec();
                     features.extend([
@@ -85,7 +86,6 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
                         "session.history.latestTurn",
                     ]);
                     if args == "acp --protocol auto" {
-                        offered.push("session.tool.live");
                         if version.is_some() {
                             features.push("session.stop.submissionId");
                         }

@@ -1178,6 +1178,13 @@ impl DynPlugin for MockExternalAgentPlugin {
 }
 
 async fn start_server(with_questions: bool) -> (tempfile::TempDir, RunningServer) {
+    start_server_with(with_questions, None).await
+}
+
+async fn start_server_with(
+    with_questions: bool,
+    feature: Option<Feature>,
+) -> (tempfile::TempDir, RunningServer) {
     #[cfg(unix)]
     let dir = {
         use std::os::unix::fs::PermissionsExt;
@@ -1204,6 +1211,9 @@ async fn start_server(with_questions: bool) -> (tempfile::TempDir, RunningServer
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     if with_questions {
         dim_agent_questions::install(&mut builder);
+    }
+    if let Some(feature) = feature {
+        builder.require_feature(feature);
     }
     let mut config = ServerConfig {
         database_path: Some(dir.path().join("dimcode.sqlite")),
@@ -1388,6 +1398,12 @@ async fn discovery_management_access_and_unload_isolation() {
         )
         .await;
     assert_eq!(app_error(&web_patch), "unknown_method");
+    assert!(
+        !web_ws
+            .features
+            .iter()
+            .any(|feature| feature == FEATURE_AGENT_DRIVERS_V1)
+    );
 
     assert_eq!(
         state.probe_calls.load(Ordering::SeqCst),
@@ -2775,8 +2791,10 @@ async fn external_steer_during_running_turn_is_disarmed_without_stopping_running
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_branch_end_before_submission_deletion_deletes_once() {
+    use dim_agent_capabilities::agent_loop::environment_clients::CLIENTS;
     use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-    use dim_agent_types::{BranchSource, EventKind};
+    use dim_agent_runtime::testing::branch_events;
+    use dim_agent_types::{BranchSource, EventKind, InputBlock};
     let (dir, server) = start_server(false).await;
     let mut client = RpcClient::connect_local(&server).await;
     let state = MockDriverState::new(
@@ -2813,6 +2831,26 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
         .unwrap();
     wait_for_recorded_turns(&state, 1).await;
     let line = session.line(&child).unwrap();
+    let timeout = Duration::from_secs(30);
+    tokio::time::timeout(timeout, async {
+        let marker = format!("<dim-state source=\"{CLIENTS}\">");
+        let mut publications = line.publication().watch();
+        loop {
+            let events = branch_events(&session, &child, ..).await.unwrap();
+            if let Some(presence) = events.iter().find(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                    if data.blocks.iter().any(|block| matches!(block,
+                        InputBlock::Raw { text, .. } if text.starts_with(&marker))))
+            }) && events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == presence.id)
+            }) {
+                break;
+            }
+            publications.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the child applies its client presence before the submission stop race");
     let submission = uuid::Uuid::new_v4().to_string();
     let submitted = client
         .rpc(
@@ -2830,12 +2868,12 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
     let mut gate =
         dim_app_server::storage::timeline_testing::hold_publication(&id, &child, "branch/end");
     let target = json!({"sessionId": id, "branchId": child, "submissionId": submission});
-    let stop = tokio::spawn(async move { client.rpc("session.stop", target).await });
-    let timeout = Duration::from_secs(30);
-    tokio::time::timeout(timeout, arrived)
-        .await
-        .unwrap()
-        .unwrap();
+    let stop = client.rpc("session.stop", target);
+    tokio::pin!(stop);
+    tokio::select! {
+        result = tokio::time::timeout(timeout, arrived) => result.unwrap().unwrap(),
+        reply = &mut stop => panic!("stop returned before reaching the deletion gate: {reply}"),
+    }
     let mut closed = dim_agent_capabilities::timeline_tree::testing::hold_end_record(&id, &child);
     let ending = tokio::spawn(async move {
         session
@@ -2850,7 +2888,7 @@ async fn external_branch_end_before_submission_deletion_deletes_once() {
     tokio::time::timeout(timeout, gate.arrived()).await.unwrap();
     let through = line.timeline().committed();
     resume.send(()).unwrap();
-    let reply = tokio::time::timeout(timeout, stop).await.unwrap().unwrap();
+    let reply = tokio::time::timeout(timeout, stop).await.unwrap();
     assert_eq!(
         reply["result"],
         json!({"stopped": false, "outcome": "none"}),
@@ -2952,21 +2990,7 @@ async fn external_stopped_unstarted_steer_does_not_run_after_reload_or_reopen() 
     );
     assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
 
-    let runner_id = server
-        .root()
-        .diagnostics()
-        .plugins
-        .iter()
-        .find(|part| part.name == "ExternalProxyBranchRunner")
-        .unwrap()
-        .id;
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        server.root().view(runner_id).unwrap().restart(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    reload_external_runner(&server).await;
     assert_ok(
         &client
             .rpc(
@@ -3054,6 +3078,398 @@ async fn external_stopped_unstarted_steer_does_not_run_after_reload_or_reopen() 
         .await;
     assert_ok(&imported);
 
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_follows_next_turn_after_stop() {
+    released_queue_after_stop(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_follows_next_turn_after_reopen() {
+    released_queue_after_stop(true).await;
+}
+
+async fn released_queue_after_stop(reopen: bool) {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let branch = json!({"sessionId": id, "branchId": ROOT_BRANCH_ID});
+    let submit = |text: &str, mode: &str| {
+        json!({
+            "sessionId": id,
+            "branchId": ROOT_BRANCH_ID,
+            "text": text,
+            "mode": mode,
+        })
+    };
+    assert_ok(&client.rpc("session.submit", submit("first", "queue")).await);
+    wait_for_recorded_turns(&state, 1).await;
+    let queued = client
+        .rpc("session.submit", submit("queued B", "queue"))
+        .await;
+    assert_ok(&queued);
+    let input = queued["result"]["event"]["id"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.submit", submit("steer S", "steer"))
+            .await,
+    );
+    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+        &id,
+        ROOT_BRANCH_ID,
+        "turn/end",
+    );
+    release_turn.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), gate.arrived())
+        .await
+        .unwrap();
+    let steering = turn_started.notified();
+    tokio::pin!(steering);
+    steering.as_mut().enable();
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(30), steering)
+        .await
+        .unwrap();
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    assert!(turn_input_text(&turns[1]).contains("steer S"));
+    assert!(!turn_input_text(&turns[1]).contains("queued B"));
+    let pending = client.rpc("session.input.pending", branch.clone()).await;
+    assert_ok(&pending);
+    assert!(
+        pending["result"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["inputId"] == input && entry["applied"] == true),
+        "{pending}"
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "done".into(),
+        resume_token: None,
+    });
+    assert_ok(&client.rpc("session.stop", branch.clone()).await);
+    assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+    if reopen {
+        reload_external_runner(&server).await;
+        assert_ok(&client.rpc("session.idle", branch.clone()).await);
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+        drop(client);
+        unload_external_session(&server, &id).await;
+        client = RpcClient::connect_local(&server).await;
+        assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+        assert_ok(&client.rpc("session.idle", branch.clone()).await);
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+    }
+    submit_and_wait_turn_end(&mut client, &id, "followup C").await;
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 3);
+    let text = turn_input_text(&turns[2]);
+    assert_eq!(text.matches("queued B").count(), 1, "{text}");
+    assert!(text.contains("followup C"));
+    let pending = client.rpc("session.input.pending", branch).await;
+    assert_ok(&pending);
+    assert!(
+        pending["result"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["inputId"] != input)
+    );
+    assert_ok(&client.rpc("session.export", json!({"sessionId": id})).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn unload_external_session(server: &RunningServer, id: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while server.has_session_slot(id) {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("idle session unloads");
+}
+
+struct FailAfterRunner {
+    agent_loop: Key<dim_agent_capabilities::agent_loop::AgentLoop>,
+    armed: Arc<AtomicBool>,
+}
+
+impl DynPlugin for FailAfterRunner {
+    fn name(&self) -> &str {
+        "FailAfterRunner"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.agent_loop.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            ctx.require_at(&self.agent_loop)?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                return Err(
+                    rutis::host::ErrorKind::PluginFailed("failed after runner".into()).into(),
+                );
+            }
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_after_stop_drives_a_reopened_session() {
+    reopen_released_queue(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_survives_failed_session_restore() {
+    reopen_released_queue(true).await;
+}
+
+async fn reopen_released_queue(fail_first: bool) {
+    use dim_agent_runtime::{Timeline, TimelineKey, TimelineStore};
+    use dim_agent_types::{
+        EventKind, InputAppliedData, InputMessageData, InputMode, InputWithdrawData,
+        InterruptScope, StopInterruptData,
+    };
+    use dim_app_server::storage::SessionStore;
+
+    let fail = Arc::new(AtomicBool::new(false));
+    let armed = fail.clone();
+    let feature = Feature::new("FailAfterRunner").branch("FailAfterRunner", move |names| {
+        Ok(Box::new(FailAfterRunner {
+            agent_loop: names.key()?,
+            armed: armed.clone(),
+        }))
+    });
+    let (dir, server) = start_server_with(false, Some(feature)).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::SimpleText {
+            text: "done".into(),
+            resume_token: None,
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    drop(client);
+    unload_external_session(&server, &id).await;
+    let key = TimelineKey {
+        session_id: id.clone(),
+        branch_id: ROOT_BRANCH_ID.into(),
+    };
+    let store = server.service::<SessionStore>().unwrap().timeline_store();
+    let timeline = Timeline::restore(Ctx::root().unwrap(), key.clone(), vec![], store.clone())
+        .await
+        .unwrap();
+    let message = |text: &str| {
+        timeline
+            .append(
+                EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Queue)))
+                    .into(),
+            )
+            .unwrap()
+            .id
+            .clone()
+    };
+    let release = |input_id| {
+        EventKind::InputApplied(InputAppliedData {
+            input_id,
+            mode: Some(InputMode::Queue),
+        })
+    };
+    let before = message("before stop");
+    for kind in [
+        EventKind::InputWithdraw(InputWithdrawData {
+            input_id: before.clone(),
+            reason: None,
+            steer: None,
+        }),
+        release(before),
+        EventKind::StopInterrupt(StopInterruptData {
+            reason: "stop".into(),
+            scope: InterruptScope::Turn,
+        }),
+    ] {
+        timeline.append(kind.into()).unwrap();
+    }
+    timeline
+        .append(release(message("after stop")).into())
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&timeline)
+        .await
+        .unwrap();
+    drop(timeline);
+
+    let mut client = RpcClient::connect_local(&server).await;
+    if fail_first {
+        fail.store(true, Ordering::SeqCst);
+        let failed = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(failed.get("error").is_some(), "{failed}");
+        assert!(!fail.load(Ordering::SeqCst));
+        assert!(state.recorded_turns.lock().unwrap().is_empty());
+        let head = store.head(&key).await.unwrap();
+        let events = dim_agent_runtime::testing::store_events(store.as_ref(), &key, 1..=head)
+            .await
+            .unwrap();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event.kind,
+                EventKind::TurnStart(_) | EventKind::InputConsumed(_)
+            )),
+            "failed restore must not claim released inputs"
+        );
+    }
+    assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+    let branch = json!({"sessionId": id, "branchId": ROOT_BRANCH_ID});
+    assert_ok(&client.rpc("session.idle", branch).await);
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 1);
+    let text = turn_input_text(&turns[0]);
+    assert_eq!(text.matches("before stop").count(), 1, "{text}");
+    assert_eq!(text.matches("after stop").count(), 1, "{text}");
+    assert_ok(&client.rpc("session.export", json!({"sessionId": id})).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn reload_external_runner(server: &RunningServer) {
+    let runner_id = server
+        .root()
+        .diagnostics()
+        .plugins
+        .iter()
+        .find(|part| part.name == "ExternalProxyBranchRunner")
+        .unwrap()
+        .id;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        server.root().view(runner_id).unwrap().restart(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_starts_once_on_runner_reload() {
+    reload_during_queue_release(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_queue_stop_during_runner_rebuild_prevents_start() {
+    reload_during_queue_release(true).await;
+}
+
+async fn reload_during_queue_release(stop_during_rebuild: bool) {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let branch = json!({"sessionId": id, "branchId": ROOT_BRANCH_ID});
+    let submit =
+        |text: &str| json!({"sessionId":id,"branchId":ROOT_BRANCH_ID,"text":text,"mode":"queue"});
+    let first = turn_started.notified();
+    tokio::pin!(first);
+    first.as_mut().enable();
+    assert_ok(&client.rpc("session.submit", submit("first")).await);
+    tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .unwrap();
+    let queued = client.rpc("session.submit", submit("queued C")).await;
+    assert_ok(&queued);
+    let input_id = queued["result"]["event"]["id"].as_str().unwrap();
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "done".into(),
+        resume_token: None,
+    });
+    let mut gate = dim_app_server::storage::timeline_testing::hold_input_applied(
+        &id,
+        ROOT_BRANCH_ID,
+        input_id,
+    );
+    release_turn.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), gate.arrived())
+        .await
+        .unwrap();
+    if stop_during_rebuild {
+        let (_, session) = server
+            .service::<dim_app_server::agents::AgentIndex>()
+            .unwrap()
+            .session(&id)
+            .unwrap();
+        let line = session.line(ROOT_BRANCH_ID).unwrap();
+        let mut start = dim_agent_capabilities::prompt::testing::hold_turn_start(&id);
+        let interrupt = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(30), start.arrived())
+                .await
+                .unwrap();
+            dim_agent_runtime::core::try_interrupt_turn(line.timeline(), "stop during recovery")
+                .unwrap()
+                .expect("interrupt committed");
+            start.release();
+        });
+        reload_external_runner(&server).await;
+        interrupt.await.unwrap();
+    } else {
+        reload_external_runner(&server).await;
+    }
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+    gate.release();
+    assert_ok(&client.rpc("session.idle", branch.clone()).await);
+    if stop_during_rebuild {
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+        submit_and_wait_turn_end(&mut client, &id, "followup D").await;
+    }
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    assert!(!turn_input_text(&turns[0]).contains("queued C"));
+    assert_eq!(turn_input_text(&turns[1]).matches("queued C").count(), 1);
+    assert_eq!(
+        turn_input_text(&turns[1]).contains("followup D"),
+        stop_during_rebuild
+    );
+    reload_external_runner(&server).await;
+    assert_ok(&client.rpc("session.idle", branch).await);
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
     server.shutdown();
     server.join().await.unwrap();
 }

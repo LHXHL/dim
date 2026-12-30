@@ -26,10 +26,10 @@ use dim_agent_capabilities::prompt::{Prompt, TurnDelivery};
 use dim_agent_capabilities::workspace_tools::tool_binding::ToolBinding;
 use dim_agent_questions::Questions;
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, Names,
-    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
-    SESSION_GROUP, SessionConfig, SessionScope, StateCell, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, LoopPhase,
+    LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
+    QuerySelect, QuerySpec, SESSION_GROUP, SessionConfig, SessionLifecycle, SessionPhase,
+    SessionScope, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
@@ -80,9 +80,24 @@ impl Applied {
     }
 }
 
+enum TurnSlot {
+    Loading,
+    Idle,
+    Running(RunningTurn),
+}
+
+impl TurnSlot {
+    fn running(&self) -> Option<&RunningTurn> {
+        match self {
+            Self::Running(turn) => Some(turn),
+            Self::Loading | Self::Idle => None,
+        }
+    }
+}
+
 struct RunningTurn {
     turn_id: String,
-    opener: Option<String>,
+    opener: String,
     cancel: CancellationToken,
     interrupted: Option<String>,
     ending: bool,
@@ -103,6 +118,8 @@ struct RunnerState {
     generation: u64,
     prior_history: bool,
     session_config: SessionConfig,
+    branch_lifecycle: Arc<BranchLifecycle>,
+    session_scope: Arc<SessionScope>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     tool_binding: Arc<ToolBinding>,
@@ -120,7 +137,7 @@ struct RunnerState {
     closed: AtomicBool,
     ending: AtomicBool,
     interrupted_at: AtomicU64,
-    turn: Mutex<Option<RunningTurn>>,
+    turn: Mutex<TurnSlot>,
     pending: Mutex<Vec<Applied>>,
     claimed: Mutex<HashSet<String>>,
     messages: Mutex<HashMap<String, InputMessageData>>,
@@ -130,14 +147,16 @@ struct RunnerState {
 impl RunnerState {
     fn stop_turn(&self, turn_id: &str, reason: String) -> dim_agent_runtime::Result<Option<u64>> {
         let mut slot = self.turn.lock().unwrap();
-        let Some(turn) = slot.as_mut().filter(|turn| {
-            turn.turn_id == turn_id
-                && !turn.ending
-                && turn.interrupted.is_none()
-                && !turn.cancel.is_cancelled()
-        }) else {
+        let TurnSlot::Running(turn) = &mut *slot else {
             return Ok(None);
         };
+        if turn.turn_id != turn_id
+            || turn.ending
+            || turn.interrupted.is_some()
+            || turn.cancel.is_cancelled()
+        {
+            return Ok(None);
+        }
         let Some(sequence) = dim_agent_runtime::core::try_interrupt_turn(&self.timeline, &reason)?
         else {
             return Ok(None);
@@ -153,8 +172,8 @@ impl RunnerState {
         reason: String,
     ) -> dim_agent_runtime::Result<Option<StopSubmissionAction>> {
         let mut slot = self.turn.lock().unwrap();
-        if let Some(turn) = slot.as_mut()
-            && turn.opener.as_deref() == Some(input_id)
+        if let TurnSlot::Running(turn) = &mut *slot
+            && turn.opener == input_id
         {
             if turn.ending || turn.interrupted.is_some() || turn.cancel.is_cancelled() {
                 return Ok(None);
@@ -197,15 +216,16 @@ impl RunnerState {
         Ok(Some(StopSubmissionAction::Deleted { sequence }))
     }
 
-    fn publish_loop(&self, slot: &Option<RunningTurn>) {
+    fn publish_loop(&self, slot: &TurnSlot) {
         let phase = match slot {
-            Some(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
-            Some(_) => LoopPhase::Running,
-            None => LoopPhase::Idle,
+            TurnSlot::Running(turn) if turn.interrupted.is_some() => LoopPhase::Stopping,
+            TurnSlot::Running(_) => LoopPhase::Running,
+            TurnSlot::Loading if self.first_driving_input().is_some() => LoopPhase::Running,
+            TurnSlot::Idle | TurnSlot::Loading => LoopPhase::Idle,
         };
         let snapshot = LoopSnapshot {
             phase,
-            turn_id: slot.as_ref().map(|turn| turn.turn_id.clone()),
+            turn_id: slot.running().map(|turn| turn.turn_id.clone()),
         };
         if self.loop_cell.get() != snapshot {
             self.loop_cell.set(snapshot);
@@ -230,12 +250,18 @@ impl RunnerState {
             .map(|input| input.id.clone())
     }
 
-    fn driven(&self) -> bool {
-        self.first_driving_input().is_some()
+    async fn rebuild(self: &Arc<Self>) -> dim_agent_runtime::Result<u64> {
+        loop {
+            let through = self.timeline.committed();
+            match self.rebuild_at(through).await {
+                Err(AgentError::Cancelled(_))
+                    if self.timeline.committed() != through && !self.lifecycle.is_cancelled() => {}
+                result => return result.map(|()| through),
+            }
+        }
     }
 
-    async fn rebuild(self: &Arc<Self>) -> dim_agent_runtime::Result<u64> {
-        let through = self.timeline.committed();
+    async fn rebuild_at(self: &Arc<Self>, through: u64) -> dim_agent_runtime::Result<()> {
         let mut cursor = CursorState::default();
         let mut pending: Vec<Applied> = Vec::new();
         let mut claimed: HashSet<String> = HashSet::new();
@@ -376,6 +402,14 @@ impl RunnerState {
             after = reply.next;
         }
 
+        self.ending.store(ending, Ordering::Release);
+        self.interrupted_at.store(interrupted_at, Ordering::Release);
+        *self.pending.lock().unwrap() = pending;
+        *self.claimed.lock().unwrap() = claimed;
+        *self.messages.lock().unwrap() = messages;
+        *self.cursor.lock().unwrap() = cursor;
+        self.publish_loop(&self.turn.lock().unwrap());
+
         if let Some(turn_id) = open_turn {
             let mut drafts = Vec::new();
             if let Some(request_id) = open_request {
@@ -414,17 +448,10 @@ impl RunnerState {
                     error: CAPABILITY_RELOADING.into(),
                 },
             })));
-            let _ = self.timeline.append_batch(drafts);
+            self.timeline.append_batch(drafts)?;
+            return Ok(());
         }
-
-        self.ending.store(ending, Ordering::Release);
-        self.interrupted_at.store(interrupted_at, Ordering::Release);
-        *self.pending.lock().unwrap() = pending;
-        *self.claimed.lock().unwrap() = claimed;
-        *self.messages.lock().unwrap() = messages;
-        *self.cursor.lock().unwrap() = cursor;
-        self.publish_loop(&None);
-        Ok(through)
+        self.maybe_start_turn(Some(through))
     }
 
     fn on_event(self: &Arc<Self>, event: Arc<AgentEvent>) -> dim_agent_runtime::Result<()> {
@@ -446,7 +473,7 @@ impl RunnerState {
                             .push(Applied::new(&event, data));
                     }
                 }
-                self.maybe_start_turn()
+                self.maybe_start_turn(None)
             }
             EventKind::InputConsumed(data) => {
                 self.claimed.lock().unwrap().insert(data.input_id.clone());
@@ -468,7 +495,7 @@ impl RunnerState {
                 self.interrupted_at
                     .fetch_max(event.sequence, Ordering::AcqRel);
                 let mut slot = self.turn.lock().unwrap();
-                if let Some(turn) = slot.as_mut() {
+                if let TurnSlot::Running(turn) = &mut *slot {
                     if turn.interrupted.is_none() {
                         turn.interrupted = Some(data.reason.clone());
                     }
@@ -482,7 +509,7 @@ impl RunnerState {
             EventKind::BranchEnd(_) => {
                 self.ending.store(true, Ordering::Release);
                 let mut slot = self.turn.lock().unwrap();
-                if let Some(turn) = slot.as_mut() {
+                if let TurnSlot::Running(turn) = &mut *slot {
                     if turn.interrupted.is_none() {
                         turn.interrupted = Some("Branch ended".into());
                     }
@@ -497,14 +524,14 @@ impl RunnerState {
             EventKind::TurnEnd(data) => {
                 let mut slot = self.turn.lock().unwrap();
                 if slot
-                    .as_ref()
+                    .running()
                     .is_some_and(|turn| turn.turn_id == data.turn_id)
                 {
-                    *slot = None;
+                    *slot = TurnSlot::Idle;
                     self.publish_loop(&slot);
                 }
                 drop(slot);
-                self.maybe_start_turn()
+                self.maybe_start_turn(None)
             }
             EventKind::Extension(ext)
                 if ext.domain() == CURSOR_EXTENSION_DOMAIN
@@ -526,37 +553,68 @@ impl RunnerState {
         }
     }
 
-    fn maybe_start_turn(self: &Arc<Self>) -> dim_agent_runtime::Result<()> {
-        let mut slot = self.turn.lock().unwrap();
-        if slot.is_some() || !self.driven() {
+    async fn activate(
+        self: &Arc<Self>,
+        session: &SessionLifecycle,
+    ) -> dim_agent_runtime::Result<()> {
+        if !self.branch_lifecycle.activated().await || !session.activated().await {
             return Ok(());
         }
-        let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
-        let (opener, input_ids): (Option<String>, Vec<String>) = {
-            let mut claimed = self.claimed.lock().unwrap();
-            let mut pending = self.pending.lock().unwrap();
-            let opener = pending
-                .iter()
-                .find(|item| {
-                    item.mode != InputMode::Append
-                        && item.sequence > interrupted_at
-                        && !claimed.contains(&item.id)
-                })
-                .map(|item| item.id.clone());
-            let selected: Vec<String> = pending
-                .iter()
-                .filter(|item| item.sequence > interrupted_at && !claimed.contains(&item.id))
-                .map(|item| item.id.clone())
-                .collect();
-            for id in &selected {
-                claimed.insert(id.clone());
+        loop {
+            let through = self.timeline.committed();
+            self.dispatcher
+                .reached(through)
+                .await
+                .map_err(AgentError::from)?;
+            let mut slot = self.turn.lock().unwrap();
+            *slot = TurnSlot::Idle;
+            match self.start_turn(&mut slot, Some(through)) {
+                Err(AgentError::Cancelled(_)) if self.timeline.committed() != through => {
+                    *slot = TurnSlot::Loading;
+                }
+                result => {
+                    self.publish_loop(&slot);
+                    return result;
+                }
             }
-            pending.retain(|item| !selected.contains(&item.id));
-            (opener, selected)
-        };
-        if input_ids.is_empty() {
+        }
+    }
+
+    fn maybe_start_turn(
+        self: &Arc<Self>,
+        rebuilt_through: Option<u64>,
+    ) -> dim_agent_runtime::Result<()> {
+        let mut slot = self.turn.lock().unwrap();
+        if matches!(*slot, TurnSlot::Loading) {
+            self.publish_loop(&slot);
             return Ok(());
         }
+        self.start_turn(&mut slot, rebuilt_through)
+    }
+
+    fn start_turn(
+        self: &Arc<Self>,
+        slot: &mut TurnSlot,
+        rebuilt_through: Option<u64>,
+    ) -> dim_agent_runtime::Result<()> {
+        if slot.running().is_some()
+            || self.branch_lifecycle.phase() != BranchPhase::Active
+            || self.session_scope.phase() != SessionPhase::Active
+            || self.branch_lifecycle.is_ended()
+            || self.lifecycle.is_cancelled()
+        {
+            return Ok(());
+        }
+        let Some(opener) = self.first_driving_input() else {
+            return Ok(());
+        };
+        let mut claimed = self.claimed.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let input_ids: Vec<_> = pending
+            .iter()
+            .map(|input| input.id.clone())
+            .filter(|id| claimed.insert(id.clone()))
+            .collect();
         let turn_id = uuid::Uuid::new_v4().to_string();
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut drafts = Vec::with_capacity(input_ids.len() + 2);
@@ -574,21 +632,32 @@ impl RunnerState {
             turn_id: turn_id.clone(),
             request_id: request_id.clone(),
         })));
-        let (appended, host_config) =
-            self.tool_binding.start_turn(&self.prompt, &turn_id, || {
-                self.timeline.append_batch(drafts)
-            })?;
+        let started =
+            self.tool_binding
+                .start_turn(&self.prompt, &turn_id, || match rebuilt_through {
+                    Some(through) => self.timeline.append_at(through, drafts)?.ok_or_else(|| {
+                        AgentError::Cancelled("timeline moved during external turn recovery".into())
+                    }),
+                    None => self.timeline.append_batch(drafts),
+                });
+        let (appended, host_config) = started.inspect_err(|_| {
+            for id in &input_ids {
+                claimed.remove(id);
+            }
+        })?;
+        pending.clear();
+        drop(pending);
+        drop(claimed);
         let turn_start_seq = appended[0].sequence;
         let cancel = self.lifecycle.child_token();
-        *slot = Some(RunningTurn {
+        *slot = TurnSlot::Running(RunningTurn {
             turn_id: turn_id.clone(),
             opener,
             cancel: cancel.clone(),
             interrupted: None,
             ending: false,
         });
-        self.publish_loop(&slot);
-        drop(slot);
+        self.publish_loop(slot);
 
         let runner = self.clone();
         self.tasks.spawn(async move {
@@ -743,7 +812,7 @@ impl RunnerState {
                 .turn
                 .lock()
                 .unwrap()
-                .as_ref()
+                .running()
                 .filter(|turn| turn.turn_id == turn_id)
                 .and_then(|turn| turn.interrupted.clone());
             let reason = interrupted_reason.unwrap_or_else(|| {
@@ -915,29 +984,27 @@ impl RunnerState {
         host_config: Option<HostAdoption>,
         cancel: CancellationToken,
     ) {
-        let handover_inputs = if let Some(snapshot) = host_config {
-            let adopted = async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        return Err(AgentError::Cancelled(
-                            "turn cancelled before host configuration adoption".into(),
-                        ));
-                    }
-                    result = self.dispatcher.reached(turn_start_seq) => {
-                        result.map_err(AgentError::from)?;
-                    }
-                }
-                let delivery = TurnDelivery {
-                    turn_id: turn_id.clone(),
-                    request_id: request_id.clone(),
-                };
-                self.tool_binding
-                    .adopt_host(&self.prompt, &self.timeline, snapshot, delivery, &cancel)
-                    .await
+        let ready = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(AgentError::Cancelled("turn cancelled before startup".into()))
             }
-            .await;
-            if let Err(error) = adopted {
+            result = self.dispatcher.reached(turn_start_seq) => result.map_err(AgentError::from),
+        };
+        if let Err(error) = ready {
+            self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
+            return;
+        }
+        let handover_inputs = if let Some(snapshot) = host_config {
+            let delivery = TurnDelivery {
+                turn_id: turn_id.clone(),
+                request_id: request_id.clone(),
+            };
+            if let Err(error) = self
+                .tool_binding
+                .adopt_host(&self.prompt, &self.timeline, snapshot, delivery, &cancel)
+                .await
+            {
                 self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
                 return;
             }
@@ -1060,7 +1127,7 @@ impl RunnerState {
             .turn
             .lock()
             .unwrap()
-            .as_ref()
+            .running()
             .filter(|turn| turn.turn_id == turn_id)
             .and_then(|turn| turn.interrupted.clone());
 
@@ -1322,12 +1389,12 @@ impl RunnerState {
     ) -> dim_agent_runtime::Result<()> {
         let result = {
             let mut slot = self.turn.lock().unwrap();
-            let Some(turn) = slot
-                .as_mut()
-                .filter(|turn| turn.turn_id == end.turn_id && !turn.ending)
-            else {
+            let TurnSlot::Running(turn) = &mut *slot else {
                 return Ok(());
             };
+            if turn.turn_id != end.turn_id || turn.ending {
+                return Ok(());
+            }
             turn.ending = true;
             dim_agent_runtime::core::append_turn_end(
                 &self.timeline,
@@ -1488,6 +1555,7 @@ pub(crate) struct ExternalProxyBranchPlugin {
     prompt: Key<Prompt>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_scope: Key<SessionScope>,
+    session_lifecycle: Key<SessionLifecycle>,
     approval: Key<Approval>,
     registry: Key<ExternalTurnRegistry>,
     binding: Key<ExternalDriverBinding>,
@@ -1509,6 +1577,7 @@ impl ExternalProxyBranchPlugin {
             prompt: names.key()?,
             branch_lifecycle: names.key()?,
             session_scope: names.key()?,
+            session_lifecycle: names.key()?,
             approval: names.key()?,
             registry: names.key()?,
             binding: Key::named(EXTERNAL_DRIVER_BINDING_KEY).instance(session_instance),
@@ -1539,6 +1608,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
             self.prompt.erase(),
             self.branch_lifecycle.erase(),
             self.session_scope.erase(),
+            self.session_lifecycle.erase(),
             self.approval.erase(),
             self.registry.erase(),
             self.binding.erase(),
@@ -1568,6 +1638,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                     ))
                 })?
                 .config;
+            let loading = branch_lifecycle.phase() == BranchPhase::Loading
+                || session_scope.phase() == SessionPhase::Loading;
             let identity = branch_lifecycle.identity();
             let lifecycle = ctx.cancellation_token();
             let (provider_service, progress_cell) = external_model_provider(lifecycle.clone());
@@ -1578,6 +1650,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 generation: binding.generation,
                 prior_history: binding.prior_history,
                 session_config,
+                branch_lifecycle: branch_lifecycle.clone(),
+                session_scope,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 tool_binding,
@@ -1595,7 +1669,11 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 closed: AtomicBool::new(false),
                 ending: AtomicBool::new(false),
                 interrupted_at: AtomicU64::new(0),
-                turn: Mutex::new(None),
+                turn: Mutex::new(if loading {
+                    TurnSlot::Loading
+                } else {
+                    TurnSlot::Idle
+                }),
                 pending: Mutex::new(Vec::new()),
                 claimed: Mutex::new(HashSet::new()),
                 messages: Mutex::new(HashMap::new()),
@@ -1617,7 +1695,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
             let teardown = state.clone();
             ctx.effect(move || async move {
                 teardown.closed.store(true, Ordering::Release);
-                if let Some(turn) = teardown.turn.lock().unwrap().as_ref() {
+                if let Some(turn) = teardown.turn.lock().unwrap().running() {
                     turn.cancel.cancel();
                 }
                 teardown.lifecycle.cancel();
@@ -1655,6 +1733,23 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 )
                 .await?;
 
+            if loading {
+                let session = ctx.require_at(&self.session_lifecycle)?;
+                let owner = state.clone();
+                state.tasks.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = owner.lifecycle.cancelled() => {}
+                        _ = owner.branch_lifecycle.closing() => {}
+                        _ = session.closing() => {}
+                        result = owner.activate(&session) => {
+                            if let Err(error) = result {
+                                owner.dispatcher.fail(error.into());
+                            }
+                        }
+                    }
+                });
+            }
             ctx.provide_at(self.agent_loop.clone(), loop_service)?;
             ctx.provide_at(self.model_provider.clone(), provider_service)?;
             Ok(Effect::Done)

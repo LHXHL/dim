@@ -1801,7 +1801,7 @@ impl SqliteStorage {
                 [&scope], |row| row.get(0),
             ).optional().map_err(storage)?;
             if version != expected_version {
-                return Ok(None);
+                return Ok(Err(version));
             }
             let version = version.unwrap_or(0).checked_add(1)
                 .ok_or_else(|| storage("selection version overflow"))?;
@@ -1811,12 +1811,22 @@ impl SqliteStorage {
                 params![scope, version, target.provider_id, target.model_id],
             ).map_err(storage)?;
             tx.commit().map_err(storage)?;
-            Ok(Some(ProviderSelection {
+            Ok(Ok(ProviderSelection {
                 provider_id: target.provider_id,
                 model_id: target.model_id,
                 version,
             }))
-        }).await?.ok_or_else(|| ProviderError::Conflict("Selection version changed".into()))
+        }).await?.map_err(|current| {
+            ProviderError::Conflict(match (expected_version, current) {
+                (None, Some(version)) => format!(
+                    "Missing expectedVersion. The current selection version is {version}."
+                ),
+                (Some(expected), Some(version)) => format!(
+                    "Received expectedVersion {expected}. The current selection version is {version}."
+                ),
+                (_, None) => "No selection exists in this scope. Omit expectedVersion to create one.".into(),
+            })
+        })
     }
 }
 

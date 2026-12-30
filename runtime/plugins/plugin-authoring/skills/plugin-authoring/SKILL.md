@@ -1,6 +1,6 @@
 ---
 name: plugin-authoring
-description: Author, port, validate, install, reload, and debug Dim plugins—declarative skills/hooks/MCP packs, Claude Code/Codex compatibility packs, TypeScript tools/settings/callbacks, Web UI panels, and built-in slot replacements—using only an installed Dim runtime without Dim's source repository.
+description: Author, validate, install, reload, and debug Dim plugins—declarative skills/hooks/MCP packs, Claude Code/Codex compatibility packs, TypeScript tools/settings/callbacks, Web UI panels, and built-in slot replacements—using only an installed Dim runtime without Dim's source repository.
 ---
 
 # Dim Plugin Authoring
@@ -13,6 +13,7 @@ Read the guide that matches the task:
 | Declarative skills, `hooks/hooks.json`, MCP config, or porting `.claude-plugin` / `.codex-plugin` packs | [references/declarative-and-compat.md](references/declarative-and-compat.md) |
 | TypeScript plugins (tools, settings, `pluginFiles`, `hooksService` callbacks, methods) & Web UI panels | [references/runtime-plugins-and-ui.md](references/runtime-plugins-and-ui.md) |
 | Replacing a built-in non-locked runtime slot (advanced) | [references/slot-replacement.md](references/slot-replacement.md) |
+| Evaluating and porting third-party external plugin repos (non-invasive layout, license gate, upstream PR) | [../plugin-porting/SKILL.md](../plugin-porting/SKILL.md) |
 
 ## Self-Contained Dev & Debug Loop (No Source Repo Needed)
 

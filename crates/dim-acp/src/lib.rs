@@ -38,6 +38,11 @@ use tokio_util::{
     task::TaskTracker,
 };
 
+pub const NATIVE_FEATURES: &[&str] = &[
+    dim_agent_types::USAGE_SOURCE_FEATURE,
+    dim_agent_types::TOOL_LIVE_FEATURE,
+];
+
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -141,16 +146,6 @@ pub enum Protocols {
 }
 
 impl Protocols {
-    pub fn native_features(self) -> &'static [&'static str] {
-        match self {
-            Self::V1 => &[dim_agent_types::USAGE_SOURCE_FEATURE],
-            Self::Auto => &[
-                dim_agent_types::USAGE_SOURCE_FEATURE,
-                dim_agent_types::TOOL_LIVE_FEATURE,
-            ],
-        }
-    }
-
     fn router(self, v1: Side) -> agent_client_protocol::AgentProtocolRouter {
         let router = Agent.protocol_router();
         match self {
@@ -249,7 +244,7 @@ impl Side {
             .connect_with(client, async move |cx| {
                 let native = self
                     .rpc
-                    .subscribe(self.protocol)
+                    .subscribe()
                     .inspect_err(|error| self.outbox.fail(error))?;
                 gateway::Gateway::new(
                     self.rpc,
@@ -410,12 +405,8 @@ async fn serve(
             Ok(writer)
         }
     });
-    let (rpc, failed) = rpc::Rpc::start(
-        client,
-        &native_tasks,
-        native_stop.clone(),
-        protocols.native_features(),
-    );
+    let (rpc, failed) =
+        rpc::Rpc::start(client, &native_tasks, native_stop.clone(), NATIVE_FEATURES);
     let mcp = mcp::Bindings::start(rpc.clone(), &tasks, work_stop.clone());
     let connection = protocols
         .router(Side {

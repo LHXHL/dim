@@ -44,7 +44,7 @@ impl Peer {
                 client_name: "AcpGateway",
                 protocol_version: 3,
             },
-            dim_acp::Protocols::Auto.native_features(),
+            dim_acp::NATIVE_FEATURES,
         )
         .await
         .unwrap();
@@ -727,10 +727,7 @@ async fn shutdown_while_waiting_for_detach_answers_once() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        &[
-            dim_agent_types::USAGE_SOURCE_FEATURE,
-            dim_agent_types::TOOL_LIVE_FEATURE,
-        ],
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();
@@ -1529,10 +1526,7 @@ async fn previewed_model_survives_a_project_change_before_create() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
-        &[
-            dim_agent_types::USAGE_SOURCE_FEATURE,
-            dim_agent_types::TOOL_LIVE_FEATURE,
-        ],
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();

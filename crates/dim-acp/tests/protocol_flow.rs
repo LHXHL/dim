@@ -593,7 +593,7 @@ async fn start_with(
     } else {
         dim_acp::Protocols::default()
     };
-    let client = Client::connect_with_features(&connection, protocols.native_features())
+    let client = Client::connect_with_features(&connection, dim_acp::NATIVE_FEATURES)
         .await
         .unwrap();
     let (peer, transport) = tokio::io::duplex(buffer_size);

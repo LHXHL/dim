@@ -7,7 +7,7 @@ Start from your direction—customizing Dim with plugins, porting existing plugi
 | Direction | What you want to do | Core surfaces | Where to go |
 | --- | --- | --- | --- |
 | **Customize (Plugins)** | Add skills, shell guardrails, MCP servers, TypeScript tools, Web UI panels, or replace built-in non-locked slots | `dimcode plugin init / check / slots / install / reload`, `dimcode/plugin`, `dimcode/ui` | [Plugin authoring skill](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md) |
-| **Port Plugins** | Migrate `.claude-plugin` or `.codex-plugin` packs into Dim or convert them to native `dim-plugin.json` | `dimcode plugin inspect <root>`, `dimcode plugin install <root> --format compat` | [Declarative & compat packs](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/declarative-and-compat.md) |
+| **Port Plugins** | Evaluate and adapt third-party repos non-invasively, or load `.claude-plugin` / `.codex-plugin` packs via `--format compat` | `dimcode plugin check / inspect / install`, `scripts/check-plugin-port.mjs` | [Plugin porting skill](runtime/plugins/plugin-authoring/skills/plugin-porting/SKILL.md) · [Declarative & compat packs](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/declarative-and-compat.md) |
 | **Integrate** | Connect an IDE (`dimcode acp`), build a JSON-RPC v4 client, mount a remote host (`dim-endpoint`), or embed Dim in Rust | `dimcode/acp`, `dimcode/client-protocol`, `dim-endpoint`, `dim-agent-runtime` (source) | [Integration](#integration) below |
 | **Contribute** | Modify Dim's runtime, App Server, CLI, or built-in capabilities | Timeline, Dispatcher, 3 scopes, pure data faces | [Contributing](#contributing-to-dim) below |
 
@@ -37,7 +37,7 @@ Four rules apply across every Dim extension:
 Both **Dim itself** (inside a user session) and **third-party coding agents** (Claude Code, Codex, Cursor, etc.) can build and debug Dim plugins using only an installed `dimcode` CLI and the `dimcode` npm package—no clone of `arcships/dim` required:
 
 1. **Read bundled guidance & exact contracts:**
-   - Load the bundled `plugin-authoring` skill ([SKILL.md](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md)) and its self-contained `references/`:
+   - Load the bundled `plugin-authoring` ([SKILL.md](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md)) and `plugin-porting` ([SKILL.md](runtime/plugins/plugin-authoring/skills/plugin-porting/SKILL.md)) skills and their self-contained `references/`:
      - [Plugin rules](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/plugin-rules.md)
      - [Declarative & compat packs](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/declarative-and-compat.md)
      - [Runtime plugins & Web UI](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/runtime-plugins-and-ui.md)
@@ -78,6 +78,8 @@ When handling errors typed with `AcpGatewayErrorData` (`dimcode/acp`), check JSO
 Run `dimcode app-server --help` for socket and listener flags (`--unix`, `--pipe`, `--ws`, `--no-ws`, `--home`, `--model-config`). External clients handshake with `HelloParams` (`protocolVersion: 4`), check `HelloResult.features`, and interact via `CreateParams` / `SubmitParams`:
 - **Raw wire frames:** type raw JSON-RPC 2.0 frames against `WireNotification`, `WireApprovalRequest`, `WireBranchCreateResult`, and `WireModelProgress` (not `Notification` / `ApprovalRequest`, which are Web UI view types).
 - **Disconnect is detach, never close:** closing a connection leaves the Session alive. Generate a stable `submissionId` (and set `acrossBranches: true`, `requireDefault: true`, and explicit `branchId` when `HelloResult.features` includes `"session.input.acrossBranches"`). On mid-submit disconnect, reconnect and check `session.input_lookup` or `session.history` before retrying.
+- **New providers:** For `provider.create` and `provider.probe` with a new connection, set `providerId` to a canonical lowercase UUID such as `018ec73f-0000-7000-8000-0000000000aa`. Reuse the same ID when saving a probed connection.
+- **Default model selection:** Read `provider.selection` with the same `cwd` you will use for `provider.select` (omit `cwd` for the global default). Pass `selection.version` as `expectedVersion`. Omit it only when `selection` is null. On `provider_conflict`, read the selection again before retrying.
 - **Trust boundary:** Dim IDs (`sessionId`, `branchId`, `fileId`) are values, never authorization tokens; account, provider, and host management RPCs require local same-user transport and are refused over paired remote connections. Isolate untrusted tenants in separate `--home` daemons behind your own gateway auth.
 
 ### 3. Remote Execution & Filesystem Hosts (`dim-endpoint`)

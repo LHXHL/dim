@@ -1009,7 +1009,7 @@ async fn run_acp(
 ) -> Result<i32> {
     let mut signals = client::Signals::listen()?;
     let linked =
-        client::connect_inner_with_features(options, true, locale, protocols.native_features())
+        client::connect_inner_with_features(options, true, locale, dim_acp::NATIVE_FEATURES)
             .await?
             .ok_or("App Server did not start")?;
     if let Some(notice) = &linked.notice {
