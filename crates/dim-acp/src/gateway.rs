@@ -2731,6 +2731,9 @@ impl Gateway {
                         return reply.respond_with_error(self.missing(id));
                     }
                 };
+                if self.protocol == ProtocolVersion::V2 && session.v2.viewed().is_none() {
+                    return reply.respond_with_error(prompts::conversation_changed(&id));
+                }
                 if !session.config.methods.contains(args.action.method())
                     || !session.config.methods.contains("session.goal.get")
                 {
@@ -3513,6 +3516,7 @@ impl Gateway {
                                 self.declarations.model_capabilities,
                             );
                             let commands = crate::commands::v2_commands(&session.config);
+                            session.v2.bind_view(&session.projection.branch);
                             session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())
                                 .config_options(session.config.v2_options())
@@ -5322,6 +5326,7 @@ impl Gateway {
                 return Ok(());
             }
             session.v2.default_through = notice.event.sequence;
+            session.v2.observe_default(&change.branch);
             if session.removal.is_some()
                 || session.projection.branch != change.branch
                 || session.v2.switching.is_some()

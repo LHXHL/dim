@@ -316,7 +316,7 @@ async fn failed_close_or_cancel_on_another_branch_preserves_the_command_result()
             f.c.reject(&request, "busy");
             assert_eq!(f.h.answer(20).await["error"]["code"], -32001);
         } else {
-            let retry = redirect_during_compaction(&mut f.h, &mut f.c).await;
+            let retry = reload_during_compaction(&mut f.h, &mut f.c).await;
             f.c.reject(&retry, "input_blocked");
             assert!(f.h.answer(4).await["error"].is_object());
             f.h.cancel().await;
@@ -387,7 +387,7 @@ async fn a_late_summary_does_not_block_named_stops_or_another_branch() {
     c.ok(&stop, json!({"stopped":false}));
     c.event("main", turn("earlier", 10, Some("done")));
     h.state("idle").await;
-    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    let retry = reload_during_compaction(&mut h, &mut c).await;
     c.reject(&retry, "input_blocked");
     assert!(h.answer(4).await["error"].is_object());
     c.event("other", compacting(11));

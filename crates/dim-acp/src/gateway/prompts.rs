@@ -14,8 +14,36 @@ use std::sync::{
 use uuid::Uuid;
 use v2::ContentBlock as Block;
 
+const RELOAD: &str =
+    "The conversation changed elsewhere. Reload this session from the start to continue.";
+
+pub(super) fn conversation_changed(id: &str) -> Error {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Changed<'a> {
+        code: &'static str,
+        session_id: &'a str,
+    }
+    Error::new(-32001, RELOAD).data(
+        serde_json::to_value(Changed {
+            code: "conversation_changed",
+            session_id: id,
+        })
+        .unwrap(),
+    )
+}
+
+#[derive(Default)]
+enum View {
+    Current(String),
+    Changed,
+    #[default]
+    Stale,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    view: View,
     pub(super) activity: activity::Activity,
     pub(super) live: activity::Live,
     pub(super) compaction_ended: HashSet<String>,
@@ -159,7 +187,7 @@ struct Pending {
     cancelled: bool,
     sent: bool,
     recheck: bool,
-    redirected: bool,
+    branch: Option<String>,
     input: Option<Input>,
     withdraw_failed: Option<Error>,
 }
@@ -309,6 +337,7 @@ struct Operation {
 }
 enum Stage {
     Queued,
+    Changed,
     Sending(Arc<OnceLock<bool>>, CancellationToken),
     Reading(Operation),
     Held,
@@ -365,7 +394,7 @@ pub(crate) enum Delivery {
     Submitted(Receipt),
     Rejected(Error),
     Refused(Error),
-    Redirect(String),
+    Changed,
     Command(LocalKind),
     Aborted,
     Missing,
@@ -387,6 +416,42 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 }
 
 impl State {
+    pub(super) fn viewed(&self) -> Option<&str> {
+        match &self.view {
+            View::Current(branch) => Some(branch),
+            _ => None,
+        }
+    }
+
+    pub(super) fn bind_view(&mut self, branch: &str) {
+        self.view = View::Current(branch.to_owned());
+    }
+
+    pub(super) fn observe_default(&mut self, branch: &str) {
+        if self.viewed().is_some_and(|viewed| viewed != branch) {
+            self.invalidate();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.view = View::Changed;
+        for pending in &mut self.pending {
+            pending.branch = None;
+            pending.abort_preparation();
+        }
+    }
+
+    pub(super) fn view_notice(&mut self) -> Option<v2::SessionUpdate> {
+        if !matches!(self.view, View::Changed) {
+            return None;
+        }
+        self.view = View::Stale;
+        Some(v2::SessionUpdate::Notice(v2::Notice::new(
+            v2::NoticeSeverity::Warning,
+            RELOAD,
+        )))
+    }
+
     fn want_pending(&mut self, i: usize) {
         let p = &self.pending[i];
         if let Some(r) = self.submissions.get_mut(&p.sid)
@@ -436,7 +501,7 @@ impl State {
                     p.stage = Stage::Held;
                 }
                 Stage::Sending(..) | Stage::Reading(_) => p.recheck = true,
-                Stage::Queued => {}
+                Stage::Queued | Stage::Changed => {}
             }
         }
     }
@@ -974,6 +1039,21 @@ impl State {
         }
         Ok(())
     }
+    pub(super) fn fail_switch(&mut self, error: Error) -> Result<(), Error> {
+        for i in (0..self.pending.len()).rev() {
+            let p = &self.pending[i];
+            if matches!(p.stage, Stage::Changed) {
+                let failure =
+                    if p.cancelled || p.replies.iter().any(|r| r.cancellation().is_cancelled()) {
+                        Error::request_cancelled()
+                    } else {
+                        error.clone()
+                    };
+                self.finish(i, Err(failure))?;
+            }
+        }
+        self.fail_after_fork(error)
+    }
     pub(super) fn fail_after_fork(&mut self, error: Error) -> Result<(), Error> {
         while let Some((_, reply)) = self.after_fork.pop_front() {
             let err = if reply.cancellation().is_cancelled() {
@@ -1272,6 +1352,9 @@ impl Gateway {
         if let Some(mid) = key.as_ref().and_then(|key| s.v2.done.get(key)) {
             return reply.respond(v2::PromptResponse::new(mid.clone()));
         }
+        if key.is_none() && s.v2.viewed().is_none() && s.v2.switching.is_none() {
+            return reply.respond_with_error(conversation_changed(&id));
+        }
         if let Some(turn) = s.suggestion.clear() {
             self.outbox.suggestion(&self.cx, &id, &turn, None)?;
         }
@@ -1317,7 +1400,7 @@ impl Gateway {
                 cancelled: false,
                 sent: false,
                 recheck: false,
-                redirected: false,
+                branch: s.v2.viewed().map(str::to_owned),
                 input: None,
                 withdraw_failed: None,
                 stage: Stage::Queued,
@@ -1503,6 +1586,18 @@ impl Gateway {
                 let p = &mut rest[0];
                 let cancelled = p.cancelled;
                 match p.stage {
+                    Stage::Changed => {
+                        if cancelled {
+                            v.finish(i, Err(Error::request_cancelled()))?;
+                        } else if v.switching.is_none()
+                            && s.config_delivery == resume::ConfigDelivery::Live
+                        {
+                            v.finish(i, Err(conversation_changed(&id)))?;
+                        } else {
+                            continue;
+                        }
+                        continue 'drive;
+                    }
                     Stage::Queued => {
                         if let Some(mid) = p.key.as_ref().and_then(|key| v.done.get(key)) {
                             let mid = mid.clone();
@@ -1702,10 +1797,9 @@ impl Gateway {
             let token = p.token;
             let sid = p.sid.clone();
             let check = p.key.is_some() || p.sent;
-            let redirected = p.redirected;
+            let branch = p.branch.clone();
             let blocks = p.blocks.clone();
             let goal = p.goal.clone();
-            let branch = s.projection.branch.clone();
             let config = s.config.clone();
             let abort = CancellationToken::new();
             let sent = Arc::new(OnceLock::new());
@@ -1722,7 +1816,7 @@ impl Gateway {
             let known = v
                 .submissions
                 .entry(sid.clone())
-                .or_insert_with(|| Submission::new(branch.clone()))
+                .or_insert_with(|| Submission::new(s.projection.branch.clone()))
                 .phase
                 .input()
                 .map(str::to_owned);
@@ -1737,6 +1831,12 @@ impl Gateway {
                         }
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&id).await;
+                    }
+                    let Some(branch) = branch else {
+                        return Ok(Delivery::Changed);
+                    };
+                    if abort.is_cancelled() {
+                        return Ok(Delivery::Aborted);
                     }
                     if let Some((control, branch)) = goal {
                         return Ok(Delivery::Command(LocalKind::Goal { control, branch }));
@@ -1775,7 +1875,7 @@ impl Gateway {
                         },
                     };
 
-                    submit(&rpc, &id, &sid, &branch, user, &sent, redirected).await
+                    submit(&rpc, &id, &sid, &branch, user, &sent).await
                 }
                 .await;
                 Work::PromptV2(id, Action::Delivered(token, known, result))
@@ -2081,8 +2181,23 @@ impl Gateway {
                         v.finish(i, Err(Error::request_cancelled()))?
                     }
                     Ok(Delivery::Aborted) => p.stage = Stage::Queued,
-                    Ok(Delivery::Redirect(_)) if cancelled => {
-                        v.finish(i, Err(Error::request_cancelled()))?
+                    Ok(Delivery::Changed) => {
+                        let sync = p.branch.is_some();
+                        p.sent = false;
+                        p.stage = Stage::Changed;
+                        if sync {
+                            v.invalidate();
+                            if v.switching.is_none() && s.removal.is_none() {
+                                if s.config_delivery == resume::ConfigDelivery::Live {
+                                    self.begin_switch(id.clone(), None);
+                                } else {
+                                    v.destination.get_or_insert_default();
+                                }
+                            }
+                        }
+                    }
+                    Ok(Delivery::Command(_)) if !cancelled && p.branch.is_none() => {
+                        p.stage = Stage::Changed;
                     }
                     Ok(Delivery::Command(..))
                         if cancelled
@@ -2124,22 +2239,6 @@ impl Gateway {
                             self.start_command(id.clone());
                         }
                         return self.drive_v2(id);
-                    }
-                    Ok(Delivery::Redirect(branch)) => {
-                        p.stage = Stage::Queued;
-                        p.redirected = true;
-                        p.sent = false;
-                        if branch != s.projection.branch
-                            && v.switching.is_none()
-                            && s.removal.is_none()
-                        {
-                            if s.config_delivery != resume::ConfigDelivery::Live {
-                                v.destination = Some(resume::Destination::new(branch));
-                            } else {
-                                self.begin_switch(id, Some(branch));
-                            }
-                            return Ok(());
-                        }
                     }
                     Ok(Delivery::Removed(_)) if !cancelled => {
                         p.input.as_mut().unwrap().unchecked = true;
@@ -2195,6 +2294,11 @@ impl Gateway {
                                 v.bind(i, r.branch_id, mid, origin)?
                             }
                         }
+                    }
+                    Ok(Delivery::Missing)
+                        if p.input.is_none() && p.branch.is_none() && !cancelled && !p.sent =>
+                    {
+                        p.stage = Stage::Changed;
                     }
                     Ok(Delivery::Missing) if p.input.is_none() && !p.sent => {
                         v.finish(i, Err(Error::request_cancelled()))?

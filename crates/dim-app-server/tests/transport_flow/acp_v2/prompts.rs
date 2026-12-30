@@ -424,6 +424,9 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     );
     session.idle(child).await.unwrap();
     f.model.1.store(true, Ordering::SeqCst);
+    let rejected = f.send("accepted").await;
+    f.changed(rejected).await;
+    f.reload().await;
     let a = f.send("accepted").await;
     let mid = f.peer.accepted(a).await;
     let call = f.call().await;
@@ -634,6 +637,20 @@ async fn local_commands_are_immediate_and_their_keys_expire_on_disconnect() {
 }
 
 impl Fixture {
+    async fn reload(&mut self) {
+        self.peer.ok("session/resume", self.replay_request()).await;
+        self.peer.updates.clear();
+    }
+
+    async fn changed(&mut self, request: u64) {
+        let reply = self.peer.reply(request).await;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"code":"conversation_changed","sessionId":self.id})
+        );
+    }
+
     fn replay_request(&self) -> Value {
         json!({"sessionId":self.id,"cwd":self.store.0,"replayFrom":{"type":"start"}})
     }
@@ -839,6 +856,13 @@ async fn replay_on_a_child_excludes_later_parent_inputs_and_replaces_existing_ou
             )
             .await,
     );
+    f.peer
+        .wait_update(|u| {
+            u["sessionUpdate"] == "notice"
+                && u["severity"] == "warning"
+                && u["title"] == "The conversation changed elsewhere. Reload this session from the start to continue."
+        })
+        .await;
     let mut reader = Peer::connect(&f.server).await;
     reader.initialize().await;
     let mut previous = None;
@@ -932,6 +956,13 @@ async fn creator_retries_another_gateways_key_across_default_branches() {
         let retry = f.send("shared").await;
         let next = f.send("next").await;
         assert_eq!(f.peer.accepted(retry).await, original["messageId"]);
+        let next = if moved {
+            f.changed(next).await;
+            f.reload().await;
+            f.send("next").await
+        } else {
+            next
+        };
         let new = f.peer.accepted(next).await;
         f.peer.ended_after_message(&new).await;
         let inputs = f.inputs("main", 1).await;
@@ -1241,6 +1272,11 @@ async fn cross_connection(before: bool) {
                 .await,
         );
     }
+    if before {
+        let stale = f.send("cross").await;
+        f.changed(stale).await;
+        f.reload().await;
+    }
     let mut other = Peer::connect(&f.server).await;
     other.initialize().await;
     other
@@ -1261,6 +1297,13 @@ async fn cross_connection(before: bool) {
     release.send(()).unwrap();
     let answer = f.peer.accepted(k).await;
     assert_eq!(answer, original["messageId"]);
+    let l = if before {
+        l
+    } else {
+        f.changed(l).await;
+        f.reload().await;
+        f.send("later").await
+    };
     let later = f.peer.accepted(l).await;
     f.peer.ended_after_message(&later).await;
     session.idle(child).await.unwrap();
@@ -1896,7 +1939,7 @@ async fn return_to_running_branch(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
+async fn cancelled_retry_does_not_stop_a_later_release_after_a_switch() {
     for redirect in [false, true] {
         let mut f = Fixture::start().await;
         let session = f.session();
@@ -1931,6 +1974,9 @@ async fn cancelled_retry_does_not_stop_a_later_release_after_a_redirect() {
         release.send(()).unwrap();
         assert_eq!(f.peer.accepted(pending).await, shared["messageId"]);
         if let Some(branch) = child {
+            let rejected = f.send("next").await;
+            f.changed(rejected).await;
+            f.reload().await;
             f.peer.ok("session/prompt", prompt(&f.id, "next")).await;
             f.call().await.send(Ok(())).expect("new branch stopped");
             session.idle(&branch).await.unwrap();
@@ -1979,6 +2025,9 @@ async fn cancelled_retry_on_another_branch_does_not_stop_the_child() {
                 .rpc("session.branch_set_default", target(&child))
                 .await,
         );
+        other.wait_update(|u| u["sessionUpdate"] == "notice").await;
+        other.ok("session/resume", f.replay_request()).await;
+        other.updates.clear();
         let shared = other.ok("session/prompt", prompt(&f.id, "shared")).await;
         let work = f.call().await;
         leave_running_branch(&mut f, &mut other, &mut native, "main").await;

@@ -196,6 +196,53 @@ async fn open_with_history(restored: bool, id: &str, history: Value) -> (Harness
     (h, c)
 }
 impl Harness {
+    async fn view_notice(&mut self) {
+        loop {
+            let frame = self.frame().await;
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            if frame["params"]["update"]["sessionUpdate"] == "notice" {
+                assert_eq!(frame["params"]["update"]["severity"], "warning");
+                break;
+            }
+        }
+    }
+
+    async fn changed(&mut self, id: u64) {
+        let reply = self.answer(id).await;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"code":"conversation_changed","sessionId":"session"})
+        );
+    }
+
+    async fn reload(&mut self, c: &mut Controls, branch: &str, through: u64) {
+        self.request(
+            99,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}}),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":through}))
+            .await;
+        let mut tree = json!({"defaultBranchId":branch,"branches":[
+            {"branchId":"main","head":through,"state":"open"}
+        ]});
+        if branch != "main" {
+            tree["branches"].as_array_mut().unwrap().push(json!({
+                "branchId":branch,"head":through,"state":"open","parentBranchId":"main","branchPoint":1
+            }));
+        }
+        c.answer("session.branches", tree.clone()).await;
+        if branch != "main" {
+            c.answer("session.history", page(through, json!([]))).await;
+            c.answer("session.history", page(1, json!([]))).await;
+        }
+        c.answer("session.history", page(through, json!([]))).await;
+        c.answer("session.branches", tree).await;
+        assert!(self.answer(99).await["result"].is_object());
+    }
+
     async fn prompt(&mut self, id: u64, key: &str) {
         self.request(id,"session/prompt",json!({"sessionId":"session","idempotencyKey":key,"prompt":[{"type":"text","text":"hello"}]})).await;
     }
@@ -257,7 +304,7 @@ async fn release_before_submit_reply_wins_request_cancellation_and_stop_without_
 }
 
 #[tokio::test]
-async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
+async fn default_switch_requires_replay_and_close_failure_unblocks_prompts() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "key").await;
     c.unseen().await;
@@ -265,6 +312,10 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
     c.reject(&submit, "branch_not_default");
     c.directory("other").await;
     c.switched("other").await;
+    h.view_notice().await;
+    h.changed(3).await;
+    h.reload(&mut c, "other", 8).await;
+    h.prompt(3, "key").await;
     c.unseen().await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
@@ -272,7 +323,7 @@ async fn default_switch_retries_only_once_and_close_failure_unblocks_prompts() {
         retry["params"]["submissionId"],
         submit["params"]["submissionId"]
     );
-    c.reject(&retry, "branch_not_default");
+    c.reject(&retry, "input_blocked");
     assert_eq!(h.answer(3).await["error"]["code"], -32001);
     h.request(4, "session/close", json!({"sessionId":"session"}))
         .await;
@@ -1039,15 +1090,6 @@ async fn switching_away_from_running_work_explains_the_idle_before_the_next_repl
         c.reject(&submit, "branch_not_default");
         c.directory("other").await;
         c.switched("other").await;
-        let retry = c.call("session.submit").await;
-        if refused {
-            c.reject(&retry, "input_blocked");
-        } else {
-            c.event("other", input(&retry, "new", 9));
-            c.event("other", terminal("new", 10, "applied"));
-            c.ok(&retry, inserted(&retry, input(&retry, "new", 9)));
-            c.event("other", turn("new", 11, None));
-        }
         let idle = h.state("idle").await;
         if interrupted {
             assert_eq!(idle["stopReason"], "cancelled");
@@ -1059,6 +1101,19 @@ async fn switching_away_from_running_work_explains_the_idle_before_the_next_repl
                     .unwrap()
                     .contains("default branch")
             );
+        }
+        h.view_notice().await;
+        h.changed(3).await;
+        h.reload(&mut c, "other", 8).await;
+        h.unkeyed(3, "new").await;
+        let retry = c.call("session.submit").await;
+        if refused {
+            c.reject(&retry, "input_blocked");
+        } else {
+            c.event("other", input(&retry, "new", 9));
+            c.event("other", terminal("new", 10, "applied"));
+            c.ok(&retry, inserted(&retry, input(&retry, "new", 9)));
+            c.event("other", turn("new", 11, None));
         }
         if refused {
             assert_eq!(h.answer(3).await["error"]["code"], -32001);
@@ -1214,9 +1269,12 @@ async fn ended_destination_rules_out_a_late_write_on_the_same_instance() {
     let lookup = c.call("session.input_lookup").await;
     assert!(lookup["params"].get("branchId").is_none());
     c.ok(&lookup, json!({"status":"unknown"}));
+    h.changed(3).await;
+    h.reload(&mut c, "other", 8).await;
+    h.unkeyed(3, "first").await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
-    assert_eq!(
+    assert_ne!(
         retry["params"]["submissionId"],
         first["params"]["submissionId"]
     );
@@ -3248,6 +3306,10 @@ async fn late_cancel_does_not_follow_a_release_across_a_default_branch_change() 
     c.reject(&first, "branch_not_default");
     c.directory("other").await;
     c.switched("other").await;
+    h.view_notice().await;
+    h.changed(5).await;
+    h.reload(&mut c, "other", 8).await;
+    h.unkeyed(5, "next").await;
     let retry = c.call("session.submit").await;
     let next = input(&retry, "next", 9);
     c.ok(&retry, inserted(&retry, next.clone()));
@@ -3530,6 +3592,10 @@ async fn unconfirmed_stop_retries_on_old_branch_progress_only() {
     c.reject(&redirect, "branch_not_default");
     c.directory("new").await;
     c.switched("new").await;
+    h.view_notice().await;
+    h.changed(4).await;
+    h.reload(&mut c, "new", 8).await;
+    h.unkeyed(4, "new").await;
     let submit = c.call("session.submit").await;
     c.reject(&submit, "input_blocked");
     assert!(h.answer(4).await["error"].is_object());
@@ -4003,7 +4069,7 @@ async fn prestart_cancel_allows_the_next_prompt() {
 }
 
 #[tokio::test]
-async fn failure_after_redirect_requires_an_interrupt_on_that_branch() {
+async fn failure_after_reload_requires_an_interrupt_on_that_branch() {
     for reject in [true, false] {
         let (mut h, mut c) = open(false).await;
         h.unkeyed(3, "first").await;
@@ -4011,6 +4077,10 @@ async fn failure_after_redirect_requires_an_interrupt_on_that_branch() {
         c.reject(&redirect, "branch_not_default");
         c.directory("new").await;
         c.switched("new").await;
+        h.view_notice().await;
+        h.changed(3).await;
+        h.reload(&mut c, "new", 8).await;
+        h.unkeyed(3, "first").await;
         let submit = c.call("session.submit").await;
         let event = input(&submit, "original", 9);
         c.ok(&submit, inserted(&submit, event.clone()));
@@ -4252,7 +4322,7 @@ async fn compaction_end_after_attach_expires_the_pending_stop() {
 }
 
 #[tokio::test]
-async fn compaction_end_after_redirect_expires_the_pending_stop() {
+async fn compaction_end_after_reload_expires_the_pending_stop() {
     let (mut h, mut c) = open(false).await;
     c.event("child", compacting(9));
     h.barrier(&mut c, 4).await;
@@ -4261,6 +4331,10 @@ async fn compaction_end_after_redirect_expires_the_pending_stop() {
     c.reject(&first, "branch_not_default");
     c.directory("child").await;
     c.switched("child").await;
+    h.view_notice().await;
+    h.changed(3).await;
+    h.reload(&mut c, "child", 8).await;
+    h.unkeyed(3, "held").await;
     let submit = c.call("session.submit").await;
     assert_eq!(submit["params"]["branchId"], "child");
     let other = json!({"params":{"submissionId":"other"}});
@@ -4410,11 +4484,11 @@ async fn reconnect_keeps_a_live_interrupt_through_the_first_failure() {
 }
 
 #[tokio::test]
-async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_redirect() {
+async fn cancelling_an_unannounced_compaction_skips_the_old_branch_after_reload() {
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
-    cancel_after_redirect(h, c, compact, false).await;
+    cancel_after_reload(h, c, compact, false).await;
 }
 
 #[tokio::test]
@@ -4422,7 +4496,7 @@ async fn cancellation_after_compaction_leaves_a_new_turn_on_the_old_branch_runni
     let (mut h, mut c) = open(false).await;
     h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
-    cancel_after_redirect(h, c, compact, true).await;
+    cancel_after_reload(h, c, compact, true).await;
 }
 
 #[tokio::test]
@@ -4435,7 +4509,7 @@ async fn cancellation_after_compaction_does_not_follow_a_branch_switch() {
     h.answer(3).await;
     c.event("main", compacted(11, 10, "completed"));
     h.barrier(&mut c, 5).await;
-    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    let retry = reload_during_compaction(&mut h, &mut c).await;
     h.cancel().await;
     let stop = c.stop_submission().await;
     assert_eq!(
@@ -4455,21 +4529,25 @@ async fn cancellation_after_compaction_does_not_follow_a_branch_switch() {
     h.finish().await;
 }
 
-async fn redirect_during_compaction(h: &mut Harness, c: &mut Controls) -> Value {
+async fn reload_during_compaction(h: &mut Harness, c: &mut Controls) -> Value {
     h.unkeyed(4, "next").await;
     let redirect = c.call("session.submit").await;
     c.reject(&redirect, "branch_not_default");
     c.directory("other").await;
     c.switched("other").await;
+    h.view_notice().await;
+    h.changed(4).await;
+    h.reload(c, "other", 8).await;
+    h.unkeyed(4, "next").await;
     let retry = c.call("session.submit").await;
     assert_eq!(retry["params"]["branchId"], "other");
     retry
 }
 
-async fn cancel_after_redirect(mut h: Harness, mut c: Controls, compact: Value, completed: bool) {
+async fn cancel_after_reload(mut h: Harness, mut c: Controls, compact: Value, completed: bool) {
     h.answer(3).await;
     h.state("running").await;
-    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    let retry = reload_during_compaction(&mut h, &mut c).await;
     if completed {
         c.event("main", compacting(10));
         c.event("main", compacted(11, 10, "completed"));
@@ -5214,7 +5292,7 @@ async fn none_after_in_flight_binding_recovers_on_disconnect_and_repeat_cancel()
 }
 
 #[tokio::test]
-async fn redirect_cancel_reuses_the_unwritten_key_without_stopping() {
+async fn cancelled_switch_reuses_the_unwritten_key_without_stopping() {
     let (mut h, mut c) = open(false).await;
     h.prompt(3, "redirect-key").await;
     c.unseen().await;
@@ -5228,14 +5306,17 @@ async fn redirect_cancel_reuses_the_unwritten_key_without_stopping() {
         json!({"defaultBranchId":"child","branches":[]}),
     )
     .await;
+    c.switched("child").await;
     assert_eq!(h.answer(3).await["error"]["code"], -32800);
 
+    h.view_notice().await;
+    h.reload(&mut c, "child", 8).await;
     h.prompt(4, "redirect-key").await;
     c.unseen().await;
     let fresh = c.call("session.submit").await;
     assert_eq!(fresh["params"]["submissionId"], sid);
     let event = input(&fresh, "resent", 9);
-    c.ok(&fresh, receipt("main", event, "released"));
+    c.ok(&fresh, receipt("child", event, "released"));
     assert_eq!(h.answer(4).await["result"]["messageId"], "resent");
     h.finish().await;
 }

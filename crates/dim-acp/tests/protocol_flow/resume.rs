@@ -48,6 +48,20 @@ pub(super) async fn begin(h: &mut Harness, c: &mut Controls, id: u64) -> Value {
     page
 }
 
+pub(super) async fn reload_warning(h: &mut Harness) {
+    check_reload_warning(&update(h, "notice").await);
+}
+
+fn check_reload_warning(warning: &Value) {
+    assert_eq!(warning["severity"], "warning");
+    assert!(
+        warning["title"]
+            .as_str()
+            .unwrap()
+            .contains("Reload this session")
+    );
+}
+
 async fn update(h: &mut Harness, kind: &str) -> Value {
     let f = h.frame().await;
     assert_eq!(f["params"]["update"]["sessionUpdate"], kind, "{f}");
@@ -1160,6 +1174,7 @@ async fn overflowing_a_live_switch_refreshes_state_and_rechecks_queued_inputs() 
     let running = update(&mut h, "state_update").await;
     assert_eq!(running["state"], "running");
     assert_eq!(update(&mut h, "user_message").await["messageId"], "live");
+    reload_warning(&mut h).await;
     for _ in 0..2 {
         let check = c.call("session.input_lookup").await;
         let index = queued
@@ -1213,6 +1228,7 @@ async fn a_switch_over_the_byte_budget_uses_the_fresh_snapshot_cutoff() {
     .await;
     c.directory("child").await;
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    reload_warning(&mut h).await;
     h.cancel().await;
     let stop = c.call("session.stop").await;
     assert_eq!(stop["params"]["branchId"], "child");
@@ -1517,6 +1533,7 @@ async fn failed_close_follows_the_last_default_announced_during_shutdown() {
     );
     c.directory("child").await;
     h.state("running").await;
+    reload_warning(&mut h).await;
     c.event("main", message("wrong", 11));
     c.event("main", terminal("wrong", 12, "applied"));
     c.event("child", message("right", 4));
@@ -1954,6 +1971,7 @@ async fn switching_branches_discards_live_image_reads_from_the_previous_view() {
     .await;
     c.directory("child").await;
     h.state("running").await;
+    reload_warning(&mut h).await;
     c.reject(&old, "storage_failed");
     c.event("child", image("child-image", 4));
     c.event("child", terminal("child-image", 5, "applied"));
@@ -2077,6 +2095,7 @@ async fn failed_close_rechecks_a_switch_that_started_before_shutdown() {
         c.ok(&read,json!({"branchId":current,"through":12,"turn":{"turnId":"live","sequence":12,"ended":false}}));
         c.directory(current).await;
         assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        reload_warning(&mut h).await;
         c.event(current, message("right", 13));
         c.event(current, terminal("right", 14, "applied"));
         assert_eq!(update(&mut h, "user_message").await["messageId"], "right");
@@ -4177,6 +4196,7 @@ async fn change_after_directory_in_first_page() {
         c.directory("child").await;
         assert_eq!(h.state("idle").await["stopReason"], "error");
         h.state("running").await;
+        reload_warning(&mut h).await;
         c.event("child", delta(9, "text", "from-child"));
         assert_eq!(
             update(&mut h, "agent_message_chunk").await["content"]["text"],
@@ -4774,6 +4794,9 @@ async fn recovery_does_not_reuse_an_old_compaction_acceptance() {
         } else {
             c.event("main", changed("child", 10));
             c.switched("child").await;
+            h.unkeyed(4, "/compact").await;
+            h.changed(4).await;
+            h.reload(&mut c, "child", 8).await;
         }
         h.unkeyed(4, "/compact").await;
         let compact = c.call("session.context.compact").await;
@@ -5733,6 +5756,7 @@ async fn branch_switch_cancels_open_compaction_and_announces_target_compaction()
     assert_eq!(target["compactionId"], r#"["compaction","child",5]"#);
     assert_eq!(target["status"], "in_progress");
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    reload_warning(&mut h).await;
     c.event("main", changed("main", 12));
     c.answer(
         "session.turn.get",
@@ -5767,6 +5791,7 @@ async fn returning_to_still_compacting_branch_does_not_reannounce_cancelled_comp
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(update(&mut h, "state_update").await["state"], "idle");
 
+    reload_warning(&mut h).await;
     c.event("main", changed("main", 12));
     c.answer(
         "session.turn.get",
@@ -5832,6 +5857,7 @@ async fn branch_switch_preserves_buffered_compaction_outcomes() {
         let idle = update(&mut h, "state_update").await;
         assert_eq!(idle["state"], "idle", "{idle}");
         assert_eq!(idle["stopReason"], stop_reason, "{idle}");
+        reload_warning(&mut h).await;
         h.request(4, "session/list", json!({})).await;
         c.answer("session.list", json!([])).await;
         assert_eq!(h.frame().await["id"], 4);
@@ -6476,6 +6502,11 @@ async fn v2_available_commands_update_defers_during_replay_switch_and_reconnect(
         json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}}),
     )
     .await;
+    h.request(5, "session/fork", json!({"sessionId":"session","cwd":cwd}))
+        .await;
+    let busy = h.frame().await;
+    assert_eq!(busy["id"], 5, "{busy}");
+    assert_eq!(busy["error"]["data"]["code"], "session_busy", "{busy}");
     c.answer("session.permission.get", policy("workspace-write"))
         .await;
     c.answer("provider.models.query", models.clone()).await;
@@ -6496,6 +6527,7 @@ async fn v2_available_commands_update_defers_during_replay_switch_and_reconnect(
         .await;
     c.directory("child").await;
     update(&mut h, "config_option_update").await;
+    reload_warning(&mut h).await;
     let after_switch = update(&mut h, "available_commands_update").await;
     assert!(command_names(&after_switch).contains(&"usage"));
 
@@ -7344,6 +7376,7 @@ async fn v2_fork_reconciles_default_branch_switch_during_mcp_bind() {
         .find(|o| o["configId"] == "model")
         .unwrap();
     assert_eq!(model["currentValue"], "plain/beta");
+    reload_warning(&mut h).await;
     let commands = update(&mut h, "available_commands_update").await;
     assert!(!command_names(&commands).contains(&"usage"));
     h.request(3, "session/list", json!({})).await;
@@ -8489,6 +8522,33 @@ async fn ownership_cancel_tracks_received_turns_while_the_destination_is_loading
 }
 
 #[tokio::test]
+async fn ownership_rejection_allows_immediate_replay_after_a_switch() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", changed("child", 9));
+    let read = c.call("session.turn.get").await;
+    h.unkeyed(3, "follow up").await;
+    h.barrier(&mut c, 4).await;
+    h.unkeyed(6, "/goal").await;
+    h.cancel_request(6).await;
+    assert_eq!(h.answer(6).await["error"]["code"], -32800);
+    c.ok(&read, json!({"branchId":"child","through":8,"turn":null}));
+    c.answer("session.history", page(8, json!([]))).await;
+    c.directory("child").await;
+    reload_warning(&mut h).await;
+    h.changed(3).await;
+    h.reload(&mut c, "child", 8).await;
+    h.unkeyed(7, "follow up").await;
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["branchId"], "child");
+    c.ok(
+        &submit,
+        receipt("child", input(&submit, "accepted", 9), "released"),
+    );
+    assert_eq!(h.answer(7).await["result"]["messageId"], "accepted");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn recovery_target_cancels_a_released_input_once_without_new_events() {
     let (mut h, mut c) = open(false).await;
     let sid = release_before_start(&mut h, &mut c).await;
@@ -8545,6 +8605,94 @@ async fn cancel_buffered_compaction(previous: impl IntoIterator<Item = Value>) {
     }
     assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
     c.event("main", compacted(14, 13, "cancelled"));
+    h.barrier(&mut c, 7).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_target_keeps_the_view_after_an_offline_round_trip() {
+    let (mut h, mut c) = open(false).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[
+            {"branchId":"main","head":10,"state":"open"},
+            {"branchId":"child","head":8,"state":"open"}
+        ]}),
+    )
+    .await;
+    c.answer(
+        "session.history",
+        page(10, json!([changed("child", 9), changed("main", 10)])),
+    )
+    .await;
+    h.unkeyed(3, "follow up").await;
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["branchId"], "main");
+    c.ok(
+        &submit,
+        receipt("main", input(&submit, "accepted", 11), "released"),
+    );
+    loop {
+        let frame = h.frame().await;
+        if frame["method"] != "session/update" {
+            assert_eq!(frame["id"], 3, "{frame}");
+            assert_eq!(frame["result"]["messageId"], "accepted");
+            break;
+        }
+        assert_ne!(
+            frame["params"]["update"]["sessionUpdate"], "notice",
+            "{frame}"
+        );
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_target_settles_a_rejected_write_while_directory_reads_fail() {
+    let (mut h, mut c) = open(false).await;
+    h.prompt(3, "retry").await;
+    c.unseen().await;
+    let submit = c.call("session.submit").await;
+    c.reject(&submit, "branch_not_default");
+    for _ in 0..2 {
+        let read = c.call("session.branches").await;
+        c.reject(&read, "storage_failed");
+    }
+    let retry = c.call("session.branches").await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let failed = h.answer(3).await;
+    assert_eq!(
+        failed["error"]["data"]["nativeAppError"], "storage_failed",
+        "{failed}"
+    );
+    assert!(h.answer(4).await["result"].is_object());
+    c.ok(
+        &retry,
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":8,"state":"open"}]}),
+    );
+    c.switched("main").await;
+    reload_warning(&mut h).await;
+    h.unkeyed(5, "still stale").await;
+    let stale = h.frame().await;
+    assert_eq!(stale["id"], 5, "{stale}");
+    assert_eq!(stale["error"]["data"]["code"], "conversation_changed");
+    h.reload(&mut c, "main", 8).await;
+    h.prompt(6, "retry").await;
+    c.unseen().await;
+    let fresh = c.call("session.submit").await;
+    assert_eq!(
+        fresh["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    c.ok(
+        &fresh,
+        receipt("main", input(&fresh, "accepted", 9), "released"),
+    );
+    assert_eq!(h.answer(6).await["result"]["messageId"], "accepted");
     h.barrier(&mut c, 7).await;
     h.finish().await;
 }

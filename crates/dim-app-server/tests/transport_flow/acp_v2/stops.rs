@@ -2153,7 +2153,7 @@ async fn two_queued_cancel_during_reconnect_stops_consumed_opener() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn redirect_cancel_reuses_the_unwritten_key_on_the_new_branch() {
+async fn cancelled_switch_reuses_the_unwritten_key_on_the_new_branch() {
     let mut f = Fixture::start().await;
     let session = f.session();
     let mut native = Client::new_version(&f.server, false, 3).await;
@@ -2198,6 +2198,9 @@ async fn redirect_cancel_reuses_the_unwritten_key_on_the_new_branch() {
     );
     assert_eq!(f.peer.reply(first).await["error"]["code"], -32800);
 
+    let stale = f.send("redirect-key").await;
+    f.changed(stale).await;
+    f.reload().await;
     let again = f.send("redirect-key").await;
     let (new, send_new) = relay.next("session.submit").await;
     assert_eq!(new["params"]["branchId"], child);

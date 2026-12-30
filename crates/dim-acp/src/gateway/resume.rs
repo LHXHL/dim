@@ -108,6 +108,7 @@ impl Pending {
             EventContent::BranchDefault(change) if notice.branch_id == ROOT_BRANCH_ID => {
                 if seq > s.v2.default_through {
                     s.v2.default_through = seq;
+                    s.v2.observe_default(&change.branch);
                     s.v2.destination = Some(Destination::new(change.branch.clone()));
                 }
                 return Ok(true);
@@ -570,6 +571,7 @@ impl prompts::State {
             if notice.event.sequence > self.default_through
                 && let EventContent::BranchDefault(change) = notice.event.content
             {
+                self.observe_default(&change.branch);
                 self.destination = Some(Destination::new(change.branch));
             }
         } else if matches!(event["type"].as_str(), Some("turn" | "context"))
@@ -577,6 +579,7 @@ impl prompts::State {
         {
             next.observe(&decode_event(method, params)?);
         }
+        let switch = self.switching.as_mut().unwrap();
         if !switch.reconnecting()
             && matches!(
                 (event["type"].as_str(), event["name"].as_str()),
@@ -671,6 +674,7 @@ impl Session {
             self.v2
                 .discard_compaction_stop(&self.projection.branch, |id| id.is_none());
         }
+        self.v2.observe_default(&session.projection.branch);
         self.v2.reconcile(&session.v2);
         self.v2.compaction_ended.extend(session.v2.compaction_ended);
         self.v2.activity = session.v2.activity;
@@ -2120,6 +2124,9 @@ impl Gateway {
     }
     pub(super) fn begin_switch(&mut self, id: String, branch: Option<String>) {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            if let Some(branch) = &branch {
+                s.v2.observe_default(branch);
+            }
             if let Some(switch) = &mut s.v2.switching {
                 switch.refresh |= switch.reconnect.take().is_some();
             }
@@ -2317,7 +2324,7 @@ impl Gateway {
                             .as_ref()
                             .is_none_or(|data| data["code"] != "daemon_unavailable")
                     {
-                        s.v2.fail_after_fork(error)?;
+                        s.v2.fail_switch(error)?;
                     }
                     self.sync(id, None, true);
                     return Ok(());
@@ -2586,6 +2593,11 @@ impl Gateway {
                 s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
             {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
+            }
+            if s.removal.is_none()
+                && let Some(notice) = s.v2.view_notice()
+            {
+                s.send_update(&self.cx, &self.outbox, &id, notice)?;
             }
             if reload_images {
                 for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
@@ -3232,6 +3244,7 @@ impl Gateway {
                     if !pending.replay {
                         session.v2.tools.discard_snapshot_results();
                     }
+                    session.v2.bind_view(&session.projection.branch);
                     session.client_has_usage = true;
                     session.usage_scope = self
                         .declarations
@@ -3248,6 +3261,11 @@ impl Gateway {
             }
         };
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            if pending.replay {
+                s.v2.bind_view(&s.projection.branch);
+            } else if let Some(notice) = s.v2.view_notice() {
+                s.send_update(&self.cx, &self.outbox, &id, notice)?;
+            }
             for update in resets.into_iter().chain(moved_idle).chain(updates) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
@@ -3356,6 +3374,17 @@ impl Gateway {
         };
         if self.sessions.len() + self.resumes.len() + self.creating >= 128 {
             return reply.respond_with_error(busy());
+        }
+        if fork_turn.is_none()
+            && let Some(Slot::Ready(s)) = self.sessions.get(args.session_id.0.as_ref())
+        {
+            if s.v2.switching.is_some() {
+                return reply.respond_with_error(busy());
+            }
+            if s.v2.viewed().is_none() {
+                return reply
+                    .respond_with_error(prompts::conversation_changed(args.session_id.0.as_ref()));
+            }
         }
         self.creating += 1;
         let rpc = self.rpc.clone();
@@ -3557,6 +3586,7 @@ impl Gateway {
                     session.usage_scope = Some(scope);
                 }
                 let commands = crate::commands::v2_commands(&session.config);
+                session.v2.bind_view(&session.projection.branch);
                 session.v2.available_commands = commands.clone();
                 let meta = crate::lody::model_capabilities_v2(
                     &session.config,

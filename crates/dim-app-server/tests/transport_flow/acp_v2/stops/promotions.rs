@@ -741,6 +741,9 @@ async fn close_after_promotion(offline: bool, open_turn: bool) {
         assert_eq!(f.peer.accepted(req).await, promoted);
     }
     f.peer.updates.clear();
+    let stale = f.send("/usage help").await;
+    f.changed(stale).await;
+    f.reload().await;
     let barrier = f.send("/usage help").await;
     f.peer.accepted(barrier).await;
     f.peer

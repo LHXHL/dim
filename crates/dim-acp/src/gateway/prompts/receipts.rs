@@ -148,7 +148,6 @@ pub(super) async fn submit(
     branch: &str,
     user: UserInput,
     sent: &OnceLock<bool>,
-    redirected: bool,
 ) -> Result<Delivery, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -193,18 +192,7 @@ pub(super) async fn submit(
                 )
             }) =>
         {
-            if !redirected {
-                let args = encode_native(SessionId { session_id: id })?;
-                let tree = rpc
-                    .typed::<dim_client::wire::BranchDirectory>("session.branches", args)
-                    .await;
-                if let Ok(tree) = tree
-                    && let Some(next) = tree.default_branch_id
-                {
-                    return Ok(Delivery::Redirect(next));
-                }
-            }
-            Ok(Delivery::Rejected(e))
+            Ok(Delivery::Changed)
         }
         Err(_) => lookup_after_reload(rpc, id, sid).await,
     }
