@@ -1271,23 +1271,45 @@ fn across_branches_preserves_positional_submit_text() {
 
 #[tokio::test]
 async fn across_branches_retry_releases_publication_wait_on_reload() {
-    interrupt_pending_submission("session.submit", Some("submission_unknown")).await;
+    interrupt_pending_submission(
+        "session.submit",
+        Interruption::ReloadDuringPublication("submission_unknown"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn across_branches_retry_releases_search_on_reload() {
+    interrupt_pending_submission("session.submit", Interruption::ReloadDuringSearch).await;
 }
 
 #[tokio::test]
 async fn across_branches_lookup_releases_publication_wait_on_reload() {
-    interrupt_pending_submission("session.input_lookup", Some("service_reloading")).await;
+    interrupt_pending_submission(
+        "session.input_lookup",
+        Interruption::ReloadDuringPublication("service_reloading"),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn across_branches_disconnect_releases_publication_wait_before_reload() {
-    interrupt_pending_submission("session.submit", None).await;
-    interrupt_pending_submission("session.input_lookup", None).await;
+    interrupt_pending_submission("session.submit", Interruption::Disconnect).await;
+    interrupt_pending_submission("session.input_lookup", Interruption::Disconnect).await;
 }
 
-async fn interrupt_pending_submission(method: &str, expected_error: Option<&str>) {
+enum Interruption {
+    ReloadDuringSearch,
+    ReloadDuringPublication(&'static str),
+    Disconnect,
+}
+
+async fn interrupt_pending_submission(method: &str, interruption: Interruption) {
     let store = super::deletion::Store::new();
-    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let probe = Arc::new(dim_app_server::SubmissionProbe::default());
+    let mut config = store.config();
+    config.submission_probe = Some(probe.clone());
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config).await;
     let mut writer = Client::new_version(&server, false, 3).await;
     let mut reader = Client::new_version(&server, false, 3).await;
     let (id, session) = create_session(&mut writer, &agent).await;
@@ -1314,7 +1336,17 @@ async fn interrupt_pending_submission(method: &str, expected_error: Option<&str>
     } else {
         lookup(key)
     };
+    probe.hold_search.store(true, Ordering::SeqCst);
     let waiting = reader.send(method, params).await;
+    settled("the reader is searching", probe.searching.notified()).await;
+    if !matches!(interruption, Interruption::ReloadDuringSearch) {
+        probe.resume.notify_one();
+        settled(
+            "the reader found the unpublished submission",
+            probe.matched.notified(),
+        )
+        .await;
+    }
     let miss = reader
         .rpc(
             "session.input_lookup",
@@ -1323,6 +1355,11 @@ async fn interrupt_pending_submission(method: &str, expected_error: Option<&str>
         .await;
     assert_eq!(miss["result"]["status"], "unknown", "{miss}");
     assert_eq!(server.uses(&id), uses + 1);
+    let expected_error = match interruption {
+        Interruption::ReloadDuringSearch => Some("operation_interrupted"),
+        Interruption::ReloadDuringPublication(error) => Some(error),
+        Interruption::Disconnect => None,
+    };
     if let Some(error) = expected_error {
         tokio::time::timeout(deadline, server.restart("Rpc"))
             .await
