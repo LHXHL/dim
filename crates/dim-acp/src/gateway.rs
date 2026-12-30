@@ -542,11 +542,15 @@ fn model_failure(outcome: &ModelOutputOutcome) -> Option<(&str, FailureReason)> 
     Some((error.as_str(), reason))
 }
 impl Prompt {
+    fn tracks_goal_run(&self, rpc: &Rpc) -> bool {
+        self.goal.as_ref().is_some_and(|run| run.driving) && rpc.supports("session.goal.get.run")
+    }
+
     fn goal_lookup(&self, rpc: &Rpc) -> Option<u64> {
         self.goal
             .as_ref()?
-            .driving_sequence()
-            .filter(|_| rpc.supports("session.goal.get.run"))
+            .sequence
+            .filter(|_| self.tracks_goal_run(rpc))
     }
 
     fn accepted(&mut self, mut input: String, projection: &mut Projection) -> Option<PromptResult> {
@@ -4331,8 +4335,7 @@ impl Gateway {
                                 session.projection.turn = current_turn.clone();
                                 session.goal.dirty = run.sequence.unwrap_or_default();
                                 session.goal.retry = prepared.goal.is_none()
-                                    && !(run.driving_sequence().is_some()
-                                        && self.rpc.supports("session.goal.get.run"));
+                                    && !(run.driving && self.rpc.supports("session.goal.get.run"));
                             } else {
                                 prompt.recovered = true;
                             }
@@ -5482,13 +5485,17 @@ impl Gateway {
             self.outbox
                 .suggestion(&self.cx, &notice.session_id, &turn, None)?;
         }
+        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
+        session
+            .goal
+            .event(&notice.event, run, session.projection.turn.as_deref());
         let mut finish = None;
         if let Some(prompt) = &mut session.prompt {
             prompt.model.event(&notice.event.content, None);
             match &notice.event.content {
                 EventContent::TurnEnd(data) if prompt.goal.is_some() => {
                     let failure = prompt.model.failure(&data.turn_id, &data.outcome);
-                    if self.rpc.supports("session.goal.get.run") {
+                    if prompt.tracks_goal_run(&self.rpc) {
                         prompt.ended.insert(
                             data.turn_id.clone(),
                             EndedTurn {
@@ -5496,11 +5503,7 @@ impl Gateway {
                                 failure,
                             },
                         );
-                    } else if prompt
-                        .goal
-                        .as_ref()
-                        .is_some_and(|run| run.accepts_end(&data.turn_id))
-                    {
+                    } else {
                         prompt.terminal = Some(prompt_outcome(false, &data.outcome, failure));
                     }
                 }
@@ -5567,10 +5570,6 @@ impl Gateway {
                 _ => {}
             }
         }
-        let run = session.prompt.as_mut().and_then(|p| p.goal.as_mut());
-        session
-            .goal
-            .event(&notice.event, run, session.projection.turn.as_deref());
         if matches!(&notice.event.content, EventContent::PermissionChanged(_)) {
             session.config.event(&notice.event);
             session.policy_revision += 1;

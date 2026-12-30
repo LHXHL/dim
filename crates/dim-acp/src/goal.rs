@@ -29,7 +29,7 @@ pub(crate) struct Run {
     pub paused: Option<u64>,
     stopped: Option<Option<String>>,
     pub recovered: bool,
-    driving: bool,
+    pub driving: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,10 +72,6 @@ impl Run {
             driving,
             ..Self::default()
         }
-    }
-
-    pub fn driving_sequence(&self) -> Option<u64> {
-        self.sequence.filter(|_| self.driving)
     }
 
     pub fn accept(&mut self, sequence: u64) {
@@ -160,13 +156,6 @@ impl Run {
         .then_some(Cancel::Finish(self.recovered || !self.inputs.is_empty()))
     }
 
-    pub fn accepts_end(&self, turn: &str) -> bool {
-        self.turn
-            .as_deref()
-            .or_else(|| self.ended.as_ref().map(|(id, _)| id.as_str()))
-            .is_none_or(|id| id == turn)
-    }
-
     pub fn suggestion_turn(self) -> Option<String> {
         let (turn, trigger) = self.ended?;
         if let Some(observation) = self.observation
@@ -243,7 +232,7 @@ impl State {
             }
             (EventContent::TurnEnd(data), Some(run)) => {
                 run.ended = None;
-                if let Some(turn) = run.turn.take_if(|id| *id == data.turn_id)
+                if let Some(turn) = run.turn.take().filter(|id| *id == data.turn_id)
                     && let Some((trigger, _)) =
                         run.inputs.values().find(|(_, s)| *s == Input::Consumed)
                 {
