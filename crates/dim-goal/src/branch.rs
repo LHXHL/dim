@@ -9,8 +9,8 @@ use dim_agent_runtime::{
     TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
-    AgentEvent, BranchSource, EventDraft, EventKind, ExecStatus, GoalRead, InputBlock,
-    InputMessageData, InterruptScope, TurnEndData, TurnOutcome,
+    AgentEvent, BranchSource, EventDraft, EventKind, ExecStatus, GoalRead, GoalRun, GoalRunRead,
+    InputBlock, InputMessageData, InterruptScope, TurnEndData, TurnOutcome,
 };
 use rutis::Ctx;
 use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -243,8 +243,29 @@ impl std::fmt::Display for GoalLineFailure {
 #[rutis::service]
 impl GoalLine {
     pub async fn read(&self) -> Result<GoalRead, GoalLineFailure> {
-        self.owner.current().await.map_err(GoalLineFailure::of)
+        self.owner
+            .current(|_, read| read)
+            .await
+            .map_err(GoalLineFailure::of)
     }
+
+    pub async fn read_run(&self, sequence: u64) -> Result<GoalRunRead, GoalLineFailure> {
+        let (current, start, cached) = self
+            .owner
+            .current(|state, read| (read, state.start, state.runs.cached(sequence)))
+            .await?;
+        let run = match cached {
+            Some(run) => Some(run),
+            None => {
+                crate::read::history(&current, start, sequence, &|query| {
+                    Box::pin(self.owner.timeline.query(query))
+                })
+                .await?
+            }
+        };
+        Ok(GoalRunRead { current, run })
+    }
+
     pub async fn change(&self, change: Change) -> Result<u64, GoalLineFailure> {
         self.owner.change(change).await
     }
@@ -436,7 +457,7 @@ impl DynPlugin for GoalBranch {
                     }),
                     Arc::new(move |event| {
                         let owner = consuming.clone();
-                        Box::pin(async move { owner.ingest(&event, true) })
+                        Box::pin(async move { owner.ingest(&event).await })
                     }),
                 )
                 .await?;
@@ -498,6 +519,7 @@ impl Answers {
 #[derive(Default)]
 struct State {
     fold: Fold,
+    runs: recovery::Runs,
     source_through: u64,
     decisions: CancellationToken,
     decision_tasks: TaskTracker,
@@ -772,7 +794,12 @@ impl Owner {
                 };
                 break events;
             };
-            let sequence = events[1].sequence;
+            let sequence = events
+                .iter()
+                .rev()
+                .find(|event| matches!(event.kind, EventKind::InputMessage(_)))
+                .expect("the change trigger")
+                .sequence;
             let mut lock = self.state.lock().unwrap();
             lock.recorded = lock.recorded.max(sequence);
             lock.written.insert(sequence);
@@ -957,12 +984,15 @@ impl Owner {
             .map_err(AgentError::from)
     }
 
-    pub(super) async fn current(&self) -> Result<GoalRead, AgentError> {
+    async fn current<T>(
+        &self,
+        snapshot: impl FnOnce(&State, GoalRead) -> T,
+    ) -> Result<T, AgentError> {
         if self.stopped() {
             return Err(AgentError::Closed(self.branch_id.clone()));
         }
         self.await_fold().await?;
-        let through = self.timeline.committed();
+        let mut through = self.timeline.committed();
         let mut write_status = self.write_status.subscribe();
         loop {
             if let Some(error) = self
@@ -976,10 +1006,14 @@ impl Owner {
             }
             write_status.borrow_and_update().clone()?;
             if self.dispatcher.sequence() >= through {
-                return Ok(crate::read::view(
-                    &self.branch_id,
-                    through,
-                    &self.state.lock().unwrap().fold,
+                let state = self.state.lock().unwrap();
+                if state.source_through > through {
+                    through = self.timeline.committed();
+                    continue;
+                }
+                return Ok(snapshot(
+                    &state,
+                    crate::read::view(&self.branch_id, through, &state.fold),
                 ));
             }
             tokio::select! {
@@ -1027,6 +1061,11 @@ impl Owner {
         // Written only at `head`; `last_write` is recorded under the state
         // lock held across the write.
         let mut state = self.state.lock().unwrap();
+        if let Some(business) = &business
+            && let Some(stop) = state.runs.stop(business)?
+        {
+            drafts.insert(0, stop);
+        }
         let events = self.timeline.append_at(head, drafts)?;
         if let Some(events) = &events {
             state.last_write = events.last().expect("batch").sequence;
@@ -1239,13 +1278,14 @@ impl Owner {
         }
     }
 
-    fn ingest(self: &Arc<Self>, event: &AgentEvent, live: bool) -> Result<(), AgentError> {
+    async fn ingest(self: &Arc<Self>, event: &AgentEvent) -> Result<(), AgentError> {
         let sequence = event.sequence;
         if let EventKind::Extension(data) = &event.kind
             && data.key() == recovery::KEY
         {
             let business = recovery::BusinessState::decode(data.data().clone())?;
             let mut state = self.state.lock().unwrap();
+            state.runs.change(sequence, &business);
             business.apply(&mut state.fold);
             state.fold.state_after = sequence;
             state.fold.record_after = sequence;
@@ -1254,7 +1294,7 @@ impl Owner {
             return Ok(());
         }
         #[cfg(feature = "testing")]
-        if live {
+        {
             match &event.kind {
                 EventKind::TurnStart(_) => {
                     crate::testing::fold_turn_start(&self.session_id, &self.branch_id, sequence)
@@ -1265,8 +1305,14 @@ impl Owner {
                 _ => {}
             }
         }
+        let batch_end = if matches!(event.kind, EventKind::InputMessage(_)) {
+            self.timeline.batch_end_at(sequence).await?
+        } else {
+            sequence
+        };
         let turn_start = {
             let mut state = self.state.lock().unwrap();
+            state.runs.observe(event, batch_end);
             let turn_start = state.fold.turn_start;
             state.fold.apply(event);
             if fold::is_opening(&event.kind) {
@@ -1283,13 +1329,7 @@ impl Owner {
             turn_start
         };
         if fold::is_opening(&event.kind) {
-            self.state.lock().unwrap().start = Some(sequence);
-            if live {
-                self.decide_start(sequence);
-            }
-            return Ok(());
-        }
-        if !live {
+            self.decide_start(sequence);
             return Ok(());
         }
         match &event.kind {

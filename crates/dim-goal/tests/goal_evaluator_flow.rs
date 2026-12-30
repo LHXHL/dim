@@ -207,6 +207,12 @@ async fn pursuit_1_the_judge_is_recorded_kept_by_edit_and_a_completion_is_a_requ
     env.close().await;
 }
 
+async fn assert_evaluated_run(env: &Env) {
+    let sequence = env.wait_for("main", r#"op="set""#).await.sequence;
+    let read = env.goal("get", json!({"run":sequence})).await.unwrap();
+    assert_eq!(read["run"], json!({"status":"stopped","turnId":"work"}));
+}
+
 #[tokio::test]
 async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
     let env = Env::start().await;
@@ -261,6 +267,7 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
         "BLOCKED: a deploy key",
     );
     let blocked = env.wait_for("main", r#"status="blocked""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         blocked.text,
         texts::evaluated(
@@ -484,6 +491,17 @@ async fn pursuit_1_a_completion_request_creates_one_evaluator_and_continues_noth
 async fn pursuit_1_the_evaluator_done_completes_the_goal_by_the_evaluator() {
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
+    let sequence = env.wait_for("main", r#"op="set""#).await.sequence;
+    for (branch, expected) in [
+        ("main", json!({"status":"active"})),
+        (&create.branch, json!(null)),
+    ] {
+        let read = env
+            .goal("get", json!({"branchId":branch,"run":sequence}))
+            .await
+            .unwrap();
+        assert_eq!(read.get("run"), Some(&expected));
+    }
     let conclusion_sequence = write_conclusion(
         &env,
         &create.branch,
@@ -492,6 +510,7 @@ async fn pursuit_1_the_evaluator_done_completes_the_goal_by_the_evaluator() {
         "DONE: all 3 tests pass",
     );
     let completed = env.wait_for("main", r#"status="completed""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         completed.text,
         texts::evaluated(
@@ -989,6 +1008,7 @@ async fn pursuit_13_e3_an_outside_end_before_the_conclusion_fails_the_evaluation
         }),
     );
     let pause = env.wait_for("main", r#"reason="evaluation_failed""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         pause.text,
         texts::evaluated_pause(
@@ -1152,6 +1172,7 @@ async fn pursuit_2_a_continue_conclusion_writes_one_continuation_or_pauses_at_th
         "CONTINUE:\n- still missing",
     );
     let pause = env.wait_for("main", r#"reason="limit""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         pause.text,
         texts::evaluated_pause(

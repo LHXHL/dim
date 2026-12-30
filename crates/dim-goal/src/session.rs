@@ -104,9 +104,21 @@ impl DynPlugin for GoalSession {
                     Box::pin(async move {
                         if method == "session.goal.get" {
                             let id = owner.branch_of(&params)?;
-                            let read = read_goal(&owner.tree, &owner.identity, id, &cancel);
+                            let run = params
+                                .get("run")
+                                .map(|run| {
+                                    run.as_u64()
+                                        .filter(|n| {
+                                            (1..=dim_agent_types::JS_MAX_SAFE_INTEGER).contains(n)
+                                        })
+                                        .ok_or_else(|| {
+                                            RpcError::invalid("run must be a positive safe integer")
+                                        })
+                                })
+                                .transpose()?;
+                            let read = read_goal(&owner.tree, &owner.identity, id, run, &cancel);
                             return tokio::select! {
-                                result = read => reply(result?),
+                                result = read => result,
                                 _ = cancel.cancelled() => Err(RpcError::interrupted()),
                             };
                         }
@@ -204,24 +216,35 @@ async fn read_goal(
     tree: &Arc<TimelineTree>,
     identity: &Arc<SessionScope>,
     id: String,
+    run: Option<u64>,
     cancel: &CancellationToken,
-) -> Result<dim_agent_types::GoalRead, AgentError> {
+) -> Result<Value, RpcError> {
     match tree.line(id.clone()) {
-        Ok(entry) if entry.state != dim_agent_runtime::BranchDirectoryState::Open => {
-            crate::read::current(tree, &id, cancel).await
+        Ok(entry) if entry.state == dim_agent_runtime::BranchDirectoryState::Open => {
+            let (method, args) = match run {
+                Some(sequence) => ("readRun", vec![sequence.into()]),
+                None => ("read", vec![]),
+            };
+            match goal_line(identity, &id, method, args).await {
+                Err(GoalLineFailure::BranchEnded(_)) => {}
+                Err(error) => return Err(error.into_agent().into()),
+                Ok(result) => {
+                    return result.ok_or_else(|| RpcError::wire(-32603, "Missing goal read"));
+                }
+            }
         }
-        Ok(_) => match goal_line(identity, &id, "read", vec![]).await {
-            Err(GoalLineFailure::BranchEnded(_)) => crate::read::current(tree, &id, cancel).await,
-            result => result
-                .map_err(GoalLineFailure::into_agent)
-                .and_then(|read| {
-                    serde_json::from_value::<dim_agent_types::GoalRead>(read.unwrap_or_default())
-                        .map_err(|error| AgentError::fault("goalLine", error.to_string()))
-                }),
-        },
-        Err(AgentError::UnknownBranch(_)) => crate::read::current(tree, &id, cancel).await,
-        Err(error) => Err(error),
+        Ok(_) | Err(AgentError::UnknownBranch(_)) => {}
+        Err(error) => return Err(error.into()),
     }
+    let (current, start) = crate::read::current(tree, &id, cancel).await?;
+    let Some(sequence) = run else {
+        return reply(current);
+    };
+    let run = crate::read::history(&current, start, sequence, &|query| {
+        Box::pin(tree.read(id.clone(), query))
+    })
+    .await?;
+    reply(dim_agent_types::GoalRunRead { current, run })
 }
 
 async fn goal_line(

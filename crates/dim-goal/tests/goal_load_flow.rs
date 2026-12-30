@@ -120,8 +120,10 @@ async fn only_goal_business_changes_save_state() {
 #[tokio::test]
 async fn graceful_unload_saves_one_pause_and_reload_preserves_it() {
     let env = Env::start_refusing().await;
-    env.set("ship it").await;
+    let set = env.set("ship it").await;
     let env = env.restore().await;
+    let stopped = env.goal("get", json!({"run":set.sequence})).await.unwrap();
+    assert_eq!(stopped["run"], json!({"status":"stopped","turnId":null}));
     let read = env.goal("get", json!({})).await.unwrap();
     assert_eq!(
         read["goal"]["status"],
@@ -653,4 +655,169 @@ async fn old_goal_text_does_not_restore_a_target_or_write_a_migration() {
     );
     assert_eq!(states(&env).await.len(), 1);
     env.close().await;
+}
+
+#[tokio::test]
+async fn run_reads_distinguish_queued_steered_replaced_and_cleared_goals() {
+    let env = Env::start().await;
+    let prior = env.turn_start("main", "prior");
+    let queued = env.set("queued").await;
+    let pause = env.goal("pause", json!({})).await.unwrap();
+    let run = |sequence| env.goal("get", json!({"run": sequence}));
+    assert_eq!(
+        run(queued.sequence).await.unwrap()["run"],
+        json!({"status":"stopped","turnId":null})
+    );
+    let resumed = env.goal("resume", json!({})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let trigger = env.wait_for("main", r#"op="resume""#).await;
+    assert_eq!(trigger.sequence, resumed);
+    let mut pending = trigger.id;
+    for text in ["edited", "steered"] {
+        let pair = env
+            .timeline("main")
+            .append_batch(vec![
+                user(text, InputMode::Steer).into(),
+                EventKind::InputDeleted(dim_agent_types::InputDeletedData { input_id: pending })
+                    .into(),
+            ])
+            .unwrap();
+        pending = pair[0].id.clone();
+    }
+    env.consume("main", &pending);
+    let edit = env
+        .goal("edit", json!({"objective":"changed"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        run(resumed).await.unwrap()["run"],
+        json!({"status":"active"})
+    );
+    let replacement = env.goal("set", json!({"objective":"new"})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let old = run(resumed).await.unwrap();
+    let direct = env
+        .scope()
+        .line_call(dim_agent_runtime::LineCall::new(
+            "main",
+            "goalLine",
+            "readRun",
+            vec![resumed.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old, direct);
+    let typed: dim_agent_types::GoalRunRead = serde_json::from_value(direct).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), old);
+    assert_eq!(old["goal"]["objective"], "new");
+    assert_eq!(old["run"], json!({"status":"stopped","turnId":"prior"}));
+    env.end_turn("main", "prior", "completed");
+    env.turn_start("main", "new");
+    let clear = env.goal("clear", json!({})).await.unwrap();
+    let read = run(replacement).await.unwrap();
+    assert_eq!(read["run"], json!({"status":"stopped","turnId":"new"}));
+    assert_eq!(read["goal"], json!(null));
+    assert_eq!(run(resumed).await.unwrap()["run"], old["run"]);
+    for sequence in [
+        prior.sequence,
+        pause["sequence"].as_u64().unwrap(),
+        edit["sequence"].as_u64().unwrap(),
+        clear["sequence"].as_u64().unwrap(),
+        9007199254740991,
+    ] {
+        assert_eq!(run(sequence).await.unwrap().get("run"), Some(&json!(null)));
+    }
+    for invalid in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!(1.25),
+        json!("1"),
+        json!(9007199254740992u64),
+    ] {
+        let error = env.goal("get", json!({"run":invalid})).await.unwrap_err();
+        assert_eq!(error.data.unwrap().app_error, "invalid_params");
+    }
+    let stored = env.stored("main").await;
+    let stops = stored.iter().filter(|record| {
+        matches!(&record.event.kind, EventKind::Extension(data) if data.key()=="goal/run")
+    }).collect::<Vec<_>>();
+    assert_eq!(stops.len(), 3);
+    assert_eq!(stops[1].batch_end, replacement + 1);
+    assert_eq!(stops[1].event.sequence, replacement - 2);
+    env.close().await;
+}
+
+#[tokio::test]
+async fn run_without_a_stop_record_is_unknown_after_reload_even_after_another_run() {
+    for stopped in [true, false] {
+        let env = Env::start().await;
+        let mut seed = env.seed_new("legacy").await;
+        let mut legacy = input_message(
+            vec![raw(&texts::set("main", "legacy"), None, false)],
+            InputMode::Queue,
+        );
+        legacy.submission_id = Some("goal:legacy".into());
+        let earlier = seed.append("main", EventKind::InputMessage(legacy));
+        let input = seed.append("main", user("old trigger", InputMode::Queue));
+        seed.append("main", EventKind::Extension(ExtensionEvent::new("goal","state",json!({
+            "schema":"goal-state/v1","operation":"set","objective":"old","state":{"kind":"active"},
+            "judge":"model","input_id":input.id
+        })).unwrap()));
+        if stopped {
+            seed.append("main", state(None, json!({"kind":"none"})));
+        }
+        seed.finish().await;
+        let env = env.restore_seeded("legacy").await;
+        let earlier = env
+            .goal("get", json!({"run":earlier.sequence}))
+            .await
+            .unwrap();
+        assert_eq!(earlier["run"], json!({"status":"unknown"}));
+        let params = json!({"run": input.sequence});
+        let read = env.goal("get", params.clone()).await.unwrap();
+        assert_eq!(read["run"], json!({"status":"unknown"}));
+        if !stopped {
+            assert_eq!(read["goal"]["status"]["reason"], "interrupted_reload");
+        }
+        env.set("new").await;
+        assert_eq!(env.goal("get", params).await.unwrap()["run"], read["run"]);
+        env.close().await;
+    }
+}
+
+#[tokio::test]
+async fn run_stops_in_the_open_turn_before_it_ends() {
+    for action in ["pause", "stop", "complete"] {
+        let env = Env::start().await;
+        let trigger = env.set("first").await;
+        env.turn_start("main", "open");
+        env.consume("main", &trigger.id);
+        match action {
+            "pause" => {
+                env.goal("pause", json!({})).await.unwrap();
+            }
+            "stop" => {
+                env.interrupt("main");
+                env.wait_for("main", r#"reason="interrupted""#).await;
+            }
+            _ => {
+                env.tool("main", json!({"status":"completed","summary":"done"}))
+                    .await;
+            }
+        }
+        let read = env
+            .goal("get", json!({"run": trigger.sequence}))
+            .await
+            .unwrap();
+        assert_eq!(
+            read["run"],
+            json!({"status":"stopped","turnId":"open"}),
+            "{action}"
+        );
+        env.close().await;
+    }
 }

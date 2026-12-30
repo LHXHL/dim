@@ -4443,6 +4443,15 @@ export type GoalLineFailure =
   | { Framework: { message: string; plugin?: GoalLineFailure | null } }
   | { Multiple: GoalLineFailure[] }
 
+export type GoalRun =
+  | { status: "active" }
+  | { status: "stopped"; turnId?: string | null }
+  | { status: "unknown" }
+
+export type GoalRunRead = {
+  run?: GoalRun | null
+} & import('./plugin.js').GoalRead
+
 export type Judge = "model" | "evaluator"
 
 export type Change2 =
@@ -4456,6 +4465,8 @@ export type Change2 =
 export interface GoalLine {
   /** @throws {GoalLineFailureThrown} */
   read(): Promise<import('./plugin.js').GoalRead>
+  /** @throws {GoalLineFailureThrown} */
+  readRun(sequence: number | bigint): Promise<GoalRunRead>
   /** @throws {GoalLineFailureThrown} */
   change(change: Change2): Promise<number | bigint>
 }

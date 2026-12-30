@@ -792,7 +792,7 @@ async fn goal_settings_resume_unload_and_fork() {
     fixture.set_limit(1).await;
     let id = fixture.new_session(&["goal_update", "wait"]).await;
     let session = fixture.agent.get_session(&id).unwrap();
-    fixture
+    let sequence = fixture
         .goal_on(&id, "set", json!({"objective": "ship"}))
         .await
         .unwrap();
@@ -834,6 +834,15 @@ async fn goal_settings_resume_unload_and_fork() {
 
     let at = session.sequence("main").unwrap();
     let fork_id = fixture.fork_on(&id, at).await;
+    let inherited = fixture
+        .client
+        .rpc(
+            "session.goal.get",
+            json!({"sessionId":fork_id,"run":sequence}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inherited.get("run"), Some(&json!(null)));
     let forked = fixture.agent.get_session(&fork_id).unwrap();
     wait_goal(&forked, "main", r#"reason="new_branch""#).await;
     fixture.idle_on(&fork_id, "main").await;
@@ -869,6 +878,13 @@ async fn goal_settings_resume_unload_and_fork() {
     fixture.close().await;
 
     let mut fixture = Fixture::start_without_goal().await;
+    assert!(
+        !fixture
+            .client
+            .features()
+            .iter()
+            .any(|name| name == "session.goal.get.run")
+    );
     let id = fixture.new_session(&[]).await;
     let error = fixture
         .goal_on(&id, "set", json!({"objective": "x"}))

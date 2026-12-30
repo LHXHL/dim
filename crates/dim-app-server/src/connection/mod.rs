@@ -1060,7 +1060,10 @@ impl Connection {
                                                 dim_agent_runtime::PartScope::Session,
                                                 "GoalSession",
                                             ) {
-                                                features.push("session.goal");
+                                                features.extend([
+                                                    "session.goal",
+                                                    "session.goal.get.run",
+                                                ]);
                                             }
                                             features.extend([
                                                 "session.history",
