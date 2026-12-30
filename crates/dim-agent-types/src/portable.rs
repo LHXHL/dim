@@ -947,15 +947,7 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
-                if withdrawn_unapplied_inputs.contains_key(&data.input_id) {
-                    return Err(PortableArchiveError::InvalidEvent {
-                        index,
-                        reason: format!(
-                            "input/applied for `{}` cannot follow an unsettled input/withdraw",
-                            data.input_id
-                        ),
-                    });
-                }
+                withdrawn_unapplied_inputs.remove(&data.input_id);
                 applied_inputs.insert(data.input_id.clone());
                 let applied_mode = data.mode.unwrap_or_default();
                 if applied_mode != InputMode::Append && !settled_inputs.contains(&data.input_id) {

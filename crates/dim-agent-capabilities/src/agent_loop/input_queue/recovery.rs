@@ -610,14 +610,6 @@ impl InputQueue {
                     }
                     let (released, applied_at, mode) = if let Some((at, mode)) = applied.remove(&id)
                     {
-                        if let Some((withdraw, _)) = &withdraw
-                            && *withdraw < at
-                        {
-                            return Err(AgentError::fault(
-                                "InputQueue",
-                                "an input was applied after its withdrawal",
-                            ));
-                        }
                         (
                             true,
                             at,
