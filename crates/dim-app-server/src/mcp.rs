@@ -24,8 +24,9 @@ pub use config::{McpStdioTarget, SESSION_DEFAULT_TARGET};
 pub use publication::{McpApplication, McpOwner, McpPublication};
 pub use server::McpStdioPolicy;
 pub use session::{
-    McpAppCallResult, McpAppError, McpSession, McpSessionPlugin, McpSessionState, McpSourceState,
-    McpStateChanged, McpWidgetResult, install, state_changes as session_state_changes,
+    DEFAULT_MAX_INLINE_TEXT_BYTES, McpAppCallResult, McpAppError, McpSession, McpSessionPlugin,
+    McpSessionState, McpSourceState, McpStateChanged, McpWidgetResult, install,
+    state_changes as session_state_changes,
 };
 
 use crate::settings::{Settings, SettingsError, SettingsScope};
@@ -2108,6 +2109,7 @@ async fn set_project_enabled(
 pub struct McpPlugin {
     home_root: usize,
     platform_home: Option<std::path::PathBuf>,
+    max_inline_text_bytes: usize,
     settings: Key<Settings>,
     publication: Key<publication::Publication>,
     files: Key<FileStorage>,
@@ -2120,6 +2122,7 @@ impl McpPlugin {
         Ok(Self {
             home_root,
             platform_home: None,
+            max_inline_text_bytes: DEFAULT_MAX_INLINE_TEXT_BYTES,
             settings: names.key()?,
             publication: Key::of(),
             files: names.key()?,
@@ -2131,6 +2134,11 @@ impl McpPlugin {
 
     pub fn with_platform_home(mut self, home: Option<std::path::PathBuf>) -> Self {
         self.platform_home = home;
+        self
+    }
+
+    pub fn with_max_inline_text_bytes(mut self, bytes: usize) -> Self {
+        self.max_inline_text_bytes = bytes;
         self
     }
 }
@@ -2215,11 +2223,17 @@ impl DynPlugin for McpPlugin {
                 Arc::new(McpOperations::new(service.clone())),
             )?;
             ctx.provide_as::<McpService>(service)?;
+            let max_inline_text_bytes = self.max_inline_text_bytes;
             parts.register(
                 ctx,
                 dim_agent_runtime::PartScope::Session,
                 "McpSession",
-                |mount| Ok(Some(Box::new(McpSessionPlugin::new(mount.names)?))),
+                move |mount| {
+                    Ok(Some(Box::new(
+                        McpSessionPlugin::new(mount.names)?
+                            .with_max_inline_text_bytes(max_inline_text_bytes),
+                    )))
+                },
             )?;
             parts.register(
                 ctx,
@@ -2229,6 +2243,7 @@ impl DynPlugin for McpPlugin {
                     Ok(Some(Box::new(temporary::TemporaryMcp::new(
                         mount.names,
                         policy,
+                        max_inline_text_bytes,
                     )?)))
                 },
             )?;

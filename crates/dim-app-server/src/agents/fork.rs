@@ -18,25 +18,28 @@ use std::{
 
 const FACTS_PAGE: u64 = 128;
 
-pub(super) fn fork_branch(session: &Session, requested: &str) -> Result<String> {
+pub(super) fn fork_branch(session: &Session, requested: &str, at: Option<u64>) -> Result<String> {
     if requested == ROOT_BRANCH_ID {
         return Ok(ROOT_BRANCH_ID.to_owned());
     }
     let refused = || {
         AgentError::InvalidInput(
-            "only the root branch or the current default branch can be forked".into(),
+            "the fork point must be on the root or visible on the current default branch".into(),
         )
     };
     let directory = session.session_service::<TimelineTree>()?.directory();
-    let entry = directory
-        .lines
-        .iter()
-        .find(|line| line.info.id == requested)
-        .ok_or_else(refused)?;
-    if matches!(
-        entry.info.source,
-        Some(dim_agent_types::BranchSource::Tool { .. })
-    ) {
+    let is_tool = |id: &str| -> Result<bool> {
+        let entry = directory
+            .lines
+            .iter()
+            .find(|line| line.info.id == id)
+            .ok_or_else(refused)?;
+        Ok(matches!(
+            entry.info.source,
+            Some(dim_agent_types::BranchSource::Tool { .. })
+        ))
+    };
+    if is_tool(requested)? || (requested != directory.default && is_tool(&directory.default)?) {
         return Err(AgentError::InvalidInput(
             "a tool branch cannot be forked even when it is the default branch; select the root branch or a default branch the operator edited".into(),
         ));
@@ -44,11 +47,21 @@ pub(super) fn fork_branch(session: &Session, requested: &str) -> Result<String> 
     if requested == directory.default {
         return Ok(requested.to_owned());
     }
+    if let Some(at) = at
+        && branch_chain(&directory, &directory.default, 0)?
+            .iter()
+            .any(|(branch, cut)| branch == requested && at <= *cut)
+    {
+        return Ok(requested.to_owned());
+    }
     Err(refused())
 }
 
-pub(super) fn branch_chain(session: &Session, target: &str, at: u64) -> Result<Vec<(String, u64)>> {
-    let directory = session.session_service::<TimelineTree>()?.directory();
+pub(super) fn branch_chain(
+    directory: &dim_agent_runtime::BranchDirectory,
+    target: &str,
+    at: u64,
+) -> Result<Vec<(String, u64)>> {
     let mut chain = Vec::new();
     let mut current = target.to_owned();
     let mut through = at;

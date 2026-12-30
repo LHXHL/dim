@@ -183,9 +183,14 @@ pub(super) struct TemporaryMcp {
     lifecycle: Key<SessionLifecycle>,
     mcp: Key<McpSession>,
     policy: McpStdioPolicy,
+    max_inline_text_bytes: usize,
 }
 impl TemporaryMcp {
-    pub(super) fn new(names: &Names<'_>, policy: McpStdioPolicy) -> rutis::Result<Self> {
+    pub(super) fn new(
+        names: &Names<'_>,
+        policy: McpStdioPolicy,
+        max_inline_text_bytes: usize,
+    ) -> rutis::Result<Self> {
         Ok(Self {
             identity: names.key()?,
             files: names.key()?,
@@ -200,6 +205,7 @@ impl TemporaryMcp {
             lifecycle: names.key()?,
             mcp: names.key()?,
             policy,
+            max_inline_text_bytes,
         })
     }
 }
@@ -318,6 +324,7 @@ impl DynPlugin for TemporaryMcp {
             let environments =
                 SessionEnvLookup::new(ctx.clone(), self.environments.clone(), &config);
             let policy = self.policy;
+            let max_inline_text_bytes = self.max_inline_text_bytes;
             let context = ctx.clone();
             let (session, tools, lifecycle, mcp, config_key, environments_key, files_key) = (
                 self.session,
@@ -465,6 +472,7 @@ impl DynPlugin for TemporaryMcp {
                                         session,
                                         servers: input.servers.clone(),
                                         policy,
+                                        max_inline_text_bytes,
                                         config: config_key,
                                         environments: environments_key,
                                         tools,
@@ -564,6 +572,7 @@ struct BindingPlugin {
     session: InstanceId,
     servers: BTreeMap<String, McpServerSettings>,
     policy: McpStdioPolicy,
+    max_inline_text_bytes: usize,
     config: Key<SessionScope>,
     environments: Option<Key<SessionEnvironments>>,
     tools: Key<ToolRegistry>,
@@ -654,13 +663,14 @@ impl DynPlugin for BindingPlugin {
                     Arc::new(McpConnection::temporary(service)),
                 ));
             }
-            let (ready, changed, ctx, session, snapshotter, policy) = (
+            let (ready, changed, ctx, session, snapshotter, policy, max_inline_text_bytes) = (
                 state.ready,
                 state.changed,
                 ctx.clone(),
                 self.session,
                 registry.clone(),
                 self.policy,
+                self.max_inline_text_bytes,
             );
             let owner = state.owner;
             let image_decode_budget = ctx
@@ -734,6 +744,7 @@ impl DynPlugin for BindingPlugin {
                                                         files: files.clone(),
                                                         image_decode_budget: image_decode_budget
                                                             .clone(),
+                                                        max_inline_text_bytes,
                                                         session_id: session_id.clone(),
                                                     },
                                                     McpToolProvenance {

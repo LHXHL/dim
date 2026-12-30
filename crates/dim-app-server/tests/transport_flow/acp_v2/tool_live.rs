@@ -1,8 +1,14 @@
 use super::super::deletion::Store;
 use super::*;
+use dim_agent_capabilities::hooks::{
+    CallbackHookEvent, HookCallbackDecision, HookCallbackRegistration, HookCallbackReply,
+    HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot, OnFailure,
+    ReadHookSources,
+};
 use dim_agent_capabilities::host::{
     ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream, ToolConcurrency,
 };
+use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus};
 use dim_agent_types::{
     ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE, ToolLivePhase,
     ToolLiveSnapshot, USAGE_SOURCE_FEATURE,
@@ -1117,7 +1123,7 @@ async fn later_segment_approval_keeps_requires_action_and_deny_cancel_error_sett
     server.join().await.unwrap();
 }
 
-async fn mount_gateway(endpoint: &std::path::Path, dual: bool) -> (Peer, Vec<String>) {
+pub(super) async fn mount_gateway(endpoint: &std::path::Path, dual: bool) -> (Peer, Vec<String>) {
     let features: &[&str] = if dual {
         &[USAGE_SOURCE_FEATURE, TOOL_LIVE_FEATURE]
     } else {
@@ -1631,6 +1637,661 @@ async fn question_before_attach(fork: bool) {
     peer.respond(&form, json!({"action": "accept", "content": {"q0": "Yes"}}))
         .await;
     peer.wait_state("idle").await;
+
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[derive(Default)]
+struct GatedHookSources {
+    callbacks: Mutex<Vec<HookCallbackRegistration>>,
+}
+
+impl ReadHookSources for GatedHookSources {
+    fn sources(
+        &self,
+        _: &std::path::Path,
+        _: CancellationToken,
+    ) -> HostFuture<'_, HookSourcesSnapshot> {
+        Box::pin(async move {
+            Ok(HookSourcesSnapshot {
+                sources: vec![HookSourceSnapshot {
+                    id: HookSourceId::User,
+                    path: None,
+                    enabled: true,
+                    state: HookSourceState::Missing,
+                    document: None,
+                }],
+            })
+        })
+    }
+
+    fn home(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        self.callbacks.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gated_admission_never_flashes_denied_and_delivers_side_branch_form_once() {
+    let store = Store::new();
+    let hook_home = temp_dir("acp-v2-gated-question-home-");
+    let platform = HostPlatform::from_facts(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "test",
+            reason: "test".into(),
+        })
+        .unwrap()
+        .with_home(hook_home.path()),
+    )
+    .unwrap();
+    let hook_sources = Arc::new(GatedHookSources::default());
+    let deny_next = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let gate_entered = Arc::new(Notify::new());
+    let gate_release = Arc::new(Notify::new());
+    {
+        let deny_next = deny_next.clone();
+        let gate_entered = gate_entered.clone();
+        let gate_release = gate_release.clone();
+        hook_sources
+            .callbacks
+            .lock()
+            .unwrap()
+            .push(HookCallbackRegistration {
+                id: 1,
+                plugin: "test-question-gate".into(),
+                event: CallbackHookEvent::PreToolUse,
+                matcher: Some("ask_user".into()),
+                timeout_ms: Some(10_000),
+                on_failure: OnFailure::Block,
+                lifetime: CancellationToken::new(),
+                callback: Arc::new(move |_event, _cancelled| {
+                    let deny_next = deny_next.clone();
+                    let gate_entered = gate_entered.clone();
+                    let gate_release = gate_release.clone();
+                    Box::pin(async move {
+                        gate_entered.notify_one();
+                        gate_release.notified().await;
+                        if deny_next.load(std::sync::atomic::Ordering::SeqCst) {
+                            Ok(HookCallbackReply {
+                                decision: Some(HookCallbackDecision::Deny),
+                                reason: Some("blocked by PreToolUse".into()),
+                                ..HookCallbackReply::default()
+                            })
+                        } else {
+                            Ok(HookCallbackReply::default())
+                        }
+                    })
+                }),
+            });
+    }
+    let model = Arc::new(TurnBatchesModel::new(vec![
+        vec![question_call("q-denied-main", "Should never flash?")],
+        vec![],
+        vec![question_call("q-side-admit", "From side branch?")],
+        vec![question_call("q-side-deny", "Side branch denied?")],
+    ]));
+    let sources_for_builder = hook_sources.clone();
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        move |builder| {
+            builder
+                .process_value(Arc::new(platform))
+                .session_value(Arc::new(HookSources::new(sources_for_builder)));
+            dim_agent_capabilities::hooks::install(builder);
+            dim_agent_questions::install(builder);
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["ask_user", "branch"]),
+        json!(["ask_user", "branch"]),
+    )
+    .await;
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    let mut main_peer = LivePeer::connect(&server).await;
+    main_peer
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    main_peer.peer.updates.clear();
+
+    main_peer
+        .ok(
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": "denied turn"}]}),
+        )
+        .await;
+    within("PreToolUse gate entered on main", gate_entered.notified()).await;
+    main_peer.barrier().await;
+    assert!(
+        main_peer.requests.is_empty(),
+        "gated ask_user must not emit form before admission: {:?}",
+        main_peer.requests
+    );
+    assert!(
+        !main_peer.states().contains(&"requires_action"),
+        "gated ask_user must not flash requires_action: {:?}",
+        main_peer.peer.updates
+    );
+
+    gate_release.notify_one();
+    let idle = main_peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    main_peer.barrier().await;
+    assert!(
+        main_peer.requests.is_empty(),
+        "denied ask_user must never flash a form: {:?}",
+        main_peer.requests
+    );
+    assert!(
+        !main_peer.states().contains(&"requires_action"),
+        "denied ask_user must never flash requires_action: {:?}",
+        main_peer.peer.updates
+    );
+    main_peer.finish().await;
+
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let created = native
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid,
+                "parentBranchId": "main",
+                "prompt": "seed side branch",
+                "at": session.line("main").unwrap().timeline().sequence()
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let side = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &native
+            .rpc("session.idle", json!({"sessionId": sid, "branchId": side}))
+            .await,
+    );
+
+    deny_next.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": side, "text": "ask on side"}),
+            )
+            .await,
+    );
+    within("PreToolUse gate entered on side", gate_entered.notified()).await;
+    within("side tool-call published", async {
+        loop {
+            let pending = native
+                .rpc(
+                    "session.question.pending",
+                    json!({"sessionId": sid, "branchId": side}),
+                )
+                .await;
+            if pending["result"]["batches"]
+                .as_array()
+                .is_some_and(|batches| !batches.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        read_live_snapshot(&mut native, &sid, &side)
+            .await
+            .waiting
+            .is_empty()
+    );
+
+    let mut side_attach = LivePeer::connect(&server).await;
+    side_attach
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    side_attach.barrier().await;
+    assert!(
+        side_attach.requests.is_empty(),
+        "attaching on main during gated side-branch admission must not emit form before admission: {:?}",
+        side_attach.requests
+    );
+
+    gate_release.notify_one();
+    let form = side_attach
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-side-admit\""))
+        })
+        .await;
+    side_attach.barrier().await;
+    assert!(
+        side_attach.requests.is_empty(),
+        "admitted side-branch question must emit exactly one form: {:?}",
+        side_attach.requests
+    );
+
+    side_attach
+        .respond(&form, json!({"action": "accept", "content": {"q0": "Yes"}}))
+        .await;
+    assert_ok(
+        &native
+            .rpc("session.idle", json!({"sessionId": sid, "branchId": side}))
+            .await,
+    );
+    let side_events = dim_agent_runtime::testing::branch_events(&session, &side, ..)
+        .await
+        .unwrap();
+    let answered = side_events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            dim_agent_types::EventKind::ToolResult(data) => data
+                .results
+                .iter()
+                .find(|result| result.call_id == "q-side-admit")
+                .map(|result| result.result.clone()),
+            _ => None,
+        })
+        .expect("side branch question settled");
+    assert_eq!(answered.is_error, None);
+    assert_eq!(
+        answered.content,
+        dim_agent_types::ToolContent::Text(
+            "User answered:\n1. From side branch?\n   -> Yes".into()
+        )
+    );
+    side_attach.finish().await;
+
+    deny_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": side, "text": "deny on side"}),
+            )
+            .await,
+    );
+    within(
+        "PreToolUse gate entered on side deny",
+        gate_entered.notified(),
+    )
+    .await;
+    within("side denied tool-call published", async {
+        loop {
+            let pending = native
+                .rpc(
+                    "session.question.pending",
+                    json!({"sessionId": sid, "branchId": side}),
+                )
+                .await;
+            if pending["result"]["batches"]
+                .as_array()
+                .is_some_and(|batches| !batches.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let mut side_deny_attach = LivePeer::connect(&server).await;
+    side_deny_attach
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    side_deny_attach.barrier().await;
+    assert!(side_deny_attach.requests.is_empty());
+
+    gate_release.notify_one();
+    assert_ok(
+        &native
+            .rpc("session.idle", json!({"sessionId": sid, "branchId": side}))
+            .await,
+    );
+    side_deny_attach.barrier().await;
+    assert!(
+        side_deny_attach.requests.is_empty(),
+        "denied side-branch question must never flash on attaching client: {:?}",
+        side_deny_attach.requests
+    );
+    side_deny_attach.finish().await;
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct GatedExclusiveTools {
+    entered: Notify,
+    release: Notify,
+}
+
+impl ToolDriver for GatedExclusiveTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut def = dim_agent_capabilities::tool_registry::definition(
+            "slow_exclusive",
+            "Gated exclusive tool",
+            json!({"type": "object"}),
+        );
+        def.risk = Some("read".into());
+        vec![def]
+    }
+
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Exclusive
+    }
+
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                _ = self.release.notified() => Ok(ToolResult::text("exclusive done")),
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_tool_gates_following_question_across_acp_v2_reconnect() {
+    let store = Store::new();
+    let hook_home = temp_dir("acp-v2-exclusive-question-home-");
+    let platform = HostPlatform::from_facts(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "test",
+            reason: "test".into(),
+        })
+        .unwrap()
+        .with_home(hook_home.path()),
+    )
+    .unwrap();
+    let hook_sources = Arc::new(GatedHookSources::default());
+    let gate_deny = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_entered = Arc::new(Notify::new());
+    let hook_release = Arc::new(Notify::new());
+    {
+        let gate_deny = gate_deny.clone();
+        let hook_entered = hook_entered.clone();
+        let hook_release = hook_release.clone();
+        hook_sources
+            .callbacks
+            .lock()
+            .unwrap()
+            .push(HookCallbackRegistration {
+                id: 1,
+                plugin: "test-acp-exclusive-question-guard".into(),
+                event: CallbackHookEvent::PreToolUse,
+                matcher: Some("ask_user".into()),
+                timeout_ms: Some(10_000),
+                on_failure: OnFailure::Block,
+                lifetime: CancellationToken::new(),
+                callback: Arc::new(move |_event, _cancelled| {
+                    let gate_deny = gate_deny.clone();
+                    let hook_entered = hook_entered.clone();
+                    let hook_release = hook_release.clone();
+                    Box::pin(async move {
+                        if gate_deny.load(std::sync::atomic::Ordering::SeqCst) {
+                            hook_entered.notify_one();
+                            hook_release.notified().await;
+                            Ok(HookCallbackReply {
+                                decision: Some(HookCallbackDecision::Deny),
+                                reason: Some("blocked by PreToolUse".into()),
+                                ..HookCallbackReply::default()
+                            })
+                        } else {
+                            Ok(HookCallbackReply::default())
+                        }
+                    })
+                }),
+            });
+    }
+    let tools = Arc::new(GatedExclusiveTools {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let model = Arc::new(TurnBatchesModel::new(vec![
+        vec![
+            ToolCall {
+                id: "ex-1".into(),
+                name: "slow_exclusive".into(),
+                input: Default::default(),
+            },
+            question_call("q-eligible", "Proceed after exclusive?"),
+        ],
+        vec![
+            ToolCall {
+                id: "ex-2".into(),
+                name: "slow_exclusive".into(),
+                input: Default::default(),
+            },
+            question_call("q-denied", "Never open after exclusive?"),
+        ],
+    ]));
+    let sources_for_builder = hook_sources.clone();
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        move |builder| {
+            builder
+                .process_value(Arc::new(platform))
+                .session_value(Arc::new(HookSources::new(sources_for_builder)));
+            dim_agent_capabilities::hooks::install(builder);
+            dim_agent_questions::install(builder);
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut native = Client::new_version_offering(&server, false, 3, &[TOOL_LIVE_FEATURE]).await;
+    let sid = create_live_session(
+        &mut native,
+        &store.0,
+        json!(["slow_exclusive", "ask_user"]),
+        json!(["slow_exclusive", "ask_user"]),
+    )
+    .await;
+
+    let mut peer = LivePeer::connect(&server).await;
+    peer.ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    peer.peer.updates.clear();
+
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 1"}]}),
+    )
+    .await;
+    within("slow_exclusive entered turn 1", tools.entered.notified()).await;
+    within("turn 1 pending body published", async {
+        loop {
+            let pending = native
+                .rpc(
+                    "session.question.pending",
+                    json!({"sessionId": sid, "branchId": "main"}),
+                )
+                .await;
+            if pending["result"]["batches"]
+                .as_array()
+                .is_some_and(|batches| !batches.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    peer.barrier().await;
+    assert_eq!(peer.states(), ["running"], "{:?}", peer.peer.updates);
+    assert!(
+        peer.requests.is_empty(),
+        "question behind gated exclusive tool must not open before eligible: {:?}",
+        peer.requests
+    );
+
+    let mut reconnected_while_gated = LivePeer::connect(&server).await;
+    reconnected_while_gated
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(
+        reconnected_while_gated.states(),
+        ["running"],
+        "{:?}",
+        reconnected_while_gated.peer.updates
+    );
+    reconnected_while_gated.barrier().await;
+    assert!(
+        reconnected_while_gated.requests.is_empty(),
+        "reconnecting while exclusive tool runs must not open queued question: {:?}",
+        reconnected_while_gated.requests
+    );
+    reconnected_while_gated.finish().await;
+
+    tools.release.notify_one();
+    let form = peer
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-eligible\""))
+        })
+        .await;
+    peer.wait_state("requires_action").await;
+
+    let mut reconnected_when_eligible = LivePeer::connect(&server).await;
+    reconnected_when_eligible
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    assert_eq!(
+        reconnected_when_eligible.states(),
+        ["requires_action"],
+        "{:?}",
+        reconnected_when_eligible.peer.updates
+    );
+    let reconnected_form = reconnected_when_eligible
+        .wait_request("elicitation/create", |r| {
+            r["params"]["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.contains("\"q-eligible\""))
+        })
+        .await;
+    reconnected_when_eligible.barrier().await;
+    assert!(
+        reconnected_when_eligible.requests.is_empty(),
+        "reconnecting once eligible must emit exactly one form: {:?}",
+        reconnected_when_eligible.requests
+    );
+
+    reconnected_when_eligible
+        .respond(
+            &reconnected_form,
+            json!({"action": "accept", "content": {"q0": "Yes"}}),
+        )
+        .await;
+    peer.wait_cancel(&form["id"]).await;
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    reconnected_when_eligible.wait_state("idle").await;
+    reconnected_when_eligible.finish().await;
+
+    gate_deny.store(true, std::sync::atomic::Ordering::SeqCst);
+    peer.peer.updates.clear();
+    peer.ok(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "turn 2"}]}),
+    )
+    .await;
+    within("slow_exclusive entered turn 2", tools.entered.notified()).await;
+    within("PreToolUse entered turn 2", hook_entered.notified()).await;
+    peer.barrier().await;
+    assert_eq!(peer.states(), ["running"], "{:?}", peer.peer.updates);
+    assert!(peer.requests.is_empty());
+
+    tools.release.notify_one();
+    within("ex-2 ended while q-denied still gated", async {
+        loop {
+            let live = read_live_snapshot(&mut native, &sid, "main").await;
+            let ex2_ended = live.batch.as_ref().is_some_and(|batch| {
+                batch
+                    .calls
+                    .iter()
+                    .any(|call| call.call_id == "ex-2" && call.phase == ToolLivePhase::Ended)
+            });
+            if ex2_ended {
+                assert!(live.waiting.is_empty());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let mut reconnected_while_denied_gated = LivePeer::connect(&server).await;
+    reconnected_while_denied_gated
+        .ok("session/resume", json!({"sessionId": sid, "cwd": store.0}))
+        .await;
+    reconnected_while_denied_gated.barrier().await;
+    assert!(
+        reconnected_while_denied_gated.requests.is_empty(),
+        "reconnecting while denied question is gated must not emit form: {:?}",
+        reconnected_while_denied_gated.requests
+    );
+    assert!(
+        !reconnected_while_denied_gated
+            .states()
+            .contains(&"requires_action"),
+        "{:?}",
+        reconnected_while_denied_gated.peer.updates
+    );
+
+    hook_release.notify_one();
+    let idle = peer.wait_state("idle").await;
+    assert_eq!(idle["stopReason"], "end_turn");
+    peer.barrier().await;
+    assert!(
+        peer.requests.is_empty(),
+        "denied question after exclusive tool must never flash a form: {:?}",
+        peer.requests
+    );
+    assert!(
+        !peer.states().contains(&"requires_action"),
+        "denied question after exclusive tool must never flash requires_action: {:?}",
+        peer.peer.updates
+    );
+    reconnected_while_denied_gated.wait_state("idle").await;
+    reconnected_while_denied_gated.barrier().await;
+    assert!(reconnected_while_denied_gated.requests.is_empty());
+    assert!(
+        !reconnected_while_denied_gated
+            .states()
+            .contains(&"requires_action")
+    );
+    reconnected_while_denied_gated.finish().await;
 
     peer.finish().await;
     server.shutdown();

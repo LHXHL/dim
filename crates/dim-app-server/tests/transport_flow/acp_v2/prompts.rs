@@ -1,4 +1,5 @@
 mod compact_order;
+mod fork;
 mod stops;
 use super::*;
 use dim_agent_capabilities::host::{HostError, ModelConnection, ModelStream};
@@ -80,11 +81,21 @@ impl Peer {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+    async fn start_with(extra: impl FnOnce(&mut AgentBuilder)) -> Self {
         let store = super::super::deletion::Store::new();
         let (tx, calls) = mpsc::unbounded_channel();
         let model = Arc::new(Model(tx, AtomicBool::new(true)));
-        let (server, _) =
-            launch_with_model(Arc::new(MockTools), model.clone(), store.config()).await;
+        let server = launch_inner_with_model(
+            Arc::new(MockTools),
+            Some(model.clone()),
+            store.config(),
+            dim_app_server::collaboration::install,
+            extra,
+        )
+        .await
+        .unwrap();
         let mut peer = Peer::connect(&server).await;
         peer.initialize().await;
         let opened = peer.ok("session/new", json!({"cwd":store.0})).await;

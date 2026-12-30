@@ -4793,6 +4793,55 @@ async fn v2_cold_resume_clears_unconfigured_usage_and_null_goal_while_new_sessio
 }
 
 #[tokio::test]
+async fn fork_uses_root_with_side_branches_on_a_server_without_default_switching() {
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    let server = ExtServer::default();
+    for (turn, at) in [(None, 9), (Some("t"), 4)] {
+        let (mut h, mut c, _) = init_ext(
+            Some(json!({"ai.lody/fork_at_turn":{"version":1}})),
+            false,
+            &server,
+        )
+        .await;
+        let mut params = json!({"sessionId":"src","cwd":cwd});
+        if let Some(turn) = turn {
+            params["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":turn}});
+        }
+        h.request(2, "session/fork", params).await;
+        let (reply, _) = drive_until_reply(&mut h, &mut c, 2, &server, |c, call| {
+            let args = &call["params"];
+            let result = match call["method"].as_str().unwrap() {
+                "session.list" => json!([{"sessionId":"src","cwd":cwd}]),
+                "session.branches" if args["sessionId"] == "src" => json!({"branches":[
+                    {"branchId":"main","head":9,"state":"open"},
+                    {"branchId":"side","head":2,"state":"open",
+                     "parentBranchId":"main","branchPoint":4}
+                ]}),
+                "session.turn.get" => {
+                    assert_eq!(args["branchId"], "main");
+                    assert_eq!(args["turnId"].as_str(), turn);
+                    json!({"branchId":"main","through":9,
+                           "turn":{"turnId":"t","sequence":4,"ended":true}})
+                }
+                "session.fork" => {
+                    assert_eq!(args, &json!({"sessionId":"src","at":at}));
+                    json!({"sessionId":"copy","sequence":at})
+                }
+                "session.attach" => json!({"sequence":at,
+                    "model":{"providerId":"p1","modelId":"shared"}}),
+                "session.branches" => single_branch_directory(at),
+                _ => return false,
+            };
+            c.ok(&call, result);
+            true
+        })
+        .await;
+        assert_eq!(reply["result"]["sessionId"], "copy", "{reply}");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn v2_goal_and_fork_at_turn_declarations_isolate_each_other_and_other_keys() {
     let cwd = std::fs::canonicalize("/tmp").unwrap();
     let server = ExtServer::default();

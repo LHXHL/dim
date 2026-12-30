@@ -33,6 +33,7 @@ const FEATURES: &[&str] = &[
     "session.submit.requireDefault",
     "session.stop",
     "session.stop.turnId",
+    "session.stop.submissionId",
     "provider.routes.list",
     "provider.routes.set",
     "provider.routes.disable",
@@ -52,13 +53,16 @@ enum Daemon {
     CloseCommands,
     ToolRead,
     ResumeConfig,
-    V2Parity,
+    V2Parity {
+        branch_forks: bool,
+    },
     Questions,
     ToolLive,
     ToolLiveHoldDetach,
     V2Extensions,
     Subagents,
     Script,
+    PendingInputs,
     HoldFirstDetach,
     Missing(&'static str),
     HoldProviders,
@@ -139,8 +143,9 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::PendingInputs
             | Daemon::ResumeConfig
-            | Daemon::V2Parity
+            | Daemon::V2Parity { .. }
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
@@ -160,9 +165,10 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
-        | Daemon::V2Parity
+        | Daemon::V2Parity { .. }
         | Daemon::CloseCommands
         | Daemon::ToolRead
         | Daemon::Questions
@@ -173,7 +179,7 @@ async fn greeted(
             features.retain(|name| name.starts_with("session."));
             if matches!(
                 daemon,
-                Daemon::Script | Daemon::V2Parity | Daemon::V2Extensions
+                Daemon::Script | Daemon::V2Parity { .. } | Daemon::V2Extensions
             ) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
@@ -193,7 +199,7 @@ async fn greeted(
             }
             if matches!(
                 daemon,
-                Daemon::ResumeConfig | Daemon::V2Parity | Daemon::V2Extensions
+                Daemon::ResumeConfig | Daemon::V2Parity { .. } | Daemon::V2Extensions
             ) {
                 features.extend([
                     "session.permission.get",
@@ -203,9 +209,13 @@ async fn greeted(
                     "session.model.update",
                 ]);
             }
-            if daemon == Daemon::V2Parity {
+            if let Daemon::V2Parity { branch_forks } = daemon {
+                if branch_forks {
+                    features.push("session.fork.branch");
+                }
                 features.extend([
                     "session.fork",
+                    "session.branch_set_default",
                     "session.summaries",
                     "session.model.get",
                     "session.model.update.requireExpiredRoute",
@@ -292,9 +302,10 @@ async fn start_with(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
-                | Daemon::V2Parity
+                | Daemon::V2Parity { .. }
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions
@@ -335,6 +346,8 @@ async fn start_with(
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));
