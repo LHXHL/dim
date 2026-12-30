@@ -2280,6 +2280,130 @@ async fn shared_close_waits_for_the_receipt_and_tracks_edits() {
     }
 }
 
+async fn submit_then_cancel_or_close(mut h: Harness, mut c: Controls, seq: u64, close: bool) {
+    assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
+    h.unkeyed(8, "following").await;
+    let next = c.queued("following", seq).await;
+    h.barrier(&mut c, 9).await;
+    if close {
+        h.request(10, "session/close", json!({"sessionId":"session"}))
+            .await;
+    } else {
+        h.cancel().await;
+    }
+    let stop = c.stop_submission().await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        next["data"]["submission_id"]
+    );
+    c.event("main", terminal("following", seq + 1, "deleted"));
+    c.ok(&stop, withdrawn(seq + 1));
+    assert_eq!(h.answer(8).await["error"]["code"], -32800);
+    if close {
+        c.directory("main").await;
+        c.clients(2).await;
+        assert_eq!(c.next_method().await, "session.detach");
+        assert_eq!(h.answer(10).await["result"], json!({}));
+    } else {
+        let compact = c.call("session.stop").await;
+        assert_eq!(
+            compact["params"],
+            json!({"sessionId":"session","branchId":"main"})
+        );
+        c.ok(&compact, json!({}));
+        assert!(collect_stops(&mut h, &mut c, 11).await.is_empty());
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_release_lookup_before_the_notice_leaves_compaction_for_a_second_cancel() {
+    for close in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compact_command(9));
+        c.event("main", compacting(10));
+        h.state("running").await;
+        h.unkeyed(3, "a").await;
+        let a = c.queued("a", 11).await;
+        c.event("main", message("a-steer", 12));
+        c.event("main", replaced("a", "a-steer", 13));
+        c.event("main", terminal("a-steer", 14, "applied"));
+        assert_eq!(h.answer(3).await["result"]["messageId"], "a-steer");
+        h.unkeyed(4, "b").await;
+        let b = c.queued("b", 15).await;
+        h.barrier(&mut c, 5).await;
+        h.cancel().await;
+        let b_stop = c.stop_submission().await;
+        assert_eq!(b_stop["params"]["submissionId"], b["data"]["submission_id"]);
+        c.ok(&b_stop, stop_none());
+        let lookup = c.call("session.input_lookup").await;
+        let mut release = accepted("main", b, "released");
+        release["replacedBy"] = json!("b-steer");
+        c.ok(&lookup, release);
+        assert_eq!(h.answer(4).await["result"]["messageId"], "b-steer");
+        let opener = c.stop_submission().await;
+        assert_eq!(opener["params"]["submissionId"], a["data"]["submission_id"]);
+        c.event("main", message("b-steer", 16));
+        c.event("main", replaced("b", "b-steer", 17));
+        c.event("main", terminal("b-steer", 18, "applied"));
+        c.event("main", terminal("a-steer", 19, "deleted"));
+        c.ok(&opener, turn_stopped(19));
+        let retry = c.stop_submission().await;
+        assert_eq!(retry["params"], b_stop["params"]);
+        c.event("main", terminal("b-steer", 20, "deleted"));
+        c.ok(&retry, turn_stopped(20));
+        submit_then_cancel_or_close(h, c, 21, close).await;
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_release_allows_the_next_prompt_and_shared_close() {
+    let (mut earlier, mut old_control) = open(false).await;
+    earlier.prompt(3, "old").await;
+    let lookup = old_control.call("session.input_lookup").await;
+    let old = input(&lookup, "old", 5);
+    let mut receipt = accepted("main", old.clone(), "released");
+    receipt["replacedBy"] = json!("old-steer");
+    old_control.ok(&lookup, receipt.clone());
+    assert_eq!(earlier.answer(3).await["result"]["messageId"], "old-steer");
+    earlier.finish().await;
+    let history = page(
+        8,
+        json!([
+            compact_command(3),
+            compacting(4),
+            old,
+            message("old-steer", 6),
+            replaced("old", "old-steer", 7),
+            terminal("old-steer", 8, "applied")
+        ]),
+    );
+    for close in [false, true] {
+        let (mut h, mut c) = open_with_history(true, "session", history.clone()).await;
+        h.prompt(3, "delay-new-write").await;
+        c.unseen().await;
+        let write = c.call("session.submit").await;
+        h.prompt(4, "old").await;
+        h.cancel().await;
+        let read = c.call("session.input_lookup").await;
+        assert_eq!(read["params"], lookup["params"]);
+        c.ok(&read, receipt.clone());
+        assert_eq!(h.answer(4).await["result"]["messageId"], "old-steer");
+        let new = input(&write, "new", 9);
+        c.event("main", new.clone());
+        c.ok(&write, inserted(&write, new));
+        let stop = c.stop_submission().await;
+        assert_eq!(
+            stop["params"]["submissionId"],
+            write["params"]["submissionId"]
+        );
+        c.event("main", terminal("new", 10, "deleted"));
+        c.ok(&stop, withdrawn(10));
+        assert_eq!(h.answer(3).await["error"]["code"], -32800);
+        submit_then_cancel_or_close(h, c, 11, close).await;
+    }
+}
+
 #[tokio::test]
 async fn cancellation_backs_off_each_failed_lookup_after_an_unconfirmed_stop() {
     let (mut h, mut c) = open(false).await;

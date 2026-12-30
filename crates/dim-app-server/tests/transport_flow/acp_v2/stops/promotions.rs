@@ -75,6 +75,60 @@ async fn finish_cancel(f: &mut Fixture, relay: &mut OrderedRelay, sid: &Value) {
     f.peer.ended(1).await;
 }
 
+#[tokio::test]
+async fn retrying_a_replayed_key_allows_another_prompt_before_a_second_cancel_stops_compaction() {
+    let (mut f, mut first, mut other, gate) = before_compaction().await;
+    let compact = other
+        .send(
+            "session.context.compact",
+            json!({"sessionId":f.id,"branchId":"main"}),
+        )
+        .await;
+    settled("manual compaction", gate.ready.notified()).await;
+    let (_, old) = queue_and_promote(&mut f, &mut first, &mut other, "historical-key").await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    first.forward.await.unwrap();
+    let pending = f.send("slow-new-write").await;
+    let (submit, proceed) = relay.next("session.submit").await;
+    let retry = f.send("historical-key").await;
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    assert_eq!(f.peer.accepted(retry).await, old);
+    proceed.send(()).unwrap();
+    let stop = relay.next("session.stop").await;
+    answer_stop(
+        &mut relay,
+        stop,
+        &submit["params"]["submissionId"],
+        "withdrawn",
+    )
+    .await;
+    assert_eq!(f.peer.reply(pending).await["error"]["code"], -32800);
+    let (follow, sid, _) = queue(&mut f, &mut relay, "following-message").await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let withdraw = relay.next("session.stop").await;
+    answer_stop(&mut relay, withdraw, &sid, "withdrawn").await;
+    assert_eq!(f.peer.reply(follow).await["error"]["code"], -32800);
+    let branch = relay.next("session.stop").await;
+    stop_compaction(&mut relay, &f.id, branch).await;
+    let result = other.response(compact).await;
+    assert_eq!(
+        result["error"]["data"]["appError"], "compaction_cancelled",
+        "{result}"
+    );
+    f.peer.wait_update(|u| u["stopReason"] == "cancelled").await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_before_promotion_notice_keeps_the_prompt_out_of_the_next_turn() {
     let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
