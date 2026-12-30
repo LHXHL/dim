@@ -345,6 +345,277 @@ async fn promotion_after_timeout(cancel: bool, timing: ReceiptTiming) {
     relay.forward.await.unwrap();
 }
 
+async fn wait_for_replay(f: &mut Fixture, relay: &mut OrderedRelay) {
+    settled("reattached", async {
+        while let Some(reply) = relay.responses.recv().await {
+            if reply["result"]["items"].is_array() || reply["result"]["events"].is_array() {
+                return;
+            }
+        }
+        panic!("relay ended before replay");
+    })
+    .await;
+    let barrier = f.send("/usage help").await;
+    f.peer.accepted(barrier).await;
+}
+
+#[tokio::test]
+async fn same_key_retry_after_both_deadlines_waits_for_one_stop_before_stopping_compaction() {
+    let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
+    let from = f.session().sequence("main").unwrap();
+    let key = "cancelled-prompt";
+    let (submit, discard_submit, stop) = expire_submission(&mut f, &mut relay, key).await;
+    relay.forward.abort();
+    assert!(relay.forward.await.unwrap_err().is_cancelled());
+    drop(discard_submit);
+    relay = OrderedRelay::listen(&f, relay._dir, relay.listener);
+    wait_for_replay(&mut f, &mut relay).await;
+    relay.hold_receipt.store(true, Ordering::SeqCst);
+    let (sid, promoted) = queue_and_promote(&mut f, &mut relay, &mut other, key).await;
+    assert_eq!(sid, submit["params"]["submissionId"]);
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err(), "stop before retry receipt");
+    deliver_receipt(&mut f, &relay).await;
+    let retry = relay.next("session.stop").await;
+    assert_eq!(retry.0["params"], stop["params"]);
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err(), "duplicate stop");
+    f.peer.updates.clear();
+    answer_stop(&mut relay, retry, &sid, "turnStopped").await;
+    let branch = tokio::time::timeout(Duration::from_secs(5), relay.next("session.stop"))
+        .await
+        .unwrap();
+    stop_compaction(&mut relay, &f.id, branch).await;
+    settled("compaction stopped", f.session().idle("main"))
+        .await
+        .unwrap();
+    f.peer.ended(1).await;
+    check_other_turn(&mut f, &mut other, from, true, &[promoted]).await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+async fn expire_submission(
+    f: &mut Fixture,
+    relay: &mut OrderedRelay,
+    key: &str,
+) -> (Value, oneshot::Sender<()>, Value) {
+    let req = f.send(key).await;
+    let (submit, discard_submit) = relay.next("session.submit").await;
+    let stop = expire_close(f, relay, req, &submit).await;
+    (submit, discard_submit, stop)
+}
+
+async fn expire_close(
+    f: &mut Fixture,
+    relay: &mut OrderedRelay,
+    req: u64,
+    submit: &Value,
+) -> Value {
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert_eq!(
+        f.peer.reply(req).await["error"]["data"]["code"],
+        "submission_unknown"
+    );
+    assert_eq!(f.peer.reply(close).await["error"]["code"], -32001);
+    let (stop, discard_stop) = relay.next("session.stop").await;
+    assert_eq!(
+        stop["params"]["submissionId"],
+        submit["params"]["submissionId"]
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    drop(discard_stop);
+    stop
+}
+
+#[tokio::test]
+async fn same_key_retry_follows_two_edits_before_the_original_receipt() {
+    let mut f = Fixture::start().await;
+    let mut relay = OrderedRelay::connect(&mut f).await;
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    assert_ok(&other.rpc("session.attach", json!({"sessionId":f.id})).await);
+    let busy = json!({"sessionId":f.id,"branchId":"main","text":"busy"});
+    assert_ok(&other.rpc("session.submit", busy).await);
+    let running = f.call().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let key = "edited";
+    let req = f.send(key).await;
+    let (submit, send) = relay.next("session.submit").await;
+    relay.delay_until_lookup.store(true, Ordering::SeqCst);
+    let first = other.rpc("session.submit", submit["params"].clone()).await;
+    assert_ok(&first);
+    let mut mid = first["result"]["event"]["id"].clone();
+    let mut send = Some(send);
+    for text in ["middle", "last"] {
+        let edit = other
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId":f.id,"branchId":"main","inputId":mid,
+                    "user":{"content":[{"type":"text","text":text}]}
+                }),
+            )
+            .await;
+        assert_eq!(edit["result"]["status"], "updated", "{edit}");
+        mid = edit["result"]["inputId"].clone();
+        if let Some(send) = send.take() {
+            expire_close(&mut f, &mut relay, req, &submit).await;
+            relay.hold_receipt.store(true, Ordering::SeqCst);
+            send.send(()).unwrap();
+            assert_eq!(
+                relay.response_for(&submit["id"]).await["result"]["replacedBy"],
+                mid
+            );
+        }
+    }
+    let retry = f.send(key).await;
+    let lookup = settled("retry lookup", async {
+        loop {
+            let frame = relay.responses.recv().await.unwrap();
+            if frame["result"]["status"] == "accepted" {
+                break frame;
+            }
+        }
+    })
+    .await;
+    assert_eq!(lookup["result"]["replacedBy"], mid);
+    relay.hold_receipt.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+    relay.delay_until_lookup.store(false, Ordering::SeqCst);
+    running.send(Ok(())).unwrap();
+    f.call().await.send(Ok(())).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), f.peer.accepted(retry)).await;
+    assert_eq!(answer.expect("retry after the second edit"), mid);
+    let again = f.send(key).await;
+    assert_eq!(f.peer.accepted(again).await, mid);
+    f.peer.ended(2).await;
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test]
+async fn same_key_retry_keeps_the_stop_when_the_original_receipt_arrives_first() {
+    cancel_retry(RetryOrder::ReceiptFirst).await;
+}
+
+#[tokio::test]
+async fn same_key_retry_keeps_the_unconfirmed_stop_across_the_original_receipt() {
+    cancel_retry(RetryOrder::StopFirst).await;
+}
+
+#[tokio::test]
+async fn same_key_retry_can_be_cancelled_again_after_the_stop_times_out() {
+    cancel_retry(RetryOrder::Timeout).await;
+}
+
+enum RetryOrder {
+    ReceiptFirst,
+    StopFirst,
+    Timeout,
+}
+
+async fn check_old_receipt(relay: &mut OrderedRelay, submit: &Value) {
+    let reply = relay.response_for(&submit["id"]).await;
+    assert_eq!(reply["result"]["inserted"], false);
+    assert_eq!(reply["result"]["state"], "released");
+}
+
+async fn cancel_retry(order: RetryOrder) {
+    let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
+    let from = f.session().sequence("main").unwrap();
+    let key = "cancelled-prompt-b";
+    let (submit, release, old_stop) = expire_submission(&mut f, &mut relay, key).await;
+    let delayed = !matches!(order, RetryOrder::ReceiptFirst);
+    relay.hold_opener.store(delayed, Ordering::SeqCst);
+    let (a, opener) = queue_and_promote(&mut f, &mut relay, &mut other, "cancelled-prompt-a").await;
+    relay.hold_receipt.store(delayed, Ordering::SeqCst);
+    let (b, promoted) = queue_and_promote(&mut f, &mut relay, &mut other, key).await;
+    assert_eq!(b, submit["params"]["submissionId"]);
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    f.peer.ok("session/list", json!({})).await;
+    let mut first = None;
+    if delayed {
+        assert!(relay.calls.try_recv().is_err(), "stop before retry receipt");
+        deliver_receipt(&mut f, &relay).await;
+    }
+    let mut second = relay.next("session.stop").await;
+    if !delayed {
+        let mut other_stop = relay.next("session.stop").await;
+        if second.0["params"]["submissionId"] == a {
+            std::mem::swap(&mut second, &mut other_stop);
+        }
+        assert_eq!(other_stop.0["params"]["submissionId"], a);
+        first = Some(other_stop);
+    }
+    assert_eq!(second.0["params"], old_stop["params"]);
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err(), "duplicate stop");
+    if matches!(order, RetryOrder::StopFirst) {
+        answer_stop(&mut relay, second, &b, "none").await;
+        release.send(()).unwrap();
+        check_old_receipt(&mut relay, &submit).await;
+    } else {
+        release.send(()).unwrap();
+        check_old_receipt(&mut relay, &submit).await;
+        if matches!(order, RetryOrder::Timeout) {
+            drop(second);
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::time::resume();
+            f.peer.ok("session/list", json!({})).await;
+            assert!(relay.calls.try_recv().is_err());
+            f.peer
+                .notify("session/cancel", json!({"sessionId":f.id}))
+                .await;
+            second = relay.next("session.stop").await;
+        }
+        answer_stop(&mut relay, second, &b, "none").await;
+    }
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    relay.hold_opener.store(false, Ordering::SeqCst);
+    f.peer.ok("session/list", json!({})).await;
+    let first = match first {
+        Some(first) => first,
+        None => relay.next("session.stop").await,
+    };
+    answer_stop(&mut relay, first, &a, "turnStopped").await;
+    let retry = relay.next("session.stop").await;
+    answer_stop(&mut relay, retry, &b, "turnStopped").await;
+    f.peer.updates.clear();
+    let branch = relay.next("session.stop").await;
+    stop_compaction(&mut relay, &f.id, branch).await;
+    settled("compaction stopped", f.session().idle("main"))
+        .await
+        .unwrap();
+    f.peer.ended(1).await;
+    check_other_turn(&mut f, &mut other, from, true, &[opener, promoted]).await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    drop(other);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
 #[tokio::test]
 async fn closing_during_cancel_keeps_both_promotions_out_of_the_next_turn() {
     let (mut f, mut relay, mut other, _gate) = compacting_fixture().await;
@@ -564,17 +835,7 @@ async fn cancel_after_returning_to_compaction(reconnect: bool) {
         relay.forward.abort();
         assert!(relay.forward.await.unwrap_err().is_cancelled());
         relay = OrderedRelay::listen(&f, relay._dir, relay.listener);
-        settled("reattached", async {
-            while let Some(reply) = relay.responses.recv().await {
-                if reply["result"]["items"].is_array() || reply["result"]["events"].is_array() {
-                    return;
-                }
-            }
-            panic!("relay ended before replay");
-        })
-        .await;
-        let barrier = f.send("/usage help").await;
-        f.peer.accepted(barrier).await;
+        wait_for_replay(&mut f, &mut relay).await;
     }
     f.peer
         .notify("session/cancel", json!({"sessionId":f.id}))

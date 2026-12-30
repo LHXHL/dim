@@ -40,6 +40,43 @@ fn unmarked_environment_entries_keep_the_legacy_fingerprint_text() {
     );
 }
 
+#[test]
+fn default_environment_context_and_input_guide_keep_legacy_launch_fingerprint() {
+    let omitted: Create = serde_json::from_value(serde_json::json!({
+        "cwd": "/work"
+    }))
+    .expect("create params parse");
+    let explicit_auto: Create = serde_json::from_value(serde_json::json!({
+        "cwd": "/work",
+        "environmentContext": "auto",
+        "inputGuide": "auto"
+    }))
+    .expect("create params parse");
+    let omitted_fp = create_launch_fingerprint(&omitted, 4).expect("fingerprint serializes");
+    let auto_fp = create_launch_fingerprint(&explicit_auto, 4).expect("fingerprint serializes");
+    assert_eq!(omitted_fp, auto_fp);
+    assert!(
+        !omitted_fp.contains("environment_context") && !omitted_fp.contains("input_guide"),
+        "default values must not alter the launch fingerprint: {omitted_fp}"
+    );
+
+    let env_off: Create = serde_json::from_value(serde_json::json!({
+        "cwd": "/work",
+        "environmentContext": "off"
+    }))
+    .expect("create params parse");
+    let guide_off: Create = serde_json::from_value(serde_json::json!({
+        "cwd": "/work",
+        "inputGuide": "off"
+    }))
+    .expect("create params parse");
+    let env_off_fp = create_launch_fingerprint(&env_off, 4).expect("fingerprint serializes");
+    let guide_off_fp = create_launch_fingerprint(&guide_off, 4).expect("fingerprint serializes");
+    assert_ne!(omitted_fp, env_off_fp);
+    assert_ne!(omitted_fp, guide_off_fp);
+    assert_ne!(env_off_fp, guide_off_fp);
+}
+
 #[tokio::test]
 async fn a_writer_failure_records_the_error_kind_once() {
     let closed = CancellationToken::new();

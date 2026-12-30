@@ -76,7 +76,7 @@ function release(t, options = {}) {
     'plugins/example/dim-plugin.json': '{"name":"example"}\n',
     LICENSE: 'MIT\n',
     NOTICE: 'Dim\n',
-    'licenses/aimux/LICENSE': 'MIT\n',
+    'licenses/grok-build/LICENSE': 'Apache-2.0\n',
   });
   writeManifest(native, {version: options.manifestVersion ?? version,
     sourceCommit: options.sourceCommit ?? commit, platform: options.nativePlatform ?? 'linux-x64',
@@ -131,7 +131,7 @@ test('stages the release payload for the image', {skip: skipped}, (t) => {
   const image = path.join(releaseFixture.temporary, 'image', 'rootfs-amd64', 'opt', 'dim');
   for (const relative of ['bin/dimcode', 'default-plugins.json', 'plugins/example/dim-plugin.json',
     'web/index.html', 'web/dimcode-web.json', 'web/THIRD-PARTY-NOTICES.txt',
-    'release-manifest.json', 'web-release-manifest.json', 'LICENSE', 'NOTICE', 'licenses/aimux/LICENSE']) {
+    'release-manifest.json', 'web-release-manifest.json', 'LICENSE', 'NOTICE', 'licenses/grok-build/LICENSE']) {
     assert.equal(readFileSync(path.join(image, relative)).length > 0, true, relative);
   }
   const binary = path.join(image, 'bin/dimcode');

@@ -140,6 +140,8 @@ export type CreateParams = {
   appendSystemPrompt?: string
   projectInstructions?: InstructionMode
   userInstructions?: InstructionMode
+  environmentContext?: InstructionMode
+  inputGuide?: InstructionMode
   tools?: string[]
   skills?: string[]
   permissionPolicy?: PermissionPolicy

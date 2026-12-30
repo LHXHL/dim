@@ -825,6 +825,10 @@ pub struct Create {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
+    pub environment_context: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub input_guide: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
     pub tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub skills: Option<Vec<String>>,

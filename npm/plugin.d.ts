@@ -309,6 +309,8 @@ export type ScheduleJobHistoryReply = import('./branch-services.js').JobHistoryR
 export interface SessionConfig {
   readonly projectInstructions?: 'auto' | 'off';
   readonly userInstructions?: 'auto' | 'off';
+  readonly environmentContext?: 'auto' | 'off';
+  readonly inputGuide?: 'auto' | 'off';
   readonly permissionPolicy: PermissionPolicy;
   readonly cwd: string;
   readonly model: Readonly<ModelId & {

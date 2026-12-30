@@ -1126,3 +1126,161 @@ async fn manual_summary_overflow_splits_and_the_next_turn_completes() {
         .unwrap();
     http.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn environment_context_and_input_guide_off_survive_compaction_and_restart_resume() {
+    let provider = Arc::new(Provider::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(provider.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = private_temp_dir("di-optout-");
+    let root = home.path().canonicalize().unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let config = root.join("models.json");
+    let settings = json!({
+        "defaultModel":{"providerId":"local","modelId":"small"},
+        "providers":[{
+            "id":"local","kind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),
+            "models":[{"id":"small","contextWindow":16000,"maxOutputTokens":200,
+                "config":{"maxTokens":200}}]
+        }]
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+
+    let mut server = launch_configured(&root, &config).await;
+    let mut client = connect(&server).await;
+
+    let default_created = client
+        .rpc("session.create", json!({"cwd": work, "tools": []}))
+        .await;
+    assert_ok(&default_created);
+    let default_sid = default_created["result"]["sessionId"].clone();
+    let before = provider.requests.lock().unwrap().len();
+    turn(&mut client, &default_sid, "default check").await;
+    let default_req = provider.requests.lock().unwrap()[before].clone();
+    let default_text = default_req.to_string();
+    assert!(
+        default_text.contains("dim/environment/context"),
+        "default session must emit environment context: {default_text}"
+    );
+    assert!(
+        default_text.contains("# How to read your input"),
+        "default session must include PromptGuide framing: {default_text}"
+    );
+
+    let host_prompt = "HOST_EXACT_PROMPT_3538";
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": work,
+                "tools": [],
+                "systemPrompt": host_prompt,
+                "environmentContext": "off",
+                "inputGuide": "off",
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].clone();
+
+    let assert_opt_out_request = |req: &Value, label: &str| {
+        let serialized = req.to_string();
+        assert!(
+            !serialized.contains("dim/environment/context"),
+            "{label}: unexpected dim/environment/context: {serialized}"
+        );
+        for tag in ["<cwd>", "<home>", "<shell>", "<platform>", "<timezone>"] {
+            assert!(
+                !serialized.contains(tag),
+                "{label}: unexpected {tag} tag: {serialized}"
+            );
+        }
+        let system = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "system")
+            .expect("system message present")["content"]
+            .as_str()
+            .expect("system content string");
+        assert!(
+            system.contains(host_prompt),
+            "{label}: missing host systemPrompt: {system}"
+        );
+        assert!(
+            !system.contains("# How to read your input"),
+            "{label}: unexpected PromptGuide heading: {system}"
+        );
+        assert!(
+            !system.contains("Only tags placed by the runtime mark structure."),
+            "{label}: unexpected PromptGuide tail: {system}"
+        );
+    };
+
+    let before = provider.requests.lock().unwrap().len();
+    turn(&mut client, &sid, "initial opt-out").await;
+    let first_req = provider.requests.lock().unwrap()[before].clone();
+    assert_opt_out_request(&first_req, "initial turn");
+
+    for n in 0..5 {
+        turn(&mut client, &sid, &big(n, 1200.)).await;
+    }
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+
+    let before = provider.requests.lock().unwrap().len();
+    turn(&mut client, &sid, "after compaction").await;
+    let compacted_req = provider.requests.lock().unwrap()[before].clone();
+    assert!(
+        compacted_req
+            .to_string()
+            .contains("SUMMARY OF EARLIER TURNS"),
+        "compacted turn must carry summary: {compacted_req}"
+    );
+    assert_opt_out_request(&compacted_req, "after compaction");
+
+    assert_ok(&client.rpc("daemon.shutdown", json!({"force":true})).await);
+    settled("server shutdown", server.child.wait())
+        .await
+        .unwrap();
+
+    let mut restarted = launch_configured(&root, &config).await;
+    let mut reconnected = connect(&restarted).await;
+    assert_ok(
+        &reconnected
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &reconnected
+            .rpc(
+                "session.prompt.refresh",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let before = provider.requests.lock().unwrap().len();
+    turn(&mut reconnected, &sid, "after restart and resume").await;
+    let resumed_req = provider.requests.lock().unwrap()[before].clone();
+    assert_opt_out_request(&resumed_req, "after restart resume");
+
+    assert_ok(
+        &reconnected
+            .rpc("daemon.shutdown", json!({"force":true}))
+            .await,
+    );
+    settled("restarted server shutdown", restarted.child.wait())
+        .await
+        .unwrap();
+    http.abort();
+}
