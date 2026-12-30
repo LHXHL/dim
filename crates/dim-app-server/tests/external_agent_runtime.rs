@@ -3083,16 +3083,26 @@ async fn external_stopped_unstarted_steer_does_not_run_after_reload_or_reopen() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn external_released_queue_follows_next_turn_after_stop() {
-    released_queue_after_stop(false).await;
+async fn external_queue_runs_once_after_the_intervening_steer_is_stopped() {
+    external_input_after_stop(InputAtStop::Queued).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn external_released_queue_follows_next_turn_after_reopen() {
-    released_queue_after_stop(true).await;
+async fn external_released_steer_follows_next_turn_after_stop() {
+    external_input_after_stop(InputAtStop::Released { reopen: false }).await;
 }
 
-async fn released_queue_after_stop(reopen: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_released_steer_follows_next_turn_after_reopen() {
+    external_input_after_stop(InputAtStop::Released { reopen: true }).await;
+}
+
+enum InputAtStop {
+    Queued,
+    Released { reopen: bool },
+}
+
+async fn external_input_after_stop(input_at_stop: InputAtStop) {
     let (dir, server) = start_server(false).await;
     let mut client = RpcClient::connect_local(&server).await;
     let turn_started = Arc::new(Notify::new());
@@ -3119,38 +3129,58 @@ async fn released_queue_after_stop(reopen: bool) {
             "mode": mode,
         })
     };
+    let first = turn_started.notified();
+    tokio::pin!(first);
+    first.as_mut().enable();
     assert_ok(&client.rpc("session.submit", submit("first", "queue")).await);
-    wait_for_recorded_turns(&state, 1).await;
-    let queued = client
-        .rpc("session.submit", submit("queued B", "queue"))
-        .await;
-    assert_ok(&queued);
-    let input = queued["result"]["event"]["id"].as_str().unwrap();
-    assert_ok(
-        &client
+    tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .unwrap();
+    let released = matches!(input_at_stop, InputAtStop::Released { .. });
+    let mode = if released { "steer" } else { "queue" };
+    let b = client.rpc("session.submit", submit("input B", mode)).await;
+    assert_ok(&b);
+    let input = b["result"]["event"]["id"].as_str().unwrap();
+    let applied = if released {
+        input.to_owned()
+    } else {
+        let s = client
             .rpc("session.submit", submit("steer S", "steer"))
-            .await,
-    );
-    let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
-        &id,
-        ROOT_BRANCH_ID,
-        "turn/end",
-    );
-    release_turn.notify_one();
-    tokio::time::timeout(Duration::from_secs(30), gate.arrived())
-        .await
-        .unwrap();
-    let steering = turn_started.notified();
-    tokio::pin!(steering);
-    steering.as_mut().enable();
-    gate.release();
-    tokio::time::timeout(Duration::from_secs(30), steering)
-        .await
-        .unwrap();
-    let turns = state.recorded_turns.lock().unwrap().clone();
-    assert_eq!(turns.len(), 2);
-    assert!(turn_input_text(&turns[1]).contains("steer S"));
-    assert!(!turn_input_text(&turns[1]).contains("queued B"));
+            .await;
+        assert_ok(&s);
+        s["result"]["event"]["id"].as_str().unwrap().to_owned()
+    };
+    client
+        .next_notice(|notice| {
+            let event = &notice["params"]["event"];
+            notice["method"] == "session.event"
+                && event["type"] == "input"
+                && event["name"] == "applied"
+                && event["data"]["input_id"] == applied
+        })
+        .await;
+    if !released {
+        let mut gate = dim_app_server::storage::timeline_testing::hold_publication(
+            &id,
+            ROOT_BRANCH_ID,
+            "turn/end",
+        );
+        release_turn.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), gate.arrived())
+            .await
+            .unwrap();
+        let steering = turn_started.notified();
+        tokio::pin!(steering);
+        steering.as_mut().enable();
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(30), steering)
+            .await
+            .unwrap();
+        let turns = state.recorded_turns.lock().unwrap().clone();
+        assert_eq!(turns.len(), 2);
+        assert!(turn_input_text(&turns[1]).contains("steer S"));
+        assert!(!turn_input_text(&turns[1]).contains("input B"));
+    }
     let pending = client.rpc("session.input.pending", branch.clone()).await;
     assert_ok(&pending);
     assert!(
@@ -3158,7 +3188,7 @@ async fn released_queue_after_stop(reopen: bool) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["inputId"] == input && entry["applied"] == true),
+            .any(|entry| entry["inputId"] == input && entry["applied"] == released),
         "{pending}"
     );
 
@@ -3168,24 +3198,34 @@ async fn released_queue_after_stop(reopen: bool) {
     });
     assert_ok(&client.rpc("session.stop", branch.clone()).await);
     assert_ok(&client.rpc("session.idle", branch.clone()).await);
-    assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
-    if reopen {
+    if released {
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+    } else {
+        let turns = state.recorded_turns.lock().unwrap().clone();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turn_input_text(&turns[2]).matches("input B").count(), 1);
+    }
+    if let InputAtStop::Released { reopen: true } = input_at_stop {
         reload_external_runner(&server).await;
         assert_ok(&client.rpc("session.idle", branch.clone()).await);
-        assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
         drop(client);
         unload_external_session(&server, &id).await;
         client = RpcClient::connect_local(&server).await;
         assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
         assert_ok(&client.rpc("session.idle", branch.clone()).await);
-        assert_eq!(state.recorded_turns.lock().unwrap().len(), 2);
+        assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
     }
     submit_and_wait_turn_end(&mut client, &id, "followup C").await;
     let turns = state.recorded_turns.lock().unwrap().clone();
-    assert_eq!(turns.len(), 3);
-    let text = turn_input_text(&turns[2]);
-    assert_eq!(text.matches("queued B").count(), 1, "{text}");
-    assert!(text.contains("followup C"));
+    assert_eq!(turns.len(), if released { 2 } else { 4 });
+    let text = turn_input_text(turns.last().unwrap());
+    assert_eq!(
+        text.matches("input B").count(),
+        usize::from(released),
+        "{text}"
+    );
+    assert_eq!(text.matches("followup C").count(), 1, "{text}");
     let pending = client.rpc("session.input.pending", branch).await;
     assert_ok(&pending);
     assert!(

@@ -76,7 +76,7 @@ struct Turn {
     ending: bool,
     branch_ended: bool,
     interrupted: Option<String>,
-    named_stop_sequence: Option<u64>,
+    interrupt_sequence: Option<u64>,
     failed: Option<String>,
     continued: bool,
     deferred: Option<FailureChain>,
@@ -95,7 +95,7 @@ impl Turn {
             ending: false,
             branch_ended: false,
             interrupted: None,
-            named_stop_sequence: None,
+            interrupt_sequence: None,
             failed: None,
             continued: false,
             deferred: None,
@@ -757,7 +757,7 @@ impl NativeAgentLoop {
             return Ok(None);
         };
         turn.interrupted = Some(reason);
-        turn.named_stop_sequence = Some(sequence);
+        turn.interrupt_sequence = Some(sequence);
         Ok(Some(sequence))
     }
     fn stop_submission_inner(
@@ -779,7 +779,7 @@ impl NativeAgentLoop {
                     return Ok(None);
                 };
                 turn.interrupted = Some(reason);
-                turn.named_stop_sequence = Some(sequence);
+                turn.interrupt_sequence = Some(sequence);
                 return Ok(Some(StopSubmissionAction::Turn {
                     turn_id: turn.id.clone(),
                     interrupt: sequence,
@@ -872,6 +872,13 @@ impl NativeAgentLoop {
             None => outcome,
         };
         let mut events = Vec::new();
+        if let TurnOutcome::Cancelled { .. } = &outcome
+            && !self.ending.load(Ordering::Acquire)
+            && let Some(through) = turn.interrupt_sequence
+            && let Some(opener) = &turn.opener
+        {
+            events = self.claim_inputs(through, Some(opener));
+        }
         if !calls.is_empty() {
             let request = turn
                 .request
@@ -1098,35 +1105,36 @@ impl NativeAgentLoop {
             })?;
         Ok(())
     }
+    fn claim_inputs(&self, through: u64, required_opener: Option<&str>) -> Vec<EventDraft> {
+        let mut claimed = self.claimed.lock().unwrap();
+        let pending = self.pending.lock().unwrap();
+        if let Some(opener) = required_opener
+            && (claimed.contains(opener) || !pending.iter().any(|input| input.id == opener))
+        {
+            return Vec::new();
+        }
+        pending
+            .iter()
+            .filter(|input| input.sequence <= through && claimed.insert(input.id.clone()))
+            .map(|input| {
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: input.id.clone(),
+                })
+                .into()
+            })
+            .collect()
+    }
     fn start_request(
         &self,
         turn: &mut Turn,
         source: Option<ContextPrepareData>,
         chain: Option<FailureChain>,
     ) -> Result<()> {
-        let chosen: Vec<String> = match source {
+        let mut events = match source {
             Some(_) => Vec::new(),
-            None => {
-                let claimed = self.claimed.lock().unwrap();
-                self.pending
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|input| input.id.clone())
-                    .filter(|id| !claimed.contains(id))
-                    .collect()
-            }
+            None => self.claim_inputs(u64::MAX, None),
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let mut events: Vec<EventDraft> = chosen
-            .iter()
-            .map(|input_id| {
-                EventKind::InputConsumed(InputConsumedData {
-                    input_id: input_id.clone(),
-                })
-                .into()
-            })
-            .collect();
         events.push(
             EventKind::ModelStart(ModelStartData {
                 turn_id: turn.id.clone(),
@@ -1134,7 +1142,6 @@ impl NativeAgentLoop {
             })
             .into(),
         );
-        self.claimed.lock().unwrap().extend(chosen);
         for event in events {
             self.timeline.append(event)?;
         }
@@ -1575,7 +1582,7 @@ impl NativeAgentLoop {
                     ending: false,
                     branch_ended: false,
                     interrupted: None,
-                    named_stop_sequence: None,
+                    interrupt_sequence: None,
                     failed: Some(CAPABILITY_RELOADING.into()),
                     continued: false,
                     deferred: None,
@@ -2141,6 +2148,7 @@ impl NativeAgentLoop {
                     _ => {
                         if let Some(turn) = slot.as_mut().filter(|turn| turn.opened_at.is_none()) {
                             turn.interrupted = Some("timeline closed".into());
+                            turn.interrupt_sequence = Some(event.sequence);
                         }
                     }
                 }
@@ -2158,8 +2166,8 @@ impl NativeAgentLoop {
                 }
                 self.clear_projection();
                 let named = slot
-                    .as_mut()
-                    .is_some_and(|turn| turn.named_stop_sequence.take() == Some(event.sequence));
+                    .as_ref()
+                    .is_some_and(|turn| turn.interrupt_sequence == Some(event.sequence));
                 if !named {
                     let mut compaction = self.compaction.lock().unwrap();
                     match compaction.command.as_ref() {
@@ -2189,6 +2197,7 @@ impl NativeAgentLoop {
                 }
                 if let Some(turn) = slot.as_mut() {
                     turn.interrupted.get_or_insert_with(|| data.reason.clone());
+                    turn.interrupt_sequence = turn.interrupt_sequence.max(Some(event.sequence));
                     if named && turn.opened_at.is_some() && turn.request.is_none() && !turn.ending {
                         self.end(
                             turn,
@@ -2216,7 +2225,11 @@ impl NativeAgentLoop {
                     })
                     .ok_or_else(|| AgentError::fault("Loop", "invalid turn/start"))?;
                 turn.opened_at = Some(event.sequence);
-                let result = if turn.request.is_some() {
+                let result = if turn.request.is_some()
+                    || turn
+                        .interrupt_sequence
+                        .is_some_and(|stop| stop > event.sequence)
+                {
                     Ok(())
                 } else {
                     self.next_model(turn, None, None, event.sequence)

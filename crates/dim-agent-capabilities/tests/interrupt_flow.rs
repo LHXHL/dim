@@ -5,7 +5,7 @@ use dim_agent_capabilities::{
     context::preparation::ContextPreparation,
     defaults,
     defaults::adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
-    history::HistoryRenderer,
+    history::{HistoryRenderer, project_messages},
     host::*,
     model_provider::{ModelProgress, ModelProvider, ToolProgress},
     workspace_tools::tool_executor::ToolExecutor,
@@ -433,7 +433,7 @@ impl DynPlugin for InputGate {
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
+async fn input_released_before_an_interrupt_belongs_to_the_cancelled_turn() {
     let gate = Arc::new(Gate::default());
     let copy = gate.clone();
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -448,7 +448,7 @@ async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    session
+    let delayed = session
         .submit("delayed".into(), InputMode::Queue, "main")
         .await
         .unwrap();
@@ -485,8 +485,15 @@ async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
             .unwrap()
             .unwrap()
             .queued,
-        1
+        0
     );
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::InputConsumed(data) if data.input_id == delayed.id
+    )));
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::TurnEnd(data) if matches!(data.outcome, TurnOutcome::Cancelled { .. })
+    )));
+    let first_turn = events.len();
     let next = session
         .submit("new input".into(), InputMode::Queue, "main")
         .await
@@ -503,6 +510,26 @@ async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
         .collect();
     assert_eq!(consumed.len(), 2);
     assert!(consumed.contains(&next.id));
+    assert!(
+        events[first_turn..]
+            .iter()
+            .any(|event| matches!(&event.kind,
+                EventKind::InputConsumed(data) if data.input_id == next.id
+            ))
+    );
+    let messages = project_messages(&events, "main").unwrap();
+    let users: Vec<_> = messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| &m.content)
+        .collect();
+    assert_eq!(
+        users,
+        [
+            &MessageContent::Text("delayed".into()),
+            &MessageContent::Text("new input".into())
+        ]
+    );
     soon(agent.close()).await.unwrap();
 }
 
