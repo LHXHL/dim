@@ -234,12 +234,15 @@ fn is_title_notice(method: &str, params: &Value) -> bool {
 }
 
 impl Held {
-    fn start_replay(&mut self, session: Option<&mut Session>) -> &mut Shown {
-        self.replayed.get_or_insert_with(|| {
-            if let Some(s) = session {
-                s.v2.tools.reset_delivery();
-            }
-            Shown::default()
+    fn start_replay(&mut self, session: Option<&Session>) -> &mut Shown {
+        self.replayed.get_or_insert_with(|| Shown {
+            tools: session
+                .into_iter()
+                .flat_map(|s| s.v2.delivery.shown.tools.keys())
+                .map(|id| (id.clone(), None))
+                .collect(),
+            last: session.and_then(|s| s.v2.delivery.shown.last.clone()),
+            ..Shown::default()
         })
     }
 
@@ -368,45 +371,37 @@ pub(crate) enum SyncResult {
 pub(super) struct Shown {
     pub(super) messages: HashSet<String>,
     compactions: HashMap<String, v2::CompactionStatus>,
+    pub(super) tools: HashMap<String, Option<(u64, v2::ToolCallUpdate)>>,
+    last: Option<v2::StateUpdate>,
 }
 
 impl Shown {
-    fn duplicate(&mut self, update: &Update) -> bool {
+    fn duplicate(&self, update: &Update) -> bool {
         match update {
             Update::UserMessage(m) if m.content.is_value() => {
-                !self.messages.insert(m.message_id.to_string())
+                self.messages.contains(m.message_id.0.as_ref())
             }
-            Update::CompactionUpdate(c) => {
-                let Some(status) = c.status.value() else {
-                    return false;
-                };
-                let id = c.compaction_id.0.as_ref();
-                if self
-                    .compactions
-                    .get(id)
-                    .is_some_and(|last| last == status || *last != v2::CompactionStatus::InProgress)
-                {
-                    return true;
-                }
-                self.compactions.insert(id.to_owned(), status.clone());
-                false
-            }
+            Update::CompactionUpdate(c) => self
+                .compactions
+                .get(c.compaction_id.0.as_ref())
+                .is_some_and(|last| {
+                    Some(last) == c.status.value() || *last != v2::CompactionStatus::InProgress
+                }),
             _ => false,
         }
     }
-}
 
-#[derive(Default)]
-pub(super) struct Delivery {
-    pub(super) shown: Shown,
-    frames: VecDeque<Encoded>,
-    last: Option<v2::StateUpdate>,
-    through: Option<u64>,
-    replay_markers: Option<HashSet<String>>,
-}
+    pub(super) fn card(&self, id: &str) -> Option<&(u64, v2::ToolCallUpdate)> {
+        self.tools.get(id).and_then(Option::as_ref)
+    }
 
-impl Delivery {
-    fn background(&self) -> &[v2::BackgroundWork] {
+    pub(super) fn listed(&self, call: &v2::ToolCallUpdate) -> bool {
+        self.background().iter().any(
+            |b| matches!(b, v2::BackgroundWork::ToolCall(t) if t.tool_call_id == call.tool_call_id),
+        )
+    }
+
+    pub(super) fn background(&self) -> &[v2::BackgroundWork] {
         self.last
             .as_ref()
             .and_then(v2::StateUpdate::background)
@@ -414,7 +409,59 @@ impl Delivery {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Delivery {
+    pub(super) shown: Shown,
+    frames: VecDeque<Encoded>,
+    through: Option<u64>,
+    replay_markers: Option<HashSet<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Exit {
+    Partial,
+    Switch,
+    Live,
+    Settled,
+    Close,
+}
+
 impl Session {
+    pub(super) fn reconcile_v2(&mut self, exit: Exit) -> Vec<Update> {
+        let shown = &self.v2.delivery.shown;
+        let mut updates = self.v2.tools.reconcile(
+            &self.projection.branch,
+            self.projection.turn.as_deref(),
+            shown,
+            exit,
+            self.turn_ids,
+        );
+        if exit != Exit::Close {
+            updates.retain(|u| match u {
+                Update::ToolCallUpdate(c) => {
+                    !self.images.reads.contains_key(c.tool_call_id.0.as_ref())
+                }
+                _ => true,
+            });
+        }
+        for (id, status) in &shown.compactions {
+            if *status == v2::CompactionStatus::InProgress
+                && let Some(end) = self.v2.compactions.get(id)
+                && end.status.value() != Some(status)
+            {
+                updates.push(Update::CompactionUpdate(end.clone()));
+            }
+        }
+        if exit != Exit::Close {
+            updates.extend(
+                self.active_compactions((exit == Exit::Live).then_some(self.projection.through))
+                    .into_iter()
+                    .filter(|u| !shown.duplicate(u)),
+            );
+        }
+        updates
+    }
+
     pub(super) fn received_through(&self) -> u64 {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
@@ -424,8 +471,20 @@ impl Session {
         cx: &ConnectionTo<Client>,
         outbox: &Outbox,
         id: &str,
-        update: Update,
+        mut update: Update,
     ) -> Result<(), Error> {
+        if let Update::ToolCallUpdate(call) = &mut update
+            && self.v2.delivery.shown.card(&call.tool_call_id.0).is_none()
+            && !self
+                .v2
+                .tools
+                .first(&self.projection.branch, call, &self.v2.delivery.shown)
+        {
+            if prompts::tools::terminal(call) {
+                self.v2.tools.observe(call, None);
+            }
+            return Ok(());
+        }
         if self.v2.delivery.shown.duplicate(&update) {
             return Ok(());
         }
@@ -514,7 +573,7 @@ impl Session {
             self.v2.delivery.frames.push_back(data);
             return Ok(());
         }
-        data.publish(cx, outbox, Some(self))
+        data.publish(cx, outbox, Some(self), None)
     }
 
     fn flush_delivery(
@@ -531,7 +590,7 @@ impl Session {
                 .frames
                 .pop_front()
                 .unwrap()
-                .publish(cx, outbox, Some(self))?;
+                .publish(cx, outbox, Some(self), None)?;
         }
         let delivery = &mut self.v2.delivery;
         if let Some(through) = delivery.through.take() {
@@ -715,7 +774,16 @@ impl Session {
         }
         self.v2.observe_default(&session.projection.branch);
         self.v2.reconcile(&session.v2);
-        self.v2.compaction_ended.extend(session.v2.compaction_ended);
+        for (id, update) in session.v2.compactions {
+            if self
+                .v2
+                .compactions
+                .get(&id)
+                .is_none_or(|old| old.status.value() == Some(&v2::CompactionStatus::InProgress))
+            {
+                self.v2.compactions.insert(id, update);
+            }
+        }
         self.v2.activity = session.v2.activity;
         self.v2.adopt_progress(&session.projection);
         self.v2.reset_turn();
@@ -1541,8 +1609,7 @@ async fn snapshot(
     session.model_through = cut;
     let (mut updates, mut questions) = read.pending(rpc, &mut session, replaying).await?;
     if !replaying {
-        updates = session.v2.tools.calls(false);
-        updates.extend(session.active_compactions(None, None));
+        updates.clear();
     }
     let mut checked_subagent_branches = HashMap::new();
     if session.config.methods.contains("session.question.pending") {
@@ -1660,6 +1727,7 @@ impl Encoded {
         cx: &ConnectionTo<Client>,
         outbox: &Outbox,
         mut session: Option<&mut Session>,
+        replayed: Option<&mut Shown>,
     ) -> Result<(), Error> {
         if let Some((open, ancestor)) = &mut self.open {
             let call = if let Some(s) = &mut session {
@@ -1672,21 +1740,49 @@ impl Encoded {
             }
         }
         outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
-        if let Some(s) = session
-            && !self.child
-        {
-            match self.notification.update {
+        if self.child {
+            return Ok(());
+        }
+        let seq = self.open.as_ref().map_or(0, |(r, _)| r.sequence);
+        if let Some(s) = &mut session {
+            match &self.notification.update {
                 Update::ToolCallUpdate(call) => {
-                    if prompts::tools::terminal(&call) {
+                    if prompts::tools::terminal(call) {
                         s.images.reads.remove(call.tool_call_id.0.as_ref());
                     }
-                    s.v2.tools.delivered(&call, self.open.map(|(r, _)| *r));
+                    s.v2.tools.observe(call, self.open.map(|(r, _)| *r));
                 }
-                Update::UserMessage(message) if message.content.is_value() => {
-                    s.images.reads.remove(message.message_id.0.as_ref());
+                Update::UserMessage(m) if m.content.is_value() => {
+                    s.images.reads.remove(m.message_id.0.as_ref());
+                }
+                _ => {}
+            }
+        }
+        if let Some(shown) = replayed.or_else(|| session.map(|s| &mut s.v2.delivery.shown)) {
+            match self.notification.update {
+                Update::UserMessage(m) if m.content.is_value() => {
+                    shown.messages.insert(m.message_id.to_string());
+                }
+                Update::CompactionUpdate(c) => {
+                    if let Some(status) = c.status.value() {
+                        shown
+                            .compactions
+                            .insert(c.compaction_id.to_string(), status.clone());
+                    }
                 }
                 Update::StateUpdate(state) if state.background().is_some() => {
-                    s.v2.delivery.last = Some(state)
+                    shown.last = Some(state)
+                }
+                Update::ToolCallUpdate(call) => {
+                    let id = call.tool_call_id.to_string();
+                    if prompts::tools::terminal(&call) {
+                        shown.tools.remove(&id);
+                    } else {
+                        let entry = shown.tools.entry(id).or_default().get_or_insert_with(|| {
+                            (seq, v2::ToolCallUpdate::new(call.tool_call_id.clone()))
+                        });
+                        entry.1.apply_update(call);
+                    }
                 }
                 _ => {}
             }
@@ -1956,7 +2052,7 @@ impl Replay {
                         )
                     {
                         if let Update::ToolCallUpdate(call) = &update {
-                            s.v2.tools.delivered(call, None);
+                            s.v2.tools.observe(call, None);
                         }
                         let mut data = Encoded::new(id, update)?;
                         data.fact = Some(event.sequence);
@@ -2047,7 +2143,7 @@ impl Gateway {
             Some(Slot::Ready(s)) => Some(s.as_mut()),
             _ => None,
         };
-        Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session)
+        Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session, None)
     }
 
     pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
@@ -2098,18 +2194,19 @@ impl Gateway {
             }
         }
         let retry = if self.outbox.replay_fits(frame.data.size) {
-            let mut session = match self.sessions.get_mut(id) {
+            let session = match self.sessions.get_mut(id) {
                 Some(Slot::Ready(s)) => Some(s.as_mut()),
                 _ => None,
             };
-            if let Some(held) = replayed {
-                let shown = held.start_replay(session.as_deref_mut());
-                if !frame.data.child && shown.duplicate(&frame.data.notification.update) {
-                    let _ = frame.ack.send(Ok(None));
-                    return Ok(());
-                }
+            let shown = replayed.map(|held| held.start_replay(session.as_deref()));
+            if let Some(shown) = &shown
+                && !frame.data.child
+                && shown.duplicate(&frame.data.notification.update)
+            {
+                let _ = frame.ack.send(Ok(None));
+                return Ok(());
             }
-            frame.data.publish(&self.cx, &self.outbox, session)?;
+            frame.data.publish(&self.cx, &self.outbox, session, shown)?;
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && position.branch == s.projection.branch
@@ -2483,7 +2580,6 @@ impl Gateway {
                     let refresh = switch.refresh;
                     let Snapshot {
                         mut session,
-                        mut updates,
                         questions,
                         checked_subagent_branches,
                         ..
@@ -2548,14 +2644,11 @@ impl Gateway {
                         s.v2.tools.adopt(
                             &session.projection.branch,
                             std::mem::take(&mut session.v2.tools),
-                            &mut updates,
                         );
-                        updates
-                            .extend(session.active_compactions(None, Some(&s.v2.compaction_ended)));
                         old.extend(if moved {
                             s.switch_v2()
                         } else {
-                            s.refresh_compactions(&session.v2.activity, &mut updates)
+                            s.refresh_compactions(&session.v2.activity)
                         });
                         let old_settled = old.iter().any(|u| matches!(u, Update::StateUpdate(_)));
                         let held_live =
@@ -2576,8 +2669,12 @@ impl Gateway {
                                 InteractionChange::Snapshot,
                             );
                         }
+                        for update in old {
+                            s.send_update(&self.cx, &self.outbox, &id, update)?;
+                        }
+                        let updates = s.reconcile_v2(Exit::Switch);
                         let announced = !updates.is_empty() || !subagent_sent.is_empty();
-                        for update in old.into_iter().chain(updates) {
+                        for update in updates {
                             s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
                         for sent in subagent_sent {
@@ -2628,7 +2725,7 @@ impl Gateway {
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
-            for update in s.v2.tools.finish_switch(&s.projection.branch, s.turn_ids) {
+            for update in s.reconcile_v2(Exit::Settled) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
             branch_moved = finished.moved;
@@ -2861,20 +2958,19 @@ impl Gateway {
 
     async fn release_held(&mut self, id: &str, held: Held) -> Result<(), Error> {
         let partial = held.replayed.is_some();
-        if partial && let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
-            for update in s.v2.tools.restore_background(s.v2.delivery.background()) {
+        let (requests, member_approvals) = self.drain_held(id, held).await?;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            for update in s.reconcile_v2(Exit::Partial) {
                 s.send_update(&self.cx, &self.outbox, id, update)?;
             }
-        }
-        let (requests, member_approvals) = self.drain_held(id, held).await?;
-        if partial
-            && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-            && let Some(Update::StateUpdate(current)) = s.snapshot(None)
-            && current
-                .background()
-                .is_some_and(|list| list != s.v2.delivery.background())
-        {
-            s.send_update(&self.cx, &self.outbox, id, Update::StateUpdate(current))?;
+            if partial
+                && let Some(Update::StateUpdate(current)) = s.snapshot(None)
+                && current
+                    .background()
+                    .is_some_and(|list| list != s.v2.delivery.shown.background())
+            {
+                s.send_update(&self.cx, &self.outbox, id, Update::StateUpdate(current))?;
+            }
         }
         for request in requests {
             self.spawn(request);
@@ -2908,6 +3004,7 @@ impl Gateway {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
                 return Ok((requests, member_approvals));
             };
+            let shown = &s.v2.delivery.shown;
             match output {
                 Output::Notice(method, params) if method == "approval.request" => {
                     requests.extend(self.prepare_approval(decode_native(params)?));
@@ -2919,7 +3016,7 @@ impl Gateway {
                         continue;
                     }
                     if waiting.is_empty() && self.outbox.replay_fits(data.size) {
-                        data.publish(&self.cx, &self.outbox, Some(s))?;
+                        data.publish(&self.cx, &self.outbox, Some(s), None)?;
                     } else {
                         let publisher = self.publisher(Source::Image(stop.clone()));
                         waiting.push((publisher, stop, data));
@@ -2930,7 +3027,10 @@ impl Gateway {
                         .notify(&self.cx, "_lody/session/usage_update", update)?
                 }
                 Output::Tool(sequence, tool) => {
-                    if !s.v2.tools.covered(tool.tool_call_id.0.as_ref(), sequence) {
+                    if shown
+                        .card(&tool.tool_call_id.0)
+                        .is_none_or(|(seq, _)| *seq < sequence)
+                    {
                         s.send_update(&self.cx, &self.outbox, id, Update::ToolCallUpdate(*tool))?;
                     }
                 }
@@ -2956,14 +3056,14 @@ impl Gateway {
                         if let Some(list) = list {
                             list.retain(|item| match item {
                                 v2::BackgroundWork::ToolCall(t) => {
-                                    s.v2.tools.shown(t.tool_call_id.0.as_ref())
+                                    shown.card(&t.tool_call_id.0).is_some()
                                 }
                                 v2::BackgroundWork::Subagent(_) => false,
                                 _ => true,
                             });
                             list.extend(s.v2.subagents.background());
                         }
-                        if s.v2.activity.reported && s.v2.delivery.last.as_ref() == Some(state) {
+                        if s.v2.activity.reported && shown.last.as_ref() == Some(state) {
                             continue;
                         }
                         s.v2.activity.reported = true;
@@ -3267,13 +3367,11 @@ impl Gateway {
                 s.usage_pending = None;
                 s.usage_again = false;
                 s.title_revision = None;
-                let mut updates = s.v2.tools.calls(false);
-                updates.extend(s.active_compactions(Some(s.projection.through), None));
-                updates
+                s.reconcile_v2(Exit::Live)
             }
             ResumeState::Snapshot(Snapshot {
                 mut session,
-                mut updates,
+                updates,
                 questions,
                 ..
             }) => {
@@ -3284,8 +3382,8 @@ impl Gateway {
                         moved_idle.retain(|update| match update {
                             Update::CompactionUpdate(c) => !session
                                 .v2
-                                .compaction_ended
-                                .contains(c.compaction_id.0.as_ref()),
+                                .compactions
+                                .contains_key(c.compaction_id.0.as_ref()),
                             Update::SessionInfoUpdate(_) if goal.is_some() => false,
                             _ => true,
                         });
@@ -3311,10 +3409,6 @@ impl Gateway {
                         previous.v2.tools.adopt(
                             &session.projection.branch,
                             std::mem::take(&mut session.v2.tools),
-                            &mut updates,
-                        );
-                        updates.extend(
-                            session.active_compactions(None, Some(&previous.v2.compaction_ended)),
                         );
                     }
                     previous.adopt(*session, questions);
@@ -3368,13 +3462,18 @@ impl Gateway {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) else {
             return pending.reply.respond_with_error(self.missing(id));
         };
+        if !replay {
+            for update in s.reconcile_v2(Exit::Settled) {
+                s.send_update(&self.cx, &self.outbox, &id, update)?;
+            }
+        }
         let state = match s.interaction_update(&id, &self.interactions, InteractionChange::Resumed)
         {
             Some(update) => Some(update),
             None => s.snapshot(None).filter(|update| {
                 !s.v2.activity.reported
                     || !matches!(
-                        (s.v2.delivery.last.as_ref(), update),
+                        (s.v2.delivery.shown.last.as_ref(), update),
                         (Some(last), Update::StateUpdate(current))
                             if matches_current_state(last, current)
                     )

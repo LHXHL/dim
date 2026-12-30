@@ -122,7 +122,7 @@ pub(super) struct State {
     view: View,
     pub(super) activity: activity::Activity,
     pub(super) live: activity::Live,
-    pub(super) compaction_ended: HashSet<String>,
+    pub(super) compactions: std::collections::BTreeMap<String, v2::CompactionUpdate>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) subagents: subagents::Subagents,
@@ -1468,15 +1468,8 @@ impl Session {
 
 impl Session {
     pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
-        let mut updates = self.v2.tools.calls(true);
-        let background = self.v2.tools.release();
-        let announced = !background.is_empty();
-        updates.extend(background);
-        updates.extend(self.v2.tools.finish_foreground(
-            None,
-            v2::ToolCallStatus::Cancelled,
-            self.turn_ids,
-        ));
+        let announced = !self.v2.tools.release().is_empty();
+        let mut updates = self.reconcile_v2(resume::Exit::Close);
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()

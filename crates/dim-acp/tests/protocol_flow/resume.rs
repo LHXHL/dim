@@ -9569,3 +9569,51 @@ async fn aborted_replay_compares_commands_after_the_branch_switch() {
     assert!(!command_names(&changed).contains(&"usage"));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn partial_replay_restores_known_compactions() {
+    for cancel in [false, true] {
+        for status in ["completed", "failed", "cancelled", "in_progress"] {
+            let (mut h, mut c) = open(false).await;
+            c.event("main", compacting(9));
+            let start = update(&mut h, "compaction_update").await;
+            h.state("running").await;
+            let expected = if status == "in_progress" {
+                start.clone()
+            } else {
+                c.event("main", compacted(10, 9, status));
+                let end = update(&mut h, "compaction_update").await;
+                assert_eq!(end["status"], status);
+                h.state("idle").await;
+                end
+            };
+            let first = begin(&mut h, &mut c, 3).await;
+            let events = if status == "in_progress" {
+                json!([message("early", 1), terminal("early", 2, "applied")])
+            } else {
+                json!([compacting(9)])
+            };
+            c.ok(
+                &first,
+                json!({"through":10,"nextAfter":9,"done":false,"events":events}),
+            );
+            if status == "in_progress" {
+                update(&mut h, "user_message").await;
+            } else {
+                assert_eq!(update(&mut h, "compaction_update").await, start);
+            }
+            let tail = c.call("session.history").await;
+            if cancel {
+                h.cancel_request(3).await;
+            } else {
+                c.reject(&tail, "fixture_error");
+            }
+            assert!(h.answer(3).await["error"].is_object());
+            h.request(4, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            assert_eq!(update(&mut h, "compaction_update").await, expected);
+            assert_eq!(h.frame().await["id"], 4);
+            h.finish().await;
+        }
+    }
+}
