@@ -126,6 +126,17 @@ impl Model {
                         };
                         data
                     };
+                    if data.starts_with('{') {
+                        http_reply(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &data,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
                     http_reply(
                         &mut stream,
                         "200 OK",
@@ -1919,14 +1930,21 @@ fn recovery_cannot_claim_a_replacement_goals_continuation() {
     recovery_gap(true);
 }
 
-fn recovery_gap(replaced: bool) {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let mut host = real(&home, false);
-    let id = open(&mut host, &home);
-    let mut c = observer(&home, &model, &id);
-    let proxy = Home::new();
-    let listener = listen(&proxy);
+pub(super) fn fail(request: oneshot::Sender<String>, message: &str) {
+    request
+        .send(json!({"error":{"type":"invalid_request_error","message":message}}).to_string())
+        .unwrap();
+}
+
+pub(super) fn reconnect_proxy(
+    home: &Home,
+    proxy: &Home,
+) -> (
+    Receiver<UnixStream>,
+    mpsc::SyncSender<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = listen(proxy);
     let endpoint = home.0.join("rust/daemon.sock");
     let (tx, rx) = mpsc::sync_channel(1);
     let (go, ready) = mpsc::sync_channel(0);
@@ -1938,6 +1956,17 @@ fn recovery_gap(replaced: bool) {
         ready.recv_timeout(PATIENCE).unwrap();
         bridge(stream, &endpoint);
     });
+    (rx, go, daemon)
+}
+
+fn recovery_gap(replaced: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = reconnect_proxy(&home, &proxy);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     let first = model.next("Reach Venus");
