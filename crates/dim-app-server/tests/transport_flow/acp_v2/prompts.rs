@@ -2560,7 +2560,7 @@ impl PendingPair {
         }
     }
 
-    async fn observe(&self, observer: &mut Peer) {
+    async fn observe(&self, observer: &mut Peer) -> Value {
         observer.initialize().await;
         observer
             .ok(
@@ -2568,10 +2568,15 @@ impl PendingPair {
                 json!({"sessionId":self.id,"cwd":self.store.0}),
             )
             .await;
+        let first = &self.requests[0]["params"]["subject"]["toolCall"]["toolCallId"];
+        let mut first_id = None;
         for _ in 0..2 {
             loop {
                 let frame = observer.read().await;
                 if frame["method"] == "session/request_permission" {
+                    if &frame["params"]["subject"]["toolCall"]["toolCallId"] == first {
+                        first_id = Some(frame["id"].clone());
+                    }
                     break;
                 }
                 observer.update(frame);
@@ -2580,6 +2585,7 @@ impl PendingPair {
         observer
             .wait_update(|update| update["state"] == "requires_action")
             .await;
+        first_id.expect("first tool requires approval on the observer")
     }
 
     async fn finish_observed(mut self, mut observer: Peer) {
@@ -2607,6 +2613,21 @@ impl PendingPair {
     }
 }
 
+async fn expect_permission_resumed(peer: &mut Peer, request_id: &Value) {
+    let first = peer.read().await;
+    let second = peer.read().await;
+    let (withdrawn, running) = if first["method"] == "$/cancel_request" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(withdrawn["method"], "$/cancel_request", "{withdrawn}");
+    assert_eq!(withdrawn["params"]["requestId"], *request_id);
+    assert_eq!(running["params"]["update"]["sessionUpdate"], "state_update");
+    assert_eq!(running["params"]["update"]["state"], "running");
+    peer.update(running);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_accepted_permission_resumes_before_the_second_decision() {
     for (local, allow) in [(true, true), (false, true), (false, false)] {
@@ -2618,9 +2639,11 @@ async fn only_an_accepted_permission_resumes_before_the_second_decision() {
                     json!({"outcome":{"outcome":"selected","optionId":"allow_once"}}),
                 )
                 .await;
+        } else if allow {
+            pair.respond(0, "allow").await;
+            expect_permission_resumed(&mut pair.peer, &pair.requests[0]["id"]).await;
         } else {
-            let decision = if allow { "allow" } else { "deny" };
-            pair.respond(0, decision).await;
+            pair.respond(0, "deny").await;
             let withdrawn = pair.peer.read().await;
             assert_eq!(withdrawn["method"], "$/cancel_request");
             assert_eq!(withdrawn["params"]["requestId"], pair.requests[0]["id"]);
@@ -2674,11 +2697,10 @@ async fn policy_withdrawal_resumes_the_tool_before_its_result() {
 async fn attaching_during_two_approvals_tracks_the_first_tool_resuming() {
     let mut pair = PendingPair::start().await;
     let mut observer = Peer::connect(&pair.server).await;
-    pair.observe(&mut observer).await;
+    let first_id = pair.observe(&mut observer).await;
     pair.respond(0, "allow").await;
     settled("tool executing", pair.gate.started.notified()).await;
-    let withdrawn = observer.read().await;
-    assert_eq!(withdrawn["method"], "$/cancel_request", "{withdrawn}");
+    expect_permission_resumed(&mut observer, &first_id).await;
     observer.ok("session/list", json!({})).await;
     pair.respond(1, "deny").await;
     pair.gate.release.notify_one();
