@@ -2501,3 +2501,83 @@ async fn recovery_target_stops_released_input_before_model_invocation() {
     f.finish().await;
     relay.forward.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_retries_the_original_turn_after_the_default_changes_offline() {
+    let mut f = Fixture::start().await;
+    let mut native = Client::new_version(&f.server, false, 3).await;
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId":f.id}))
+            .await,
+    );
+    let session = f.session();
+    f.model.1.store(false, Ordering::SeqCst);
+    let created = native
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":f.id,"parentBranchId":"main",
+                "at":session.sequence("main").unwrap(),"prompt":"branch"}),
+        )
+        .await;
+    assert_ok(&created);
+    let child = created["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    f.model.1.store(true, Ordering::SeqCst);
+
+    let mut relay = Relay::connect(&mut f).await;
+    let mut original = f.hold().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let turn = session.state("main").unwrap().turn_id.unwrap();
+    f.peer
+        .notify("session/cancel", json!({"sessionId":f.id}))
+        .await;
+    let (params, _withheld) = relay.next("session.stop").await;
+    assert_eq!(params["branchId"], "main");
+    assert_eq!(params["turnId"], turn);
+    relay.forward.abort();
+    assert!(relay.forward.await.unwrap_err().is_cancelled());
+    f.peer.updates.clear();
+    assert_ok(
+        &native
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":f.id,"branchId":child}),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "session.submit",
+                json!({"sessionId":f.id,"branchId":child,"text":"independent"}),
+            )
+            .await,
+    );
+    let other = f.call().await;
+    assert_eq!(session.state("main").unwrap().turn_id.as_ref(), Some(&turn));
+    let mut relay = Relay::listen(&f.server, relay._dir, relay.listener, false);
+    f.peer
+        .wait_update(|u| {
+            u["sessionUpdate"] == "notice"
+                && u["severity"] == "warning"
+                && u["title"].as_str().unwrap().contains("Reload this session")
+        })
+        .await;
+    let (retry, release) = relay.next("session.stop").await;
+    assert_eq!(retry, params);
+    release.send(()).unwrap();
+    settled("original turn stopped", original.closed()).await;
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::TurnEnd(end) if end.turn_id == turn
+            && matches!(end.outcome, dim_agent_types::TurnOutcome::Cancelled { .. })
+    )));
+    other.send(Ok(())).expect("child turn stayed live");
+    f.peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    f.peer.ok("session/list", json!({})).await;
+    assert!(relay.calls.try_recv().is_err());
+    f.finish().await;
+    relay.forward.await.unwrap();
+}

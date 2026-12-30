@@ -3104,6 +3104,16 @@ impl Gateway {
                 if matches!(action, prompts::Action::Command(..)) {
                     crate::lookup_gate::pause(&format!("command-reply:{id}")).await;
                 }
+                #[cfg(feature = "testing")]
+                if matches!(
+                    action,
+                    prompts::Action::Stopped(_, Err(_)) | prompts::Action::Delivered(_, _, Err(_))
+                ) && crate::lookup_gate::pause(&format!("stop-error:{id}")).await
+                {
+                    while self.rpc.generation() == generation {
+                        tokio::task::yield_now().await;
+                    }
+                }
                 self.action_v2(id.clone(), action)?;
                 self.check_resume_buffer(&id).await?;
             }
@@ -3511,6 +3521,7 @@ impl Gateway {
                                 self.declarations.model_capabilities,
                             );
                             let commands = crate::commands::v2_commands(&session.config);
+                            session.v2.adopt_progress(&session.projection);
                             session.v2.bind_view(&session.projection.branch);
                             session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())
@@ -4502,7 +4513,7 @@ impl Gateway {
     fn finish_close(&mut self, id: &str, result: Result<(), Error>) -> Result<(), Error> {
         if let Some(Slot::Ready(session)) = self.sessions.get_mut(id) {
             session.removal = None;
-            if session.v2.destination.take().is_some() && result.is_err() {
+            if std::mem::take(&mut session.v2.switch_pending) && result.is_err() {
                 session.v2.switching.get_or_insert_default().refresh = true;
                 self.begin_switch(id.to_owned(), None);
             } else if let Some(update) = session.reopen_v2() {
@@ -5326,15 +5337,15 @@ impl Gateway {
                 || session.projection.branch != change.branch
                 || session.v2.switching.is_some()
             {
-                session.v2.destination = Some(resume::Destination::new(change.branch.clone()));
+                session
+                    .v2
+                    .select_branch(&change.branch, notice.event.sequence);
+                session.v2.switch_pending = true;
                 if session.removal.is_none() {
                     self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 }
             }
             return Ok(());
-        }
-        if let Some(next) = &mut session.v2.destination {
-            next.observe(&notice);
         }
         if self.protocol == ProtocolVersion::V2
             && notice.branch_id == session.projection.branch

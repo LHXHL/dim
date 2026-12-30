@@ -41,8 +41,84 @@ enum View {
     Stale,
 }
 
+pub(super) fn cancellation_warning() -> v2::SessionUpdate {
+    v2::SessionUpdate::Notice(v2::Notice::new(
+        v2::NoticeSeverity::Warning,
+        "Cancellation could not be confirmed and the turn may still be running.",
+    ))
+}
+
+#[derive(Default)]
+struct BranchProgress {
+    turn_at: u64,
+    turn_unverified: bool,
+    turn: Option<String>,
+    manual_at: u64,
+    pending_manual: Option<u64>,
+    compacting: HashMap<u64, u64>,
+}
+
+impl BranchProgress {
+    fn manual(&self) -> Option<u64> {
+        self.compacting
+            .values()
+            .copied()
+            .max()
+            .or(self.pending_manual)
+    }
+
+    fn observe(&mut self, event: &Event) {
+        match &event.content {
+            EventContent::TurnStart(start) if event.sequence > self.turn_at => {
+                self.turn_at = event.sequence;
+                self.turn_unverified = false;
+                self.turn = Some(start.turn_id.clone());
+            }
+            EventContent::TurnEnd(_) if event.sequence > self.turn_at => {
+                self.turn_at = event.sequence;
+                self.turn_unverified = false;
+                self.turn = None;
+            }
+            _ if event.sequence <= self.manual_at => {}
+            EventContent::Compact => {
+                self.pending_manual = Some(event.sequence);
+                self.manual_at = event.sequence;
+            }
+            EventContent::CompactionStart(start)
+                if start.trigger == dim_agent_types::CompactionTrigger::Manual =>
+            {
+                let command = start
+                    .command
+                    .or(self.pending_manual.take())
+                    .unwrap_or(event.sequence);
+                self.compacting.insert(event.sequence, command);
+                self.manual_at = event.sequence;
+            }
+            EventContent::Compaction(end) => {
+                self.finish_manual(event.sequence, end.start, end.command);
+            }
+            EventContent::CompactionSummary(end) => {
+                self.finish_manual(event.sequence, end.start, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_manual(&mut self, at: u64, start: Option<u64>, command: Option<u64>) {
+        if let Some(start) = start {
+            self.compacting.remove(&start);
+        }
+        if command == self.pending_manual {
+            self.pending_manual = None;
+        }
+        self.manual_at = at;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    branches: HashMap<String, BranchProgress>,
+    cancellation_warnings: Vec<FailedStop>,
     view: View,
     pub(super) activity: activity::Activity,
     pub(super) live: activity::Live,
@@ -55,7 +131,8 @@ pub(super) struct State {
     pub(super) after_fork_configuring: bool,
     pub(super) delivery: resume::Delivery,
     pub(super) default_through: u64,
-    pub(super) destination: Option<resume::Destination>,
+    pub(super) selected: Option<(u64, String)>,
+    pub(super) switch_pending: bool,
     pub(super) submitted: HashSet<String>,
     pub(super) turn_inputs: Vec<String>,
     pub(super) turn_opening: bool,
@@ -93,7 +170,13 @@ enum StopStage {
     Recovering,
 }
 
+enum FailedStop {
+    Turn(String, String),
+    Submission(String),
+}
+
 struct Stop {
+    warned: bool,
     branch: String,
     target: StopTarget,
     stage: StopStage,
@@ -241,6 +324,7 @@ struct Submission {
     phase: Phase,
     progress_through: u64,
     stop: SubmissionStop,
+    stop_warned: bool,
 }
 impl Submission {
     fn new(branch: String) -> Self {
@@ -252,6 +336,7 @@ impl Submission {
             phase: Phase::Unbound,
             progress_through: 0,
             stop: SubmissionStop::Idle { failed: false },
+            stop_warned: false,
         }
     }
 
@@ -304,6 +389,7 @@ impl Submission {
 
     fn request_stop(&mut self) {
         if matches!(self.stop, SubmissionStop::Idle { .. }) {
+            self.stop_warned = false;
             self.stop = SubmissionStop::Wanted;
         }
     }
@@ -411,6 +497,51 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 }
 
 impl State {
+    pub(super) fn observe_progress(&mut self, notice: &EventNotice) {
+        if matches!(
+            notice.event.content,
+            EventContent::TurnStart(_)
+                | EventContent::TurnEnd(_)
+                | EventContent::Compact
+                | EventContent::CompactionStart(_)
+                | EventContent::Compaction(_)
+                | EventContent::CompactionSummary(_)
+        ) {
+            self.branches
+                .entry(notice.branch_id.clone())
+                .or_default()
+                .observe(&notice.event);
+        }
+    }
+
+    pub(super) fn restart(&mut self) {
+        self.stops
+            .retain(|stop| matches!(stop.target, StopTarget::Turn(_)));
+        for progress in self.branches.values_mut() {
+            progress.pending_manual = None;
+            progress.compacting.clear();
+        }
+    }
+
+    pub(super) fn adopt_progress(&mut self, projection: &Projection) {
+        let progress = self.branches.entry(projection.branch.clone()).or_default();
+        if projection.through >= progress.turn_at {
+            progress.turn_at = projection.through;
+            progress.turn_unverified = false;
+            progress.turn.clone_from(&projection.turn);
+        }
+        if projection.through >= progress.manual_at {
+            progress.manual_at = projection.through;
+            progress.pending_manual = self.activity.pending_manual;
+            progress.compacting = self
+                .activity
+                .compacting
+                .iter()
+                .filter_map(|(&start, active)| Some((start, active.manual?)))
+                .collect();
+        }
+    }
+
     pub(super) fn viewed(&self) -> Option<&str> {
         match &self.view {
             View::Current(branch) => Some(branch),
@@ -420,6 +551,16 @@ impl State {
 
     pub(super) fn bind_view(&mut self, branch: &str) {
         self.view = View::Current(branch.to_owned());
+    }
+
+    pub(super) fn select_branch(&mut self, branch: &str, through: u64) {
+        if self.selected.as_ref().is_none_or(|(at, _)| *at <= through) {
+            self.selected = Some((through, branch.to_owned()));
+        }
+    }
+
+    pub(super) fn selected_branch(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(_, branch)| branch.as_str())
     }
 
     pub(super) fn observe_default(&mut self, branch: &str) {
@@ -466,7 +607,12 @@ impl State {
 
     fn prune(&mut self) {
         self.submissions.retain(|sid, r| {
-            if matches!(r.stop, SubmissionStop::InFlight { .. }) {
+            if matches!(r.stop, SubmissionStop::InFlight { .. })
+                || self
+                    .cancellation_warnings
+                    .iter()
+                    .any(|failed| matches!(failed, FailedStop::Submission(id) if id == sid))
+            {
                 return true;
             }
             let writing = self.writes.values().any(|w| &w.sid == sid);
@@ -590,7 +736,7 @@ impl State {
         projection: &Projection,
         received: u64,
     ) -> Option<(Uuid, StopRequest<'a>)> {
-        let switching = self.switching.is_some() || self.destination.is_some();
+        let switching = self.switching.is_some() || self.switch_pending;
         let manual = self.activity.manual().or(self.activity.pending_manual);
         let cmd = self
             .commands
@@ -602,7 +748,11 @@ impl State {
                 && let StopTarget::Turn(turn) = &stop.target
             {
                 return switching
-                    || stop.branch == projection.branch && projection.turn.as_ref() == Some(turn);
+                    || self
+                        .branches
+                        .get(&stop.branch)
+                        .and_then(|b| b.turn.as_ref())
+                        == Some(turn);
             }
             let StopTarget::Compaction { operation, command } = stop.target else {
                 return true;
@@ -683,6 +833,9 @@ impl State {
 
     fn lost(&mut self) {
         self.switching = None;
+        for progress in self.branches.values_mut() {
+            progress.turn_unverified = true;
+        }
         self.live.clear();
         self.after_fork_configuring = false;
         self.reset_turn();
@@ -809,6 +962,7 @@ impl State {
                         phase: r.phase.clone(),
                         progress_through: r.progress_through,
                         stop: SubmissionStop::Idle { failed: false },
+                        stop_warned: false,
                     },
                 )
             }));
@@ -955,6 +1109,7 @@ impl State {
     }
 
     pub(super) fn event(&mut self, notice: &EventNotice) -> Result<(), Error> {
+        self.observe_progress(notice);
         self.observe_submission(&notice.branch_id, &notice.event);
         if let EventContent::Input(d) = &notice.event.content
             && let Some(sid) = &d.submission_id
@@ -1037,6 +1192,43 @@ impl State {
         }
         Ok(())
     }
+    pub(super) fn take_cancellation_warnings(&mut self, recovery_failed: bool) -> usize {
+        let mut count =
+            self.cancellation_warnings
+                .drain(..)
+                .filter(|failed| match failed {
+                    FailedStop::Turn(branch, turn) => {
+                        self.branches.get(branch).and_then(|b| b.turn.as_ref()) == Some(turn)
+                    }
+                    FailedStop::Submission(sid) => self.submissions.get(sid).is_some_and(|r| {
+                        matches!(r.phase, Phase::Released(..) | Phase::Consumed(..))
+                    }),
+                })
+                .count();
+        if recovery_failed {
+            for stop in &mut self.stops {
+                if !stop.warned
+                    && let Some((branch, turn)) = stop.turn()
+                    && self.branches.get(branch).and_then(|b| b.turn.as_deref()) == Some(turn)
+                {
+                    stop.warned = true;
+                    count += 1;
+                }
+            }
+            for (sid, row) in &mut self.submissions {
+                if !row.stop_warned
+                    && matches!(row.stop, SubmissionStop::Wanted)
+                    && matches!(row.phase, Phase::Released(..) | Phase::Consumed(..))
+                    && !self.pending.iter().any(|p| p.sid == *sid)
+                {
+                    row.stop_warned = true;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     pub(super) fn fail_switch(&mut self, error: Error) -> Result<(), Error> {
         for i in (0..self.pending.len()).rev() {
             let p = &self.pending[i];
@@ -1157,10 +1349,8 @@ impl Session {
     }
 
     fn active_turn(&self) -> Option<(&str, &str)> {
-        if let Some(next) = &self.v2.destination {
-            return Some((next.branch.as_deref()?, next.turn.as_deref()?));
-        }
-        Some((&self.projection.branch, self.projection.turn.as_deref()?))
+        let branch = self.v2.selected_branch().unwrap_or(&self.projection.branch);
+        Some((branch, self.v2.branches.get(branch)?.turn.as_deref()?))
     }
 
     pub(super) fn cancelling_turn(&self) -> Option<(&str, &str)> {
@@ -1183,52 +1373,49 @@ impl Session {
                 r.request_stop();
             }
         }
-        let (branch, turn, manual, command) = if let Some(next) = &v.destination {
-            let Some(branch) = &next.branch else {
-                return;
-            };
-            (branch, next.turn.as_ref(), next.manual, None)
-        } else {
-            if v.switching
-                .as_ref()
-                .is_some_and(|switch| !switch.reconnecting())
-            {
-                return;
-            }
-            let command = v
-                .commands
-                .front()
-                .and_then(|local| local.sent_compaction(branch));
-            (
-                branch,
-                self.projection.turn.as_ref(),
-                v.activity.manual(),
-                command,
-            )
-        };
-        let target = if let Some(turn) = turn {
-            StopTarget::Turn(turn.clone())
-        } else {
-            for r in v.submissions.values_mut() {
-                if matches!(r.phase, Phase::Released(..)) && r.branch == *branch {
+        let selected = v.selected_branch().map(str::to_owned);
+        if selected.as_ref().is_some_and(|next| next != branch) {
+            v.cancel_branch(branch, false);
+        }
+        v.cancel_branch(selected.as_ref().unwrap_or(branch), self.removal.is_none());
+    }
+}
+
+impl State {
+    fn cancel_branch(&mut self, branch: &str, allow_compaction: bool) {
+        let progress = self.branches.get(branch);
+        if progress.is_none_or(|b| b.turn.is_none() || b.turn_unverified) {
+            for r in self.submissions.values_mut() {
+                if matches!(r.phase, Phase::Released(..)) && r.branch == branch {
                     r.request_stop();
                 }
             }
-            if self.removal.is_some() || command.is_none() && manual.is_none() {
+        }
+        let target = if let Some(turn) = progress.and_then(|b| b.turn.as_ref()) {
+            StopTarget::Turn(turn.clone())
+        } else {
+            if !allow_compaction {
+                return;
+            }
+            let command = self
+                .commands
+                .front()
+                .and_then(|local| local.sent_compaction(branch));
+            if command.is_none() && progress.is_none_or(|b| b.compacting.is_empty()) {
                 return;
             }
             StopTarget::Compaction {
-                operation: manual.or(v.activity.pending_manual),
+                operation: progress.and_then(BranchProgress::manual),
                 command,
             }
         };
-        let waiting = v
+        let waiting = self
             .pending
             .iter()
             .filter(|p| p.queued_on(branch))
             .map(|p| p.token)
             .collect();
-        for stop in v.stops.iter_mut().filter(|s| s.branch == *branch) {
+        for stop in self.stops.iter_mut().filter(|s| s.branch == branch) {
             use StopTarget::Compaction;
             if matches!(stop.stage, StopStage::Waiting(_))
                 && (stop.target == target
@@ -1259,13 +1446,16 @@ impl Session {
                 _ => {}
             }
         }
-        v.stops.push(Stop {
-            branch: branch.clone(),
+        self.stops.push(Stop {
+            warned: false,
+            branch: branch.to_owned(),
             target,
             stage: StopStage::Waiting(waiting),
         });
     }
+}
 
+impl Session {
     pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
         let mut updates = self.v2.tools.calls(true);
         let background = self.v2.tools.release();
@@ -1564,6 +1754,13 @@ impl Gateway {
             }
             let received = s.received_through();
             let v = &mut s.v2;
+            if v.switching.is_none() && !self.resumes.contains_key(&id) {
+                v.branches.retain(|branch, progress| {
+                    *branch == s.projection.branch
+                        || progress.turn.is_some()
+                        || progress.manual().is_some()
+                });
+            }
             v.prune();
             for i in (0..v.pending.len()).rev() {
                 let (prior, rest) = v.pending.split_at_mut(i);
@@ -1720,6 +1917,15 @@ impl Gateway {
                 let args = encode_native(request)?;
                 let session = id.clone();
                 self.spawn(async move {
+                    #[cfg(feature = "testing")]
+                    if let Some(turn) = args["turnId"].as_str()
+                        && crate::lookup_gate::pause(&format!("fail-stop-write:{turn}")).await
+                    {
+                        return Work::PromptV2(
+                            session,
+                            Action::Stopped(token, Err(rpc::unavailable())),
+                        );
+                    }
                     let result = rpc.call("session.stop", args).await.map(drop);
                     Work::PromptV2(session, Action::Stopped(token, result))
                 });
@@ -1884,6 +2090,22 @@ impl Gateway {
             )
         };
 
+        let mut warn = |error: &Error, target: FailedStop| {
+            if s.removal.is_some()
+                || error
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d["nativeAppError"] == "branch_ended")
+            {
+                return Ok(());
+            }
+            if v.switching.is_some() {
+                v.cancellation_warnings.push(target);
+                return Ok(());
+            }
+            notify(cancellation_warning())
+        };
+
         match action {
             Action::Command(token, result, through, goal) => {
                 if v.commands.front().is_none_or(|local| local.token != token) {
@@ -1960,17 +2182,27 @@ impl Gateway {
                 }
             }
             Action::Stopped(token, result) => {
+                let connected = self.rpc.ready();
+                if matches!(&result, Err(error) if !degradable(error) || !connected) {
+                    return Ok(());
+                }
                 if let Some(i) = v
                     .stops
                     .iter()
                     .position(|stop| matches!(stop.stage, StopStage::Sent(id) if id == token))
                 {
                     let stop = v.stops.remove(i);
-                    if self.rpc.ready()
+                    if connected
                         && s.removal.is_none()
                         && let Some((branch, turn)) = stop.turn()
                     {
-                        if result.is_err() {
+                        if let Err(error) = result {
+                            if !stop.warned
+                                && v.branches.get(branch).and_then(|b| b.turn.as_deref())
+                                    == Some(turn)
+                            {
+                                warn(&error, FailedStop::Turn(branch.to_owned(), turn.to_owned()))?;
+                            }
                             self.reopen_interactions(&id, |request| {
                                 request.foreground(&id, branch, turn)
                             });
@@ -1994,7 +2226,7 @@ impl Gateway {
                 if let Some((sid, r)) = v.submissions.iter_mut().find(|(_, r)| {
                     matches!(&r.stop, SubmissionStop::InFlight { op: stop, .. } if stop.id == op)
                 }) {
-                    if matches!(&result, Err(e) if !degradable(e))
+                    if matches!(&result, Err(e) if !degradable(e) || !self.rpc.ready())
                         || matches!(result, Ok(Delivery::Aborted))
                     {
                         return Ok(());
@@ -2041,6 +2273,13 @@ impl Gateway {
                             result
                         }
                         other => {
+                            if let Err(error) = &other
+                                && !r.stop_warned
+                                && matches!(r.phase, Phase::Released(..) | Phase::Consumed(..))
+                                && !v.pending.iter().any(|p| p.sid == *sid)
+                            {
+                                warn(error, FailedStop::Submission(sid.clone()))?;
+                            }
                             r.stop = SubmissionStop::Idle { failed: true };
                             Ok(other.unwrap_or_else(|e| Delivery::FailedWithdrawal(e, true)))
                         }
@@ -2169,7 +2408,7 @@ impl Gateway {
                                 if s.config_delivery == resume::ConfigDelivery::Live {
                                     self.begin_switch(id.clone(), None);
                                 } else {
-                                    v.destination.get_or_insert_default();
+                                    v.switch_pending = true;
                                 }
                             }
                         }

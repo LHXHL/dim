@@ -4768,6 +4768,7 @@ async fn opening_submission_clears_on_definite_reply_consumed_and_branch_switch(
     assert_eq!(h.answer(5).await["result"]["messageId"], "three");
     c.event("main", resume::changed("other", 19));
     c.switched("other").await;
+    h.view_notice().await;
     h.cancel().await;
     assert!(collect_stops(&mut h, &mut c, 16).await.is_empty());
     h.finish().await;
