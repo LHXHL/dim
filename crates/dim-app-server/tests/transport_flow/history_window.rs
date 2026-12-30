@@ -540,8 +540,12 @@ impl dim_agent_capabilities::host::ModelDriver for StreamingModel {
     }
 }
 
+type PromptHold =
+    tokio::sync::oneshot::Sender<dim_app_server::storage::timeline_testing::HeldPublication>;
+
 #[derive(Default)]
 pub(super) struct BatchProbe {
+    next_prompt: std::sync::Mutex<Option<(String, PromptHold)>>,
     timeline: std::sync::Mutex<Option<Arc<dim_agent_runtime::Timeline>>>,
     hold: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
@@ -572,7 +576,16 @@ impl rutis::host::DynPlugin for BatchProbePlugin {
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            *self.0.timeline.lock().unwrap() = Some(ctx.require_at(&self.1)?.clone());
+            let timeline = ctx.require_at(&self.1)?;
+            *self.0.timeline.lock().unwrap() = Some(timeline.clone());
+            if let Some((session, send)) = self.0.next_prompt.lock().unwrap().take() {
+                let hold = dim_app_server::storage::timeline_testing::hold_publication(
+                    &session,
+                    &timeline.branch_id(),
+                    "input/message",
+                );
+                let _ = send.send(hold);
+            }
             let probe = self.0.clone();
             ctx.require_at(&self.2)?.listen(
                 ctx,
@@ -1506,12 +1519,38 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
             .await,
     );
 
-    let created_branch = client
-        .rpc(
+    let (send, prompt) = tokio::sync::oneshot::channel();
+    *probe.next_prompt.lock().unwrap() = Some((id.clone(), send));
+    let creating = client
+        .send(
             "session.branch_create",
             json!({"sessionId":id,"parentBranchId":"main","at":compact.sequence,"prompt":"child work"}),
         )
         .await;
+    let mut prompt = settled("the child installed its prompt hold", prompt)
+        .await
+        .unwrap();
+    settled("the child prompt awaits publication", prompt.arrived()).await;
+    let child_line = probe.timeline.lock().unwrap().clone().unwrap();
+    let presence = settled("the child queued its client state", async {
+        loop {
+            let pending =
+                dim_agent_runtime::TimelineReadSegment::from_timeline(&child_line, None, true)
+                    .unwrap();
+            for event in pending.tail {
+                if let EventKind::InputMessage(data) = &event.kind
+                    && let [dim_agent_types::InputBlock::Raw { text, .. }] = data.blocks.as_slice()
+                    && text.starts_with("<dim-state source=\"dim/environment/clients\"")
+                {
+                    return event.id.clone();
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    prompt.release();
+    let created_branch = client.response(creating).await;
     assert_ok(&created_branch);
     let child = created_branch["result"]["branch"]["branchId"]
         .as_str()
@@ -1664,6 +1703,14 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
     assert_ok(&ended_page);
     assert_eq!(ended_page["result"]["done"], true, "{ended_page}");
     let ended_items = ended_page["result"]["items"].as_array().unwrap();
+    assert!(
+        ended_items.iter().any(|item| {
+            item["type"] == "input"
+                && item["name"] == "consumed"
+                && item["data"]["input_id"] == presence
+        }),
+        "{ended_page}"
+    );
     let ended_anchors: Vec<_> = ended_items
         .iter()
         .filter(|item| {
