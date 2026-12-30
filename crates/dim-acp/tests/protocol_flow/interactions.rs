@@ -2267,18 +2267,23 @@ async fn v1_turn_permission_keeps_the_same_payload_as_a_synthetic_tool() {
     assert_eq!(payloads[0].get().as_bytes(), payloads[1].get().as_bytes());
 }
 
+async fn waiting_turn_permissions() -> (Harness, Controls, Value, Value) {
+    let (mut h, c) = client(true, json!({})).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.notice("approval.request", turn_approval("first"));
+    let first = h.blocked(PERMISSION).await;
+    assert!(first["params"].get("subject").is_none(), "{first}");
+    c.notice("approval.request", turn_approval("second"));
+    let second = h.frame().await;
+    assert_eq!(second["method"], PERMISSION, "{second}");
+    (h, c, first, second)
+}
+
 #[tokio::test]
 async fn turn_permissions_wait_for_the_last_decision_and_withdraw_at_turn_end() {
     for decision in ["allow", "deny", "end"] {
-        let (mut h, mut c) = client(true, json!({})).await;
-        c.event("main", turn("turn", 9, None));
-        h.state("running").await;
-        c.notice("approval.request", turn_approval("first"));
-        let first = h.blocked(PERMISSION).await;
-        assert!(first["params"].get("subject").is_none(), "{first}");
-        c.notice("approval.request", turn_approval("second"));
-        let second = h.frame().await;
-        assert_eq!(second["method"], PERMISSION, "{second}");
+        let (mut h, mut c, first, second) = waiting_turn_permissions().await;
         c.resolve("approval-first", "allow");
         h.withdrawn(&first).await;
         assert!(updates_until_list(&mut h, &mut c).await.is_empty());
@@ -2294,4 +2299,57 @@ async fn turn_permissions_wait_for_the_last_decision_and_withdraw_at_turn_end() 
         h.barrier(&mut c, 5).await;
         h.finish().await;
     }
+}
+
+async fn resume_turn_permissions() -> (Harness, Controls, Value, Value) {
+    let (mut h, mut c, first, second) = waiting_turn_permissions().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":9,"origin":"acp"}))
+        .await;
+    let directory = c.call("session.branches").await;
+    c.resolve("approval-first", "deny");
+    h.withdrawn(&first).await;
+    (h, c, directory, second)
+}
+
+async fn finish_turn_permission_resume(
+    h: &mut Harness,
+    c: &mut Controls,
+    directory: Value,
+    state: &str,
+) {
+    c.ok(
+        &directory,
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":9,"state":"open"}]}),
+    );
+    h.state(state).await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3, "{reply}");
+    assert!(reply["result"].is_object(), "{reply}");
+    assert!(updates_until_list(h, c).await.is_empty());
+}
+
+#[tokio::test]
+async fn resume_turn_permissions_keeps_waiting_after_one_denial() {
+    let (mut h, mut c, directory, second) = resume_turn_permissions().await;
+    finish_turn_permission_resume(&mut h, &mut c, directory, "requires_action").await;
+    c.resolve("approval-second", "allow");
+    h.withdrawn(&second).await;
+    h.state("running").await;
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resume_turn_permissions_reports_running_once_when_both_settle() {
+    let (mut h, mut c, directory, second) = resume_turn_permissions().await;
+    c.resolve("approval-second", "allow");
+    h.withdrawn(&second).await;
+    finish_turn_permission_resume(&mut h, &mut c, directory, "running").await;
+    h.finish().await;
 }

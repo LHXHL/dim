@@ -399,6 +399,9 @@ impl Session {
         interactions: &HashMap<String, Interaction>,
     ) -> Option<Update> {
         if approval.turn_permission(&self.projection.branch, self.projection.turn.as_deref()?) {
+            if self.v2.switching.is_some() || self.config_delivery != resume::ConfigDelivery::Live {
+                return None;
+            }
             return self.interaction_update(
                 &approval.session_id,
                 interactions,
