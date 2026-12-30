@@ -104,6 +104,32 @@ async fn provider_selection_reads_only_the_scope_it_names() {
         stale["error"]["data"]["appError"], "provider_conflict",
         "{stale}"
     );
+    let omitted = client
+        .rpc(
+            "provider.select",
+            json!({"cwd":folder,"providerId":PROVIDER,"modelId":"beta"}),
+        )
+        .await;
+    assert_eq!(omitted["error"]["data"]["appError"], "provider_conflict");
+    assert_eq!(
+        omitted["error"]["message"],
+        "Missing expectedVersion. The current selection version is 2."
+    );
+    assert_eq!(
+        stale["error"]["message"],
+        "Received expectedVersion 1. The current selection version is 2."
+    );
+    let absent = client
+        .rpc(
+            "provider.select",
+            json!({"cwd":other,"providerId":PROVIDER,"modelId":"alpha","expectedVersion":1}),
+        )
+        .await;
+    assert_eq!(absent["error"]["data"]["appError"], "provider_conflict");
+    assert_eq!(
+        absent["error"]["message"],
+        "No selection exists in this scope. Omit expectedVersion to create one."
+    );
     let written = client
         .rpc(
             "provider.select",

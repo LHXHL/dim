@@ -1388,6 +1388,12 @@ async fn discovery_management_access_and_unload_isolation() {
         )
         .await;
     assert_eq!(app_error(&web_patch), "unknown_method");
+    assert!(
+        !web_ws
+            .features
+            .iter()
+            .any(|feature| feature == FEATURE_AGENT_DRIVERS_V1)
+    );
 
     assert_eq!(
         state.probe_calls.load(Ordering::SeqCst),

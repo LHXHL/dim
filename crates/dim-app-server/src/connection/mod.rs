@@ -1021,10 +1021,14 @@ impl Connection {
                                                     "session.attention.list",
                                                     "session.attention.watch",
                                                     "session.active",
-                                                    "daemon.shutdown.completed",
-                                                    "daemon.shutdown.ifIdle",
-                                                    "daemon.shutdown.drain",
                                                 ];
+                                                if self.entry != Entry::Web {
+                                                    methods.extend([
+                                                        "daemon.shutdown.completed",
+                                                        "daemon.shutdown.ifIdle",
+                                                        "daemon.shutdown.drain",
+                                                    ]);
+                                                }
                                                 if self.hub.config().database_path.is_some() {
                                                     methods.push("session.catalog");
                                                     methods.push("session.catalog.cancel");
@@ -1100,8 +1104,10 @@ impl Connection {
                                                 "session.create.toolMode",
                                                 "session.attach.expectedCwd",
                                                 "session.attach.expectedConfig",
-                                                FEATURE_AGENT_DRIVERS_V1,
                                             ]);
+                                            if self.entry != Entry::Web {
+                                                features.push(FEATURE_AGENT_DRIVERS_V1);
+                                            }
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.create.launchId");
                                             }
