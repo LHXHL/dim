@@ -2123,3 +2123,160 @@ async fn hidden_foreground_result_delivers_only_the_complete_outcome() {
     assert_eq!(updates[0]["rawInput"]["command"], "build");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn ancestor_display_completion_does_not_finish_a_pending_command() {
+    let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"open","head":14},
+        {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":13}
+    ]});
+    let empty = json!({"branchId":"child","through":8,"tasks":[]});
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.exec.pending", empty.clone()).await;
+    c.answer("session.branches", tree.clone()).await;
+    h.state("idle").await;
+    assert!(h.answer(2).await["result"].is_object());
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    let events = [
+        turn("turn", 9, None),
+        command_call(),
+        started(11),
+        result(12, json!("detached"), false),
+        turn("turn", 13, Some("done")),
+    ];
+    c.answer("session.history", page(13, json!(events))).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.exec.pending", empty).await;
+    c.answer("session.branches", tree).await;
+    let ancestor = update(&mut h, "tool_call_update").await;
+    let id = &ancestor["toolCallId"];
+    assert_eq!(ancestor["status"], "completed");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(h.state("idle").await["background"], json!([]));
+    assert!(h.answer(3).await["result"].is_object());
+    c.event("main", changed("main", 15));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":15,"turn":{"turnId":"turn","sequence":13,"ended":true}}),
+    )
+    .await;
+    c.answer("session.history", json!({"turnStart":9})).await;
+    c.answer("session.history", page(15, json!(events[1..])))
+        .await;
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":15,
+        "tasks":[{"eventId":"exec","sequence":11,"startedAt":1,"taskId":"job",
+        "turnId":"turn","requestId":"request","callId":"a","description":"build"}]}),
+    )
+    .await;
+    c.directory("main").await;
+    let restored = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(
+        restored
+            .iter()
+            .any(|u| u["toolCallId"] == *id && u["status"] == "in_progress"),
+        "{restored:?}"
+    );
+    assert!(
+        restored
+            .iter()
+            .any(|u| u["background"][0]["toolCallId"] == *id),
+        "{restored:?}"
+    );
+    c.event("main", ended(16, true));
+    check_outcome(&drain_updates(&mut h, &mut c).await, id, &[ended(16, true)]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_replay_ignores_parent_progress_held_during_history() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", started(11));
+    assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
+    c.event("main", changed("child", 12));
+    c.switched("child").await;
+    assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
+    reload_warning(&mut h).await;
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":12},
+            {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":8}
+        ]}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    let child = c.call("session.history").await;
+    c.event("main", result(13, json!("detached"), false));
+    c.ok(&child, page(8, json!([])));
+    c.directory("child").await;
+    update(&mut h, "replay_complete").await;
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+async fn updates_until(h: &mut Harness, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut updates = Vec::new();
+    loop {
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        updates.push(update.clone());
+        if done(update) {
+            return updates;
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_tool_image_sends_only_the_result_patch_for_a_visible_card() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event(
+        "main",
+        result(
+            11,
+            json!([{"type":"image",
+        "source":{"type":"file","fileId":"photo","mediaType":"image/png"}}]),
+            false,
+        ),
+    );
+    c.answer("attachment.read", json!({"data":"AQID","eof":false}))
+        .await;
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let patch = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        patch,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed",
+        "content":[{"type":"content","content":{"type":"image","data":"AQID","mimeType":"image/png"}}]})
+    );
+    h.finish().await;
+}

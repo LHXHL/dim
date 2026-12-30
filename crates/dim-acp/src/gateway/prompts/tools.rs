@@ -481,9 +481,7 @@ impl Tools {
         if matches!(r.origin, Origin::Approval) {
             return true;
         }
-        if ((r.branch != branch && !shown.listed(patch)) || r.exited)
-            && !(terminal(patch) && shown.tools.contains_key(id))
-        {
+        if (r.branch != branch || r.exited) && !(terminal(patch) && shown.tools.contains_key(id)) {
             return false;
         }
         let mut card = r.call.clone();
@@ -830,7 +828,7 @@ impl Tools {
                     r.sequence = r.sequence.max(sequence);
                     r.before_history = None;
                     r.call.apply_update(patch.clone());
-                    let call = r.call.clone();
+                    let call = if self.replay { r.call.clone() } else { patch };
                     r.call = r.call.clone().content(output.content.clone());
                     images.push((key, ImageRead::Tool(Box::new(call), output)));
                     return;

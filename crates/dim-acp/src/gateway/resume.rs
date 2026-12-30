@@ -475,6 +475,20 @@ impl Session {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
 
+    fn prepare_card(&mut self, call: &mut v2::ToolCallUpdate) -> bool {
+        let shown = &self.v2.delivery.shown;
+        if shown.card(&call.tool_call_id.0).is_some()
+            || self.v2.tools.first(&self.projection.branch, call, shown)
+        {
+            return true;
+        }
+        if prompts::tools::terminal(call) {
+            self.images.reads.remove(call.tool_call_id.0.as_ref());
+            self.v2.tools.observe(call, None);
+        }
+        false
+    }
+
     pub(super) fn send_update(
         &mut self,
         cx: &ConnectionTo<Client>,
@@ -483,15 +497,8 @@ impl Session {
         mut update: Update,
     ) -> Result<(), Error> {
         if let Update::ToolCallUpdate(call) = &mut update
-            && self.v2.delivery.shown.card(&call.tool_call_id.0).is_none()
-            && !self
-                .v2
-                .tools
-                .first(&self.projection.branch, call, &self.v2.delivery.shown)
+            && !self.prepare_card(call)
         {
-            if prompts::tools::terminal(call) {
-                self.v2.tools.observe(call, None);
-            }
             return Ok(());
         }
         if self.v2.delivery.shown.duplicate(&update) {
@@ -1755,6 +1762,15 @@ impl Encoded {
                 self.notification.update = Update::ToolCallUpdate(call);
             }
         }
+        if !self.child
+            && replayed.is_none()
+            && let Some(s) = &mut session
+            && let Update::ToolCallUpdate(call) = &mut self.notification.update
+            && s.images.reads.contains_key(call.tool_call_id.0.as_ref())
+            && !s.prepare_card(call)
+        {
+            return Ok(());
+        }
         outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
         if self.child {
             return Ok(());
@@ -1762,7 +1778,11 @@ impl Encoded {
         let seq = self.open.as_ref().map_or(0, |(r, _)| r.sequence);
         if let Some(s) = &mut session {
             match &self.notification.update {
-                Update::ToolCallUpdate(call) => {
+                Update::ToolCallUpdate(call)
+                    if self.open.as_ref().is_none_or(|(r, _)| {
+                        !prompts::tools::terminal(call) || prompts::tools::terminal(&r.call)
+                    }) =>
+                {
                     if prompts::tools::terminal(call) {
                         s.images.reads.remove(call.tool_call_id.0.as_ref());
                     }
@@ -2990,7 +3010,7 @@ impl Gateway {
         let (requests, member_approvals) = self.drain_held(id, held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             for update in s.reconcile_v2(Exit::Partial) {
-                s.send_update(&self.cx, &self.outbox, id, update)?;
+                s.publish_update(&self.cx, &self.outbox, Encoded::new(id, update)?)?;
             }
             if partial
                 && let Some(Update::StateUpdate(current)) = s.snapshot(None)
