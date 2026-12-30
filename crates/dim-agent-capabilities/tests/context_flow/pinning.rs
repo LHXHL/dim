@@ -794,7 +794,7 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
         HistoryRenderer::default(),
         Context {
             threshold: Some(500.),
-            compaction: 2_500.,
+            compaction: 2_800.,
             ..Context::default()
         },
     ))
@@ -821,6 +821,11 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
         .unwrap();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::ContextCompaction(ContextCompactionData {
+            outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
+        }) if diagnostics.trigger == CompactionTrigger::Threshold
+    )));
     let first = replacements(&events)
         .first()
         .cloned()

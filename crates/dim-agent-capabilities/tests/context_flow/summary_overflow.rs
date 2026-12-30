@@ -901,7 +901,12 @@ async fn packed<const CAP: usize, const OUTPUT: usize>(mut messages: Vec<String>
     assert_eq!(diagnostics.strategy.details["compactedToolPayloadCount"], 0);
     let mut passes = vec![expected];
     if narrow {
-        passes.push("User: tail\n\nAssistant: ok".into());
+        passes.push("User: tail".into());
+        let messages = super::projected(&session, "main").await;
+        let last = messages.last().unwrap();
+        assert_eq!(last.role, Role::Assistant);
+        assert!(matches!(&last.content, MessageContent::Parts(parts)
+            if matches!(parts.as_slice(), [MessagePart::Text { text, .. }] if text == "ok")));
     }
     assert_packing(&provider, &passes);
     agent.close().await.unwrap();

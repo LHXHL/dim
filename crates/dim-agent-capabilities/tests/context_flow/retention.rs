@@ -619,7 +619,7 @@ fn completed_mark(events: &[Arc<AgentEvent>]) -> Option<InsufficientSpace> {
 
 #[tokio::test]
 async fn a_compaction_whose_resident_parts_exceed_half_the_budget_is_marked() {
-    let events = compact_marked(32_000., 8_000., 13_000., 12_400, true).await;
+    let events = compact_marked(32_000., 8_000., 15_500., 12_400, true).await;
     let mark = completed_mark(&events).expect("a mark");
     assert_eq!(mark.parts[0].part, InsufficientSpacePartName::KeyedBaseline);
     assert!(mark.parts[0].tokens > 12_000., "{:?}", mark.parts);

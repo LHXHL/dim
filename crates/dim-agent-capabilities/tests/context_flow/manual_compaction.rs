@@ -1034,11 +1034,11 @@ async fn a_manual_compaction_inside_a_turn_runs_at_the_next_step_boundary() {
         *request.messages[3],
         Message::text(Role::Assistant, "Echo: second")
     );
+    assert_eq!(*request.messages[4], handoff());
     assert_eq!(
-        *request.messages[4],
+        *request.messages[5],
         Message::text(Role::User, "use the tool")
     );
-    assert_eq!(*request.messages[5], handoff());
     assert_eq!(
         events
             .iter()

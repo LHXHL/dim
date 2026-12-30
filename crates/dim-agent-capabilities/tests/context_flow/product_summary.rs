@@ -732,10 +732,7 @@ async fn every_summary_request_uses_the_configured_prompt_and_fits_the_window() 
     )
     .await;
     for text in [cjk(6_000), cjk(1_800), cjk(1_800), cjk(1_800)] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     let (command, events) = compact_now(&session).await;
@@ -1227,7 +1224,7 @@ async fn a_second_compaction_carries_the_previous_summary_and_pins_only() {
         request.messages
     );
     assert!(
-        system.contains(SUMMARY_ENTRY) && system.contains("<dim-handoff>"),
+        system.contains(SUMMARY_ENTRY),
         "the request explains the summary it carries: {system}"
     );
     session
@@ -1249,7 +1246,7 @@ async fn a_second_compaction_carries_the_previous_summary_and_pins_only() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !second.contains("Retained user messages"),
+        !second.contains("<dim-handoff>"),
         "the handoff stays out of the summary"
     );
     assert!(
@@ -1455,10 +1452,7 @@ async fn summary_reasoning_maps_off_and_falls_back_to_inherit() {
         )
         .await;
         for text in [cjk(3_000), cjk(1_800)] {
-            session
-                .submit(text, InputMode::Queue, "main")
-                .await
-                .unwrap();
+            session.input(transcript_input(text), "main").await.unwrap();
             session.idle("main").await.unwrap();
         }
         let (command, events) = compact_now(&session).await;
@@ -2204,10 +2198,7 @@ async fn the_summary_target_scales_with_the_compaction_budget() {
     )
     .await;
     for text in [cjk(300), cjk(300)] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     session
@@ -2285,7 +2276,10 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
         recorder.clone(),
         32_768,
         ProductSummaryStrategyConfig::default(),
-        SessionConfig::default(),
+        SessionConfig {
+            tools: Some(Vec::new()),
+            ..Default::default()
+        },
         None,
         Arc::new(Local),
         None,
