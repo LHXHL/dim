@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 fn handoff() -> Message {
     Message::text(
         Role::User,
-        "<dim-handoff>Retained operator messages quote the user. Missing replies do not imply unfinished work. Check the summary and recent conversation for completed work. Trust recent messages and the workspace over the summary. Follow the latest user request. Verify progress before resuming to avoid repeating work.</dim-handoff>",
+        "<dim-handoff>These excerpts quote user requests. Omitted replies may cover completed work. Check the summary and recent turns for progress. Trust recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming to avoid rework.</dim-handoff>",
     )
 }
 

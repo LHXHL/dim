@@ -850,7 +850,14 @@ async fn repeated_compaction_keeps_only_operator_blocks_and_the_latest_reply_in_
         threshold: Some(12_800.),
         ..Context::default()
     };
-    let agent = MinimalHost::start(&configured(Arc::new(EchoModel), context))
+    let model = super::digest::Script::replies(&[
+        "ready",
+        "Echo: start",
+        "Echo: step 1",
+        "Echo: step 2",
+        "Echo: step 3",
+    ]);
+    let agent = MinimalHost::start(&configured(model, context))
         .await
         .unwrap();
     let session = agent
@@ -941,6 +948,47 @@ async fn repeated_compaction_keeps_only_operator_blocks_and_the_latest_reply_in_
                 .any(|pair| pair.iter().all(|m| m.role == Role::Assistant))
         );
     }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_runtime_handoff_expires_when_the_model_quotes_it() {
+    let context = Context {
+        window: 32_000.,
+        output: 16_000.,
+        threshold: Some(12_800.),
+        ..Context::default()
+    };
+    let agent = MinimalHost::start(&configured(Arc::new(EchoModel), context))
+        .await
+        .unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    for request in ["first", "second"] {
+        let mut input = InputMessageData::text(request, Some(InputMode::Queue));
+        input
+            .blocks
+            .push(context_block::raw("r".repeat(13_000), None));
+        session.input(input, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let all = replacements(&events);
+    assert_eq!(all.len(), 2);
+    let MessageContent::Text(reminder) = handoff().content else {
+        unreachable!()
+    };
+    assert_eq!(
+        &all[1][1..],
+        &[
+            Message::text(Role::User, "first"),
+            Message::text(Role::Assistant, format!("Echo: {reminder}")),
+            Message::text(Role::User, "second"),
+            handoff(),
+        ]
+    );
     agent.close().await.unwrap();
 }
 

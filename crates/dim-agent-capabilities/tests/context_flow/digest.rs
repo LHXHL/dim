@@ -58,11 +58,17 @@ enum Step {
 }
 
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     steps: Mutex<VecDeque<Step>>,
     calls: AtomicUsize,
 }
 impl Script {
+    pub(super) fn replies(lines: &[&'static str]) -> Arc<Self> {
+        let model = Arc::new(Self::default());
+        model.push(lines.iter().copied().map(Step::Says).collect());
+        model
+    }
+
     fn push(&self, steps: Vec<Step>) {
         self.steps.lock().unwrap().extend(steps);
     }
