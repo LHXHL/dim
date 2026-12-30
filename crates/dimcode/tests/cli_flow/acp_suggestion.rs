@@ -376,7 +376,33 @@ fn paused_goal(order: GoalOrder) {
         "_lody/session/goal",
         json!({"sessionId":session,"action":"pause"}),
     );
-    assert_eq!(peer.response(4)["result"]["goal"]["status"], "paused");
+    if matches!(order, GoalOrder::GoalThenOther) {
+        let deadline = Instant::now() + PATIENCE;
+        let mut paused = false;
+        let mut finished = false;
+        while !paused || !finished {
+            let frame = peer.frame_before(deadline).expect("pause and goal replies");
+            match frame["id"].as_u64() {
+                Some(3) if !finished => {
+                    assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                    finished = true;
+                }
+                Some(4) if !paused => {
+                    assert_eq!(frame["result"]["goal"]["status"], "paused", "{frame}");
+                    paused = true;
+                }
+                None if frame["method"] == "session/update" => peer.updates.push(frame),
+                _ => panic!("unexpected frame: {frame}"),
+            }
+        }
+        assert!(
+            peer.updates
+                .iter()
+                .any(|frame| { frame["params"]["update"]["content"]["text"] == "First reply" })
+        );
+    } else {
+        assert_eq!(peer.response(4)["result"]["goal"]["status"], "paused");
+    }
     let branch = json!({"sessionId":session,"branchId":"main"});
     if matches!(order, GoalOrder::OtherThenWithdrawnGoal) {
         let pending = call(6, "session.input.pending", branch.clone());
@@ -398,6 +424,8 @@ fn paused_goal(order: GoalOrder) {
         let reply = response_within(&mut peer, 3, PATIENCE);
         assert_eq!(reply["error"]["code"], -32001, "{reply}");
         assert_eq!(reply["error"]["data"]["code"], "goal_outcome_unknown");
+    }
+    if !matches!(order, GoalOrder::GoalOnly) {
         answer(held, "Final reply");
         peer.wait_update("other client's reply", &|frame| {
             frame["params"]["update"]["content"]["text"] == "Final reply"
