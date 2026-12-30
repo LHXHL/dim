@@ -90,7 +90,6 @@ const LICENSE_FILENAMES = [
   'UNLICENSE.txt',
 ];
 
-const NON_NPM_LOCKFILES = ['pnpm-lock.yaml', 'bun.lock', 'bun.lockb', 'yarn.lock'];
 const CODE_EXTENSIONS = new Set(['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.sh', '.ps1']);
 const SCRIPT_EXTENSIONS = new Set(['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs']);
 const FORBIDDEN_TOP_SCHEMA_KEYS = ['oneOf', 'anyOf', 'allOf', 'enum', 'const', 'not'];
@@ -405,32 +404,20 @@ export function checkManifest(pluginDir) {
           .filter((f) => hasRuntimeRutisImport(readFileSync(f, 'utf8')))
           .map((f) => path.relative(realpathSync(pluginDir), f).replace(/\\/g, '/'));
         if (rutisImporters.length > 0) {
-          const nonNpmLock = NON_NPM_LOCKFILES.find((file) => existsSync(path.join(pluginDir, file)));
-          const lockHint = nonNpmLock ? ` (${nonNpmLock} detected)` : '';
           if (manifest.dependencies !== 'npm') {
-            errors.push(
+            notes.push(
               finding(
-                'uninstalled_rutis_import',
-                `${rutisImporters.join(', ')} imports @arcships/rutis at runtime without "dependencies": "npm"${lockHint}; declare "dependencies": "npm" with package.json + package-lock.json listing @arcships/rutis in dependencies`,
+                'host_rutis_resolution',
+                `${rutisImporters.join(', ')} imports @arcships/rutis via Dim's host Node runtime resolution (no per-plugin package-lock.json required when no third-party npm packages are imported)`,
               ),
             );
-          } else {
-            if (!packageDeclaresRuntimeRutis(pluginDir)) {
-              errors.push(
-                finding(
-                  'missing_rutis_dependency',
-                  `${rutisImporters.join(', ')} imports @arcships/rutis at runtime, but package.json dependencies does not declare "@arcships/rutis" (note: Git installs run npm ci --omit=dev)`,
-                ),
-              );
-            }
-            if (!lockfileHasRuntimeRutis(pluginDir)) {
-              errors.push(
-                finding(
-                  'missing_rutis_in_lockfile',
-                  `${rutisImporters.join(', ')} imports @arcships/rutis at runtime, but package-lock.json does not lock a non-dev "@arcships/rutis" entry`,
-                ),
-              );
-            }
+          } else if (packageDeclaresRuntimeRutis(pluginDir) && !lockfileHasRuntimeRutis(pluginDir)) {
+            errors.push(
+              finding(
+                'missing_rutis_in_lockfile',
+                `package.json declares "@arcships/rutis" in dependencies, but package-lock.json does not lock a non-dev "@arcships/rutis" entry`,
+              ),
+            );
           }
         }
       }
@@ -1047,7 +1034,7 @@ export function checkSafetyBaselines(pluginDir, manifest = null) {
         warnings.push(
           finding(
             'internal_rutis_symbol',
-            `${rel} hardcodes private Symbol.for('rutis.leaf-plugin'); prefer pinning @arcships/rutis with "dependencies": "npm" to avoid silent breaks on runtime upgrades`,
+            `${rel} hardcodes private Symbol.for('rutis.leaf-plugin'); import definePlugin from '@arcships/rutis' directly (resolved automatically by Dim's Node runtime)`,
             { file: rel },
           ),
         );

@@ -179,7 +179,7 @@ test('allows package.json/package-lock.json when dependencies is npm and relativ
   assert.ok(outsideEdit.errors.some((e) => e.code === 'non_invasive_boundary_violation'));
 });
 
-test('validates multiline @arcships/rutis imports against dependencies and lockfile, and rejects missing or directory UI entries', (t) => {
+test('allows zero-dep @arcships/rutis imports via host resolution, validates npm lockfile when declared, and rejects missing or directory UI entries', (t) => {
   assert.equal(
     hasRuntimeRutisImport("import { x } from './x.js'\nimport type {\n  Plugin,\n} from '@arcships/rutis'\n"),
     false,
@@ -193,7 +193,7 @@ test('validates multiline @arcships/rutis imports against dependencies and lockf
     path.join(dir, 'dim', 'index.ts'),
     "import {\n  definePlugin,\n} from '@arcships/rutis'\nexport default definePlugin({ name: 'X', apply() {} })\n",
   );
-  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', license: 'MIT', devDependencies: { '@arcships/rutis': '0.26.0' } }));
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', license: 'MIT', dependencies: { '@arcships/rutis': '0.26.0' } }));
   writeFileSync(
     path.join(dir, 'package-lock.json'),
     JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/@arcships/rutis': { version: '0.26.0', dev: true } } }),
@@ -201,7 +201,7 @@ test('validates multiline @arcships/rutis imports against dependencies and lockf
   writeFileSync(
     path.join(dir, 'dim-plugin.json'),
     JSON.stringify({
-      name: 'rutis-no-deps-flag',
+      name: 'rutis-host-resolved',
       version: '1.0.0',
       code: { entry: 'dim/index.ts' },
       ui: {
@@ -215,24 +215,23 @@ test('validates multiline @arcships/rutis imports against dependencies and lockf
     }),
   );
 
-  const noDepsFlag = checkManifest(dir);
-  assert.equal(noDepsFlag.ok, false);
-  assert.ok(noDepsFlag.errors.some((e) => e.code === 'uninstalled_rutis_import'));
-  assert.equal(noDepsFlag.errors.filter((e) => e.code === 'invalid_ui_entry').length, 2);
+  const hostResolved = checkManifest(dir);
+  assert.equal(hostResolved.ok, false);
+  assert.ok(hostResolved.notes.some((n) => n.code === 'host_rutis_resolution'));
+  assert.equal(hostResolved.errors.filter((e) => e.code === 'invalid_ui_entry').length, 2);
 
   writeFileSync(
     path.join(dir, 'dim-plugin.json'),
     JSON.stringify({
-      name: 'rutis-dev-only',
+      name: 'rutis-lock-mismatch',
       version: '1.0.0',
       dependencies: 'npm',
       code: { entry: 'dim/index.ts' },
     }),
   );
-  const devOnly = checkManifest(dir);
-  assert.equal(devOnly.ok, false);
-  assert.ok(devOnly.errors.some((e) => e.code === 'missing_rutis_dependency'));
-  assert.ok(devOnly.errors.some((e) => e.code === 'missing_rutis_in_lockfile'));
+  const lockMismatch = checkManifest(dir);
+  assert.equal(lockMismatch.ok, false);
+  assert.ok(lockMismatch.errors.some((e) => e.code === 'missing_rutis_in_lockfile'));
 });
 
 test('detects multi-host repos, missing npm lockfiles, runtime rutis imports, MCP cwd escapes, and UI errors', (t) => {
@@ -281,7 +280,7 @@ test('detects multi-host repos, missing npm lockfiles, runtime rutis imports, MC
   const res = checkManifest(dir);
   assert.equal(res.ok, false);
   const codes = new Set(res.errors.map((e) => e.code));
-  assert.ok(codes.has('uninstalled_rutis_import'), [...codes].join(', '));
+  assert.ok(res.notes.some((n) => n.code === 'host_rutis_resolution'));
   assert.ok(codes.has('invalid_relative_hook'), [...codes].join(', '));
   assert.ok(codes.has('mcp_cwd_outside_root'), [...codes].join(', '));
   assert.ok(codes.has('invalid_ui_placement'), [...codes].join(', '));

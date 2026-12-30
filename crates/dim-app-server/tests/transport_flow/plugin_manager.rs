@@ -6048,3 +6048,246 @@ async fn git_plugin_installed_with_replace_updates_and_still_rejects_manifest_re
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_zero_dependency_typescript_plugins_resolve_host_rutis_without_leaking_runtime_deps() {
+    let home = home();
+    let mut config = config(&home);
+    config.product_home = None;
+    let mut parts = fixture();
+    parts.rows.clear();
+    config.session_typescript = Some(parts);
+    let (server, mut requests, _) = start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let write_bare_rutis_plugin = |dir: &Path,
+                                   name: &str,
+                                   tool: &str,
+                                   text: &str,
+                                   isolated: bool| {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut code = json!({"entry": "index.ts", "inject": ["partRegistry"]});
+        if isolated {
+            code["isolated"] = json!(true);
+        }
+        std::fs::write(
+            dir.join("dim-plugin.json"),
+            json!({"name": name, "code": code}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.ts"),
+            format!(
+                r#"import {{ definePlugin }} from '@arcships/rutis'
+const part = definePlugin({{
+  name: 'ZeroDepPart',
+  inject: ['toolRegistry'],
+  async apply(ctx: any) {{
+    await ctx.use('toolRegistry').register(
+      {{ name: {tool:?}, description: 'zero-dep test tool', inputSchema: {{ type: 'object' }}, source: 'extension', risk: 'session' }},
+      async () => ({{ content: {text:?} }}),
+    )
+  }},
+}})
+export default definePlugin({{
+  name: {name:?},
+  inject: ['partRegistry'],
+  async apply(ctx: any) {{
+    await ctx.use('partRegistry').registerDefinition('session', 'ZeroDepPart', part)
+  }},
+}})
+"#
+            ),
+        )
+        .unwrap();
+    };
+
+    let shared_dir = home.join("src/zero-dep-shared");
+    write_bare_rutis_plugin(
+        &shared_dir,
+        "zero-dep-shared",
+        "zero_dep_shared_tool",
+        "from-shared-host-rutis",
+        false,
+    );
+    let shared_installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": shared_dir}}),
+    )
+    .await;
+    assert_eq!(
+        shared_installed["result"]["status"], "running",
+        "{shared_installed}"
+    );
+
+    let isolated_dir = home.join("src/zero-dep-isolated");
+    write_bare_rutis_plugin(
+        &isolated_dir,
+        "zero-dep-isolated",
+        "zero_dep_isolated_tool",
+        "from-isolated-host-rutis",
+        true,
+    );
+    let isolated_installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": isolated_dir}}),
+    )
+    .await;
+    assert_ok(&isolated_installed);
+    running(&mut client, &["zero-dep-shared", "zero-dep-isolated"]).await;
+
+    let tools = json!(["zero_dep_shared_tool", "zero_dep_isolated_tool", "echo"]);
+    let mut params = create(tools.clone());
+    params["permissionPolicy"]["allowedTools"] = tools;
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    submit(&mut client, &session, "tool:zero_dep_shared_tool {}").await;
+    assert!(
+        requests
+            .recv()
+            .await
+            .unwrap()
+            .contains(&"zero_dep_shared_tool".into())
+    );
+    assert_eq!(
+        last_tool_text(&server, &session).await,
+        "from-shared-host-rutis"
+    );
+
+    submit(&mut client, &session, "tool:zero_dep_isolated_tool {}").await;
+    while requests.try_recv().is_ok() {}
+    assert_eq!(
+        last_tool_text(&server, &session).await,
+        "from-isolated-host-rutis"
+    );
+
+    let own_dir = home.join("src/own-rutis");
+    std::fs::create_dir_all(own_dir.join("node_modules/@arcships/rutis")).unwrap();
+    std::fs::write(
+        own_dir.join("package.json"),
+        r#"{"name":"own-rutis","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        own_dir.join("node_modules/@arcships/rutis/package.json"),
+        r#"{"name":"@arcships/rutis","type":"module","exports":"./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        own_dir.join("node_modules/@arcships/rutis/index.mjs"),
+        r#"
+export function definePlugin(spec) {
+  return Object.freeze({
+    ...spec,
+    inject: spec.inject ?? [],
+    optional: [],
+    provides: {},
+    announces: true,
+    api: 3,
+    ownMarker: 'plugin-local-rutis',
+    [Symbol.for('rutis.leaf-plugin')]: true,
+  })
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        own_dir.join("dim-plugin.json"),
+        json!({"name": "own-rutis", "code": {"entry": "index.ts", "inject": ["partRegistry"]}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        own_dir.join("index.ts"),
+        r#"import { definePlugin } from '@arcships/rutis'
+const marker = (definePlugin({ name: 'Check', inject: [], async apply() {} }) as any).ownMarker ?? 'host-rutis'
+const part = definePlugin({
+  name: 'OwnPart',
+  inject: ['toolRegistry'],
+  async apply(ctx: any) {
+    await ctx.use('toolRegistry').register(
+      { name: 'own_rutis_tool', description: 'checks local rutis precedence', inputSchema: { type: 'object' }, source: 'extension', risk: 'session' },
+      async () => ({ content: marker }),
+    )
+  },
+})
+export default definePlugin({
+  name: 'own-rutis',
+  inject: ['partRegistry'],
+  async apply(ctx: any) {
+    await ctx.use('partRegistry').registerDefinition('session', 'OwnPart', part)
+  },
+})
+"#,
+    )
+    .unwrap();
+    let own_installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": own_dir}}),
+    )
+    .await;
+    assert_eq!(
+        own_installed["result"]["status"], "running",
+        "{own_installed}"
+    );
+    let mut own_params = create(json!(["own_rutis_tool"]));
+    own_params["permissionPolicy"]["allowedTools"] = json!(["own_rutis_tool"]);
+    let own_created = client.rpc("session.create", own_params).await;
+    assert_ok(&own_created);
+    let own_session = own_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    submit(&mut client, &own_session, "tool:own_rutis_tool {}").await;
+    while requests.try_recv().is_ok() {}
+    assert_eq!(
+        last_tool_text(&server, &own_session).await,
+        "plugin-local-rutis"
+    );
+
+    let leak_dir = home.join("src/host-dep-leak");
+    std::fs::create_dir_all(&leak_dir).unwrap();
+    std::fs::write(
+        leak_dir.join("package.json"),
+        r#"{"name":"host-dep-leak","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        leak_dir.join("dim-plugin.json"),
+        json!({"name": "host-dep-leak", "code": {"entry": "index.ts", "inject": []}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        leak_dir.join("index.ts"),
+        r#"import { definePlugin } from '@arcships/rutis'
+import WebSocket from 'ws'
+export default definePlugin({
+  name: 'host-dep-leak',
+  inject: [],
+  async apply() { void WebSocket },
+})
+"#,
+    )
+    .unwrap();
+    let leak_installed = call(
+        &mut client,
+        "plugin.install",
+        json!({"source": {"path": leak_dir}}),
+    )
+    .await;
+    assert_ne!(
+        leak_installed["result"]["status"], "running",
+        "unrelated host runtime dependency 'ws' must not leak into plugins: {leak_installed}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
