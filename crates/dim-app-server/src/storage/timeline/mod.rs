@@ -118,7 +118,7 @@ enum Command {
 
 #[cfg(feature = "testing")]
 pub mod testing {
-    use super::{StoredEvent, TimelineKey};
+    use super::{EventKind, StoredEvent, TimelineKey};
     use std::path::PathBuf;
     use std::sync::{Arc, Condvar, Mutex};
     use tokio::sync::mpsc;
@@ -141,19 +141,21 @@ pub mod testing {
         true
     }
 
+    enum Publication {
+        Kind(String),
+        AppliedInput(String),
+    }
+
     type Hold = (
         String,
         String,
-        String,
+        Publication,
         mpsc::UnboundedSender<()>,
         Arc<(Mutex<bool>, Condvar)>,
     );
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
     pub struct HeldPublication {
-        session: String,
-        branch: String,
-        kind: String,
         arrived: mpsc::UnboundedReceiver<()>,
         release: Arc<(Mutex<bool>, Condvar)>,
     }
@@ -170,34 +172,40 @@ pub mod testing {
     impl Drop for HeldPublication {
         fn drop(&mut self) {
             self.release();
-            let (session, branch, kind) = (
-                std::mem::take(&mut self.session),
-                std::mem::take(&mut self.branch),
-                std::mem::take(&mut self.kind),
-            );
             HOLDS
                 .lock()
                 .unwrap()
-                .retain(|(held_session, held_branch, held_kind, ..)| {
-                    *held_session != session || *held_branch != branch || *held_kind != kind
-                });
+                .retain(|(.., release)| !Arc::ptr_eq(release, &self.release));
         }
     }
 
     pub fn hold_publication(session_id: &str, branch_id: &str, kind: &str) -> HeldPublication {
+        hold(session_id, branch_id, Publication::Kind(kind.to_owned()))
+    }
+
+    pub fn hold_input_applied(
+        session_id: &str,
+        branch_id: &str,
+        input_id: &str,
+    ) -> HeldPublication {
+        hold(
+            session_id,
+            branch_id,
+            Publication::AppliedInput(input_id.to_owned()),
+        )
+    }
+
+    fn hold(session_id: &str, branch_id: &str, target: Publication) -> HeldPublication {
         let (arrived, arrivals) = mpsc::unbounded_channel();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         HOLDS.lock().unwrap().push((
             session_id.to_owned(),
             branch_id.to_owned(),
-            kind.to_owned(),
+            target,
             arrived,
             release.clone(),
         ));
         HeldPublication {
-            session: session_id.to_owned(),
-            branch: branch_id.to_owned(),
-            kind: kind.to_owned(),
             arrived: arrivals,
             release,
         }
@@ -206,10 +214,16 @@ pub mod testing {
     pub(super) fn publication(key: &TimelineKey, events: &[StoredEvent]) {
         let found = {
             let mut holds = HOLDS.lock().unwrap();
-            let Some(index) = holds.iter().position(|(session, branch, kind, ..)| {
+            let Some(index) = holds.iter().position(|(session, branch, target, ..)| {
                 session == &key.session_id
                     && branch == &key.branch_id
-                    && events.iter().any(|record| record.event.kind.key() == kind)
+                    && events.iter().any(|record| match target {
+                        Publication::Kind(kind) => record.event.kind.key() == kind,
+                        Publication::AppliedInput(id) => matches!(
+                            &record.event.kind,
+                            EventKind::InputApplied(data) if &data.input_id == id
+                        ),
+                    })
             }) else {
                 return;
             };
