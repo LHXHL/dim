@@ -631,6 +631,7 @@ struct OrderedRelay {
     calls: mpsc::UnboundedReceiver<(Value, oneshot::Sender<()>)>,
     responses: mpsc::UnboundedReceiver<Value>,
     delay_until_lookup: Arc<AtomicBool>,
+    hold_opener: Arc<AtomicBool>,
     hold_receipt: Arc<AtomicBool>,
 }
 
@@ -657,6 +658,8 @@ impl OrderedRelay {
         let delay = delay_until_lookup.clone();
         let hold_receipt = Arc::new(AtomicBool::new(false));
         let hold = hold_receipt.clone();
+        let hold_opener = Arc::new(AtomicBool::new(false));
+        let first = hold_opener.clone();
         let server = f.server.unix_path.clone().unwrap();
         let accept = listener.clone();
         let forward = tokio::spawn(async move {
@@ -700,9 +703,22 @@ impl OrderedRelay {
             let downstream = async {
                 let mut lines = BufReader::new(responses_in).lines();
                 let mut deferred = Vec::new();
+                let mut opener = None;
                 let mut held = None;
                 while let Some(line) = lines.next_line().await.unwrap() {
                     let frame: Value = serde_json::from_str(&line).unwrap();
+                    if first.load(Ordering::SeqCst) {
+                        if opener.is_none() && frame["result"]["inserted"] == true {
+                            opener = Some(line);
+                            resp_tx.send(frame).unwrap();
+                            continue;
+                        }
+                    } else if let Some(receipt) = opener.take() {
+                        replies
+                            .write_all(format!("{receipt}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
                     if hold.load(Ordering::SeqCst) {
                         if frame["result"]["inserted"] == true {
                             assert!(held.replace(line).is_none());
@@ -759,6 +775,7 @@ impl OrderedRelay {
             calls,
             responses,
             delay_until_lookup,
+            hold_opener,
             hold_receipt,
         }
     }
