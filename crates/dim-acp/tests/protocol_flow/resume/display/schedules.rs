@@ -1524,19 +1524,23 @@ async fn uninterrupted_turn_end_closes_the_tool_before_the_switch_finishes() {
     h.finish().await;
 }
 
+async fn with_command_query() -> (Harness, Controls) {
+    let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(&first, page(8, json!([])));
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":8,"tasks":[]}),
+    )
+    .await;
+    c.directory("main").await;
+    h.answer(2).await;
+    (h, c)
+}
+
 async fn detached_command(query: bool) -> (Harness, Controls, Value) {
     let (mut h, c) = if query {
-        let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
-        let first = begin(&mut h, &mut c, 2).await;
-        c.ok(&first, page(8, json!([])));
-        c.answer(
-            "session.exec.pending",
-            json!({"branchId":"main","through":8,"tasks":[]}),
-        )
-        .await;
-        c.directory("main").await;
-        h.answer(2).await;
-        (h, c)
+        with_command_query().await
     } else {
         open(false).await
     };
@@ -2911,4 +2915,245 @@ async fn interrupted_lookup_stops_inside_a_batch_on_live_resume() {
         "{updates:?}"
     );
     h.finish().await;
+}
+
+enum AfterHandoff {
+    Exit,
+    NoQuery,
+    Empty,
+    Retry,
+    ExitDuringRetry,
+}
+
+async fn recover_handoff(outcome: AfterHandoff) {
+    let query = matches!(outcome, AfterHandoff::Exit | AfterHandoff::Empty);
+    let (mut h, mut c) = if query {
+        with_command_query().await
+    } else {
+        open(false).await
+    };
+    let id = open_command(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":14})).await;
+    c.directory("child").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    if query {
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"child","through":8,"tasks":[]}),
+        )
+        .await;
+    }
+    c.directory("child").await;
+    let initial = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+    c.event("main", changed("main", 17));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":17,
+        "turn":{"turnId":"new","sequence":15,"ended":false}}),
+    )
+    .await;
+    let mut current = vec![changed("main", 17)];
+    if matches!(outcome, AfterHandoff::Exit) {
+        current.insert(0, ended(16, false));
+    }
+    c.answer("session.history", page(17, json!(current))).await;
+    let mut batch = result(12, json!("detached"), false);
+    batch["data"]["results"][0]["result"]["structuredContent"] =
+        json!({"type":"running","taskId":"job"});
+    let first = lookup_page(&mut c, 17).await;
+    assert_eq!(first["params"]["after"], 9);
+    let events = json!([
+        command_call(),
+        started(11),
+        batch,
+        turn("turn", 13, Some("done")),
+        changed("child", 14),
+        turn("new", 15, None)
+    ]);
+    if matches!(outcome, AfterHandoff::Retry | AfterHandoff::ExitDuringRetry) {
+        let partial = &events.as_array().unwrap()[..3];
+        c.ok(
+            &first,
+            json!({"through":17,"nextAfter":12,"done":false,"events":partial}),
+        );
+        let rest = lookup_page(&mut c, 17).await;
+        c.reject(&rest, "storage_failed");
+    } else {
+        c.ok(&first, page(17, events.clone()));
+    }
+    if query {
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"main","through":17,"tasks":[]}),
+        )
+        .await;
+    }
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    match outcome {
+        AfterHandoff::Exit => check_outcome(&updates, &id, &[ended(16, false)]),
+        AfterHandoff::NoQuery => {
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["toolCallId"] == id && u["status"] == "in_progress"),
+                "{updates:?}"
+            );
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["state"] == "running" && u["background"][0]["toolCallId"] == id),
+                "{updates:?}"
+            );
+        }
+        AfterHandoff::Empty | AfterHandoff::Retry | AfterHandoff::ExitDuringRetry => {
+            assert!(
+                updates.iter().all(|u| u["toolCallId"] != id
+                    && u["background"].as_array().is_none_or(Vec::is_empty)),
+                "{updates:?}"
+            );
+            if matches!(outcome, AfterHandoff::Retry | AfterHandoff::ExitDuringRetry) {
+                h.request(
+                    3,
+                    "session/resume",
+                    json!({"sessionId":"session","cwd":"/tmp"}),
+                )
+                .await;
+                c.answer("session.attach", json!({"sequence":17})).await;
+                c.directory("main").await;
+                let again = lookup_page(&mut c, 17).await;
+                assert_eq!(again["params"]["after"], 9);
+                if matches!(outcome, AfterHandoff::ExitDuringRetry) {
+                    c.event("main", ended(18, false));
+                    h.barrier(&mut c, 5).await;
+                }
+                c.ok(&again, page(17, events));
+                let retry = updates_until(&mut h, |u| u["state"] == "running").await;
+                if matches!(outcome, AfterHandoff::ExitDuringRetry) {
+                    check_outcome(&retry, &id, &[ended(18, false)]);
+                } else {
+                    assert_eq!(retry[0]["toolCallId"], id);
+                    assert_eq!(retry[0]["status"], "in_progress");
+                    assert_eq!(retry.last().unwrap()["background"][0]["toolCallId"], id);
+                }
+                assert!(h.answer(3).await["result"].is_object());
+            }
+        }
+    }
+    if !matches!(outcome, AfterHandoff::Exit | AfterHandoff::ExitDuringRetry) {
+        c.event("main", ended(18, false));
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        check_outcome(&updates, &id, &[ended(18, false)]);
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_matches_an_exit_in_the_new_turn() {
+    recover_handoff(AfterHandoff::Exit).await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_stays_running_without_a_pending_query() {
+    recover_handoff(AfterHandoff::NoQuery).await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_keeps_a_late_exit_after_an_empty_pending_query() {
+    recover_handoff(AfterHandoff::Empty).await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_waits_for_a_complete_read_before_listing() {
+    recover_handoff(AfterHandoff::Retry).await;
+    recover_handoff(AfterHandoff::ExitDuringRetry).await;
+}
+
+async fn pending_card_before_held_turn(reconnect: bool) {
+    let (mut h, mut c) = if reconnect {
+        with_command_query().await
+    } else {
+        initialized_with(Daemon::CloseCommands).await
+    };
+    let branch = if reconnect {
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        "child"
+    } else {
+        h.request(
+            2,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        "main"
+    };
+    c.answer("session.attach", json!({"sequence":20})).await;
+    c.directory(branch).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":branch,"through":20,"turn":{"turnId":"old","sequence":20,"ended":true}}),
+    )
+    .await;
+    c.answer("session.history", json!({"turnStart":15})).await;
+    c.answer(
+        "session.history",
+        page(20, json!([turn("old", 20, Some("done"))])),
+    )
+    .await;
+    c.answer("session.exec.pending", tasks(branch, 20)).await;
+    let verify = c.call("session.branches").await;
+    c.event(branch, turn("next", 21, None));
+    h.barrier(&mut c, 4).await;
+    c.ok(
+        &verify,
+        json!({"defaultBranchId":branch,"branches":[{"branchId":branch,"head":21,"state":"open"}]}),
+    );
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    if !reconnect {
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 2, "{updates:?} {reply}");
+        assert!(reply["result"].is_object());
+        assert_eq!(updates.len(), 2, "{updates:?}");
+    }
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let id = json!([branch, "r", "c"]).to_string();
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["state"] == "running" && u["background"][0]["toolCallId"] == id),
+        "{updates:?}"
+    );
+    let mut cards = 0;
+    for u in &updates {
+        if u["toolCallId"] == id {
+            assert_eq!(u["status"], "in_progress");
+            cards += 1;
+        }
+        if let Some(list) = u["background"].as_array() {
+            assert_eq!(cards, 1, "{updates:?}");
+            assert_eq!(list[0]["toolCallId"], id, "{updates:?}");
+        }
+    }
+    assert_eq!(cards, 1, "{updates:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pending_card_precedes_held_state_on_first_attach() {
+    pending_card_before_held_turn(false).await;
+}
+
+#[tokio::test]
+async fn pending_card_precedes_held_state_on_reconnect() {
+    pending_card_before_held_turn(true).await;
 }

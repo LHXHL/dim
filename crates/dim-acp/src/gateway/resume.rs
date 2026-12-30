@@ -407,12 +407,6 @@ impl Shown {
         self.tools.get(id).and_then(Option::as_ref)
     }
 
-    pub(super) fn listed(&self, call: &v2::ToolCallUpdate) -> bool {
-        self.background().iter().any(
-            |b| matches!(b, v2::BackgroundWork::ToolCall(t) if t.tool_call_id == call.tool_call_id),
-        )
-    }
-
     pub(super) fn background(&self) -> &[v2::BackgroundWork] {
         self.last
             .as_ref()
@@ -1810,16 +1804,26 @@ impl Encoded {
         if !self.child
             && replayed.is_none()
             && let Some(s) = &mut session
-            && let Update::ToolCallUpdate(call) = &mut self.notification.update
-            && s.images.reads.contains_key(call.tool_call_id.0.as_ref())
-            && s.v2
-                .delivery
-                .shown
-                .tools
-                .contains_key(call.tool_call_id.0.as_ref())
-            && !s.prepare_card(call)
         {
-            return Ok(());
+            if let Update::ToolCallUpdate(call) = &mut self.notification.update
+                && s.images.reads.contains_key(call.tool_call_id.0.as_ref())
+                && s.v2
+                    .delivery
+                    .shown
+                    .tools
+                    .contains_key(call.tool_call_id.0.as_ref())
+                && !s.prepare_card(call)
+            {
+                return Ok(());
+            }
+            if let Update::StateUpdate(state) = &self.notification.update
+                && let Some(list) = state.background()
+            {
+                let id = &self.notification.session_id.0;
+                for record in s.v2.tools.missing_background(&s.v2.delivery.shown, list) {
+                    Self::open(id, record, false)?.publish(cx, outbox, Some(s), None)?;
+                }
+            }
         }
         outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
         if self.child {
@@ -3068,7 +3072,7 @@ impl Gateway {
         if let Some(shown) = &mut held.replayed
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
         {
-            for record in s.v2.tools.missing_background(shown) {
+            for record in s.v2.tools.missing_background(shown, shown.background()) {
                 Encoded::open(id, record, false)?.publish(
                     &self.cx,
                     &self.outbox,

@@ -144,6 +144,11 @@ impl Interrupted {
                 return Err(error);
             }
             self.incomplete = !resume::history_too_large(&error);
+            for r in tools.records.values_mut() {
+                if !terminal(&r.call) {
+                    r.task = None;
+                }
+            }
         }
         self.calls = tools.records;
         Ok(())
@@ -430,10 +435,7 @@ impl Tools {
         self.records
             .values()
             .filter(|r| {
-                r.task.is_some()
-                    && !r.exited
-                    && !r.deferred
-                    && !terminal(&r.call)
+                r.running_in_background()
                     && (r.branch == branch || shown.card(&r.call.tool_call_id.0).is_some())
             })
             .map(|r| {
@@ -444,18 +446,25 @@ impl Tools {
             .collect()
     }
 
-    pub(in crate::gateway) fn missing_background(&self, shown: &resume::Shown) -> Vec<Record> {
-        self.records
-            .iter()
-            .filter(|(id, r)| {
-                r.task.is_some()
-                    && !r.exited
-                    && !r.deferred
-                    && !terminal(&r.call)
-                    && shown.card(id).is_none()
-                    && shown.listed(&r.call)
+    pub(in crate::gateway) fn missing_background(
+        &self,
+        shown: &resume::Shown,
+        list: &[v2::BackgroundWork],
+    ) -> Vec<Record> {
+        list.iter()
+            .filter_map(|item| {
+                let v2::BackgroundWork::ToolCall(t) = item else {
+                    return None;
+                };
+                let id = t.tool_call_id.0.as_ref();
+                if shown.card(id).is_some() {
+                    return None;
+                }
+                self.records
+                    .get(id)
+                    .filter(|r| r.running_in_background())
+                    .cloned()
             })
-            .map(|(_, r)| r.clone())
             .collect()
     }
 
@@ -525,7 +534,10 @@ impl Tools {
     }
 
     pub(in crate::gateway) fn recover(&mut self, recovered: Interrupted) {
-        for (id, found) in recovered.calls {
+        for (id, mut found) in recovered.calls {
+            if found.task.is_some() && !terminal(&found.call) {
+                self.match_exit(&mut found);
+            }
             let Some(r) = self
                 .records
                 .get_mut(&id)
@@ -533,8 +545,9 @@ impl Tools {
             else {
                 continue;
             };
-            if terminal(&found.call) {
+            if terminal(&found.call) || found.task.is_some() {
                 r.before_history = None;
+                r.task = found.task;
                 r.call = found.call;
                 r.sequence = found.sequence;
                 continue;
@@ -1089,6 +1102,10 @@ impl Tools {
 }
 
 impl Record {
+    fn running_in_background(&self) -> bool {
+        self.task.is_some() && !self.exited && !self.deferred && !terminal(&self.call)
+    }
+
     fn unlinked_exec(&self) -> bool {
         self.task.is_none()
             && !terminal(&self.call)
