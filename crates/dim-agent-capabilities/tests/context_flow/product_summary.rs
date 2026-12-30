@@ -918,7 +918,7 @@ async fn a_summary_cut_off_at_max_tokens_is_retried_in_halves() {
     assert!(events.iter().any(|event| matches!(&event.kind,
         EventKind::ContextCompaction(ContextCompactionData {
             outcome: ContextCompactionResult::Completed { replacement, .. }, ..
-        }) if *replacement == [dim_agent_capabilities::history::summary_message("摘要")])));
+        }) if *replacement == [dim_agent_capabilities::history::summary_message("摘要"), handoff()])));
     agent.close().await.unwrap();
 }
 
@@ -1232,6 +1232,10 @@ async fn a_second_compaction_carries_the_previous_summary_and_pins_only() {
         .map(|request| transcript(request))
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(
+        !second.contains("Retained user messages"),
+        "the handoff stays out of the summary"
+    );
     assert!(
         second.contains("摘要"),
         "the previous replacement's summary is carried"
@@ -1711,8 +1715,8 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         .expect("the first compaction completed");
     assert_eq!(
         digest.0.map(|parts| parts.digest),
-        Some(1),
-        "the first replacement carries a digest"
+        Some(2),
+        "the first replacement carries a digest and a handoff"
     );
     assert!(
         digest.1.is_some_and(|entries| !entries.entries.is_empty()),
@@ -1733,6 +1737,10 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         .map(|request| transcript(request))
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(
+        !later.contains("Retained user messages"),
+        "the handoff stays out of the summary"
+    );
     assert!(
         later.contains("摘要"),
         "the previous summary part is carried"

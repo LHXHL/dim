@@ -176,10 +176,10 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
     let (_, replacement, parts) = completed(&events);
-    assert_eq!(replacement.len(), 2, "{replacement:?}");
+    assert_eq!(replacement.len(), 3, "{replacement:?}");
     assert_eq!(replacement[0], summary_message("short"));
     assert_eq!(
-        replacement[1],
+        replacement[2],
         Message::text(Role::User, "use the tool"),
         "the running turn's input is pinned verbatim"
     );
@@ -187,7 +187,7 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
     let at = events
@@ -210,7 +210,7 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
         "the pin follows the summary"
     );
     assert_eq!(
-        call.messages[1].as_ref(),
+        call.messages[2].as_ref(),
         &Message::text(Role::User, "use the tool")
     );
     agent.close().await.unwrap();
@@ -225,15 +225,15 @@ async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
     let (_, replacement, parts) = completed(&events);
-    assert_eq!(replacement.len(), 3, "{replacement:?}");
+    assert_eq!(replacement.len(), 4, "{replacement:?}");
     assert_eq!(replacement[0], summary_message("short"));
     assert_eq!(
-        replacement[1],
+        replacement[2],
         Message::text(Role::User, "use the tool"),
         "the turn's first input comes first"
     );
     assert_eq!(
-        replacement[2],
+        replacement[3],
         Message::text(Role::User, "use the tool"),
         "the steer that joined the turn follows it"
     );
@@ -241,7 +241,7 @@ async fn a_steer_that_joined_the_turn_is_pinned_in_order() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
     agent.close().await.unwrap();
@@ -405,6 +405,7 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
         replacement,
         vec![
             summary_message("short"),
+            handoff(),
             Message::text(Role::User, "use the tool"),
         ],
         "the input before the cut is pinned; the steer at it is not"
@@ -413,7 +414,7 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
     let at = events
@@ -482,22 +483,22 @@ async fn an_idle_compaction_keeps_earlier_requests_and_the_complete_latest_turn(
     let events = chain_events(&session, "main", ..).await.unwrap();
     let (data, replacement, parts) = completed(&events);
     assert_eq!(data.command, Some(command));
-    assert_eq!(replacement.len(), 2);
+    assert_eq!(replacement.len(), 3);
     assert_eq!(replacement[0], summary_message("short"));
     assert_eq!(
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
-    let pin = text(&replacement[1..]);
+    let pin = text(&replacement[2..]);
     assert!(pin.contains("xxx") && pin.contains("[input "));
     let projected = super::manual_compaction::projected(&session, "main").await;
-    assert_eq!(&projected[..2], replacement);
-    assert_eq!(projected[2], Message::text(Role::User, "second"));
-    assert_eq!(projected[3].role, Role::Assistant);
-    assert_eq!(projected.len(), 4);
+    assert_eq!(&projected[..3], replacement);
+    assert_eq!(projected[3], Message::text(Role::User, "second"));
+    assert_eq!(projected[4].role, Role::Assistant);
+    assert_eq!(projected.len(), 5);
     agent.close().await.unwrap();
 }
 
@@ -704,7 +705,7 @@ async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
         .expect("the steer's pin");
     assert_eq!(
         (carried, steer),
-        (1, 2),
+        (2, 3),
         "the carried pin comes first, then the steer the turn consumed since: {second:?}"
     );
     agent.close().await.unwrap();
@@ -745,9 +746,9 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         .filter(|event| matches!(event.kind, EventKind::InputMessage(_)))
         .map(|event| event.id.clone())
         .collect();
-    assert_eq!(second.len(), 3, "{second:?}");
+    assert_eq!(second.len(), 4, "{second:?}");
     assert_eq!(second[0], summary_message("short"));
-    let carried = serde_json::to_string(&second[1]).unwrap();
+    let carried = serde_json::to_string(&second[2]).unwrap();
 
     assert!(
         carried.contains(MARKED),
@@ -757,7 +758,7 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         carried.contains(&format!("[input {}]", ids[0])),
         "the carried pin names its own input: {carried}"
     );
-    assert_eq!(second[2], Message::text(Role::User, steer()));
+    assert_eq!(second[3], Message::text(Role::User, steer()));
     assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ContextCompaction(ContextCompactionData {
         outcome: ContextCompactionResult::Completed { replacement, pinned_inputs: Some(pins), .. }, ..
     }) if replacement == second && pins == &ids)));
@@ -891,7 +892,15 @@ async fn repeated_compaction_keeps_only_operator_blocks_and_the_latest_reply_in_
         };
         expected.push(Message::text(Role::Assistant, format!("Echo: {last}")));
         expected.push(Message::text(Role::User, format!("step {n}")));
-        assert_eq!(&after[1..], expected);
+        assert_eq!(after[1], handoff());
+        assert_eq!(&after[2..], expected);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::InputMessage(_)))
+                .count(),
+            2 + n
+        );
         let projected = super::manual_compaction::projected(&session, "main").await;
         let context = HistoryRenderer::default()
             .replay_context(

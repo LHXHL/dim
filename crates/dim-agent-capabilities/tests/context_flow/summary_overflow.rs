@@ -424,7 +424,7 @@ async fn a_full_window_discards_the_partial_summary_and_retries_both_halves() {
     };
     assert_eq!(diagnostics.model_call_count, 3);
     assert_eq!(diagnostics.strategy.details["cutOffCount"], 1);
-    assert_eq!(replacement, [summary_message("merged")]);
+    assert_eq!(replacement, [summary_message("merged"), handoff()]);
     {
         let requests = provider.requests.lock().unwrap();
         let [whole, first, second] = requests.as_slice() else {
@@ -800,7 +800,11 @@ async fn the_second_pass_keeps_the_half_size_probe_after_seven_failures() {
     }
     assert_eq!(
         projected(&session, "main").await,
-        [summary_message("merged"), before.last().unwrap().clone()]
+        [
+            summary_message("merged"),
+            handoff(),
+            before.last().unwrap().clone()
+        ]
     );
     agent.close().await.unwrap();
 }

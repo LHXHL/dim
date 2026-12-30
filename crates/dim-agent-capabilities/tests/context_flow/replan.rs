@@ -399,9 +399,9 @@ async fn a_compaction_that_replaced_everything_is_not_re_planned() {
     let (command, events) = compact_now(&session).await;
     let (diagnostics, replacement) = completed(&events, command);
     assert_eq!(strategy.cuts().len(), 1, "no later cut exists");
-    assert_eq!(replacement.len(), 3);
-    assert_eq!(replacement[1].role, Role::User);
-    assert_eq!(replacement[2].role, Role::Assistant);
+    assert_eq!(replacement.len(), 4);
+    assert_eq!(replacement[2].role, Role::User);
+    assert_eq!(replacement[3].role, Role::Assistant);
     let mark = diagnostics
         .insufficient_space
         .expect("only the summary is too large");

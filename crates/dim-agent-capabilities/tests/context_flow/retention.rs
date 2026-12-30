@@ -273,30 +273,30 @@ async fn a_tail_that_cannot_fit_the_bound_is_replaced_entirely() {
         project_context_history(&context).unwrap().len()
     );
     let request = first_call_after_compaction(&events);
-    assert_eq!(request.messages.len(), 4, "{:?}", request.messages);
+    assert_eq!(request.messages.len(), 5, "{:?}", request.messages);
     assert!(
         serde_json::to_string(&request.messages[0])
             .unwrap()
             .contains("<dim-summary>")
     );
     assert!(
-        serde_json::to_string(&request.messages[1])
+        serde_json::to_string(&request.messages[2])
             .unwrap()
             .contains("[input "),
         "the older excerpt retains its handle"
     );
     assert!(
-        !serde_json::to_string(&request.messages[1])
+        !serde_json::to_string(&request.messages[2])
             .unwrap()
             .contains("kkkk"),
         "a keyed block is replayed from the baseline, never pinned"
     );
     assert_eq!(
-        *request.messages[3],
+        *request.messages[4],
         Message::text(Role::User, "k".repeat(900))
     );
     assert_eq!(
-        *request.messages[2],
+        *request.messages[3],
         Message::text(Role::User, "z".repeat(800))
     );
     agent.close().await.unwrap();

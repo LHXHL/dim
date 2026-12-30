@@ -330,7 +330,7 @@ async fn the_digest_message_and_its_record_hold_the_declared_effects() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 1,
+            digest: 2,
         })
     );
     let entries = entries.expect("the record carries the digest's entries as data");
@@ -353,7 +353,11 @@ async fn the_digest_message_and_its_record_hold_the_declared_effects() {
         ]
     );
     assert!(!entries.dropped);
-    assert_eq!(replacement.len(), 3, "summary, digest and original input");
+    assert_eq!(
+        replacement.len(),
+        4,
+        "summary, digest, handoff and original input"
+    );
     let digest = digest_message(&entries.entries, entries.dropped);
     assert_eq!(replacement[1], digest);
     let rendered = text(&replacement[1]);
@@ -508,7 +512,7 @@ async fn the_roll_forward_reads_the_compaction_in_effect_before_the_new_cut() {
         EventKind::ContextCompaction(data) => data,
         _ => unreachable!(),
     });
-    assert_eq!(first_parts.map(|parts| parts.digest), Some(1));
+    assert_eq!(first_parts.map(|parts| parts.digest), Some(2));
     let first = first_entries.expect("the automatic digest");
     assert!(first.dropped, "the earliest declarations were dropped");
 
@@ -712,8 +716,8 @@ async fn an_entry_over_the_bound_is_dropped_like_an_older_one() {
     let (recorded, entries, replacement) = parts(&completed(&events, command));
     assert_eq!(
         recorded.map(|parts| parts.digest),
-        Some(1),
-        "the note is the digest"
+        Some(2),
+        "the note and handoff are outside the summary"
     );
     let entries = entries.expect("the all-dropped digest is recorded");
     assert!(entries.entries.is_empty());
@@ -768,8 +772,8 @@ async fn a_note_over_the_bound_is_still_recorded_and_kept() {
     let (recorded, entries, replacement) = parts(&completed(&events, command));
     assert_eq!(
         recorded.map(|parts| parts.digest),
-        Some(1),
-        "the note is the digest"
+        Some(2),
+        "the note and handoff are outside the summary"
     );
     let entries = entries.expect("the note alone is still recorded");
     assert!(entries.entries.is_empty(), "{entries:?}");
@@ -811,12 +815,17 @@ async fn a_compaction_without_declarations_carries_no_digest() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
     assert_eq!(entries, None, "no digest_entries without a digest");
-    assert_eq!(replacement.len(), 2);
-    assert!(!text(&replacement[0]).contains("<dim-digest>"));
+    assert_eq!(replacement.len(), 3);
+    assert_eq!(replacement[1], handoff());
+    assert!(
+        replacement
+            .iter()
+            .all(|message| !text(message).contains("<dim-digest>"))
+    );
     agent.close().await.unwrap();
 }
 

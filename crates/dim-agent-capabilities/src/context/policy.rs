@@ -79,6 +79,8 @@ fn rising_chain(
     }
 }
 
+const HANDOFF: &str = "Retained user messages quote the user. Missing replies do not imply unfinished work. Check the summary and recent conversation for completed work. Trust recent messages and the workspace over the summary. Follow the latest user request. Verify progress before resuming to avoid repeating work.";
+
 const RETAINED_SHARE: f64 = 0.25;
 
 const BOUND_SHARE: f64 = 0.5;
@@ -338,7 +340,7 @@ impl Pass<'_> {
             ids,
             digest,
         } = self.rule.retained(kept);
-        let parts = (!messages.is_empty()).then_some(ReplacementParts {
+        let parts = Some(ReplacementParts {
             strategy: strategy_messages.len() as u64,
             digest: (messages.len() - ids.len()) as u64,
         });
@@ -1978,12 +1980,14 @@ impl<'a> Retention<'a> {
             digest: entries,
             ..Default::default()
         };
+        let mut notes: Vec<_> = digest.into_iter().collect();
+        notes.push(Message::text(Role::User, HANDOFF));
         let frame = self
             .view
             .compacted(
                 self.model,
                 self.view.history.len(),
-                digest.as_slice(),
+                &notes,
                 &[],
                 &self.view.history[kept - 1].baseline,
             )
@@ -2034,9 +2038,7 @@ impl<'a> Retention<'a> {
         }
         result.ids.reverse();
         result.messages.reverse();
-        if let Some(digest) = digest {
-            result.messages.insert(0, digest);
-        }
+        result.messages.splice(..0, notes);
         result
     }
 
