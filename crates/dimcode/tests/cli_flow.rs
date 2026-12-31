@@ -48,7 +48,7 @@ fn unix_npm_wrapper_preserves_the_native_terminal_and_interrupt_flow() {
         format!("{{\"name\":\"dimcode-{}\"}}", platform.trim()),
     )
     .unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_dimcode"), package.join("bin/dimcode")).unwrap();
+    install_dimcode(&package.join("bin/dimcode"));
     let wrapper = home.0.join("wrapper");
     let launcher = wrapper.join("bin").join("dimcode.mjs");
     fs::create_dir_all(launcher.parent().unwrap()).unwrap();

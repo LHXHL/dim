@@ -104,37 +104,6 @@ impl Drop for InstallRoot {
     }
 }
 
-fn install_updater(destination: &Path) {
-    let source = Path::new(env!("CARGO_BIN_EXE_dimcode"));
-    #[cfg(target_os = "macos")]
-    if Command::new("cp")
-        .arg("-c")
-        .arg(source)
-        .arg(destination)
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return;
-    }
-    #[cfg(not(target_os = "macos"))]
-    if fs::hard_link(source, destination).is_ok() {
-        return;
-    }
-    let output = Command::new("install")
-        .args(["-m", "700"])
-        .arg(source)
-        .arg(destination)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "install {source:?} at {destination:?} failed ({}):\nstdout: {}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-}
-
 impl Installed {
     fn new(version: &str, commands: &[&str]) -> Self {
         let home = Home::new();
@@ -146,7 +115,7 @@ impl Installed {
         fs::create_dir_all(package.join("node_modules/dimcode-darwin-arm64/bin")).unwrap();
         fs::create_dir_all(prefix.join("bin")).unwrap();
         let updater = package.join("bin/dimcode");
-        install_updater(&updater);
+        install_dimcode(&updater);
         let launcher = package.join("bin/dimcode.mjs");
         fs::write(&launcher, REPORTS_VERSION).unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
@@ -641,7 +610,7 @@ fn one_packages_staging_survives_the_others_update() {
     );
 
     let updater = installed.updater.with_file_name("other-updater");
-    install_updater(&updater);
+    install_dimcode(&updater);
     let mut command = Command::new(fs::canonicalize(updater).unwrap());
     command
         .args(["--home", installed.home.0.to_str().unwrap(), "update"])
