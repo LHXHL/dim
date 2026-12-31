@@ -120,6 +120,7 @@ impl Pending {
                 | EventContent::Compaction(_)
                 | EventContent::CompactionSummary(_)
         );
+        let before_updates = self.held.output.len();
         if updates_first {
             for update in updates.into_iter().chain(state) {
                 self.update(update, Some(seq))?;
@@ -154,7 +155,8 @@ impl Pending {
         self.held.bytes += size(params)?;
         if matches!(
             notice.event.content,
-            EventContent::Input(_)
+            EventContent::TurnEnd(_)
+                | EventContent::Input(_)
                 | EventContent::InputApplied(_)
                 | EventContent::InputConsumed(_)
                 | EventContent::InputDeleted(_)
@@ -162,10 +164,15 @@ impl Pending {
                 | EventContent::Thinking(_)
                 | EventContent::ModelEnd(_)
         ) {
-            self.held.output.push_back(Output::Content(
-                Box::new(notice.event),
-                s.projection.turn.clone(),
-            ));
+            let at = if matches!(notice.event.content, EventContent::TurnEnd(_)) {
+                before_updates
+            } else {
+                self.held.output.len()
+            };
+            self.held.output.insert(
+                at,
+                Output::Content(Box::new(notice.event), s.projection.turn.clone()),
+            );
         }
         Ok(true)
     }
@@ -1115,6 +1122,10 @@ impl<'a> Read<'a> {
                         EventContent::CompactionStart(start) => {
                             current || start.trigger == dim_agent_types::CompactionTrigger::Manual
                         }
+                        EventContent::Input(_)
+                        | EventContent::InputApplied(_)
+                        | EventContent::InputDeleted(_)
+                        | EventContent::InputConsumed(_) => current && s.projection.turn.is_some(),
                         EventContent::StopInterrupt
                         | EventContent::ToolCall(_)
                         | EventContent::ToolCompleted(_)
@@ -2749,6 +2760,7 @@ impl Gateway {
                     for update in s.retire_compactions() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
+                    s.v2.adopt_progress(&s.projection);
                     if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
                         self.update_configured(&id).await?;
                     }
@@ -3199,6 +3211,9 @@ impl Gateway {
         if let Some(shown) = held.replayed
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
         {
+            s.v2.activity
+                .inline
+                .retain(|id, _| !shown.messages.contains(id));
             s.v2.delivery.shown = shown;
         }
         for output in held.output {
@@ -3284,11 +3299,11 @@ impl Gateway {
                     if event.sequence <= s.projection.through {
                         continue;
                     }
-                    let image = s.live_image(&event);
+                    let images = s.live_images(&event, turn.as_deref());
                     for update in s.content_v2(&event, turn.as_deref()) {
                         s.send_update(&self.cx, &self.outbox, id, update)?;
                     }
-                    if let Some((input, user)) = image {
+                    for (input, user) in images {
                         self.load_image(id.into(), input, user);
                     }
                 }
@@ -3622,10 +3637,7 @@ impl Gateway {
                         });
                     } else if replay {
                         if previous.received_through() >= session.projection.through {
-                            let cut = session.v2.activity.config_through;
-                            session.v2.activity = std::mem::take(&mut previous.v2.activity);
-                            session.v2.activity.config_through = cut;
-                            session.v2.activity.reported = false;
+                            session.v2.activity.resume_live(&mut previous.v2.activity);
                             session.projection.turn = previous.projection.turn.take();
                         }
                         resets.extend(

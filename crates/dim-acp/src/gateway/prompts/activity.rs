@@ -113,6 +113,8 @@ pub(in crate::gateway) struct Activity {
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     pub(super) user_messages: HashSet<String>,
+    steering: Vec<String>,
+    pub(in crate::gateway) inline: HashMap<String, Vec<Block>>,
     pub(super) compacting: std::collections::BTreeMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
@@ -124,6 +126,16 @@ pub(in crate::gateway) struct Activity {
 }
 
 impl Activity {
+    pub(in crate::gateway) fn resume_live(&mut self, previous: &mut Self) {
+        *self = Self {
+            steering: std::mem::take(&mut self.steering),
+            user_messages: std::mem::take(&mut self.user_messages),
+            config_through: self.config_through,
+            reported: false,
+            ..std::mem::take(previous)
+        };
+    }
+
     pub(in crate::gateway) fn manual(&self) -> Option<u64> {
         self.compacting
             .values()
@@ -445,12 +457,10 @@ impl Session {
     }
 }
 
-fn image_input(event: &Event) -> Option<&str> {
-    match &event.content {
-        EventContent::InputApplied(d) => Some(&d.input_id),
-        EventContent::InputConsumed(d) => Some(&d.input_id),
-        _ => None,
-    }
+fn deferred_input(event: &Event, turn: Option<&str>) -> bool {
+    turn.is_some()
+        && matches!(&event.content,
+        EventContent::InputApplied(d) if d.mode == Some(InputMode::Steer))
 }
 
 fn stored_image(block: &ContentBlock) -> bool {
@@ -511,22 +521,45 @@ impl ImageRead {
 }
 
 impl Session {
-    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, ImageRead)> {
-        let input = image_input(event)?;
-        let user = self.projection.inputs.get(input)?;
-        if self.v2.delivery.shown.messages.contains(input)
-            || self.v2.pending.iter().any(|p| {
-                p.input
-                    .as_ref()
-                    .is_some_and(|i| i.id == input && i.origin != Origin::Replacement)
-            })
-        {
-            return None;
+    fn image_inputs<'a>(&'a self, event: &'a Event, turn: Option<&str>) -> &'a [String] {
+        match &event.content {
+            EventContent::InputApplied(d) if !deferred_input(event, turn) => {
+                std::slice::from_ref(&d.input_id)
+            }
+            EventContent::InputConsumed(d) => std::slice::from_ref(&d.input_id),
+            EventContent::InputDeleted(d) if self.v2.activity.steering.contains(&d.input_id) => {
+                std::slice::from_ref(&d.input_id)
+            }
+            EventContent::TurnEnd(_) => &self.v2.activity.steering,
+            _ => &[],
         }
-        user.content
+    }
+
+    pub(in crate::gateway) fn live_images(
+        &self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Vec<(String, ImageRead)> {
+        self.image_inputs(event, turn)
             .iter()
-            .any(stored_image)
-            .then(|| (input.to_owned(), ImageRead::User(user.clone())))
+            .filter_map(|input| {
+                let user = self.projection.inputs.get(input)?;
+                if self.v2.delivery.shown.messages.contains(input)
+                    || self.v2.activity.inline.contains_key(input)
+                    || self.v2.pending.iter().any(|p| {
+                        p.input
+                            .as_ref()
+                            .is_some_and(|i| &i.id == input && i.origin != Origin::Replacement)
+                    })
+                {
+                    return None;
+                }
+                user.content
+                    .iter()
+                    .any(stored_image)
+                    .then(|| (input.clone(), ImageRead::User(user.clone())))
+            })
+            .collect()
     }
 
     pub(in crate::gateway) async fn hydrate_v2(
@@ -535,10 +568,13 @@ impl Session {
         id: &str,
         event: &Event,
     ) -> Result<(), Error> {
-        if let Some(input) = image_input(event)
-            && let Some(user) = self.projection.inputs.get_mut(input)
+        for input in self
+            .image_inputs(event, self.projection.turn.as_deref())
+            .to_vec()
         {
-            load_images(rpc, id, user, true).await?;
+            if let Some(user) = self.projection.inputs.get_mut(&input) {
+                load_images(rpc, id, user, true).await?;
+            }
         }
         Ok(())
     }
@@ -876,6 +912,32 @@ impl Session {
         updates
     }
 
+    fn released_message(&mut self, input: &str, turn: Option<&str>) -> Option<Update> {
+        let user = self.projection.inputs.remove(input);
+        let activity = &mut self.v2.activity;
+        let blocks = activity.inline.remove(input);
+        let mut message = v2::UserMessage::new(input.to_owned());
+        let patch = turn.is_some() && activity.user_messages.remove(input);
+        if !patch {
+            if self.v2.delivery.shown.messages.contains(input) {
+                return None;
+            }
+            let content = blocks
+                .or_else(|| user.map(external))
+                .filter(|b| !b.is_empty())?;
+            message = message.content(content);
+            if self.turn_ids && turn.is_none() {
+                activity.user_messages.insert(input.to_owned());
+            }
+        }
+        if self.turn_ids
+            && let Some(turn) = turn
+        {
+            message = message.meta(crate::lody::turn_meta_v2(turn));
+        }
+        Some(Update::UserMessage(message))
+    }
+
     pub(in crate::gateway) fn content_v2(
         &mut self,
         event: &Event,
@@ -892,54 +954,38 @@ impl Session {
                 }
             }
             EventContent::InputConsumed(d) => {
-                let emitted = activity.user_messages.remove(&d.input_id);
-                let content = projection
-                    .inputs
-                    .remove(&d.input_id)
-                    .map(external)
-                    .filter(|b| !b.is_empty());
-                if emitted {
-                    if turn_ids && let Some(turn) = turn {
-                        updates.push(Update::UserMessage(
-                            v2::UserMessage::new(d.input_id.clone())
-                                .meta(crate::lody::turn_meta_v2(turn)),
-                        ));
-                    }
-                } else if let Some(content) = content {
-                    let mut message = v2::UserMessage::new(d.input_id.clone()).content(content);
-                    if turn_ids && let Some(turn) = turn {
-                        message = message.meta(crate::lody::turn_meta_v2(turn));
-                    }
-                    updates.push(Update::UserMessage(message));
-                }
+                activity.steering.retain(|id| *id != d.input_id);
+                updates.extend(self.released_message(&d.input_id, turn));
             }
             EventContent::InputDeleted(d) => {
-                projection.inputs.remove(&d.input_id);
-                activity.user_messages.remove(&d.input_id);
+                if let Some(i) = activity.steering.iter().position(|id| *id == d.input_id) {
+                    activity.steering.remove(i);
+                    updates.extend(self.released_message(&d.input_id, None));
+                } else {
+                    projection.inputs.remove(&d.input_id);
+                    activity.inline.remove(&d.input_id);
+                }
+                self.v2.activity.user_messages.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
-                let user = projection.inputs.remove(&d.input_id);
-                if self.v2.delivery.shown.messages.contains(&d.input_id) {
-                    return updates;
-                }
-                let blocks = self
-                    .v2
-                    .pending
-                    .iter()
-                    .find(|p| {
-                        p.input.as_ref().is_some_and(|input| {
-                            input.id == d.input_id && input.origin != Origin::Replacement
-                        })
+                if let Some(p) = self.v2.pending.iter_mut().find(|p| {
+                    p.input.as_ref().is_some_and(|input| {
+                        input.id == d.input_id && input.origin != Origin::Replacement
                     })
-                    .map(|p| p.blocks.clone())
-                    .or_else(|| user.map(external));
-                if let Some(content) = blocks.filter(|b| !b.is_empty()) {
-                    if turn_ids {
-                        activity.user_messages.insert(d.input_id.clone());
-                    }
-                    updates.push(Update::UserMessage(
-                        v2::UserMessage::new(d.input_id.clone()).content(content),
-                    ));
+                }) {
+                    activity
+                        .inline
+                        .insert(d.input_id.clone(), std::mem::take(&mut p.blocks));
+                }
+                if deferred_input(event, turn) {
+                    activity.steering.push(d.input_id.clone());
+                } else {
+                    updates.extend(self.released_message(&d.input_id, None));
+                }
+            }
+            EventContent::TurnEnd(_) => {
+                for input in std::mem::take(&mut activity.steering) {
+                    updates.extend(self.released_message(&input, None));
                 }
             }
             EventContent::Text(d) => updates.extend(chunk(
