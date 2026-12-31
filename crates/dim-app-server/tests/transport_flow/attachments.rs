@@ -185,6 +185,15 @@ async fn a_re_attach_while_a_turn_streams_loses_no_event() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_close_drains_queued_session_broadcasts() {
+    check_close_with_backlog(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_close_drains_queued_session_broadcasts_during_replay() {
+    check_close_with_backlog(true).await;
+}
+
+async fn check_close_with_backlog(during_replay: bool) {
     use dim_agent_capabilities::agent_loop::environment_clients::{
         ClientsChanged, clients_changes,
     };
@@ -200,12 +209,18 @@ async fn agent_close_drains_queued_session_broadcasts() {
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap();
     let follow = server.hold_next_follow().unwrap();
+    let replay = during_replay.then(|| server.hold_next_attach_replay().unwrap());
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
-    wait(&follow.waiting, "the active attachment").await;
-    follow.release.notify_one();
+    if let Some(hold) = &replay {
+        wait(&hold.entered, "attachment before replay").await;
+    } else {
+        wait(&follow.waiting, "the active attachment").await;
+    }
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let blocked = entered.clone();
+    let closed_broadcast = Arc::new(tokio::sync::Notify::new());
+    let observed = closed_broadcast.clone();
     let (release, resume) = std::sync::mpsc::channel::<()>();
     let resume = std::sync::Mutex::new(resume);
     let gate = server
@@ -220,6 +235,8 @@ async fn agent_close_drains_queued_session_broadcasts() {
                 tokio::task::block_in_place(|| {
                     let _ = resume.lock().unwrap().recv();
                 });
+            } else if matches!(event.record, SessionBroadcastEvent::Closed) {
+                observed.notify_one();
             }
             async { Ok(None) }
         })
@@ -235,8 +252,17 @@ async fn agent_close_drains_queued_session_broadcasts() {
         ))
         .unwrap();
     wait(&entered, "the broadcast ahead of close").await;
-    server.notify(sid, notice("before close"));
+    let expected: Vec<_> = (0..200).map(|i| format!("before close {i}")).collect();
+    for message in &expected {
+        server.notify(sid, notice(message));
+    }
     assert_ok(&client.rpc("agent.close", json!({"agentId":agent})).await);
+    drop(release);
+    wait(&closed_broadcast, "the queued close broadcast").await;
+    if let Some(hold) = replay {
+        hold.release.notify_one();
+        wait(&follow.waiting, "the replayed attachment").await;
+    }
     let retired = Arc::new(tokio::sync::Notify::new());
     let detached = retired.clone();
     let observer = server
@@ -248,18 +274,20 @@ async fn agent_close_drains_queued_session_broadcasts() {
             async { Ok(None) }
         })
         .unwrap();
-    drop(release);
+    follow.release.notify_one();
     let closed = tokio::time::timeout(Duration::from_secs(20), client.notice("session.closed"))
         .await
         .expect("deadline waiting for notice session.closed");
     assert_eq!(closed["params"]["sessionId"], sid);
-    assert!(
-        client
-            .notices
-            .iter()
-            .any(|message| message["method"] == "session.notice"
-                && message["params"]["data"] == "before close")
-    );
+    let received: Vec<_> = client
+        .notices
+        .iter()
+        .filter(|message| {
+            message["method"] == "session.notice" && message["params"]["source"] == "test.attach"
+        })
+        .map(|message| message["params"]["data"].as_str().unwrap())
+        .collect();
+    assert_eq!(received, expected);
     wait(&retired, "release after session.closed").await;
     gate.dispose().await.unwrap();
     observer.dispose().await.unwrap();
@@ -410,6 +438,82 @@ async fn attachment_listeners_retire_on_replacement_detach_disconnect_and_failed
         "{reply}"
     );
     assert!(listeners(&server, &sid).is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_attachment_does_not_replay_a_restored_sessions_pending_approval() {
+    let directory = private_temp_dir("dim-approval-restore-");
+    let (server, agent) = launch_with_agent(
+        Arc::new(ConfirmTool {
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen: Arc::new(Mutex::new(vec![])),
+        }),
+        ServerConfig {
+            database_path: Some(directory.path().join("sessions.sqlite")),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut old = Client::new_version(&server, false, 3).await;
+    let mut input = create(json!(["confirm"]));
+    input["permissionPolicy"] = json!({"preset":"workspace-write"});
+    let created = old.rpc("session.create", input).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    let original = agent.get_session(sid).unwrap();
+    let instance = original.instance().unwrap();
+    let hold = server.hold_next_attach_publish().unwrap();
+    let attach = old.send("session.attach", json!({"sessionId":sid})).await;
+    wait(&hold.entered, "before reading pending approvals").await;
+    original.close().await.unwrap();
+
+    let mut current = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &current
+            .rpc("session.attach", json!({"sessionId":sid}))
+            .await,
+    );
+    assert_ne!(
+        agent.get_session(sid).unwrap().instance().unwrap(),
+        instance
+    );
+    assert_ok(
+        &current
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":"main","text":"tool:confirm {}"}),
+            )
+            .await,
+    );
+    let approval = current.notice("approval.request").await;
+    let request = &approval["params"]["requestId"];
+    hold.release.notify_one();
+    assert_ok(&old.response(attach).await);
+    assert_eq!(
+        old.notice("session.closed").await["params"]["sessionId"],
+        sid
+    );
+    assert!(
+        !old.notices
+            .iter()
+            .any(|notice| notice["method"] == "approval.request"),
+        "the previous attachment received approval {request}"
+    );
+    assert_ok(
+        &current
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":sid,"branchId":"main","requestId":request,"decision":"allow"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &current
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
+            .await,
+    );
     server.shutdown();
     server.join().await.unwrap();
 }

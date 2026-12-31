@@ -491,17 +491,17 @@ struct Forward {
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
-    state: tokio::sync::Mutex<ForwardState>,
+    state: Mutex<ForwardState>,
 }
 impl Forward {
-    async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
+    fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
         if let SessionBroadcastEvent::Notice(notice) = &event.record
             && is_tool_live_notice(notice)
             && self.tool_live.is_none()
         {
             return Ok(None);
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.state.lock().expect("subscription forward state");
         if state.closed {
             return Ok(None);
         }
@@ -509,13 +509,13 @@ impl Forward {
         if let Some(buffered) = &mut state.buffered {
             buffer_event(buffered, event);
         } else {
-            self.deliver(&event).await;
+            self.deliver(&event);
         }
         Ok(None)
     }
 
-    async fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
-        let mut state = self.state.lock().await;
+    fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
+        let mut state = self.state.lock().expect("subscription forward state");
         if let Some(connection) = self.connection.upgrade() {
             for notice in pending {
                 connection.notify(&self.session_id, self.generation, notice);
@@ -529,12 +529,12 @@ impl Forward {
                 {
                     continue;
                 }
-                self.deliver(&event).await;
+                self.deliver(&event);
             }
         }
     }
 
-    async fn deliver(&self, notice: &SessionBroadcast) {
+    fn deliver(&self, notice: &SessionBroadcast) {
         match &notice.record {
             SessionBroadcastEvent::Closed => {
                 self.acknowledge(u64::MAX);
@@ -1120,7 +1120,7 @@ impl Connection {
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
-            state: tokio::sync::Mutex::new(ForwardState {
+            state: Mutex::new(ForwardState {
                 buffered: Some(Vec::new()),
                 closed: false,
             }),
@@ -1140,10 +1140,7 @@ impl Connection {
             .ctx
             .listen::<SessionBroadcast>()
             .name(session_channel(&session_id))
-            .on(move |event, _| {
-                let forward = listener_forward.clone();
-                async move { forward.on_event(event).await }
-            })
+            .on_sync(move |event, _| listener_forward.on_event(event))
             .map_err(|_| RpcError::closed())?;
         if session.is_closing() {
             tokio::spawn(listener.dispose());
@@ -1174,7 +1171,18 @@ impl Connection {
         {
             record_info.title = Some(title);
         }
-        let pending = crate::permissions::approval::pending(rpc.index.as_ref(), &session_id).await;
+        #[cfg(feature = "testing")]
+        let publish_hold = self.hub.take_attach_publish_hold();
+        #[cfg(feature = "testing")]
+        if let Some(hold) = publish_hold.as_ref().filter(|h| !h.after_reply) {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
+        let mut pending =
+            crate::permissions::approval::pending(rpc.index.as_ref(), &session_id).await;
+        if session.is_closing() {
+            pending.clear();
+        }
         let mut pending_ids = HashSet::with_capacity(pending.len());
         let mut pending_notices = Vec::with_capacity(pending.len());
         for (branch_id, request) in pending {
@@ -1189,13 +1197,6 @@ impl Connection {
                 request,
                 identities.as_ref(),
             ));
-        }
-        #[cfg(feature = "testing")]
-        let publish_hold = self.hub.take_attach_publish_hold();
-        #[cfg(feature = "testing")]
-        if let Some(hold) = publish_hold.as_ref().filter(|h| !h.after_reply) {
-            hold.entered.notify_one();
-            hold.release.notified().await;
         }
         let admitted = match self.hub.admit() {
             Ok(admitted) => admitted,
@@ -1281,7 +1282,7 @@ impl Connection {
             hold.entered.notify_one();
             hold.release.notified().await;
         }
-        forward.release(pending_notices, &pending_ids).await;
+        forward.release(pending_notices, &pending_ids);
         if let Some(queue) = tool_live_queue {
             let this = self.clone();
             let session_id = session_id.clone();
