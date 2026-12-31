@@ -1,4 +1,4 @@
-use super::{STORE_FORMAT, sqlite::error};
+use super::{DatabaseLease, STORE_FORMAT, sqlite::error};
 use dim_agent_runtime::Result;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -172,22 +172,12 @@ fn publish(staging: tempfile::TempDir, target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn lock_database(database: &Path) -> Result<fs::File> {
-    let mut lock = database.as_os_str().to_os_string();
-    lock.push(".lock");
-    let lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock)
-        .map_err(error)?;
-    lease.try_lock().map_err(|failure| {
+pub(super) fn lock_database(database: &Path) -> Result<DatabaseLease> {
+    super::sqlite::try_acquire_database_lease(database)?.map_err(|failure| {
         error(format!(
             "Could not acquire offline database lock: {failure}"
         ))
-    })?;
-    Ok(lease)
+    })
 }
 
 pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
@@ -301,4 +291,35 @@ pub fn restore_store(archive: PathBuf, destination: PathBuf) -> Result<()> {
     }
     drop(connection);
     publish(staging, &destination)
+}
+
+#[cfg(all(test, unix))]
+#[path = "../../tests/fixtures/inherited_descriptors.rs"]
+mod inherited_descriptors;
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn offline_lease_releases_before_a_spawned_child_closes_inherited_descriptors() {
+    use super::SqliteStorage;
+    use dim_agent_runtime::AgentError;
+
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join("dimcode.sqlite");
+    let destination = home.path().join("backup");
+    let db = SqliteStorage::open(database.clone()).unwrap();
+    let refused = backup_store(database.clone(), destination.clone()).unwrap_err();
+    let expected = format!(
+        "Could not acquire offline database lock: {}",
+        fs::TryLockError::WouldBlock
+    );
+    assert!(matches!(refused, AgentError::Storage(message) if message == expected));
+    db.close().await.unwrap();
+
+    let lease = lock_database(&database).unwrap();
+    inherited_descriptors::while_child_inherits_descriptors(async {
+        drop(lease);
+        backup_store(database, destination)
+    })
+    .await
+    .expect("the next backup must acquire the offline lock before the child reaches exec");
 }
