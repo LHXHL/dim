@@ -3380,3 +3380,297 @@ async fn same_branch_refresh_after_failed_replay_uses_the_known_outcome() {
 async fn same_branch_refresh_after_failed_replay_cancels_a_missing_compaction() {
     refresh_compaction(true, None).await;
 }
+
+async fn pending_compact(h: &mut Harness, c: &mut Controls) -> Value {
+    h.unkeyed(3, "/compact").await;
+    let compact = c.call("session.context.compact").await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    compact
+}
+
+async fn replay_during_compact(h: &mut Harness, c: &mut Controls, read: &Value, history: Value) {
+    c.ok(read, history);
+    c.directory("main").await;
+    update(h, "replay_complete").await;
+    assert_eq!(update(h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 4);
+}
+
+async fn finish_compact(mut h: Harness, mut c: Controls, compact: Value, reason: &str) {
+    c.ok(
+        &compact,
+        json!({"status":"skipped","reason":"below_threshold"}),
+    );
+    assert_eq!(update(&mut h, "state_update").await["stopReason"], reason);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_waits_for_compact_before_reporting_the_turn_outcome() {
+    for (status, reason, live) in [
+        ("cancelled", "cancelled", false),
+        ("cancelled", "cancelled", true),
+        ("done", "end_turn", false),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        let start = turn("a", 9, None);
+        c.event("main", start.clone());
+        h.state("running").await;
+        let compact = pending_compact(&mut h, &mut c).await;
+        let read = begin(&mut h, &mut c, 4).await;
+        let end = turn("a", 11, Some(status));
+        if live {
+            c.event("main", interrupt(10));
+            c.event("main", end.clone());
+            h.barrier(&mut c, 6).await;
+        }
+        replay_during_compact(
+            &mut h,
+            &mut c,
+            &read,
+            page(12, json!([start, interrupt(10), end])),
+        )
+        .await;
+        c.event("main", end);
+        finish_compact(h, c, compact, reason).await;
+    }
+}
+
+#[tokio::test]
+async fn same_branch_refresh_keeps_the_turn_outcome_until_compact_answers() {
+    for replayed in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let start = turn("a", 9, None);
+        c.event("main", start.clone());
+        h.state("running").await;
+        let compact = pending_compact(&mut h, &mut c).await;
+        let end = turn("a", 10, Some("cancelled"));
+        if replayed {
+            let read = begin(&mut h, &mut c, 4).await;
+            replay_during_compact(&mut h, &mut c, &read, page(10, json!([start, end]))).await;
+        } else {
+            c.event("main", end);
+            assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        }
+        c.event("main", changed("child", 12));
+        let child = c.call("session.turn.get").await;
+        c.event("main", configured_event(13, "test", "model"));
+        c.event("main", changed("main", 14));
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":14,"turn":null}),
+        )
+        .await;
+        c.answer("session.history", page(14, json!([changed("main", 14)])))
+            .await;
+        c.directory("main").await;
+        c.ok(&child, json!({"branchId":"child","through":0,"turn":null}));
+        c.directory("main").await;
+        let updates = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+        assert!(updates.iter().all(|u| u["state"] != "idle"), "{updates:?}");
+        finish_compact(h, c, compact, "cancelled").await;
+    }
+}
+
+#[tokio::test]
+async fn replay_excludes_cancellation_reported_before_compact() {
+    let (mut h, mut c) = open(false).await;
+    let events = [turn("a", 9, None), turn("a", 10, Some("cancelled"))];
+    for event in &events {
+        c.event("main", event.clone());
+    }
+    h.state("running").await;
+    assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+    let compact = pending_compact(&mut h, &mut c).await;
+    h.state("running").await;
+    let read = begin(&mut h, &mut c, 4).await;
+    replay_during_compact(&mut h, &mut c, &read, page(11, json!(events))).await;
+    finish_compact(h, c, compact, "end_turn").await;
+}
+
+#[tokio::test]
+async fn replay_combines_turns_until_compact_and_the_last_turn_finish() {
+    for running in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let start = turn("a", 9, None);
+        c.event("main", start.clone());
+        h.state("running").await;
+        let compact = pending_compact(&mut h, &mut c).await;
+        let read = begin(&mut h, &mut c, 4).await;
+        let mut events = vec![start, turn("a", 10, Some("cancelled")), turn("b", 11, None)];
+        let end = turn("b", 12, Some("done"));
+        if !running {
+            events.push(end.clone());
+        }
+        replay_during_compact(
+            &mut h,
+            &mut c,
+            &read,
+            page(if running { 11 } else { 12 }, json!(events)),
+        )
+        .await;
+        if running {
+            c.ok(
+                &compact,
+                json!({"status":"skipped","reason":"below_threshold"}),
+            );
+            assert!(drain_updates(&mut h, &mut c).await.is_empty());
+            c.event("main", end);
+            assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+            assert!(drain_updates(&mut h, &mut c).await.is_empty());
+            h.finish().await;
+        } else {
+            finish_compact(h, c, compact, "cancelled").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_replay_keeps_cancellation_while_compact_is_pending() {
+    for cancel in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        let compact = pending_compact(&mut h, &mut c).await;
+        c.event("main", turn("a", 10, Some("cancelled")));
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        let read = begin(&mut h, &mut c, 4).await;
+        if cancel {
+            h.cancel_request(4).await;
+        } else {
+            c.reject(&read, "failed");
+        }
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 4);
+        assert!(reply["error"].is_object());
+        finish_compact(h, c, compact, "cancelled").await;
+    }
+}
+
+#[tokio::test]
+async fn live_foreground_compact_overlaps_one_or_two_turns() {
+    for spans_two in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("a", 9, None));
+        h.state("running").await;
+        let compact = pending_compact(&mut h, &mut c).await;
+        if spans_two {
+            c.event("main", turn("a", 10, Some("cancelled")));
+            c.event("main", turn("b", 11, None));
+            assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        }
+        c.ok(
+            &compact,
+            json!({"status":"skipped","reason":"below_threshold"}),
+        );
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        c.event(
+            "main",
+            if spans_two {
+                turn("b", 13, Some("done"))
+            } else {
+                turn("a", 13, Some("cancelled"))
+            },
+        );
+        assert_eq!(h.state("idle").await["stopReason"], "cancelled");
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        h.finish().await;
+    }
+}
+
+async fn replay_after_compact_reply(ended_in_history: bool) {
+    let (mut h, mut c) = open(false).await;
+    let start = turn("a", 9, None);
+    c.event("main", start.clone());
+    h.state("running").await;
+    let compact = pending_compact(&mut h, &mut c).await;
+    let read = begin(&mut h, &mut c, 4).await;
+    let mut events = vec![start, turn("a", 10, Some("cancelled")), turn("b", 11, None)];
+    replay_during_compact(&mut h, &mut c, &read, page(11, json!(events))).await;
+    c.ok(
+        &compact,
+        json!({"status":"skipped","reason":"below_threshold"}),
+    );
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+
+    let read = begin(&mut h, &mut c, 5).await;
+    events.push(model_start("b", 12));
+    let end = turn("b", 13, Some("done"));
+    if ended_in_history {
+        events.push(end.clone());
+    }
+    c.ok(
+        &read,
+        page(if ended_in_history { 13 } else { 12 }, json!(events)),
+    );
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    if !ended_in_history {
+        assert_eq!(update(&mut h, "state_update").await["state"], "running");
+        assert_eq!(h.frame().await["id"], 5);
+        c.event("main", end);
+    }
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "cancelled");
+    if ended_in_history {
+        assert_eq!(h.frame().await["id"], 5);
+    }
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+
+    c.event("main", turn("c", 14, None));
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    c.event("main", turn("c", 15, Some("done")));
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn second_replay_reports_deferred_cancellation_when_the_next_turn_ended() {
+    replay_after_compact_reply(true).await;
+}
+
+#[tokio::test]
+async fn second_replay_preserves_deferred_cancellation_until_the_next_turn_ends() {
+    replay_after_compact_reply(false).await;
+}
+
+#[tokio::test]
+async fn compact_cancelled_during_replay_only_affects_the_first_idle() {
+    let (mut h, mut c) = open(false).await;
+    let start = turn("a", 9, None);
+    c.event("main", start.clone());
+    h.state("running").await;
+    let compact = pending_compact(&mut h, &mut c).await;
+    let read = begin(&mut h, &mut c, 4).await;
+    c.reject(&compact, "compaction_cancelled");
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+
+    let mut failure = turn("b", 12, Some("failed"));
+    failure["data"] = json!({"turn_id":"b","status":"failed","error":"failed b"});
+    let history = [
+        start,
+        turn("a", 10, Some("done")),
+        turn("b", 11, None),
+        failure,
+    ];
+    c.ok(&read, page(13, json!(history)));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "cancelled"
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["stopReason"], "error");
+    assert_eq!(idle["error"]["message"], "failed b");
+    assert_eq!(h.frame().await["id"], 4);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}

@@ -796,7 +796,7 @@ impl Session {
         }
     }
 
-    fn adopt(&mut self, session: Session, questions: Vec<PendingQuestions>) {
+    fn adopt(&mut self, mut session: Session, questions: Vec<PendingQuestions>) {
         if self.projection.branch != session.projection.branch {
             self.v2.after_fork_configuring = false;
             self.goal.dirty = 0;
@@ -809,6 +809,12 @@ impl Session {
         }
         self.v2.observe_default(&session.projection.branch);
         self.v2.reconcile(&session.v2);
+        if self.has_command_v2() && self.projection.branch == session.projection.branch {
+            session.v2.activity.deferred = Self::merge_reason(
+                self.v2.activity.deferred.take(),
+                session.v2.activity.deferred,
+            );
+        }
         self.v2.activity = session.v2.activity;
         self.v2.adopt_progress(&session.projection);
         self.v2.reset_turn();
@@ -3380,6 +3386,37 @@ impl Gateway {
             {
                 let received = s.received_through();
                 snapshot.states.retain(|(seq, _)| *seq > received);
+                if s.has_command_v2() && pending.replay {
+                    let mut replayed = None;
+                    snapshot.states.retain_mut(|(_, update)| {
+                        let Update::StateUpdate(v2::StateUpdate::Idle(idle)) = update else {
+                            return true;
+                        };
+                        replayed = Session::merge_reason(replayed.take(), idle.stop_reason.take());
+                        false
+                    });
+                    let activity = &mut snapshot.session.v2.activity;
+                    activity.deferred = Session::merge_reason(replayed, activity.deferred.take());
+                } else if pending.replay
+                    && let Some(previous) = &s.v2.activity.deferred
+                {
+                    let mut reason =
+                        snapshot
+                            .states
+                            .iter_mut()
+                            .find_map(|(_, update)| match update {
+                                Update::StateUpdate(v2::StateUpdate::Idle(idle)) => {
+                                    Some(&mut idle.stop_reason)
+                                }
+                                _ => None,
+                            });
+                    if reason.is_none() && snapshot.session.active_v2() {
+                        reason = Some(&mut snapshot.session.v2.activity.deferred);
+                    }
+                    if let Some(reason) = reason {
+                        *reason = Session::merge_reason(Some(previous.clone()), reason.take());
+                    }
+                }
                 let mut bytes = 0;
                 for (_, update) in &snapshot.states {
                     bytes += size(update)?;
