@@ -7538,6 +7538,7 @@ fn acp_stdio_load_coalesces_fixed_head_replay_and_rejects_unsupported_inputs() {
     for display in [false, true] {
         let home = Home::new();
         let cwd = home.0.clone();
+        let (release_history, requests_handled) = mpsc::channel();
         let daemon = home.daemon(move |wire| {
         let mut methods = METHODS.to_vec();
         if display { methods.extend(["session.history.display", "session.history.detail", "session.history.display.tail", "session.history.display.transcript"]); }
@@ -7553,6 +7554,7 @@ fn acp_stdio_load_coalesces_fixed_head_replay_and_rejects_unsupported_inputs() {
         assert_eq!(first["params"].get("transcript"), display.then_some(&json!(true)));
         assert_eq!(first["params"]["limit"], if display { 32 } else { 64 });
         assert!(first["params"].get("through").is_none());
+        requests_handled.recv_timeout(PATIENCE).unwrap();
         wire.reply(
             &first,
             json!({(field):[],"through":9,"nextBefore":9,"nextAfter":9,"done":false}),
@@ -7594,25 +7596,30 @@ fn acp_stdio_load_coalesces_fixed_head_replay_and_rejects_unsupported_inputs() {
         peer.initialize();
         peer.send(
             2,
+            "session/load",
+            json!({"sessionId":"saved","cwd":home.0,"mcpServers":[
+                {"type":"http","name":"client","url":"http://127.0.0.1:9/mcp","headers":[]}
+            ]}),
+        );
+        peer.send(
+            3,
+            "session/resume",
+            json!({"sessionId":"saved","cwd":home.0,"mcpServers":[
+                {"name":"client","command":"unused-client-mcp","args":[],"env":[]}
+            ]}),
+        );
+        peer.send(
+            4,
             "session/new",
             json!({"cwd":home.0,"mcpServers":[],"additionalDirectories":[home.0]}),
         );
         assert_eq!(
-            peer.response(2)["error"]["data"]["code"],
+            peer.response(4)["error"]["data"]["code"],
             "unsupported_additional_directories"
         );
-        peer.send(
-        3,
-        "session/load",
-        json!({"sessionId":"saved","cwd":home.0,"mcpServers":[{"type":"http","name":"client","url":"http://127.0.0.1:9/mcp","headers":[]}]}),
-    );
-        peer.send(
-        4,
-        "session/resume",
-        json!({"sessionId":"saved","cwd":home.0,"mcpServers":[{"name":"client","command":"unused-client-mcp","args":[],"env":[]}]}),
-    );
+        release_history.send(()).unwrap();
+        assert!(peer.response(2).get("error").is_none());
         assert!(peer.response(3).get("error").is_none());
-        assert!(peer.response(4).get("error").is_none());
         peer.send(5, "session/prompt", json!({"sessionId":"saved","prompt":[{"type":"audio","data":"AA==","mimeType":"audio/wav"}]}));
         assert!(peer.response(5).get("error").is_some());
         assert!(peer.commands().is_empty());
