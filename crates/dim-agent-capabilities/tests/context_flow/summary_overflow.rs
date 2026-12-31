@@ -1536,7 +1536,7 @@ async fn list_code_and_nested_items_survive_three_compactions() {
             let path = format!("src/{}file.rs", "z".repeat(600));
             let extra = if n == 0 {
                 format!(
-                    "## User Rules\n- Keep config\n~~~toml\n## Next Step\nmode = 1\n{}\n~~~\n    - Never publish\n    [private]\n    target = local\n## Key Paths\n- {path}\n## Ruled-Out Approaches\n~~~\nbuild --release\n~~~",
+                    "## User Rules\n- Keep config\n~~~toml\n## Next Step\nmode = 1\n{}\n~~~\n    - Never publish\n    [private]\n    target = local\n## Key Paths\n    - {path}\n## Ruled-Out Approaches\n~~~\nbuild --release\n~~~",
                     "limit = 2\n".repeat(18)
                 )
             } else {
@@ -1566,7 +1566,12 @@ async fn list_code_and_nested_items_survive_three_compactions() {
         assert!(text.contains("[F1]\n~~~\nbuild --release\n~~~"), "{text}");
         assert_eq!(text.matches("limit = 2").count(), 18);
         assert_eq!(text.matches("[R").count(), 1);
-        assert_eq!(text.matches("[P").count(), 1);
+        let path = format!("src/{}file.rs", "z".repeat(600));
+        assert!(
+            text.contains(&format!("[P2] {path}\n- [P1]\n    - {path}")),
+            "{text}"
+        );
+        assert_eq!(text.matches("[P").count(), 2);
         assert_eq!(text.matches("~~~").count(), 4);
     }
     {

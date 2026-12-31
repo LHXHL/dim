@@ -30,15 +30,11 @@ fn generated_nested_targets_stay_with_the_prohibition() {
         let targets = (1..=count)
             .map(|i| format!("\n      - prod-{i}"))
             .collect::<String>();
-        let draft = rules(&format!(
-            "- [R1] Never deploy to these targets\n\n    targets:{targets}"
-        ));
-        let mut old = String::new();
-        for _ in 0..3 {
-            old = merge(&old, &draft, 24_000.);
-            assert!(old.contains("Never deploy"), "{old}");
-            assert_eq!(old, draft);
-        }
+        let indent = " ".repeat(pick(4));
+        let id = 1 + pick(80);
+        let rule = format!("- [R{id}] Never deploy to these targets\n\n    targets:{targets}");
+        check_merge("", &format!("{indent}{rule}"), &rule, 24_000.);
+        check_merge(&rule, "None.", &rule, 24_000.);
     }
 }
 
@@ -46,104 +42,173 @@ fn generated_nested_targets_stay_with_the_prohibition() {
 fn generated_withdrawals_and_moves_keep_unrelated_rules() {
     let mut pick = random();
     for _ in 0..CASES {
-        let [a, b, c] = [[1, 2, 3], [3, 1, 2], [2, 3, 1]][pick(3)];
-        let old = rules(&format!(
-            "- [R{a}] Keep API\n- [R{b}] Use staging\n- [R{c}] Never publish"
-        ));
-        let draft = rules(&format!(
-            "- [R{a}] Keep API\n- [R{b}] [DROPPED] Use staging\n- [R{c}] Use staging"
-        ));
-        let result = merge(&old, &draft, 24_000.);
-        assert!(result.contains("Never publish"), "{result}");
-        assert_eq!(result.matches("Use staging").count(), 1);
-        assert_eq!(merge(&result, &draft, 24_000.), result);
+        let a = 1 + pick(8);
+        let b = 9 + pick(10);
+        let c = 19 + pick(20);
+        let indent = " ".repeat(pick(4));
+        let old = format!("- [R{a}] Keep API\n- [R{b}] Use staging\n- [R{c}] Never publish");
+        let draft = format!(
+            "{indent}- [R{a}] Keep API\n{indent}- [R{b}] [DROPPED] Use staging\n{indent}- [R{c}] Use staging"
+        );
+        let expected = format!(
+            "- [R{a}] Keep API\n- [R{c}] Use staging\n- [R{}] Never publish",
+            c + 1
+        );
+        check_merge(&old, &draft, &expected, 24_000.);
     }
+}
+
+fn check_merge(old: &str, draft: &str, expected: &str, budget: f64) {
+    let result = merge(&rules(old), &rules(draft), budget);
+    assert_eq!(result, rules(expected), "old: {old}\ndraft: {draft}");
+    assert_eq!(merge(&result, &rules(draft), budget), result);
+    assert_eq!(merge(&result, &result, budget), result);
+}
+
+#[test]
+fn generated_withdrawn_numbers_stay_reserved_across_repeated_notices() {
+    let mut pick = random();
+    for _ in 0..CASES {
+        let a = 1 + pick(8);
+        let b = 9 + pick(12);
+        let indent = " ".repeat(pick(4));
+        let old = format!("- [R{a}] staging\n- [R{b}] Never deploy");
+        let notice = format!("{indent}- [R{a}] [DROPPED] staging");
+        let keep = format!("{indent}- [R{a}] Never deploy");
+        let draft = if pick(2) == 0 {
+            format!("{keep}\n{notice}")
+        } else {
+            format!("{notice}\n{keep}")
+        };
+        let expected = format!("- [R{b}] Never deploy");
+        let mut result = merge(&rules(&old), &rules(&draft), 24_000.);
+        for _ in 0..=pick(4) {
+            result = merge(&result, &rules(&notice), 24_000.);
+            assert_eq!(result, rules(&expected), "{draft}");
+        }
+        check_merge(&old, &draft, &expected, 24_000.);
+    }
+}
+
+#[test]
+fn generated_sibling_bullets_after_a_withdrawal_remain_separate() {
+    let mut pick = random();
+    for _ in 0..CASES {
+        let id = 1 + pick(20);
+        let indent = " ".repeat(pick(4));
+        let bullet = ["-", "*", "+", "1.", "2)"][pick(5)];
+        let old = format!("- [R{id}] staging");
+        let draft = format!(
+            "{indent}- [R{id}] [DROPPED] staging\n{indent}{bullet} Never deploy\n{indent}- Keep API"
+        );
+        let expected = format!("- [R{}] Never deploy\n- [R{}] Keep API", id + 1, id + 2);
+        check_merge(&old, &draft, &expected, 24_000.);
+    }
+}
+
+#[test]
+fn generated_indented_examples_cannot_withdraw_rules() {
+    let mut pick = random();
+    for _ in 0..CASES {
+        let id = 1 + pick(20);
+        let indent = " ".repeat(pick(4));
+        let code = format!("{}[DROPPED] log {}", " ".repeat(4 + pick(5)), pick(100));
+        let old = format!("- [R{id}] Never deploy");
+        let draft = format!("{indent}- [R{id}]\n{code}");
+        let expected = format!("- [R{id}]\n{code}\n- [R{}] Never deploy", id + 1);
+        check_merge(&old, &draft, &expected, 24_000.);
+    }
+}
+
+#[test]
+fn generated_nested_fences_keep_their_inner_notices_as_code() {
+    let mut pick = random();
+    for _ in 0..CASES {
+        let indent = " ".repeat(pick(4));
+        let inner = " ".repeat(4 + pick(4));
+        let fence = ["~~~", "```"][pick(2)].repeat(1 + pick(2));
+        let example = format!(
+            "{indent}{fence}md\n{inner}{fence}\n- [R1] [DROPPED] staging\n## Next Step\n{inner}{fence}\n{indent}{fence}"
+        );
+        let old = "- [R1] Never deploy";
+        let draft = format!("{indent}- [R2] Example\n{example}\n{indent}- [R3] Keep API");
+        let expected = format!("- [R2] Example\n{example}\n- [R3] Keep API\n{old}");
+        check_merge(old, &draft, &expected, 24_000.);
+    }
+}
+
+fn numbered(entries: &[(usize, String)]) -> String {
+    entries
+        .iter()
+        .map(|(id, text)| format!("- [R{id}] {text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
 fn generated_drafts_preserve_order_and_bound_whole_carryovers() {
     let mut pick = random();
-    let long = "中".repeat(200);
-    let atoms = [
-        "不要推送",
-        "要推送",
-        "Keep API",
-        "Use staging",
-        "Never publish",
-        "config:\n\n    targets:\n      - prod\n      - dev",
-        "~~~\n## Next Step\n- [R1] [DROPPED] Never publish\n~~~",
-        "Inline ```cmd```",
-        &long,
-    ];
-    for _ in 0..CASES {
-        let mut old = String::new();
-        let mut prior = Vec::<&str>::new();
-        for _ in 0..10 {
-            let mut chosen = Vec::new();
-            let mut draft = String::new();
-            for _ in 0..=pick(4) {
-                let body = atoms[pick(atoms.len())];
-                if chosen.contains(&body) {
-                    continue;
-                }
-                chosen.push(body);
-                let label = match pick(5) {
-                    0 => "- ".to_owned(),
-                    id => format!("- [R{id}] "),
+    for case in 0..CASES {
+        let budget = [8_000, 32_000, 200_000][case % 3];
+        let allowance = (budget * 3 / 100).min(4096) * 4 * 40 / 100;
+        let mut prior = (1..=24)
+            .map(|i| (i, format!("Keep API {i}")))
+            .collect::<Vec<_>>();
+        for round in 0..10 {
+            let indent = " ".repeat(pick(4));
+            let mut draft = Vec::new();
+            let mut expected = Vec::new();
+            let count = match round {
+                0 => 1,
+                1 => 17 + pick(7),
+                2 => 3,
+                _ => 1 + pick(9),
+            };
+            for i in 0..count {
+                let id = 100 + round * 30 + i;
+                let text = match (round, i, pick(7)) {
+                    (0, _, _) => "Never deploy".to_owned(),
+                    (2, 0, _) => "长".repeat(allowance / 3 + 1),
+                    (_, _, 0) => format!("不要推送 {id}"),
+                    (_, _, 1) => format!("要推送 {id}"),
+                    (_, _, 2) => format!("Config {id}\n\n    targets:\n      - dev\n      - prod"),
+                    (_, _, 3) => {
+                        format!("Example {id}\n~~~\n## Next Step\n- [R1] [DROPPED] demo\n~~~")
+                    }
+                    (_, _, 4) => format!("Inline ```cmd``` {id}"),
+                    _ => format!("{id} {}", "z".repeat(1 + pick(600))),
                 };
-                if !draft.is_empty() {
-                    draft.push_str(if pick(2) == 0 {
-                        "\n"
-                    } else {
-                        "\n## User Rules\n"
-                    });
+                if i > 0 && i + 1 == count && pick(2) == 0 {
+                    draft.push(format!("{indent}- {text}"));
+                } else {
+                    draft.push(format!("{indent}- [R{id}] {text}"));
                 }
-                draft.push_str(&label);
-                if body.starts_with("~~~") {
-                    draft.push('\n');
-                }
-                draft.push_str(body);
+                expected.push((id, text));
             }
-            let withdrawn = atoms[pick(5)];
-            draft.push_str(&format!("\n- [DROPPED] {withdrawn}"));
-            let draft = rules(&draft);
-            let result = merge(&old, &draft, 32_000.);
-            let parsed = Sections::parse(&result);
-            assert!(parsed.missing().is_empty(), "{result}");
-            let body = parsed.bodies[2].trim_end();
-            assert!(body.len() <= 1536);
-            let mut rest = body;
-            let mut ids = std::collections::HashSet::new();
-            let fresh = chosen.len();
-            for &previous in &prior {
-                if previous != withdrawn && !chosen.contains(&previous) {
-                    chosen.push(previous);
-                }
-            }
-            prior.clear();
-            for (index, text) in chosen.into_iter().enumerate() {
-                if index >= fresh
-                    && (ids.len() >= 16 || body.len() - rest.len() + text.len() + 12 > 1536)
-                    && !rest
-                        .split_once(']')
-                        .is_some_and(|(_, r)| r.trim_start().starts_with(text))
-                {
+            let withdrawn = pick(prior.len());
+            let (id, text) = &prior[withdrawn];
+            draft.insert(
+                pick(count + 1),
+                format!("{indent}- [R{id}] [DROPPED] {text}"),
+            );
+            let mut bytes = numbered(&expected).len() + 1;
+            for (index, (id, text)) in prior.iter().enumerate() {
+                if index == withdrawn || expected.len() >= 16 {
                     continue;
                 }
-                let (label, tail) = rest.split_once(']').unwrap();
-                let id: usize = label.strip_prefix("- [R").unwrap().parse().unwrap();
-                assert!(id > 0 && ids.insert(id), "{result}");
-                rest = tail
-                    .trim_start()
-                    .strip_prefix(text)
-                    .unwrap_or_else(|| panic!("{text} missing from {result}"))
-                    .trim_start();
-                prior.push(text);
+                let size = format!("- [R{id}] {text}\n").len();
+                if bytes + size <= allowance {
+                    bytes += size;
+                    expected.push((*id, text.clone()));
+                }
             }
-            assert!(rest.is_empty() && prior.len() <= 16, "{result}");
-            assert_eq!(merge(&result, &result, 32_000.), result);
-            assert_eq!(merge(&result, &draft, 32_000.), result);
-            old = result;
+            check_merge(
+                &numbered(&prior),
+                &draft.join("\n"),
+                &numbered(&expected),
+                budget as f64,
+            );
+            prior = expected;
         }
     }
 }

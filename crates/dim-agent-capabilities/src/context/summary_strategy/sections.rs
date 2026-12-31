@@ -144,6 +144,9 @@ fn empty_marker(body: &str) -> bool {
 
 fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
     let trimmed = line.trim_start();
+    if line.len() - trimmed.len() >= 4 {
+        return true;
+    }
     let marker = trimmed.as_bytes().first().copied();
     let width = trimmed.bytes().take_while(|&b| Some(b) == marker).count();
     if let Some((kind, size)) = *fence {
@@ -152,12 +155,11 @@ fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
         }
     } else if let Some(kind @ (b'`' | b'~')) = marker
         && width >= 3
-        && line.len() - trimmed.len() < 4
         && (kind != b'`' || !trimmed[width..].contains(char::from(kind)))
     {
         *fence = Some((kind, width));
     } else {
-        return line.len() - trimmed.len() >= 4;
+        return false;
     }
     true
 }
@@ -165,7 +167,12 @@ fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
 const LISTS: [(usize, char, usize, f64); 3] =
     [(2, 'R', 16, 0.40), (3, 'P', 24, 0.25), (4, 'F', 12, 0.35)];
 
-#[derive(Default)]
+fn withdrawal(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("[DROPPED]"))
+}
+
 struct Item {
     id: Option<u64>,
     text: String,
@@ -174,13 +181,15 @@ struct Item {
 
 fn items(body: &str, prefix: char) -> Vec<Item> {
     let mut result = Vec::<Item>::new();
+    let mut start_indent = 0;
     let mut fence = None;
     for line in body.lines() {
         let mut text = line;
         let mut id = None;
         let mut start = false;
+        let left = line.trim_start();
+        let indent = line.len() - left.len();
         if !in_code(&mut fence, line) {
-            let left = line.trim_start();
             let number = left.trim_start_matches(|c: char| c.is_ascii_digit());
             let bullet = if number.len() < left.len() {
                 number.strip_prefix(['.', ')'])
@@ -197,7 +206,7 @@ fn items(body: &str, prefix: char) -> Vec<Item> {
                 id = Some(u64::from(n));
                 text = rest.trim_start();
                 start = true;
-            } else if bullet.is_some() && left == line {
+            } else if bullet.is_some() && (result.is_empty() || indent <= start_indent) {
                 text = content;
                 start = true;
             }
@@ -206,9 +215,15 @@ fn items(body: &str, prefix: char) -> Vec<Item> {
             continue;
         }
         if start || result.is_empty() {
+            start_indent = indent;
+            let dropped = start && withdrawal(text);
+            if dropped {
+                text = text["[DROPPED]".len()..].trim_start();
+            }
             result.push(Item {
                 id,
-                ..Default::default()
+                text: String::new(),
+                dropped,
             });
         }
         let entry = result.last_mut().unwrap();
@@ -219,15 +234,7 @@ fn items(body: &str, prefix: char) -> Vec<Item> {
     }
     result.retain_mut(|item| {
         item.text.truncate(item.text.trim_end().len());
-        let text = item.text.trim_start();
-        if let Some(word) = text.split_whitespace().next()
-            && word.eq_ignore_ascii_case("[DROPPED]")
-        {
-            item.text = text[word.len()..].trim().to_owned();
-            item.dropped = true;
-            return true;
-        }
-        !text.is_empty() && !empty_marker(text)
+        item.dropped || (!item.text.is_empty() && !empty_marker(item.text.trim_start()))
     });
     result
 }
@@ -249,6 +256,8 @@ impl Sections {
             }
             used.clear();
             let reserved: HashSet<_> = draft.iter().filter_map(|i| i.id).collect();
+            let notices = draft.iter().filter(|item| item.dropped);
+            let withdrawn: HashSet<_> = notices.filter_map(|item| item.id).collect();
             let ids = old.iter().chain(&draft).filter_map(|item| item.id);
             let mut next = ids.max().unwrap_or_default();
             let trusted = draft.iter().all(|new| {
@@ -276,6 +285,7 @@ impl Sections {
                     .filter_map(|o| o.id);
                 let id = if let Some(id) = item.id
                     && current
+                    && !withdrawn.contains(&id)
                     && !used.contains(&id)
                 {
                     id
@@ -289,6 +299,7 @@ impl Sections {
                 };
                 let text = &item.text;
                 let sep = if text.starts_with(char::is_whitespace)
+                    || withdrawal(text)
                     || in_code(&mut None, text.lines().next().unwrap())
                 {
                     "\n"
