@@ -316,6 +316,11 @@ impl ToolHandler for GoalUpdate {
             let written = serde_json::to_value(&change).expect("a change is data");
             match goal_line(&self.identity, &context.branch_id, "change", vec![written]).await {
                 Ok(_) => Ok(ToolResult::text(format!("goal_update recorded: {status}."))),
+                Err(GoalLineFailure::RunNotActive(_)) if status == "blocked" => {
+                    Ok(ToolResult::text(
+                        "The user paused the goal. This blocked report did not change its status.",
+                    ))
+                }
                 Err(error) => Ok(ToolResult::error(error.to_string())),
             }
         })
