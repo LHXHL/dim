@@ -153,25 +153,22 @@ impl State {
             let used = used.as_ref().expect("a plugin in use has a directory");
             match manifest_used(record, used, &dir) {
                 Ok(Manifest {
-                    code: Some(code), ..
+                    name: manifest_name,
+                    code: Some(code),
+                    ..
                 }) if missing_instance_names(catalog, &code).is_empty() => {
                     self.provide_data_dir(&name, used);
                     let id = own_id(&name, used).expect("not a built-in");
-                    if is_python(&code)
+                    if code.runtime == record::CodeRuntime::Python
                         && let Err(error) = self.dirs.python_link(&python_package(id), &dir)
                     {
                         tracing::warn!(%name, %error, "Python plugin link refused");
                     }
-                    if code.isolated {
-                        let iso =
-                            crate::plugin_manager::session_typescript::isolated_node_row(&name);
-                        rows.push(json!({
-                            "id": iso,
-                            "name": crate::plugin_manager::session_typescript::isolated_node_module(&iso),
-                        }));
+                    if let Some(runtime_row) = runtime_row_value(&name, &dir, &code) {
+                        rows.push(runtime_row);
                     }
                     let config = self.config_of(&name, &code.config);
-                    rows.push(row_value(&name, id, &dir, &code, config));
+                    rows.push(row_value(&name, id, &dir, &manifest_name, &code, config));
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -338,16 +335,46 @@ pub(in crate::plugin_manager) fn merge(value: &mut Value, patch: &Value) {
     }
 }
 
+pub(in crate::plugin_manager) fn runtime_row_value(
+    name: &str,
+    dir: &Path,
+    code: &record::Code,
+) -> Option<Value> {
+    match code.runtime {
+        record::CodeRuntime::Binary => {
+            let row = crate::plugin_manager::session_typescript::binary_plugin_row(name);
+            let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            Some(json!({
+                "id": row,
+                "name": crate::plugin_manager::session_typescript::binary_plugin_module(&row),
+                "config": {
+                    "entry": code.entry.to_str().expect("binary code.entry validated as UTF-8"),
+                    "dir": dir.to_str().expect("binary plugin dir validated as UTF-8"),
+                },
+            }))
+        }
+        record::CodeRuntime::Node if code.isolated => {
+            let iso = crate::plugin_manager::session_typescript::isolated_node_row(name);
+            Some(json!({
+                "id": iso,
+                "name": crate::plugin_manager::session_typescript::isolated_node_module(&iso),
+            }))
+        }
+        record::CodeRuntime::Node | record::CodeRuntime::Python => None,
+    }
+}
+
 pub(in crate::plugin_manager) fn row_value(
     name: &str,
     id: &str,
     dir: &Path,
+    manifest_name: &str,
     code: &record::Code,
     config: Value,
 ) -> Value {
     let mut row = json!({
         "id": row_id(name),
-        "name": module(name, id, dir, code),
+        "name": module(name, id, dir, manifest_name, code),
         "inject": code.inject,
         "config": config,
     });

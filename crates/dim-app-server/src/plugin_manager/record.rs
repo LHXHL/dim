@@ -254,8 +254,17 @@ pub struct Manifest {
     pub ui: Option<crate::ui::extensions::manifest::Package>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeRuntime {
+    Node,
+    Python,
+    Binary,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Code {
+    pub runtime: CodeRuntime,
     pub entry: PathBuf,
     pub inject: Vec<String>,
     pub provides: Map<String, Value>,
@@ -276,7 +285,8 @@ const MANIFEST_FIELDS: [&str; 10] = [
     "hooks",
     "ui",
 ];
-const CODE_FIELDS: [&str; 6] = [
+const CODE_FIELDS: [&str; 7] = [
+    "runtime",
     "entry",
     "inject",
     "provides",
@@ -313,6 +323,8 @@ struct ManifestFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CodeFile {
+    #[serde(default)]
+    runtime: Option<CodeRuntime>,
     entry: String,
     #[serde(default)]
     inject: Vec<String>,
@@ -323,7 +335,7 @@ struct CodeFile {
     #[serde(default)]
     config: Option<Value>,
     #[serde(default)]
-    isolated: bool,
+    isolated: Option<bool>,
 }
 
 fn invalid(field: &str, reason: impl std::fmt::Display) -> PluginError {
@@ -395,19 +407,65 @@ impl Manifest {
                 if !entry.is_file() {
                     return Err(invalid("code.entry", "is not a file"));
                 }
-                if code.isolated && entry.extension().and_then(|e| e.to_str()) == Some("py") {
-                    return Err(invalid(
-                        "code.isolated",
-                        "is supported only for JavaScript/TypeScript plugins",
-                    ));
+                let is_py = entry.extension().and_then(|e| e.to_str()) == Some("py");
+                let runtime = match code.runtime {
+                    None if is_py => CodeRuntime::Python,
+                    None => CodeRuntime::Node,
+                    Some(CodeRuntime::Node) if is_py => {
+                        return Err(invalid("code.entry", "Node plugins cannot use a .py entry"));
+                    }
+                    Some(CodeRuntime::Python) if !is_py => {
+                        return Err(invalid("code.entry", "Python plugins require a .py entry"));
+                    }
+                    Some(runtime) => runtime,
+                };
+                if runtime == CodeRuntime::Binary {
+                    if entry.to_str().is_none() {
+                        return Err(invalid("code.entry", "the path is not valid UTF-8"));
+                    }
+                    if dir.to_str().is_none() {
+                        return Err(invalid(
+                            "code.entry",
+                            "the plugin directory is not valid UTF-8",
+                        ));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&entry)
+                            .map_err(|error| invalid("code.entry", error))?
+                            .permissions()
+                            .mode();
+                        if mode & 0o111 == 0 {
+                            return Err(invalid("code.entry", "is not executable"));
+                        }
+                    }
                 }
+                let isolated = match (runtime, code.isolated) {
+                    (CodeRuntime::Python, Some(true)) => {
+                        return Err(invalid(
+                            "code.isolated",
+                            "is supported only for JavaScript/TypeScript plugins",
+                        ));
+                    }
+                    (CodeRuntime::Binary, Some(false)) => {
+                        return Err(invalid(
+                            "code.isolated",
+                            "binary plugins always run in their own process",
+                        ));
+                    }
+                    (CodeRuntime::Binary, _) => true,
+                    (CodeRuntime::Node, isolated) => isolated.unwrap_or(false),
+                    (CodeRuntime::Python, _) => false,
+                };
                 Ok(Code {
+                    runtime,
                     entry,
                     inject: code.inject,
                     provides: code.provides,
                     instance_names: code.instance_names,
                     config: code.config.unwrap_or_else(|| Value::Object(Map::new())),
-                    isolated: code.isolated,
+                    isolated,
                 })
             })
             .transpose()?;

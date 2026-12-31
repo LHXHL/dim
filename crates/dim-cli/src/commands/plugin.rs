@@ -1350,6 +1350,8 @@ struct InspectComponents {
 struct InspectCode {
     state: String,
     entry: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
     isolated: bool,
 }
 
@@ -1709,6 +1711,7 @@ fn inspect_from_native_rpc(item: &Value, matched_candidate: Option<&Value>) -> I
         components.code = Some(InspectCode {
             state: state.clone(),
             entry: candidate_id.or(active_use).unwrap_or("builtin").to_owned(),
+            runtime: None,
             isolated: false,
         });
     }
@@ -2156,13 +2159,20 @@ fn inspect_native_dir(
     if let Some(code) = manifest.get("code").and_then(Value::as_object)
         && let Some(entry) = code.get("entry").and_then(Value::as_str)
     {
+        let runtime = code
+            .get("runtime")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let isolated = runtime.as_deref() == Some("binary")
+            || code
+                .get("isolated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         components.code = Some(InspectCode {
             state: state.to_owned(),
             entry: entry.to_owned(),
-            isolated: code
-                .get("isolated")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            runtime,
+            isolated,
         });
     }
     if let Some(rel) = optional_non_empty_string(manifest, "skills")? {
@@ -2703,7 +2713,9 @@ fn format_inspect_report(report: &InspectReport) -> String {
 
     let mut component_lines = Vec::new();
     if let Some(code) = &report.components.code {
-        let mode = if code.isolated {
+        let mode = if code.runtime.as_deref() == Some("binary") {
+            "binary"
+        } else if code.isolated {
             "isolated"
         } else {
             "in-process"
@@ -3862,6 +3874,38 @@ mod tests {
                 report.warnings
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_local_dir_reports_binary_code_runtime() {
+        let dir = std::env::temp_dir().join(format!("dim-inspect-bin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/driver"), b"bin").unwrap();
+        std::fs::write(
+            dir.join("dim-plugin.json"),
+            json!({
+                "name": "bin-demo",
+                "code": {
+                    "runtime": "binary",
+                    "entry": "bin/driver"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = inspect_local_dir(&dir, None, None).unwrap();
+        let code = report.components.code.as_ref().expect("code component");
+        assert_eq!(code.entry, "bin/driver");
+        assert_eq!(code.runtime.as_deref(), Some("binary"));
+        assert!(code.isolated);
+        let rendered = format_inspect_report(&report);
+        assert!(
+            rendered.contains("bin/driver (binary)"),
+            "expected binary mode in rendered inspect output:\n{rendered}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
