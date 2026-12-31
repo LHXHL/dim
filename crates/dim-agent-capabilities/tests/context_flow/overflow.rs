@@ -1310,3 +1310,46 @@ async fn a_failed_recovery_preparation_cannot_request_another_recovery() {
     assert_eq!(turn.failures.len(), 1);
     agent.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_leaves_room_for_a_retry_when_the_provider_window_is_smaller() {
+    let driver = Rejecting::new(26_500.);
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(BigSystem(90_000)),
+        WINDOW,
+        OUTPUT,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed(format!("head{}tail", step(5_000))).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    assert_eq!(driver.summaries().len(), 1);
+    assert!(
+        matches!(driver.counts().as_slice(), [first, retry] if *first > 26_500. && *retry <= 26_500.)
+    );
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let input = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::InputMessage(_)))
+        .unwrap();
+    let retry = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            EventKind::ModelCall(data) => {
+                Some(serde_json::to_string(&data.request.messages).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        retry.contains("head")
+            && retry.contains("tail")
+            && retry.contains(&format!("[input {}]", input.id))
+    );
+    agent.close().await.unwrap();
+}

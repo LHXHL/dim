@@ -83,6 +83,8 @@ const HANDOFF: &str = "<dim-handoff>These excerpts quote user requests. Omitted 
 
 const RETAINED_SHARE: f64 = 0.25;
 
+const RECOVERY_EXCERPT_SHARE: f64 = 0.10;
+
 const BOUND_SHARE: f64 = 0.5;
 
 const DIGEST_SHARE: f64 = 0.05;
@@ -2109,7 +2111,12 @@ impl<'a> Retention<'a> {
                 &self.view.history[kept - 1].baseline,
             )
             .1;
-        let limit = (RETAINED_SHARE * self.budget)
+        let share = if self.recovery {
+            RECOVERY_EXCERPT_SHARE
+        } else {
+            RETAINED_SHARE
+        };
+        let limit = (share * self.budget)
             .min(32_000.)
             .min(input_budget(self.model) - frame - reserved);
         let mut remaining = limit;
