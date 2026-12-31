@@ -1,5 +1,6 @@
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
+    agent_loop::AgentLoop,
     defaults,
     defaults::adapters::{DefaultPrepareModelPlugin, MockTools},
     history::HistoryRenderer,
@@ -210,30 +211,20 @@ impl Default for Gate {
 }
 struct Hold {
     gate: Arc<Gate>,
-    event: &'static str,
+    agent_loop: Key<AgentLoop>,
     timeline: Key<dim_agent_runtime::Timeline>,
     dispatcher: Key<dim_agent_runtime::Dispatcher>,
-}
-impl Hold {
-    fn part(
-        names: &Names<'_>,
-        gate: Arc<Gate>,
-        event: &'static str,
-    ) -> rutis::Result<Box<dyn DynPlugin>> {
-        Ok(Box::new(Hold {
-            gate,
-            event,
-            timeline: names.key()?,
-            dispatcher: names.key()?,
-        }))
-    }
 }
 impl DynPlugin for Hold {
     fn name(&self) -> &str {
         "test.questions-hold"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.timeline.erase(), self.dispatcher.erase()]
+        vec![
+            self.timeline.erase(),
+            self.dispatcher.erase(),
+            self.agent_loop.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -244,7 +235,7 @@ impl DynPlugin for Hold {
             dispatcher.listen(
                 ctx,
                 "test.questions-hold".to_owned(),
-                vec![self.event.to_owned()],
+                vec!["step/model-output-end".to_owned()],
                 Arc::new(move |_| {
                     let gate = gate.clone();
                     Box::pin(async move {
@@ -270,11 +261,11 @@ impl Fixture {
     async fn new() -> Self {
         Self::build(None).await
     }
-    async fn holding(held: &'static str) -> (Self, Arc<Gate>) {
+    async fn holding_before_tool_dispatch() -> (Self, Arc<Gate>) {
         let gate = Arc::new(Gate::default());
-        (Self::build(Some((held, gate.clone()))).await, gate)
+        (Self::build(Some(gate.clone())).await, gate)
     }
-    async fn build(held: Option<(&'static str, Arc<Gate>)>) -> Self {
+    async fn build(gate: Option<Arc<Gate>>) -> Self {
         let model = Arc::new(Script::default());
         let probe = Probe::default();
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -292,12 +283,18 @@ impl Fixture {
                     Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
                 }),
             );
-        if let Some((event, gate)) = held {
-            builder.require_feature(
-                Feature::new("test.questions-hold").branch("test.questions-hold", move |names| {
-                    Hold::part(names, gate.clone(), event)
-                }),
-            );
+        if let Some(gate) = gate {
+            builder.require_feature(Feature::new("test.questions-hold").branch(
+                "test.questions-hold",
+                move |names| {
+                    Ok(Box::new(Hold {
+                        gate: gate.clone(),
+                        agent_loop: names.key()?,
+                        timeline: names.key()?,
+                        dispatcher: names.key()?,
+                    }))
+                },
+            ));
         }
         defaults::install(&mut builder);
         defaults::tool_host(&mut builder, Arc::new(MockTools));
@@ -1375,7 +1372,7 @@ async fn an_execute_without_a_claim_waits_for_its_answer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupt_before_dispatch_never_registers_a_waiter() {
-    let (fixture, gate) = Fixture::holding("step/tool-call").await;
+    let (fixture, gate) = Fixture::holding_before_tool_dispatch().await;
     let session = fixture.session(true).await;
     fixture
         .model
@@ -1386,7 +1383,7 @@ async fn an_interrupt_before_dispatch_never_registers_a_waiter() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
         .await
-        .expect("the batch reached the Dispatcher");
+        .expect("model output ended before tool dispatch");
     let events = branch_events(&session, "main", ..).await.unwrap();
     let asked = named(&events, "main", "c1").expect("tool call event is committed");
     let seq = session.sequence("main").unwrap();
