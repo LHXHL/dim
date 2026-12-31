@@ -11,65 +11,32 @@ pub(super) enum Declaration {
 }
 
 pub(super) enum ToolSource {
-    Model(Declaration),
-    Progress(String),
-    Result,
+    Model(u64, Declaration),
+    Progress(u64, String),
+    Result(u64),
     Other,
 }
 
 impl ToolSource {
-    pub(super) fn of(event: &Event) -> Self {
+    pub(super) fn of(event: &Event, offset: u64) -> Self {
+        let position = offset + event.sequence;
         match &event.content {
-            ToolResult(_) => Self::Result,
-            ToolUseStart(_) => Self::Model(Declaration::Name),
-            ToolUse(_) | Batch(_) => Self::Model(Declaration::Full),
-            ToolStart(data) => Self::Progress(data.call_id.clone()),
-            ToolCompleted(data) => Self::Progress(data.call_id.clone()),
+            ToolResult(_) => Self::Result(position),
+            ToolUseStart(_) => Self::Model(position, Declaration::Name),
+            ToolUse(_) | Batch(_) => Self::Model(position, Declaration::Full),
+            ToolStart(data) => Self::Progress(position, data.call_id.clone()),
+            ToolCompleted(data) => Self::Progress(position, data.call_id.clone()),
             _ => Self::Other,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Card {
-    pass: u64,
-    page: u64,
+pub(super) struct Card {
+    position: Option<u64>,
     declaration: Declaration,
 }
 
-#[derive(Default)]
-pub(super) struct ShownTools {
-    through: u64,
-    low: u64,
-    page: u64,
-    pass: u64,
-    cards: HashMap<acp::ToolCallId, Card>,
-}
-
-impl ShownTools {
-    fn position(&mut self, through: u64, before: Option<u64>) {
-        self.through = through;
-        self.page += 1;
-        self.low = before.unwrap_or(1);
-    }
-
-    pub(super) fn resume(&mut self, through: u64, before: Option<u64>, same_branch: bool) {
-        let low = self.low;
-        self.position(through, before);
-        if same_branch {
-            self.low = self.low.min(low);
-        } else {
-            self.pass += 1;
-        }
-    }
-
-    pub(super) fn page(&mut self, before: Option<u64>, page: &HistoryRead) {
-        if page.through != self.through || before.is_none_or(|n| n > self.low) {
-            self.pass += 1;
-        }
-        self.position(page.through, page.before);
-    }
-}
+pub(super) type ShownTools = HashMap<acp::ToolCallId, Card>;
 
 pub(super) enum Delivery<'a> {
     Load(&'a mut ShownTools),
@@ -87,7 +54,6 @@ impl Gateway {
     ) -> Result<(), Error> {
         let mut update = self.attach_update(id, update).await?;
         let live = matches!(delivery, Delivery::Live);
-        let page = matches!(delivery, Delivery::Page);
         let (tools, projection) = match delivery {
             Delivery::Load(tools) => (tools, None),
             _ => {
@@ -108,39 +74,38 @@ impl Gateway {
         };
         let mut record = None;
         if let Some(key) = key {
-            let seen = tools.cards.get(&key);
-            if live
-                && seen.is_some()
-                && matches!(source, ToolSource::Result)
-                && matches!(update, ToolCall(_))
-            {
-                return Ok(());
-            }
-            let mut declaration = match source {
-                ToolSource::Model(level) => level,
-                _ => Declaration::Placeholder,
+            let (position, mut declaration) = match &source {
+                ToolSource::Model(position, level) => (Some(*position), *level),
+                ToolSource::Result(_) if matches!(update, ToolCall(_)) => {
+                    (None, Declaration::Placeholder)
+                }
+                ToolSource::Progress(position, _) | ToolSource::Result(position) => {
+                    (Some(*position), Declaration::Placeholder)
+                }
+                ToolSource::Other => unreachable!(),
             };
             let mut card = Card {
-                pass: tools.pass,
-                page: tools.page,
+                position,
                 declaration,
             };
-            if let Some(previous) = seen.filter(|c| c.pass == tools.pass) {
-                card = *previous;
-                if (page && card.page != tools.page) || matches!(update, ToolCall(_)) {
-                    if declaration <= card.declaration {
-                        return Ok(());
-                    }
-                    let mut patch = match update {
-                        ToolCall(call) => acp::ToolCallUpdate::from(call),
-                        ToolCallUpdate(call) => call,
-                        _ => unreachable!(),
-                    };
+            if let Some(previous) = tools.get(&key) {
+                let older = position <= previous.position;
+                if older && declaration <= previous.declaration {
+                    return Ok(());
+                }
+                card.position = previous.position.max(position);
+                card.declaration = previous.declaration;
+                let mut patch = match update {
+                    ToolCall(call) => acp::ToolCallUpdate::from(call),
+                    ToolCallUpdate(call) => call,
+                    _ => unreachable!(),
+                };
+                if older {
                     patch.fields.status = None;
                     patch.fields.content = None;
-                    patch.fields.locations = patch.fields.locations.filter(|v| !v.is_empty());
-                    update = ToolCallUpdate(patch);
+                    patch.fields.locations = None;
                 }
+                update = ToolCallUpdate(patch);
             } else if let ToolCallUpdate(patch) = update {
                 let mut call = if let Some((call, placeholder)) =
                     projection.and_then(|p| p.tool_header(&key))
@@ -153,7 +118,7 @@ impl Gateway {
                     call
                 } else {
                     let id = match source {
-                        ToolSource::Progress(id) => id,
+                        ToolSource::Progress(_, id) => id,
                         _ => key.to_string(),
                     };
                     acp::ToolCall::new(key.clone(), id.clone())
@@ -173,7 +138,7 @@ impl Gateway {
         }
         self.outbox.notify(&self.cx, "session/update", params)?;
         if let Some((key, card)) = record {
-            tools.cards.insert(key, card);
+            tools.insert(key, card);
         }
         Ok(())
     }

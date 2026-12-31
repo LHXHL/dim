@@ -7226,10 +7226,7 @@ async fn paged_calls_and_inputs_follow_the_requested_snapshot_on_root_and_child(
             send(&mut write, scroll_request(id, 9, 9, 3)).await;
             let retry = scroll_frames(&mut read, id).await;
             assert_eq!(update_text(&retry, "user_message_chunk"), ["queued body"]);
-            assert_eq!(
-                updates(&retry),
-                [initial[0].clone(), initial.last().unwrap().clone()]
-            );
+            assert!(updates(&retry).is_empty(), "{retry:?}");
         }
         send(&mut write, scroll_request(5, 6, 9, 5)).await;
         let older = scroll_frames(&mut read, 5).await;
@@ -7241,7 +7238,7 @@ async fn paged_calls_and_inputs_follow_the_requested_snapshot_on_root_and_child(
         );
         send(&mut write,json!({"jsonrpc":"2.0","id":6,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"through":5}})).await;
         let before_result = scroll_frames(&mut read, 6).await;
-        assert_eq!(updates(&before_result)[0]["name"], "read");
+        assert!(updates(&before_result).is_empty(), "{before_result:?}");
         drop(read);
         let _ = write.shutdown().await;
         stop.send(()).unwrap();

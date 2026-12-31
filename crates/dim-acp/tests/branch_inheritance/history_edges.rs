@@ -6,6 +6,12 @@ enum Scenario {
     StalledInput,
     Inherited(u64),
     Recover(u64),
+    CancelledResume(u64),
+    CatchUp {
+        first: u64,
+        stall_load: bool,
+        stall_recovery: bool,
+    },
     McpResume(Option<u64>),
     BatchEdge,
     ParentFault(bool),
@@ -51,7 +57,13 @@ impl History {
             let mut read = BufReader::new(read);
             let hello = frame(&mut read).await;
             let mut features = DISPLAY_FEATURES.to_vec();
-            if matches!(scenario, Scenario::McpResume(_)) {
+            if matches!(scenario, Scenario::CatchUp { .. }) {
+                features.push("session.turn.get.inputId");
+                features.push("mcp.temporary.capabilities");
+            } else if matches!(
+                scenario,
+                Scenario::McpResume(_) | Scenario::CancelledResume(_)
+            ) {
                 features.push("mcp.temporary.capabilities");
             }
             send(&mut write, hello_reply(&hello, &features)).await;
@@ -66,9 +78,16 @@ impl History {
             } else {
                 1
             };
-            let mut recovered = !matches!(scenario, Scenario::Recover(_));
+            let mut recovered = false;
             let mut parent_failed = false;
-            let mut stall = matches!(scenario, Scenario::StalledInput);
+            let mut stall = matches!(
+                scenario,
+                Scenario::StalledInput
+                    | Scenario::CatchUp {
+                        stall_load: true,
+                        ..
+                    }
+            );
             loop {
                 let request = tokio::select! {
                     Some(event) = incoming.recv() => {
@@ -79,7 +98,7 @@ impl History {
                             read = BufReader::new(reader);
                             write = writer;
                             let hello = frame(&mut read).await;
-                            send(&mut write, hello_reply(&hello, DISPLAY_FEATURES)).await;
+                            send(&mut write, hello_reply(&hello, &features)).await;
                             recovered = true;
                             continue;
                         }
@@ -97,9 +116,36 @@ impl History {
                 let mut args = request["params"].clone();
                 if method == "session.attach" {
                     attaches += 1;
+                    if matches!(scenario, Scenario::CancelledResume(_)) && attaches == 2 {
+                        requests.send(request.clone()).unwrap();
+                        incoming.recv().await.unwrap();
+                    }
+                    if let Scenario::CatchUp {
+                        first,
+                        stall_recovery,
+                        ..
+                    } = scenario
+                        && attaches == 2
+                    {
+                        stall = stall_recovery;
+                        if !recovered {
+                            for event in items
+                                .iter()
+                                .filter(|e| e["sequence"].as_u64().unwrap() > first)
+                            {
+                                send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":branch,"event":event}})).await;
+                            }
+                        }
+                    }
                 }
                 let head = match scenario {
-                    Scenario::Recover(first) if !recovered => first,
+                    Scenario::Recover(first)
+                    | Scenario::CancelledResume(first)
+                    | Scenario::CatchUp { first, .. }
+                        if attaches == 1 =>
+                    {
+                        first
+                    }
                     _ => head,
                 };
                 let (branch, cut, head, main_head) = match scenario {
@@ -153,7 +199,7 @@ impl History {
                         if matches!(scenario, Scenario::Sparse) {
                             args["limit"] = json!(1);
                         }
-                        if !recovered {
+                        if args["through"].is_null() && cut == 0 {
                             args["through"] = json!(head);
                         }
                         if cut > 0 && args["branchId"] == "child" {
@@ -161,6 +207,14 @@ impl History {
                         } else {
                             timeline_page(&items, &args)
                         }
+                    }
+                    "session.submit" => {
+                        requests.send(args).unwrap();
+                        json!({"event":items[1]})
+                    }
+                    "session.input_lookup" => json!({"status":"accepted","event":items[1]}),
+                    "session.turn.get" if args["inputId"] == "B" => {
+                        json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":20,"ended":false}})
                     }
                     "session.turn.get" if matches!(scenario, Scenario::Live) => {
                         json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":1,"ended":false}})
@@ -243,6 +297,20 @@ impl History {
                 return frames;
             }
             frames.push(message);
+        }
+    }
+
+    async fn reconnect(&mut self) -> Vec<Value> {
+        self.live.send(Value::Null).unwrap();
+        let mut frames = Vec::new();
+        loop {
+            let msg = read_frame_long(&mut self.read).await.unwrap();
+            let cursor = &msg["params"]["update"]["_meta"]["dim/history"];
+            if cursor["replace"] == true {
+                self.cursor = cursor.clone();
+                return frames;
+            }
+            frames.push(msg);
         }
     }
 
@@ -341,38 +409,57 @@ async fn interrupted_tool_on_one_page_needs_no_extra_read() {
     interrupted_tool(true).await;
 }
 
-async fn retry_body(branch: &'static str) {
-    let mut events: Vec<_> = (1..=20).map(note).collect();
-    events[1] = item(
-        2,
-        "queued",
+fn queued(sequence: u64, id: &str) -> Value {
+    item(
+        sequence,
+        id,
         "input",
         "message",
-        json!({"mode":"queue","user":{"content":[{"type":"text","text":"late body"}]}}),
-    );
-    events.push(item(
-        21,
-        "consumed",
+        json!({"mode":"queue","user":{"content":[{"type":"text","text":id}]}}),
+    )
+}
+
+fn consumed(sequence: u64, id: &str) -> Value {
+    item(
+        sequence,
+        &format!("consume-{id}"),
         "input",
         "consumed",
-        json!({"input_id":"queued"}),
-    ));
-    let mut history = History::load(branch, events, 16, Scenario::StalledInput).await;
-    assert_eq!(
-        history.cursor,
-        json!({"before":22,"through":21,"complete":false})
-    );
-    assert!(update_text(&history.loaded, "user_message_chunk").is_empty());
-    let frames = history
-        .page(
-            3,
-            history.cursor["before"].as_u64().unwrap(),
-            history.cursor["through"].as_u64().unwrap(),
-            16,
-        )
-        .await;
-    assert_eq!(update_text(&frames, "user_message_chunk"), ["late body"]);
-    history.close().await;
+        json!({"input_id":id}),
+    )
+}
+
+async fn retry_body(branch: &'static str) {
+    for method in ["page", "reconnect", "resume"] {
+        let mut events: Vec<_> = (1..=20).map(note).collect();
+        events[1] = queued(2, "A");
+        events.push(consumed(21, "A"));
+        let scenario = Scenario::CatchUp {
+            first: 21,
+            stall_load: true,
+            stall_recovery: false,
+        };
+        let mut history = History::load(branch, events, 16, scenario).await;
+        assert_eq!(
+            history.cursor,
+            json!({"before":22,"through":21,"complete":false})
+        );
+        let mut frames = std::mem::take(&mut history.loaded);
+        match method {
+            "resume" => frames.extend(history.reopen(3, "session/resume").await),
+            "reconnect" => {
+                frames.extend(history.reconnect().await);
+                assert_eq!(history.reads.len(), 3);
+            }
+            _ => {}
+        }
+        assert!(update_text(&frames, "user_message_chunk").is_empty());
+        assert_eq!(history.cursor["before"], 22);
+        assert_eq!(history.cursor["through"], 21);
+        frames.extend(history.older(4).await);
+        assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+        history.close().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -383,6 +470,85 @@ async fn root_retries_the_snapshot_edge_after_an_input_timeout() {
 #[tokio::test(start_paused = true)]
 async fn child_retries_the_snapshot_edge_after_an_input_timeout() {
     retry_body("child").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_delivers_new_consumptions_or_keeps_them_reachable() {
+    for stall_load in [false, true] {
+        for stall_recovery in [false, true] {
+            let mut events: Vec<_> = (1..=20).map(note).collect();
+            events[1] = queued(2, "B");
+            events[2] = queued(3, "A");
+            if stall_load {
+                events.push(consumed(21, "A"));
+            }
+            let first = events.len() as u64;
+            events.push(consumed(first + 1, "B"));
+            let scenario = Scenario::CatchUp {
+                first,
+                stall_load,
+                stall_recovery,
+            };
+            let mut history = History::load("main", events, 16, scenario).await;
+            let before = if stall_load { 22 } else { 5 };
+            assert_eq!(history.cursor["before"], before);
+            let mut frames = history.reconnect().await;
+            assert_eq!(
+                history.cursor["before"],
+                if stall_recovery { first + 2 } else { before }
+            );
+            assert_eq!(
+                update_text(&frames, "user_message_chunk").len(),
+                usize::from(!stall_recovery)
+            );
+            frames.extend(history.older(3).await);
+            let mut messages = update_text(&frames, "user_message_chunk");
+            messages.sort();
+            assert_eq!(
+                messages,
+                if stall_load {
+                    vec!["A", "B"]
+                } else {
+                    vec!["B"]
+                }
+            );
+            history.close().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clipped_consumption_still_settles_the_recovered_prompt() {
+    let mut events: Vec<_> = (1..=19).map(note).collect();
+    events[1] = queued(2, "B");
+    events.push(item(20, "turn", "turn", "start", json!({"turn_id":"t"})));
+    events.push(consumed(21, "B"));
+    let scenario = Scenario::CatchUp {
+        first: 1,
+        stall_load: false,
+        stall_recovery: true,
+    };
+    let mut history = History::load("main", events, 16, scenario).await;
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"B"}]}})).await;
+    while history.reads.recv().await.unwrap()["submissionId"].is_null() {}
+    let mut frames = history.reconnect().await;
+    assert_eq!(history.cursor["before"], 22);
+    history
+        .live
+        .send(item(
+            22,
+            "end",
+            "turn",
+            "end",
+            json!({"turn_id":"t","status":"completed","reason":"end_turn"}),
+        ))
+        .unwrap();
+    let reply = reply_long(&mut history.read, 3).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    frames.extend(history.older(4).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["B"]);
+    assert!(frames.iter().all(|f| f["id"] != 3));
+    history.close().await;
 }
 
 fn batch(name: &str, input: &Value) -> Vec<Value> {
@@ -420,14 +586,21 @@ async fn inherited_call_is_not_hidden_by_a_result_after_the_requested_snapshot()
     let mut events = batch("read", &json!({"path":"one"}));
     events.extend([note(5), result(6)]);
     events.extend((7..=10).map(note));
-    let mut history = History::load("child", events, 16, Scenario::Inherited(10)).await;
+    let mut history = History::open(
+        "child",
+        events,
+        16,
+        Scenario::Inherited(10),
+        "session/resume",
+    )
+    .await;
     let old = history.page(3, 5, 5, 1).await;
     let calls = tools(&old);
     assert_eq!(calls.len(), 1, "{old:?}");
     assert_eq!(calls[0]["name"], "read");
     assert_eq!(calls[0]["status"], "pending");
     let newer = history.page(4, 5, 10, 1).await;
-    assert_eq!(tools(&newer), calls);
+    assert!(tools(&newer).is_empty());
     history.close().await;
 }
 
@@ -532,15 +705,13 @@ async fn recovering_before_and_after_a_result_preserves_the_announced_card() {
         assert_eq!(calls.last().unwrap()["status"], "completed");
         if first == 1 {
             assert_eq!(calls[0]["name"], "call_xyz");
-            assert_eq!(calls[0]["sessionUpdate"], "tool_call");
         } else {
-            assert_eq!(calls.len(), 1, "{calls:?}");
-            let mut delivered = std::mem::take(&mut history.loaded);
-            delivered.extend(frames);
-            check_card(&delivered, "completed", Some("done"));
+            assert_eq!(calls.len(), 1);
         }
-        let older = history.older(3).await;
-        check_card(&older, "pending", None);
+        let mut delivered = std::mem::take(&mut history.loaded);
+        delivered.extend(frames);
+        delivered.extend(history.older(3).await);
+        check_card(&delivered, "completed", Some("done"));
         history.close().await;
     }
 }
@@ -627,7 +798,7 @@ async fn off_page_progress_preserves_partial_content() {
 async fn page_at_an_intra_batch_cutoff_needs_no_forward_read() {
     let mut events = start("read");
     events.extend([note(3),item(4,"failed","step","tool-result",json!({"turn_id":"t","request_id":"r","results":[{"call_id":"call_xyz","result":{"content":"interrupted","isError":true}}]})),item(5,"end","step","model-output-end",json!({"turn_id":"t","request_id":"r","status":"failed","error":"interrupted"}))]);
-    let mut history = History::load("main", events, 5, Scenario::BatchEdge).await;
+    let mut history = History::open("main", events, 5, Scenario::BatchEdge, "session/resume").await;
     let first = history.page(3, 0, 4, 1).await;
     assert_eq!(tools(&first)[0]["name"], "read");
     assert_eq!(tools(&first)[1]["status"], "failed");
@@ -668,31 +839,35 @@ async fn lookup_stops_after_eight_pages_on_load_and_explicit_reads() {
     assert_eq!(tools(&history.loaded)[0]["name"], "call_xyz");
     let page = history.page(3, 0, 14, 1).await;
     assert_eq!(history.reads.len(), 18);
-    assert_eq!(tools(&page)[0]["name"], "call_xyz");
+    assert!(tools(&page).is_empty());
     history.close().await;
 }
 
 #[tokio::test]
-async fn reading_from_the_head_restarts_replay_after_load_or_resume() {
+async fn rereads_repeat_messages_but_keep_the_delivered_result() {
     for method in ["session/load", "session/resume"] {
         let mut events = batch("read", &json!({"path":"one"}));
-        events.push(result(5));
-        let mut history = History::open("main", events, 1, Scenario::Interrupted, method).await;
-        let first = history.page(3, 0, 5, 1).await;
-        assert_eq!(tools(&first)[0]["rawInput"]["path"], "one");
-        assert_eq!(tools(&first)[1]["status"], "completed");
-        assert_eq!(history.page(4, 0, 5, 1).await, first);
-        assert!(tools(&history.older(5).await).is_empty());
-        let replay = history.page(6, 5, 5, 64).await;
-        assert_eq!(tools(&replay)[0]["name"], "read");
-        assert_eq!(tools(&replay)[0]["status"], "pending");
-        assert_eq!(history.page(7, 5, 5, 64).await, replay);
+        events.extend([result(5), queued(6, "A"), consumed(7, "A")]);
+        let mut history = History::open("main", events, 3, Scenario::Interrupted, method).await;
+        let mut frames = std::mem::take(&mut history.loaded);
+        for id in 3..=4 {
+            let page = history.page(id, 0, 7, 3).await;
+            assert_eq!(update_text(&page, "user_message_chunk"), ["A"]);
+            if id == 4 || method == "session/load" {
+                assert!(tools(&page).is_empty());
+            }
+            frames.extend(page);
+            check_card(&frames, "completed", Some("done"));
+        }
+        for (id, through) in [(5, 7), (6, 7), (7, 5)] {
+            assert!(tools(&history.page(id, 5, through, 64).await).is_empty());
+        }
         history.close().await;
     }
 }
 
 #[tokio::test]
-async fn resume_preserves_the_open_traversal_and_reload_replaces_it() {
+async fn resume_preserves_the_delivered_card_and_reload_replaces_it() {
     let mut events = batch("read", &json!({"path":"one"}));
     events.push(result(5));
     let mut history = History::load("main", events, 1, Scenario::Interrupted).await;
@@ -722,13 +897,13 @@ async fn tool_lookup_timeout_yields_a_repairable_placeholder() {
 }
 
 #[tokio::test]
-async fn full_page_restarts_preserve_the_original_streamed_updates() {
+async fn full_page_rereads_do_not_repeat_streamed_tool_updates() {
     let mut events = batch("read", &json!({"path":"one"}));
     events.push(result(5));
     let mut history = History::load("main", events, 5, Scenario::Interrupted).await;
     for id in [3, 4] {
         let page = history.page(id, 0, 5, 5).await;
-        assert_eq!(tools(&page), tools(&history.loaded));
+        assert!(tools(&page).is_empty());
     }
     history.close().await;
 }
@@ -744,6 +919,16 @@ fn output_end(n: u64) -> Value {
 }
 
 fn check_card(frames: &[Value], status: &str, content: Option<&str>) {
+    let mut announced = std::collections::HashSet::new();
+    for update in frames.iter().map(|frame| &frame["params"]["update"]) {
+        if let Some(id) = update["toolCallId"].as_str() {
+            assert_eq!(
+                announced.insert(id),
+                update["sessionUpdate"] == "tool_call",
+                "{update}"
+            );
+        }
+    }
     let calls = tools(frames);
     let (head, updates) = calls.split_first().expect("missing tool card");
     assert_eq!(head["sessionUpdate"], "tool_call", "{calls:?}");
@@ -823,9 +1008,10 @@ async fn delayed_read(method: &str, failed: bool) {
     assert_eq!(history.cursor["through"], 37);
     let frames = if method == "session/load" {
         assert_eq!(tools(&history.loaded)[0]["rawInput"]["path"], "one");
-        let page = history.page(3, 0, 37, 32).await;
+        let mut frames = std::mem::take(&mut history.loaded);
+        frames.extend(history.page(3, 0, 37, 32).await);
         assert_eq!(history.cursor["before"], 6);
-        page
+        frames
     } else {
         assert!(tools(&history.loaded).is_empty());
         Vec::new()
@@ -844,7 +1030,7 @@ async fn late_header_after_silent_resume_keeps_failure() {
 }
 
 #[tokio::test]
-async fn late_header_in_a_new_traversal_keeps_the_intervening_result() {
+async fn late_header_during_a_reread_keeps_the_intervening_result() {
     delayed_read("session/load", false).await;
 }
 
@@ -899,7 +1085,7 @@ async fn late_header_older_name_cannot_clear_parallel_arguments() {
 }
 
 #[tokio::test]
-async fn late_header_live_result_after_a_restart_never_returns_to_pending() {
+async fn late_header_live_result_after_a_reread_never_returns_to_pending() {
     let mut events = batch("read", &json!({"path":"one"}));
     events.push(item(5,"partial","step","tool-completed",json!({"turn_id":"t","request_id":"r","call_event_id":"batch","call_id":"call_xyz","result":{"content":"early"}})));
     events.extend((6..=21).map(note));
@@ -916,60 +1102,155 @@ async fn late_header_live_result_after_a_restart_never_returns_to_pending() {
         "{frames:?}"
     );
     assert_eq!(tools(&history.loaded)[0]["sessionUpdate"], "tool_call");
-    frames.extend(history.older(4).await);
+    let mut delivered = std::mem::take(&mut history.loaded);
+    delivered.extend(frames);
+    delivered.extend(history.older(4).await);
     history.close().await;
-    check_card(&frames, "completed", Some("done"));
+    check_card(&delivered, "completed", Some("done"));
 }
 
 #[tokio::test]
-async fn late_header_reconnect_resends_an_already_read_page() {
-    let mut events = batch("read", &json!({"path":"one"}));
-    events.push(result(5));
-    events.extend((6..=21).map(note));
-    let mut history = History::load("main", events, 16, Scenario::Recover(21)).await;
-    assert_eq!(history.cursor["before"], 6);
-    let first = history.older(3).await;
-    check_card(&first, "completed", Some("done"));
-    history.live.send(Value::Null).unwrap();
-    let frames = recovered_frames(&mut history.read).await;
-    history.cursor = frames.last().unwrap()["params"]["update"]["_meta"]["dim/history"].clone();
-    assert_eq!(history.cursor["before"], 6);
-    assert_eq!(history.cursor["through"], 21);
-    let second = history.older(4).await;
-    history.close().await;
-    assert_eq!(tools(&second), tools(&first));
-    check_card(&second, "completed", Some("done"));
-}
-
-async fn reread_after_mcp_resume(pending: bool) {
-    let mut events = batch("read", &json!({"path":"one"}));
-    events.push(result(5));
-    events.extend((6..=21).map(note));
-    let mut history = History::load("main", events, 16, Scenario::McpResume(None)).await;
-    assert_eq!(history.cursor["before"], 6);
-    check_card(&history.page(3, 6, 21, 1).await, "completed", Some("done"));
-    assert_eq!(history.cursor["before"], 5);
-    assert!(tools(&history.older(4).await).is_empty());
-    if pending {
-        check_card(&history.page(5, 5, 21, 64).await, "pending", None);
+async fn reconnect_and_resume_keep_the_delivered_page_boundary() {
+    for resume in [true, false] {
+        let mut events = batch("read", &json!({"path":"one"}));
+        events.push(result(5));
+        events.extend((6..=21).map(note));
+        let mut history = History::load("main", events, 16, Scenario::McpResume(None)).await;
+        let first = history.page(3, 6, 21, 1).await;
+        check_card(&first, "completed", Some("done"));
+        assert_eq!(history.cursor["before"], 5);
+        let frames = if resume {
+            history.reopen(4, "session/resume").await
+        } else {
+            history.reconnect().await
+        };
+        assert!(tools(&frames).is_empty());
+        assert_eq!(history.cursor["before"], 5);
+        assert_eq!(history.cursor["through"], 21);
+        assert!(tools(&history.older(5).await).is_empty());
+        assert!(tools(&history.page(6, 6, 21, 64).await).is_empty());
+        history.close().await;
     }
-    assert!(tools(&history.reopen(6, "session/resume").await).is_empty());
-    assert_eq!(history.cursor["before"], 6);
-    assert_eq!(history.cursor["through"], 21);
-    let page = history.older(7).await;
+}
+
+#[tokio::test]
+async fn a_replacement_cursor_never_reopens_a_finished_card() {
+    for resume in [true, false] {
+        for (failed, head) in [(false, 15), (true, 15), (false, 32), (true, 32)] {
+            let mut events = batch("read", &json!({"path":"one"}));
+            events.extend((5..=8).map(note));
+            let mut end = result(9);
+            end["data"]["results"][0]["result"]["isError"] = json!(failed);
+            events.push(end);
+            events.extend((10..=head).map(note));
+            let scenario = Scenario::CatchUp {
+                first: 12,
+                stall_load: false,
+                stall_recovery: false,
+            };
+            let mut history = History::load("main", events, 8, scenario).await;
+            let mut frames = std::mem::take(&mut history.loaded);
+            let status = if failed { "failed" } else { "completed" };
+            check_card(&frames, status, Some("done"));
+            assert_eq!(history.cursor["before"], 5);
+            if resume {
+                frames.extend(history.reopen(3, "session/resume").await);
+            } else {
+                frames.extend(history.reconnect().await);
+            }
+            let cursor = history.cursor.clone();
+            frames.extend(history.older(4).await);
+            check_card(&frames, status, Some("done"));
+            assert_eq!(cursor["before"], if head == 15 { 5 } else { 25 });
+            if head == 15 {
+                assert!(tools(&history.page(5, 8, head, 64).await).is_empty());
+            }
+            history.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_in_the_disconnect_gap_advances_the_existing_card() {
+    let mut events = batch("read", &json!({"path":"one"}));
+    events.push(item(
+        5,
+        "starting",
+        "step",
+        "tool-start",
+        json!({"turn_id":"t","request_id":"r","call_event_id":"batch","call_id":"call_xyz"}),
+    ));
+    events.push(result(6));
+    events.extend((7..=24).map(note));
+    let mut history = History::load("main", events, 16, Scenario::Recover(5)).await;
+    let mut frames = std::mem::take(&mut history.loaded);
+    check_card(&frames, "in_progress", None);
+    frames.extend(history.reconnect().await);
+    assert_eq!(history.cursor["before"], 9);
+    frames.extend(history.older(3).await);
+    check_card(&frames, "completed", Some("done"));
     history.close().await;
-    check_card(&page, "completed", Some("done"));
-    assert_eq!(tools(&page).len(), 4);
 }
 
 #[tokio::test]
-async fn mcp_resume_replays_the_full_page_at_the_replacement_cursor() {
-    reread_after_mcp_resume(false).await;
+async fn same_connection_resume_delivers_the_new_suffix_after_reply_once() {
+    let mut events = batch("read", &json!({"path":"one"}));
+    events.extend([queued(5, "A"), result(6), consumed(7, "A")]);
+    let scenario = Scenario::CatchUp {
+        first: 5,
+        stall_load: false,
+        stall_recovery: false,
+    };
+    let mut history = History::load("main", events, 16, scenario).await;
+    let mut frames = std::mem::take(&mut history.loaded);
+    let before_reply = history.reopen(3, "session/resume").await;
+    assert!(tools(&before_reply).is_empty());
+    assert!(update_text(&before_reply, "user_message_chunk").is_empty());
+    let suffix = history.page(4, 2, 7, 1).await;
+    assert_eq!(tools(&suffix).len(), 1);
+    assert_eq!(update_text(&suffix, "user_message_chunk"), ["A"]);
+    frames.extend(suffix);
+    check_card(&frames, "completed", Some("done"));
+    let mut unchanged = history.reopen(5, "session/resume").await;
+    unchanged.extend(history.page(6, 2, 7, 1).await);
+    assert!(
+        unchanged
+            .iter()
+            .all(|f| f["params"]["update"]["sessionUpdate"] == "available_commands_update"),
+        "{unchanged:?}"
+    );
+    history.close().await;
 }
 
 #[tokio::test]
-async fn mcp_resume_restores_the_result_after_rereading_only_the_declaration() {
-    reread_after_mcp_resume(true).await;
+async fn cancelling_a_resume_does_not_cancel_the_open_subscription() {
+    let events = vec![note(1), queued(2, "A"), consumed(3, "A")];
+    let mut history = History::load("main", events, 16, Scenario::CancelledResume(2)).await;
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"session","cwd":history.cwd,"mcpServers":[]}})).await;
+    assert_eq!(history.reads.recv().await.unwrap()["branchId"], "main");
+    assert_eq!(
+        history.reads.recv().await.unwrap()["method"],
+        "session.attach"
+    );
+    send(
+        &mut history.write,
+        json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":3}}),
+    )
+    .await;
+    assert_eq!(reply(&mut history.read, 3).await["error"]["code"], -32800);
+    history.live.send(Value::Null).unwrap();
+    let mut frames = Vec::new();
+    loop {
+        let message = frame(&mut history.read).await;
+        let arrived = message["params"]["update"]["sessionUpdate"] == "user_message_chunk";
+        frames.push(message);
+        if arrived {
+            break;
+        }
+    }
+    frames.extend(history.page(4, 2, 3, 1).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    history.close().await;
 }
 
 #[tokio::test]
@@ -993,19 +1274,18 @@ async fn only_a_projected_placeholder_needs_the_older_name() {
     for cap in [16, 17] {
         let mut events = start("read");
         events.extend((3..=18).map(note));
-        let mut history = History::load("main", events, cap, Scenario::Live).await;
-        if cap == 16 {
-            assert_eq!(tools(&history.older(3).await)[0]["name"], "read");
-        }
+        let mut history =
+            History::open("main", events, cap, Scenario::Live, "session/resume").await;
+        let mut frames = std::mem::take(&mut history.loaded);
         assert!(tools(&history.page(4, 0, 18, 16).await).is_empty());
         assert_eq!(history.cursor["before"], 3);
         let live = history.finish(19).await;
         let older = history.older(5).await;
         history.close().await;
-        let calls = tools(&live);
-        assert_eq!(calls.len(), 1);
+        frames.extend(live);
+        let calls = tools(&frames);
         assert_eq!(calls[0]["sessionUpdate"], "tool_call");
-        assert_eq!(calls[0]["status"], "completed");
+        assert_eq!(calls.last().unwrap()["status"], "completed");
         if cap == 16 {
             assert_eq!(calls[0]["name"], "call_xyz");
             assert_eq!(tools(&older)[0]["name"], "read");
