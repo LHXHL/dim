@@ -104,14 +104,7 @@ impl DynPlugin for GoalSession {
                     Box::pin(async move {
                         if method == "session.goal.get" {
                             let id = owner.branch_of(&params)?;
-                            let run = params
-                                .get("run")
-                                .map(|run| {
-                                    dim_agent_types::deserialize_event_sequence(run).map_err(|_| {
-                                        RpcError::invalid("run must be a positive safe integer")
-                                    })
-                                })
-                                .transpose()?;
+                            let run = requested_run(&params)?;
                             let read = read_goal(&owner.tree, &owner.identity, id, run, &cancel);
                             return tokio::select! {
                                 result = read => result,
@@ -125,6 +118,16 @@ impl DynPlugin for GoalSession {
             Ok(Effect::Done)
         })
     }
+}
+
+fn requested_run(params: &Value) -> Result<Option<u64>, RpcError> {
+    params
+        .get("run")
+        .map(|run| {
+            dim_agent_types::deserialize_event_sequence(run)
+                .map_err(|_| RpcError::invalid("run must be a positive safe integer"))
+        })
+        .transpose()
 }
 
 struct Owner {
@@ -187,7 +190,9 @@ impl Owner {
                     Change::Set { objective, judge }
                 }
             }
-            "pause" => Change::Pause,
+            "pause" => Change::Pause {
+                run: requested_run(&params)?,
+            },
             "resume" => Change::Resume,
             "clear" => Change::Clear,
             _ => return Err(RpcError::invalid(format!("unknown method {method}"))),
@@ -199,6 +204,9 @@ impl Owner {
             .map_err(|failure| match failure {
                 GoalLineFailure::NoGoal(branch) => {
                     RpcError::app(-32000, "no_goal", format!("No goal on {branch}."))
+                }
+                error @ GoalLineFailure::RunNotActive(_) => {
+                    RpcError::app(-32000, "goal_run_not_active", error.to_string())
                 }
                 other => RpcError::from(other.into_agent()),
             })?;

@@ -41,7 +41,14 @@ pub enum Change {
     Edit {
         objective: String,
     },
-    Pause,
+    Pause {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "pause_run"
+        )]
+        run: Option<u64>,
+    },
     Resume,
     Clear,
     Report {
@@ -50,12 +57,16 @@ pub enum Change {
     },
 }
 
+fn pause_run<'de, D: Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
+    dim_agent_types::deserialize_event_sequence(value).map(Some)
+}
+
 impl Change {
     fn trigger(&self, branch: &str) -> InputMessageData {
         match self {
             Self::Set { objective, judge } => text::set(branch, objective, *judge),
             Self::Edit { objective } => text::edit(branch, objective),
-            Self::Pause => text::pause(branch),
+            Self::Pause { .. } => text::pause(branch),
             Self::Resume => text::resume(branch),
             Self::Clear => text::clear(branch),
             Self::Report { completed, summary } => text::report(
@@ -118,6 +129,7 @@ pub struct GoalLine {
 pub enum GoalLineFailure {
     InvalidInput(String),
     NoGoal(String),
+    RunNotActive(String),
     InUse(String),
     Closed(String),
     UnknownBranch(String),
@@ -194,6 +206,9 @@ impl GoalLineFailure {
     pub(crate) fn into_agent(self) -> AgentError {
         match self {
             Self::InvalidInput(message) => AgentError::InvalidInput(message),
+            Self::RunNotActive(branch) => {
+                AgentError::InvalidInput(format!("Goal run is not active on {branch}."))
+            }
             Self::NoGoal(branch) => AgentError::InvalidInput(format!("No goal on {branch}.")),
             Self::InUse(message) => AgentError::InUse(message),
             Self::Closed(message) => AgentError::Closed(message),
@@ -234,6 +249,7 @@ impl From<AgentError> for GoalLineFailure {
 impl std::fmt::Display for GoalLineFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RunNotActive(branch) => write!(f, "Goal run is not active on {branch}."),
             Self::NoGoal(branch) => write!(f, "No goal on {branch}."),
             other => std::fmt::Display::fmt(&other.clone().into_agent(), f),
         }
@@ -698,6 +714,17 @@ impl Owner {
             return Err(GoalLineFailure::Closed(self.branch_id.clone()));
         }
         let _write = self.write_guard().await?;
+        let check_run = |state: &State| {
+            if let Change::Pause { run: Some(run) } = &change
+                && (!state.fold.running() || state.runs.cached(*run) != Some(GoalRun::Active))
+            {
+                return Err(GoalLineFailure::RunNotActive(self.branch_id.clone()));
+            }
+            Ok(())
+        };
+        if matches!(change, Change::Pause { run: Some(_) }) {
+            check_run(&self.state.lock().unwrap())?;
+        }
         let result: Result<u64, GoalLineFailure> = async {
             self.settle_decisions().await?;
             #[cfg(feature = "testing")]
@@ -719,6 +746,7 @@ impl Owner {
                     if self.timeline.committed() != head {
                         continue;
                     }
+                    check_run(&lock)?;
                     let (attrs, op) = fold::change_of(&trigger.blocks)
                         .expect("a change carries its own trigger marker");
                     let (objective, mut state, mut judge) = lock.fold.after_change(op, &attrs);
@@ -747,7 +775,7 @@ impl Owner {
                 let operation = match &change {
                     Change::Set { .. } => "set",
                     Change::Edit { .. } => "edit",
-                    Change::Pause => "pause",
+                    Change::Pause { .. } => "pause",
                     Change::Resume => "resume",
                     Change::Clear => "clear",
                     Change::Report {

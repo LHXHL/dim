@@ -750,6 +750,8 @@ async fn run_reads_distinguish_queued_steered_replaced_and_cleared_goals() {
         json!("1"),
         json!(9007199254740992u64),
     ] {
+        let error = env.goal("pause", json!({"run":invalid})).await.unwrap_err();
+        assert_eq!(error.data.unwrap().app_error, "invalid_params");
         let error = env.goal("get", json!({"run":invalid})).await.unwrap_err();
         assert_eq!(error.data.unwrap().app_error, "invalid_params");
     }
@@ -971,5 +973,120 @@ async fn run_queued_during_a_report_does_not_own_the_reporting_turn() {
             second["sequence"].as_u64().unwrap()
         })
         .await;
+    }
+}
+
+async fn assert_inactive_pause(env: &Env, run: u64) {
+    let head = env.timeline("main").committed();
+    let error = env.goal("pause", json!({"run":run})).await.unwrap_err();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.data.unwrap().app_error, "goal_run_not_active");
+    assert_eq!(env.timeline("main").committed(), head);
+}
+
+#[tokio::test]
+async fn conditional_pause_only_writes_for_the_current_active_run() {
+    let env = Env::start().await;
+    let first = env.set("A").await.sequence;
+    let edit = env
+        .goal("edit", json!({"objective":"edited","run":null}))
+        .await
+        .unwrap();
+    assert_inactive_pause(&env, edit["sequence"].as_u64().unwrap()).await;
+    let number: serde_json::Value = serde_json::from_str(&format!("{first}e0")).unwrap();
+    let paused = env.goal("pause", json!({"run":number})).await.unwrap();
+    assert_eq!(
+        paused,
+        json!({"sequence":env.wait_for("main", r#"op="pause""#).await.sequence})
+    );
+    assert_inactive_pause(&env, first).await;
+    let resumed = env.goal("resume", json!({"run":0})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert_inactive_pause(&env, first).await;
+    env.goal("pause", json!({"run":resumed})).await.unwrap();
+    let next = env.goal("set", json!({"objective":"B"})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let last = env.goal("set", json!({"objective":"C"})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert_inactive_pause(&env, next).await;
+    env.goal("clear", json!({})).await.unwrap();
+    assert_inactive_pause(&env, last).await;
+    for status in ["completed", "blocked"] {
+        let start = env
+            .goal("set", json!({"objective":"report"}))
+            .await
+            .unwrap()["sequence"]
+            .as_u64()
+            .unwrap();
+        env.tool("main", json!({"status":status,"summary":"report"}))
+            .await;
+        assert_inactive_pause(&env, start).await;
+    }
+    env.goal("pause", json!({})).await.unwrap();
+    env.close().await;
+}
+
+#[tokio::test]
+async fn conditional_pause_rechecks_a_replacement_at_both_write_boundaries() {
+    use dim_goal::testing::{Stage, hold_stage};
+    for stage in [Stage::Change, Stage::Batch] {
+        let env = Env::start().await;
+        let a = env.set("A").await;
+        let timeline = env.timeline("main");
+        let head = timeline.committed();
+        env.dispatched("main", head).await;
+        let mut gate = hold_stage(env.session_id(), "main", stage, head, Some(head));
+        let source = Env::start().await;
+        let b = source.set("B").await;
+        let mut batch = vec![
+            EventKind::Extension(
+                ExtensionEvent::new(
+                    "goal",
+                    "run",
+                    json!({
+                        "schema":"goal-run/v1","input_id":a.id,"turn_id":null
+                    }),
+                )
+                .unwrap(),
+            )
+            .into(),
+        ];
+        batch.extend(
+            source
+                .stored("main")
+                .await
+                .into_iter()
+                .filter(|item| item.batch_end == b.sequence + 1)
+                .map(|item| {
+                    dim_agent_types::EventDraft::new(item.event.kind.clone())
+                        .with_id(item.event.id.clone())
+                }),
+        );
+        source.close().await;
+        let pause = env.goal("pause", json!({"run":a.sequence}));
+        let (result, end) = tokio::join!(pause, async {
+            assert_eq!(gate.arrived().await, head);
+            let end = timeline
+                .append_batch(batch)
+                .unwrap()
+                .last()
+                .unwrap()
+                .sequence;
+            env.dispatched("main", end).await;
+            gate.release();
+            end
+        });
+        assert_eq!(
+            result.unwrap_err().data.unwrap().app_error,
+            "goal_run_not_active"
+        );
+        assert_eq!(timeline.committed(), end);
+        let read = env.goal("get", json!({"run":end-1})).await.unwrap();
+        assert_eq!(read["goal"]["objective"], "B");
+        assert_eq!(read["run"]["status"], "active");
+        env.close().await;
     }
 }

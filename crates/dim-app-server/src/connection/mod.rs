@@ -1063,6 +1063,7 @@ impl Connection {
                                                 features.extend([
                                                     "session.goal",
                                                     "session.goal.get.run",
+                                                    "session.goal.pause.run",
                                                 ]);
                                             }
                                             features.extend([

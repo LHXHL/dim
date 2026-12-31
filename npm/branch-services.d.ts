@@ -4425,6 +4425,7 @@ export interface EventHub {
 export type GoalLineFailure =
   | { InvalidInput: string }
   | { NoGoal: string }
+  | { RunNotActive: string }
   | { InUse: string }
   | { Closed: string }
   | { UnknownBranch: string }
@@ -4457,7 +4458,7 @@ export type Judge = "model" | "evaluator"
 export type Change2 =
   | { op: "set"; objective: string; judge: Judge }
   | { op: "edit"; objective: string }
-  | { op: "pause" }
+  | { op: "pause"; run?: number | bigint | null }
   | { op: "resume" }
   | { op: "clear" }
   | { op: "report"; completed: boolean; summary: string }
@@ -4782,7 +4783,7 @@ export type ExternalAgentErrorThrown = RustError<"ExternalAgentError", "not_inst
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
 /** What a method returning `Err(GoalLineFailure)` throws. */
-export type GoalLineFailureThrown = RustError<"GoalLineFailure", "InvalidInput" | "NoGoal" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", GoalLineFailure>
+export type GoalLineFailureThrown = RustError<"GoalLineFailure", "InvalidInput" | "NoGoal" | "RunNotActive" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", GoalLineFailure>
 
 /** What a method returning `Err(GuideEntryError)` throws. */
 export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry" | "duplicate_marker" | "too_large" | "closed", GuideEntryError>
