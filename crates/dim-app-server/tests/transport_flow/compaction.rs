@@ -621,7 +621,7 @@ async fn configured_compaction_uses_the_window_declared_in_the_model_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn summary_reasoning_comes_from_factory_configuration() {
+async fn handover_inherits_reasoning_and_chunked_recovery_turns_it_off() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let provider = Arc::new(Provider {
             reply: Some("a".repeat(600)),
@@ -630,7 +630,23 @@ async fn summary_reasoning_comes_from_factory_configuration() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let app = Router::new()
-            .route("/v1/chat/completions", post(completion))
+            .route("/v1/chat/completions", post(
+                |state: State<Arc<Provider>>, Json(body): Json<Value>| async move {
+                    let last = body["messages"].as_array().unwrap().last().unwrap();
+                    if last.to_string().contains(SUMMARIZER) {
+                        state.0.requests.lock().unwrap().push(body);
+                        return Err((
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{
+                                "code":"context_length_exceeded",
+                                "type":"invalid_request_error",
+                                "message":"Input exceeds the provider window"
+                            }})),
+                        ));
+                    }
+                    Ok(completion(state, Json(body)).await)
+                },
+            ))
             .with_state(provider.clone());
         let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let directory = std::path::PathBuf::from("/tmp")
@@ -692,7 +708,7 @@ async fn summary_reasoning_comes_from_factory_configuration() {
             .await;
         assert_ok(&reply);
         assert_eq!(reply["result"]["status"], "completed");
-        let (summarizer, conversation) = {
+        let (summarizer, handover, conversation) = {
             let requests = provider.requests.lock().unwrap();
             let summarizer = requests
                 .iter()
@@ -706,8 +722,15 @@ async fn summary_reasoning_comes_from_factory_configuration() {
                 .find(|body| !body.to_string().contains(SUMMARIZER))
                 .cloned()
                 .unwrap();
-            (summarizer, conversation)
+            let handover = requests
+                .iter()
+                .find(|body| body.to_string().contains(SUMMARIZER))
+                .cloned()
+                .unwrap();
+            (summarizer, handover, conversation)
         };
+        assert_eq!(handover["reasoning_effort"], "high");
+        assert!(handover.get("thinking").is_none());
         assert_eq!(summarizer["thinking"]["type"], "disabled", "{summarizer}");
         assert!(summarizer.get("reasoning_effort").is_none(), "{summarizer}");
         assert_eq!(conversation["reasoning_effort"], "high", "{conversation}");
@@ -1130,9 +1153,9 @@ async fn manual_summary_overflow_splits_and_the_next_turn_completes() {
             .iter()
             .map(|r| serde_json::to_vec(r).unwrap().len().div_ceil(4))
             .collect();
-        assert_eq!(sizes.len(), 10, "{sizes:?}");
-        assert!(sizes[5] > 30_000 && sizes[6] > 30_000, "{sizes:?}");
-        assert!(sizes[7..].iter().all(|&size| size <= 30_000), "{sizes:?}");
+        assert_eq!(sizes.len(), 11, "{sizes:?}");
+        assert!(sizes[5..8].iter().all(|&size| size > 30_000), "{sizes:?}");
+        assert!(sizes[8..].iter().all(|&size| size <= 30_000), "{sizes:?}");
         assert!(
             requests.last().unwrap()["messages"]
                 .to_string()

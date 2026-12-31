@@ -43,7 +43,8 @@ fn serialized(request: &ModelRequest) -> f64 {
 }
 
 fn summarizer(request: &ModelRequest) -> bool {
-    matches!(request.system.as_deref(),
+    request.metadata.as_ref().is_some_and(|m| m.handover)
+        || matches!(request.system.as_deref(),
         Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"))
 }
 
@@ -124,7 +125,7 @@ impl ModelDriver for Rejecting {
         self.calls.lock().unwrap().push(Call { summarizer, tokens });
         let cap = self.cap;
         Box::pin(async move {
-            if !summarizer && tokens > cap {
+            if tokens > cap {
                 return Err(context_too_long());
             }
             Ok(stream(
@@ -639,8 +640,9 @@ async fn a_provider_rejection_compacts_once_and_the_turn_continues() {
     assert!(calls[3].tokens > 26_000., "{calls:?}");
     assert!(calls[4].tokens <= 26_000., "{calls:?}");
     let summaries = driver.summaries();
-    assert_eq!(summaries.len(), 1, "{summaries:?}");
-    assert!(summaries[0].tokens <= 26_000., "{summaries:?}");
+    assert_eq!(summaries.len(), 2, "{summaries:?}");
+    assert!(summaries[0].tokens > 26_000., "{summaries:?}");
+    assert!(summaries[1].tokens <= 26_000., "{summaries:?}");
 
     let short = fed.feed("still here".into()).await.clone();
     assert_eq!(short.ended, Some("completed"), "{short:?}");
@@ -697,7 +699,8 @@ async fn a_second_rejection_after_recovery_fails_with_its_contributors() {
         "the warm turn, the rejected request, and its retry: {:?}",
         driver.conversation()
     );
-    assert_eq!(driver.summaries().len(), 1);
+    assert!(matches!(driver.summaries().as_slice(), [handover, chunk]
+        if handover.tokens > 25_500. && chunk.tokens <= 25_500.));
     printed(&fed.turns);
     agent.close().await.unwrap();
 }
@@ -927,10 +930,11 @@ async fn summary_overflow_on_an_oversized_message_recovers_once() {
     assert_eq!(turn.budgets, [Some(true)]);
     {
         let calls = driver.calls.lock().unwrap();
-        let [original, first, pieces @ .., retry] = &calls[before..] else {
+        let [original, handover, first, pieces @ .., retry] = &calls[before..] else {
             panic!("missing recovery calls: {:?}", &calls[before..])
         };
         assert!(!original.summarizer && 2. * original.tokens > driver.window);
+        assert!(handover.summarizer && handover.tokens > original.tokens);
         assert!(first.summarizer && 2. * first.tokens > driver.window);
         assert!(
             pieces.len() >= 2
@@ -1349,7 +1353,8 @@ async fn recovery_leaves_room_for_a_retry_when_the_provider_window_is_smaller() 
     let turn = fed.feed(format!("head{}tail", step(5_000))).await;
     assert_eq!(turn.ended, Some("completed"), "{turn:?}");
     assert_eq!(turn.completed_compactions, 1);
-    assert_eq!(driver.summaries().len(), 1);
+    assert!(matches!(driver.summaries().as_slice(), [handover, chunk]
+        if handover.tokens > 26_500. && chunk.tokens <= 26_500.));
     assert!(
         matches!(driver.counts().as_slice(), [first, retry] if *first > 26_500. && *retry <= 26_500.)
     );

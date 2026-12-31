@@ -2,6 +2,10 @@ use super::*;
 use tokio::sync::Notify;
 
 enum Reply {
+    ToolStart,
+    ToolStop,
+    ThinkingOnly,
+    NoStop,
     Reject(ModelFailureKind),
     CutOff,
     FullWindow,
@@ -29,7 +33,9 @@ impl ModelDriver for Provider {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         let text = transcript(&request);
-        let reply = if text.contains("<transcript>\n") {
+        let reply = if request.metadata.as_ref().is_some_and(|m| m.handover)
+            || text.contains("<transcript>\n")
+        {
             let mut requests = self.requests.lock().unwrap();
             let reply = (self.respond)(requests.len(), &text);
             let rejected = matches!(reply, Reject(ContextTooLong)).then(|| {
@@ -61,6 +67,31 @@ impl ModelDriver for Provider {
                         presentation: None,
                     });
                 }
+                ToolStart => {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelChunk::Text("discard me".into())),
+                        Ok(ModelChunk::ToolStart {
+                            id: "call".into(),
+                            name: "echo".into(),
+                        }),
+                        Err(HostError::failed("the stream must stop at tool start")),
+                    ])) as ModelStream);
+                }
+                ThinkingOnly => {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelChunk::Thinking("discard me".into())),
+                        Ok(ModelChunk::MessageStop {
+                            message_id: "reply".into(),
+                            reason: ModelStopReason::EndTurn,
+                        }),
+                    ])) as ModelStream);
+                }
+                NoStop => {
+                    return Ok(Box::pin(futures_util::stream::iter([Ok(ModelChunk::Text(
+                        "discard me".into(),
+                    ))])) as ModelStream);
+                }
+                ToolStop => ("discard me".into(), Ok(ModelStopReason::ToolUse)),
                 Wait => {
                     self.waiting.notify_one();
                     cancel.cancelled().await;
@@ -122,6 +153,17 @@ async fn with_summary(
     texts: &[&str],
     system_prompt: Option<Arc<str>>,
 ) -> (MinimalHost, Session, Arc<Provider>) {
+    scenario(ChunkWindow, window, output, respond, texts, system_prompt).await
+}
+
+async fn scenario(
+    model: impl ResolveContextModel,
+    window: u64,
+    output: u64,
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+    texts: &[&str],
+    system_prompt: Option<Arc<str>>,
+) -> (MinimalHost, Session, Arc<Provider>) {
     let provider = Arc::new(Provider {
         failures: Default::default(),
         rejected_sizes: Default::default(),
@@ -130,7 +172,7 @@ async fn with_summary(
         waiting: Notify::new(),
     });
     let (agent, session) = product_session_on(
-        window,
+        model, window,
         Arc::new(MockTools),
         provider.clone(),
         output,
@@ -140,8 +182,8 @@ async fn with_summary(
         },
         SessionConfig::default(),
         None,
-        Arc::new(Local),
-        None,
+        Arc::new(Compatible),
+        Some(serde_json::json!({"supported":true, "off":{"kind":"thinking_type","value":"disabled"}})),
         None,
     )
     .await;
@@ -270,7 +312,7 @@ async fn interruption_stops_the_split_before_the_next_piece() {
     tokio::pin!(attempt);
     tokio::select! {
         result = &mut attempt => panic!("no smaller request: {result:?}"),
-        _ = provider.waiting.notified() => session.interrupt("main", "user stop".into()).unwrap(),
+        _ = provider.waiting.notified() => { session.interrupt("main", "user stop".into()).unwrap(); },
     };
     assert!(matches!(
         attempt.await,
@@ -1819,5 +1861,294 @@ async fn repair_never_turns_a_successful_primary_summary_into_a_failure() {
                 agent.close().await.unwrap();
             }
         }
+    }
+}
+
+async fn handover_session(
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+) -> (MinimalHost, Session, Arc<Provider>) {
+    scenario(
+        ProductContextModel,
+        32000,
+        8000,
+        respond,
+        &[&"seed".repeat(1500), "tail"],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn handover_retries_tool_output_once_without_running_or_recording_it() {
+    for retry in [Some(COMPLETE), Some(""), None] {
+        let retry_succeeds = retry == Some(COMPLETE);
+        let (agent, session, provider) = handover_session(move |n, text| match n {
+            0 => ToolStart,
+            1 => {
+                assert!(text.contains("summary text only") && !text.contains("discard me"));
+                retry.map_or(ToolStop, |text| Summary(text.into()))
+            }
+            2 if !retry_succeeds => {
+                assert!(piece(text).contains("seed"));
+                Summary(COMPLETE.into())
+            }
+            _ => panic!("unexpected retry"),
+        })
+        .await;
+        let through = session.sequence("main").unwrap();
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        let calls = if retry_succeeds { 2 } else { 3 };
+        assert_eq!(diagnostics.model_call_count, calls);
+        assert_eq!(provider.requests.lock().unwrap().len(), calls as usize);
+        assert_eq!(
+            diagnostics.strategy.details["route"],
+            if retry_succeeds {
+                "handover"
+            } else {
+                "handover_then_chunks"
+            }
+        );
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        for event in events.iter().filter(|e| e.sequence > through) {
+            assert!(
+                matches!(
+                    event.kind.key(),
+                    "context/compact"
+                        | "context/compaction"
+                        | "context/compaction-start"
+                        | "context-usage/recovered"
+                ),
+                "{:?}",
+                event.kind
+            );
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_rejection_or_cutoff_discards_the_draft_and_shares_the_retry_budget() {
+    for failure in 0..3 {
+        let (agent, session, provider) = handover_session(move |n, text| match n {
+            0 => match failure {
+                0 => Reject(ContextTooLong),
+                1 => CutOff,
+                _ => FullWindow,
+            },
+            1 => {
+                assert!(piece(text).contains("seed") && !text.contains("discard me"));
+                Summary(COMPLETE.into())
+            }
+            _ => panic!("unexpected retry"),
+        })
+        .await;
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(diagnostics.model_call_count, 2);
+        assert_eq!(
+            diagnostics.strategy.details["route"],
+            "handover_then_chunks"
+        );
+        assert_eq!(diagnostics.strategy.details["reasoning"], "off");
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        agent.close().await.unwrap();
+    }
+    let (agent, session, provider) = handover_session(|n, _| match n {
+        0 => ToolStart,
+        1 => ToolStop,
+        _ => Reject(ServerError),
+    })
+    .await;
+    let result = compact(&session).await;
+    let ContextCompactionResult::Failed {
+        diagnostics: Some(diagnostics),
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(diagnostics.model_call_count, 9);
+    assert_eq!(provider.requests.lock().unwrap().len(), 9);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_handover_stops_without_a_chunk_request() {
+    let (agent, session, provider) = handover_session(|_, _| Wait).await;
+    let before = projected(&session, "main").await;
+    let attempt = compact(&session);
+    tokio::pin!(attempt);
+    tokio::select! {
+        result = &mut attempt => panic!("no handover: {result:?}"),
+        _ = provider.waiting.notified() => { session.interrupt("main", "user stop".into()).unwrap(); },
+    }
+    assert!(matches!(
+        attempt.await,
+        ContextCompactionResult::Cancelled { .. }
+    ));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(projected(&session, "main").await, before);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_repairs_once_and_carries_omitted_items_from_the_checkpoint() {
+    let (agent, session, provider) = handover_session(|n, text| match n {
+        0 => Summary(
+            COMPLETE
+                .replace("## User Rules\nNone.", "## User Rules\n- [R7] Keep API")
+                .replace("## Next Step\n继续", ""),
+        ),
+        1 => {
+            assert!(text.contains("Keep API") && piece(text).contains("seed"));
+            Summary("## Next Step\nverify".into())
+        }
+        2 => {
+            assert_eq!(text.matches("Keep API").count(), 1);
+            assert!(text.contains("verify"));
+            Summary(COMPLETE.into())
+        }
+        _ => panic!("unexpected repair"),
+    })
+    .await;
+    assert!(matches!(
+        compact(&session).await,
+        ContextCompactionResult::Completed { .. }
+    ));
+    for text in ["work".repeat(1500), "latest".into()] {
+        session.input(transcript_input(text), "main").await.unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let result = compact(&session).await;
+    let ContextCompactionResult::Completed { replacement, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert!(format!("{replacement:?}").contains("[R7] Keep API"));
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_skips_the_network_when_only_chunks_fit() {
+    let (agent, session, provider) = scenario(
+        ProductContextModel,
+        32_000,
+        8_000,
+        |_, text| {
+            assert!(text.contains("<transcript>\n"));
+            Summary("short".into())
+        },
+        &[&"seed".repeat(3000), "tail"],
+        Some("Custom handover".into()),
+    )
+    .await;
+    narrow_window(&session, 4000).await;
+    let result = compact(&session).await;
+    let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(diagnostics.strategy.details["route"], "chunks");
+    assert_eq!(diagnostics.strategy.details["reasoning"], "off");
+    assert!(!provider.requests.lock().unwrap().is_empty());
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_handover_without_completed_text_gets_one_text_only_attempt() {
+    for (first, succeeds) in [(0, true), (1, false), (2, false), (3, true)] {
+        let (agent, session, provider) = handover_session(move |n, text| match n {
+            0 => match first {
+                0 => ThinkingOnly,
+                1 => NoStop,
+                2 => Summary(" ".into()),
+                _ => Summary("## Current Task".into()),
+            },
+            1 => {
+                assert!(text.contains("summary text only") && !text.contains("discard me"));
+                if succeeds {
+                    Summary(COMPLETE.into())
+                } else {
+                    ThinkingOnly
+                }
+            }
+            2 if !succeeds => {
+                assert!(piece(text).contains("seed"));
+                Summary(COMPLETE.into())
+            }
+            _ => panic!("extra handover request"),
+        })
+        .await;
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        let calls = if succeeds { 2 } else { 3 };
+        assert_eq!(diagnostics.model_call_count, calls);
+        assert_eq!(provider.requests.lock().unwrap().len(), calls as usize);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_request_specific_handover_failures_can_retry_as_chunks() {
+    use ModelFailureKind::*;
+    for (kind, text_only, attempts, fallback) in [
+        (InvalidRequest, false, 1, true),
+        (MalformedResponse, false, 2, true),
+        (ContentFiltered, false, 1, true),
+        (Unknown, false, 1, true),
+        (Network, false, 8, false),
+        (ServerError, false, 8, false),
+        (RateLimited, false, 8, false),
+        (NotFound, false, 1, false),
+        (QuotaExhausted, false, 1, false),
+        (AuthRejected, false, 1, false),
+        (AuthRejected, true, 1, false),
+        (Network, true, 1, true),
+        (ServerError, true, 1, true),
+        (RateLimited, true, 1, false),
+    ] {
+        let (agent, session, provider) = handover_session(move |n, text| {
+            if text_only && n == 0 {
+                ToolStart
+            } else if text.contains("<transcript>\n") {
+                Summary(COMPLETE.into())
+            } else {
+                Reject(kind)
+            }
+        })
+        .await;
+        let before = projected(&session, "main").await;
+        let result = compact(&session).await;
+        let calls = attempts + usize::from(text_only) + usize::from(fallback);
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            calls,
+            "{kind:?} {text_only}"
+        );
+        let diagnostics = match result {
+            ContextCompactionResult::Completed { diagnostics, .. } if fallback => {
+                assert_eq!(
+                    diagnostics.strategy.details["route"],
+                    "handover_then_chunks"
+                );
+                diagnostics
+            }
+            ContextCompactionResult::Failed {
+                diagnostics: Some(diagnostics),
+                ..
+            } if !fallback => {
+                assert_eq!(projected(&session, "main").await, before);
+                diagnostics
+            }
+            _ => panic!("{kind:?}: {result:?}"),
+        };
+        assert_eq!(diagnostics.model_call_count, calls as u64);
+        agent.close().await.unwrap();
     }
 }

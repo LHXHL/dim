@@ -235,6 +235,10 @@ pub(crate) fn convert_on_route(
         })
         .transpose()?;
 
+    let handover = request
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.handover);
     let mut calls = HashMap::new();
     let mut following = Vec::new();
     for (index, source) in request.messages.iter().enumerate() {
@@ -273,18 +277,22 @@ pub(crate) fn convert_on_route(
             provider_options: None,
         });
     }
-    if *kind == ProviderKind::Anthropic
-        && cache_breakpoints < ANTHROPIC_CACHE_BREAKPOINTS
-        && let Some(last) = prompt.last_mut()
-    {
-        match last {
-            LanguageModelMessage::User {
+    if *kind == ProviderKind::Anthropic {
+        let tails = if handover { 2 } else { 1 };
+        for message in prompt.iter_mut().rev().take(tails).rev() {
+            if cache_breakpoints >= ANTHROPIC_CACHE_BREAKPOINTS {
+                break;
+            }
+            if let LanguageModelMessage::User {
                 provider_options, ..
             }
             | LanguageModelMessage::Tool {
                 provider_options, ..
-            } => *provider_options = Some(cache_breakpoint()),
-            _ => {}
+            } = message
+            {
+                *provider_options = Some(cache_breakpoint());
+                cache_breakpoints += 1;
+            }
         }
     }
 
@@ -484,6 +492,52 @@ pub(crate) fn convert_on_route(
                     }
                 }
             }
+        }
+    }
+    if handover
+        && *kind == ProviderKind::OpenaiResponses
+        && !official_deepseek
+        && matches!(
+            options.prompt.last(),
+            Some(LanguageModelMessage::User { .. })
+        )
+        && let Some(effort) = options
+            .provider_options
+            .as_ref()
+            .and_then(|p| p.get("openai"))
+            .and_then(|p| p.get("reasoningEffort"))
+            .and_then(Value::as_str)
+        && matches!(effort, "medium" | "high" | "xhigh" | "max")
+    {
+        let capabilities =
+            aimux_providers::openai::language_model_capabilities::get_model_capabilities(
+                &request.model_id,
+            );
+        if capabilities.supports_configuration_update
+            && request
+                .capability_snapshot
+                .as_ref()
+                .and_then(|s| s.reasoning.as_ref())
+                .is_none_or(|r| {
+                    r.supported
+                        && r.effort_options
+                            .as_ref()
+                            .is_none_or(|levels| levels.iter().any(|level| level == "low"))
+                })
+            && capabilities
+                .supported_reasoning_efforts
+                .is_some_and(|levels| levels.contains(&"low"))
+        {
+            options.prompt.insert(
+                options.prompt.len() - 1,
+                LanguageModelMessage::System {
+                    content: String::new(),
+                    provider_options: Some(
+                        provider_namespace("openai", json!({"reasoningEffortUpdate":"low"}))
+                            .expect("effort update is an object"),
+                    ),
+                },
+            );
         }
     }
     Ok(PreparedRequest {

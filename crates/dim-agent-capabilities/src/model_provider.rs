@@ -1,5 +1,5 @@
 pub mod auxiliary;
-mod images;
+pub(crate) mod images;
 pub(crate) mod output;
 mod recovery;
 pub mod service;

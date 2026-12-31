@@ -1082,9 +1082,18 @@ impl NativeAgentLoop {
             Err(error) => return failed(error.to_string()),
         };
         let estimate = ContextPolicy::local_estimate(&view.prepared, model.as_ref());
+        let mut summary_request = view.prepared.clone();
+        if summary_request.tools.is_none() {
+            let tools = match self.binding.current_definitions(tool_mode) {
+                Ok(tools) => tools,
+                Err(error) => return failed(error.to_string()),
+            };
+            Arc::make_mut(&mut summary_request).tools = Some(Arc::new(tools));
+        }
         policy
             .compact_step(
                 CompactionStep {
+                    summary_request,
                     turn_id,
                     request_id: None,
                     command: Some(command),

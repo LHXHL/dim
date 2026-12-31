@@ -44,17 +44,20 @@ fn local_tokens(request: &ModelRequest) -> f64 {
 }
 
 fn is_summarizer(request: &ModelRequest) -> bool {
-    matches!(request.system.as_deref(),
+    request.metadata.as_ref().is_some_and(|m| m.handover)
+        || matches!(request.system.as_deref(),
         Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"))
 }
 
 struct Doubling {
+    handover: std::sync::Mutex<Option<Arc<ModelRequest>>>,
     reported: std::sync::Mutex<Vec<f64>>,
 }
 impl Doubling {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             reported: Default::default(),
+            handover: Default::default(),
         })
     }
     fn reported(&self) -> Vec<f64> {
@@ -71,6 +74,8 @@ impl ModelDriver for Doubling {
         let real = 2. * serde_json::to_vec(&request).unwrap().len() as f64 / 4.;
         if !is_summarizer(&request) {
             self.reported.lock().unwrap().push(real);
+        } else if request.metadata.as_ref().is_some_and(|m| m.handover) {
+            *self.handover.lock().unwrap() = Some(request);
         }
         Box::pin(async move { Ok(stream("好", usage(real))) })
     }
@@ -1451,6 +1456,11 @@ async fn appended_messages_compact_before_the_provider_window() {
         "compaction starts before the request that used to be rejected: turn {}",
         start + 1
     );
+    let handover = driver.handover.lock().unwrap().take().unwrap();
+    let parts = sent_parts(&handover);
+    assert!(!parts.iter().any(|text| text == "host context"));
+    let latest = format!("turn-{start} ");
+    assert!(parts.iter().any(|text| text.contains(&latest)));
     let largest = driver.reported().into_iter().fold(0., f64::max);
     assert!(
         largest < WINDOW as f64,
@@ -3728,4 +3738,58 @@ async fn ordinary_override_on_text_validation_preserves_the_baseline() {
         InputMessageData::text("two", Some(InputMode::Queue)),
     )
     .await;
+}
+
+#[tokio::test]
+async fn handover_materializes_file_images_and_omits_temporary_appends() {
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Vec<Arc<ModelRequest>>>);
+    impl ModelDriver for Capture {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            _: ModelConnection,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            let reply = if is_summarizer(&request) {
+                super::product_summary::COMPLETE
+            } else {
+                "ok"
+            };
+            self.0.lock().unwrap().push(request);
+            Box::pin(async move { Ok(stream(reply, usage(1000.))) })
+        }
+    }
+    let driver = Arc::new(Capture::default());
+    let (agent, session) = image_session(
+        Edit::HostField {
+            declared: true,
+            changing: true,
+            append: true,
+        },
+        driver.clone(),
+        Images::Count(3),
+    )
+    .await;
+    session.input(history_images(10_000), "main").await.unwrap();
+    session.idle("main").await.unwrap();
+    super::product_summary::compact_now(&session).await;
+    let sent = driver.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert!(sent_parts(&sent[0]).iter().any(|p| p == "host context"));
+    assert!(!sent_parts(&sent[1]).iter().any(|p| p == "host context"));
+    assert_eq!(
+        sent_parts(&sent[1])
+            .iter()
+            .filter(|p| *p == "image:image/png")
+            .count(),
+        3
+    );
+    assert_eq!(
+        sent[0].messages[..sent[0].messages.len() - 1],
+        sent[1].messages[..sent[0].messages.len() - 1]
+    );
+    assert!(!format!("{:?}", sent[1].messages).contains("source_type: File"));
+    assert!(sent[1].metadata.as_ref().unwrap().handover);
+    agent.close().await.unwrap();
 }

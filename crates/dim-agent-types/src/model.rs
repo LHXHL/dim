@@ -1082,6 +1082,8 @@ impl From<Option<usize>> for TurnInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetadata {
+    #[serde(skip)]
+    pub handover: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_input: Option<TurnInput>,
     #[serde(

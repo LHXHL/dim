@@ -239,6 +239,14 @@ impl ToolBinding {
         Ok(visible)
     }
 
+    pub(crate) fn current_definitions(
+        &self,
+        mode: ToolMode,
+    ) -> dim_agent_runtime::Result<Vec<ToolDefinition>> {
+        let (current, _pin) = self.current(&self.mount())?;
+        Ok(project(mode, &current.tools).0)
+    }
+
     pub fn bind_current(
         &self,
         request_id: &str,

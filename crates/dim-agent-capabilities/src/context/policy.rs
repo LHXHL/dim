@@ -101,6 +101,7 @@ pub(crate) struct ContextPolicy {
 }
 
 pub(crate) struct CompactionStep {
+    pub summary_request: Arc<ModelRequest>,
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
     pub command: Option<u64>,
@@ -1037,6 +1038,7 @@ impl ContextPolicy {
                 });
             }
             let step = CompactionStep {
+                summary_request: view.prepared.clone(),
                 turn_id: Some(source.turn_id.clone()),
                 request_id: Some(source.request_id.clone()),
                 command: None,
@@ -1207,7 +1209,8 @@ impl ContextPolicy {
                 .collect(),
             history,
             checkpoint,
-            request: view.prepared.clone(),
+            request: step.summary_request.clone(),
+            appended_messages: view.request.messages.len() - view.prefix_len,
             model: model.clone(),
             retain_limit,
             cuts,

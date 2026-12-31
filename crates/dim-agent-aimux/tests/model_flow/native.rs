@@ -7095,3 +7095,227 @@ async fn two_consecutive_user_messages_keep_their_place_in_every_native_protocol
     );
     root.shutdown().await.unwrap();
 }
+
+struct HandoverConnection(ModelConnection);
+
+impl ResolveModelConnection for HandoverConnection {
+    fn resolve(
+        &self,
+        _: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ResolvedModelConnection> {
+        Box::pin(async {
+            Ok(ResolvedModelConnection {
+                connection: self.0.clone(),
+                failure_policy: None,
+                recovery: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn handover_preserves_the_wire_prefix() {
+    use ModelProtocol::*;
+    use dim_agent_capabilities::context::{model::window_facts, summary_strategy::SummaryStrategy};
+    use dim_agent_capabilities::history::HistoryEntry;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let host = root.get::<ModelHost>().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    for (protocol, model, effort, update) in [
+        (Anthropic, "claude-opus-5-5", "high", false),
+        (OpenaiResponses, "gpt-6-astra", "high", true),
+        (OpenaiResponses, "gpt-6-sol", "none", false),
+        (OpenaiResponses, "gpt-5.5", "high", false),
+        (OpenaiChat, "o3", "high", false),
+        (OpenaiCompatible, "test-model", "high", false),
+        (Xai, "test-model", "high", false),
+        (XaiResponses, "test-model", "high", false),
+        (Gemini, "test-model", "high", false),
+        (Bedrock, "amazon.nova-pro-v1:0", "", false),
+    ] {
+        for tail in [Role::User, Role::ToolResult, Role::Assistant] {
+            let connection = if protocol == Bedrock {
+                ModelConnection::Bedrock(BedrockModelConnection {
+                    base_url: server.uri(),
+                    network: Default::default(),
+                    headers: Default::default(),
+                    auth: BedrockAuth::Bearer("fixture".into()),
+                })
+            } else {
+                ModelConnection::Http(HttpModelConnection {
+                    protocol,
+                    base_url: server.uri(),
+                    network: Default::default(),
+                    headers: Default::default(),
+                    bearer: None,
+                    api_key: None,
+                    preset: None,
+                })
+            };
+            let mut request = error_tool_result_request(false);
+            request.model_id = model.into();
+            if tail == Role::User {
+                request.messages.truncate(1);
+            }
+            if tail == Role::Assistant {
+                request
+                    .messages
+                    .push(Arc::new(Message::text(Role::Assistant, "done")));
+            }
+            let full_breakpoints = protocol == Anthropic && tail == Role::ToolResult;
+            request.system = Some(Arc::new(if full_breakpoints {
+                SystemPrompt::Parts(
+                    (0..3)
+                        .map(|index| SystemPromptPart::Text {
+                            text: format!("system part {index}"),
+                            cache_control: Some(CacheControl::Ephemeral),
+                        })
+                        .collect(),
+                )
+            } else {
+                SystemPrompt::Text("original rules".into())
+            }));
+            request.config = Some(ModelConfig {
+                max_tokens: Some(4096.),
+                reasoning: Some(if protocol == Bedrock {
+                    ProviderReasoningConfig {
+                        budget_tokens: Some(1024.),
+                        ..Default::default()
+                    }
+                } else {
+                    ProviderReasoningConfig {
+                        effort: Some(effort.into()),
+                        ..Default::default()
+                    }
+                }),
+                ..Default::default()
+            });
+            let history = request
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, message)| HistoryEntry {
+                    operator: message.role == Role::User,
+                    web_search: None,
+                    id: i.to_string(),
+                    input_id: None,
+                    message: message.clone(),
+                    tool_context: message.role == Role::ToolResult,
+                    baseline: Arc::from([]),
+                    event_id: i.to_string(),
+                    position: TimelinePosition {
+                        branch_id: "main".into(),
+                        sequence: i as u64 + 1,
+                    },
+                })
+                .collect::<Vec<_>>();
+            let sent = server.received_requests().await.unwrap().len();
+            if let Ok(mut stream) = host
+                .0
+                .invoke(
+                    Arc::new(request.clone()),
+                    connection.clone(),
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                while stream.next().await.is_some() {}
+            }
+            let strategy = SummaryStrategy::new(
+                host.clone(),
+                Arc::new(ProviderConnectionResolver(Arc::new(HandoverConnection(
+                    connection,
+                )))),
+                Default::default(),
+            );
+            request
+                .messages
+                .push(Arc::new(Message::text(Role::User, "temporary append")));
+            let input = CompactionInput {
+                appended_messages: 1,
+                replacement_limit: 4000.,
+                cuts: vec![CompactionCut {
+                    retain_from: "end".into(),
+                    entry: history.len(),
+                    within_limit: true,
+                }],
+                history,
+                checkpoint: None,
+                model: window_facts(128000, 4096., &request),
+                request: Arc::new(request),
+                retain_limit: None,
+                trigger: CompactionTrigger::Manual,
+                estimated_input_tokens: 0.,
+                baseline_source: BaselineSource::FullEstimate,
+                baseline_prompt_tokens: None,
+                delta_tokens: None,
+                provider_budget: None,
+                prior: None,
+                tool_effects: vec![],
+                summary_prompt: Default::default(),
+                replan_chunk_tokens: Default::default(),
+            };
+            let result = strategy
+                .compact(input, CancellationToken::new())
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let [before, after] = &requests[sent..] else {
+                panic!(
+                    "{protocol:?} {tail:?}: {} requests, {result:?}",
+                    requests.len() - sent
+                )
+            };
+            let original: Value = before.body_json().unwrap();
+            let mut summary: Value = after.body_json().unwrap();
+            let key = match protocol {
+                Gemini => "contents",
+                OpenaiResponses | XaiResponses => "input",
+                _ => "messages",
+            };
+            let messages = summary[key].as_array_mut().unwrap();
+            let appended = if messages.len() == original[key].as_array().unwrap().len() {
+                let key = if protocol == Gemini {
+                    "parts"
+                } else {
+                    "content"
+                };
+                messages.last_mut().unwrap()[key]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            } else {
+                messages.pop().unwrap()
+            };
+            let text = appended.to_string();
+            assert!(text.contains("## Next Step"), "{protocol:?} {text}");
+            if update {
+                assert_eq!(
+                    messages.pop().unwrap(),
+                    json!({"type":"configuration_update","reasoning":{"effort":"low"}})
+                );
+            }
+            if protocol == Anthropic {
+                assert_eq!(text.contains("cache_control"), !full_breakpoints);
+                assert_eq!(
+                    original.to_string().matches("cache_control").count(),
+                    match tail {
+                        Role::ToolResult => 4,
+                        Role::User => 2,
+                        Role::Assistant => 1,
+                    }
+                );
+            }
+            assert_eq!(summary, original, "{protocol:?} {model} {tail:?}");
+        }
+    }
+    root.shutdown().await.unwrap();
+}
