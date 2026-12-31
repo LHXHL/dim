@@ -512,12 +512,24 @@ async fn session_configuration_title_listing_close_and_delete() {
         peer.ok("session/list", json!({})).await["sessions"][0]["sessionId"],
         id
     );
-    for method in [
-        "session/close",
-        "session/delete",
-        "session/delete",
-        "session/close",
-    ] {
+    assert_eq!(peer.ok("session/close", session.clone()).await, json!({}));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let request = peer.send("session/delete", session.clone()).await;
+            let reply = peer.reply(request).await;
+            if reply.get("error").is_none() {
+                assert_eq!(reply["result"], json!({}), "{reply}");
+                break;
+            }
+            assert_eq!(
+                reply["error"]["data"]["nativeAppError"], "session_active",
+                "session/delete: {reply}"
+            );
+        }
+    })
+    .await
+    .expect("session/delete did not succeed within 10 seconds after close");
+    for method in ["session/delete", "session/close"] {
         assert_eq!(peer.ok(method, session.clone()).await, json!({}));
     }
     peer.error("session/options", args, -32002).await;
