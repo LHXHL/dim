@@ -882,7 +882,7 @@ impl Session {
         event: &Event,
         turn: Option<&str>,
     ) -> Option<Update> {
-        let (id, delta) = self.projection.advance_preview(event)?;
+        let (id, delta) = self.projection.advance_preview(event, turn)?;
         chunk(id, delta, false, turn.filter(|_| self.turn_ids))
     }
 

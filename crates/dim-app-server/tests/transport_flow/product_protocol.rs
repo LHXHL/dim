@@ -3097,6 +3097,17 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         expected_snapshot
     );
 
+    let mut next = progress(&"x".repeat(updates));
+    next.text_after_sequence = Some(8);
+    set_progress_for_test(&cell, next);
+    for subscriber in [&mut client, &mut other] {
+        let notice = subscriber.notice("session.model.progress").await;
+        let params = &notice["params"];
+        assert_eq!(params["thinkingDelta"], "");
+        assert_eq!(params["thinkingBaseLength"], 13);
+        assert_eq!(params["textAfterSequence"], 8);
+    }
+
     set_progress_for_test(
         &cell,
         ModelProgress {

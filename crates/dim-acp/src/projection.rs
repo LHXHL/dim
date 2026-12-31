@@ -46,6 +46,7 @@ pub(crate) struct StreamedText {
 }
 
 struct TextPreview {
+    turn: Option<String>,
     request: String,
     start: u64,
     text: String,
@@ -1146,7 +1147,7 @@ impl Projection {
             _ => {}
         }
         self.through = event.sequence;
-        if let Some((id, text)) = self.advance_preview(event) {
+        if let Some((id, text)) = self.advance_preview(event, messages.turn.as_deref()) {
             messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
         messages.updates
@@ -1206,7 +1207,16 @@ impl Projection {
         self.preview = None;
     }
 
-    pub(crate) fn advance_preview(&mut self, event: &Event) -> Option<(String, String)> {
+    fn discard_turn_preview(&mut self, turn: Option<&str>) {
+        self.preview
+            .take_if(|p| p.turn.is_none() || p.turn.as_deref() == turn);
+    }
+
+    pub(crate) fn advance_preview(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Option<(String, String)> {
         match &event.content {
             EventContent::ModelStart(data) => {
                 self.tracked_request = Some(data.request_id.clone());
@@ -1221,7 +1231,8 @@ impl Projection {
                     self.discard_preview();
                 }
             }
-            EventContent::StopInterrupt | EventContent::TurnEnd(_) => self.discard_preview(),
+            EventContent::StopInterrupt => self.discard_turn_preview(turn),
+            EventContent::TurnEnd(data) => self.discard_turn_preview(Some(&data.turn_id)),
             _ => {}
         }
         self.ready_text(event.sequence)
@@ -1242,7 +1253,12 @@ impl Projection {
 
     pub(crate) fn progress_text(&mut self, progress: Progress) -> Option<(String, String)> {
         if progress.text.is_empty() || progress.retry.is_some() {
-            self.discard_preview();
+            self.preview.take_if(|p| {
+                progress
+                    .request_id
+                    .as_ref()
+                    .is_none_or(|id| *id == p.request)
+            });
             return None;
         }
         let id = progress.request_id?;
@@ -1250,6 +1266,7 @@ impl Projection {
             return None;
         }
         self.preview = Some(TextPreview {
+            turn: progress.turn_id,
             request: id,
             start: progress.text_offset,
             text: progress.text,

@@ -308,6 +308,7 @@ impl<'de> Deserialize<'de> for Event {
 pub struct Progress {
     pub session_id: String,
     pub branch_id: String,
+    pub turn_id: Option<String>,
     pub request_id: Option<String>,
     pub thinking_part_id: Option<String>,
     pub text: String,

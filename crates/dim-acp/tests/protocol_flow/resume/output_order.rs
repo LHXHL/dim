@@ -401,12 +401,43 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
             for event in &stored[sent..] {
                 c.event("main", event.clone());
             }
+            let next_turn = seed >= 24;
+            if next_turn {
+                progress(
+                    &c,
+                    "β",
+                    0,
+                    "α",
+                    0,
+                    json!({
+                        "turnId":"next","requestId":"r27","textAfterSequence":28
+                    }),
+                );
+                if cancel {
+                    c.event("main", interrupt(24));
+                }
+            }
             c.event(
                 "main",
                 turn("t", 25, Some(if cancel { "cancelled" } else { "done" })),
             );
             actual.extend(chunks(&mut h, &c, if v2 { 0 } else { 3 }).await);
             assert_eq!(actual, stored_order(&stored), "v2={v2} seed={seed}");
+            if next_turn {
+                c.event("main", turn("next", 26, None));
+                c.event("main", model_start("next", 27));
+                for (seq, name, text) in [(28, "thinking", "α"), (29, "text", "β")] {
+                    let mut event = delta(seq, name, text);
+                    event["data"]["turn_id"] = json!("next");
+                    event["data"]["request_id"] = json!("r27");
+                    stored.push(event);
+                }
+                c.event("main", stored[stored.len() - 2].clone());
+                actual.extend(chunks(&mut h, &c, 4).await);
+                assert_eq!(actual, stored_order(&stored), "v2={v2} seed={seed}");
+                c.event("main", stored.last().unwrap().clone());
+                assert!(chunks(&mut h, &c, 5).await.is_empty());
+            }
             h.finish().await;
         }
     }
@@ -431,5 +462,108 @@ async fn missing_request_history_does_not_block_text_and_closed_requests_ignore_
         progress(&c, "xy", 0, "", 12, json!({}));
         assert!(chunks(&mut h, &c, 2).await.is_empty());
         h.finish().await;
+    }
+}
+
+async fn consecutive_turns(v2: bool, end_first: bool) {
+    let (mut h, c) = session(v2, None).await;
+    c.event("main", turn("previous", 9, None));
+    c.event("main", model_start("previous", 10));
+    let end = turn("previous", 11, Some("done"));
+    if end_first {
+        c.event("main", end.clone());
+    }
+    progress(
+        &c,
+        "β",
+        0,
+        "α",
+        0,
+        json!({"turnId":"t","textAfterSequence":14}),
+    );
+    if !end_first {
+        c.event("main", end);
+    }
+    c.event("main", turn("t", 12, None));
+    let mut start = model_start("t", 13);
+    start["data"]["request_id"] = json!("r");
+    c.event("main", start);
+    assert!(chunks(&mut h, &c, 1).await.is_empty());
+    c.event("main", delta(14, "thinking", "α"));
+    assert_eq!(chunks(&mut h, &c, 2).await, [(true, 'α'), (false, 'β')]);
+    c.event("main", delta(15, "text", "β"));
+    assert!(chunks(&mut h, &c, 3).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_keeps_the_next_preview_across_a_late_turn_end() {
+    consecutive_turns(false, true).await;
+    consecutive_turns(false, false).await;
+}
+
+#[tokio::test]
+async fn v2_keeps_the_next_preview_across_a_late_turn_end() {
+    consecutive_turns(true, true).await;
+    consecutive_turns(true, false).await;
+}
+
+#[tokio::test]
+async fn stale_progress_cannot_clear_the_next_preview() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        start_request(&c);
+        progress(
+            &c,
+            "β",
+            0,
+            "α",
+            0,
+            json!({"turnId":"t","textAfterSequence":11}),
+        );
+        progress(
+            &c,
+            "",
+            0,
+            "",
+            0,
+            json!({"turnId":"t","requestId":"previous"}),
+        );
+        progress(
+            &c,
+            "",
+            0,
+            "",
+            0,
+            json!({
+                "turnId":"t","requestId":"previous",
+                "retry":{"attempt":2,"maxAttempts":3,"retryAtMs":1,"kind":"server_error"}
+            }),
+        );
+        c.event("main", delta(11, "thinking", "α"));
+        assert_eq!(chunks(&mut h, &c, 1).await, [(true, 'α'), (false, 'β')]);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn the_current_turn_still_discards_its_own_preview() {
+    for v2 in [false, true] {
+        for stop in [interrupt(11), turn("t", 11, Some("done"))] {
+            let (mut h, c) = session(v2, None).await;
+            start_request(&c);
+            progress(
+                &c,
+                "β",
+                0,
+                "α",
+                0,
+                json!({"turnId":"t","textAfterSequence":12}),
+            );
+            c.event("main", stop);
+            c.event("main", delta(12, "thinking", "α"));
+            assert_eq!(chunks(&mut h, &c, 1).await, [(true, 'α')]);
+            h.finish().await;
+        }
     }
 }

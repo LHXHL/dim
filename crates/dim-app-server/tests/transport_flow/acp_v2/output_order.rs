@@ -561,3 +561,110 @@ async fn v1_streams_text_after_a_tool_in_the_same_response() {
 async fn v2_streams_text_after_a_tool_in_the_same_response() {
     delayed_output(2, DelayedOutput::Tool).await;
 }
+
+async fn delayed_previous_turn(version: u8) {
+    use dim_agent_types::InputMode;
+    let store = crate::deletion::Store::new();
+    let (calls, mut invocations) = mpsc::unbounded_channel();
+    let gate = crate::barrier::BroadcastHold::new("step/model-output-end");
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        Some(Arc::new(Controlled(calls))),
+        store.config(),
+        dim_app_server::collaboration::install,
+        |builder| gate.install(builder),
+    )
+    .await
+    .unwrap();
+    let mut peer = Peer::connect(&server).await;
+    let opened = if version == 1 {
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+        peer.ok("session/new", json!({"cwd":store.0,"mcpServers":[]}))
+            .await
+    } else {
+        peer.initialize().await;
+        peer.ok("session/new", json!({"cwd":store.0})).await
+    };
+    let id = opened["sessionId"].as_str().unwrap();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    session
+        .submit("first".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let first = invocations.recv().await.unwrap();
+    first
+        .send(ModelChunk::MessageStart {
+            message_id: "one".into(),
+        })
+        .unwrap();
+    send_preview(id, &first, ModelChunk::Text("A".into()), false).await;
+    first
+        .send(ModelChunk::MessageStop {
+            message_id: "one".into(),
+            reason: ModelStopReason::EndTurn,
+        })
+        .unwrap();
+    drop(first);
+    settled("previous model end", gate.entered()).await;
+    session.idle("main").await.unwrap();
+    let mut thought =
+        dim_app_server::storage::timeline_testing::hold_publication(id, "main", "step/thinking");
+    session
+        .submit("second".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let second = invocations.recv().await.unwrap();
+    second
+        .send(ModelChunk::MessageStart {
+            message_id: "two".into(),
+        })
+        .unwrap();
+    second.send(ModelChunk::Thinking("α".into())).unwrap();
+    second
+        .send(ModelChunk::ThinkingEnd {
+            thinking: "α".into(),
+        })
+        .unwrap();
+    settled("next thought", thought.arrived()).await;
+    let line = session.line("main").unwrap();
+    let timeline = line.timeline();
+    let through = timeline.committed();
+    thought.release();
+    timeline.published(through).await.unwrap();
+    send_preview(id, &second, ModelChunk::Text("β".into()), false).await;
+    drop(gate);
+    peer.wait_update(|u| u["sessionUpdate"] == "agent_thought_chunk")
+        .await;
+    peer.ok("session/list", json!({})).await;
+    let expected = [(false, 'A'), (true, 'α'), (false, 'β')];
+    assert_eq!(received_chars(&peer), expected);
+    second
+        .send(ModelChunk::MessageStop {
+            message_id: "two".into(),
+            reason: ModelStopReason::EndTurn,
+        })
+        .unwrap();
+    drop(second);
+    session.idle("main").await.unwrap();
+    if version == 2 {
+        peer.ended(2).await;
+    }
+    assert_eq!(received_chars(&peer), expected);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_streams_the_next_preview_before_the_model_resumes() {
+    delayed_previous_turn(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_streams_the_next_preview_before_the_model_resumes() {
+    delayed_previous_turn(2).await;
+}
