@@ -16,6 +16,9 @@ mod property_queries;
 
 #[path = "fixtures/content_encoding.rs"]
 mod content_encoding;
+#[cfg(unix)]
+#[path = "fixtures/inherited_descriptors.rs"]
+mod inherited_descriptors;
 #[path = "fixtures/launch_server.rs"]
 mod launch_server;
 #[path = "storage_flow/output_coalescing.rs"]
@@ -6945,48 +6948,13 @@ async fn owned_session_creation_and_plugin_shutdown_keep_one_resource_owner() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sqlite_close_releases_ownership_while_a_spawned_child_inherits_descriptors() {
-    use std::{
-        ffi::c_void,
-        io::{Read, Write},
-        os::{fd::AsRawFd, unix::net::UnixStream, unix::process::CommandExt},
-    };
-    unsafe extern "C" {
-        fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
-        fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
-    }
-
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    let (mut parent, child) = UnixStream::pair().unwrap();
-    parent
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let spawning = std::thread::spawn(move || {
-        let fd = child.as_raw_fd();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--list").stdout(std::process::Stdio::null());
-        // SAFETY: the child uses only async-signal-safe read/write before exec;
-        // its socket and both one-byte buffers remain live throughout the calls.
-        unsafe {
-            command.pre_exec(move || {
-                let mut byte = 1_u8;
-                if write(fd, (&raw const byte).cast(), 1) != 1
-                    || read(fd, (&raw mut byte).cast(), 1) != 1
-                {
-                    return Err(std::io::Error::from_raw_os_error(5));
-                }
-                Ok(())
-            });
-        }
-        command.spawn().unwrap().wait().unwrap()
-    });
-    let mut ready = [0];
-    parent.read_exact(&mut ready).unwrap();
-    assert_eq!(ready, [1]);
-    let closed = db.close().await;
-    let replacement = SqliteStorage::open(database.0.clone());
-    parent.write_all(&[1]).unwrap();
-    assert!(spawning.join().unwrap().success());
+    let (closed, replacement) = inherited_descriptors::while_child_inherits_descriptors(async {
+        let closed = db.close().await;
+        (closed, SqliteStorage::open(database.0.clone()))
+    })
+    .await;
     closed.unwrap();
     let replacement = replacement.expect("successful close must release native ownership while the child still holds inherited descriptors before exec");
     db.close().await.unwrap();

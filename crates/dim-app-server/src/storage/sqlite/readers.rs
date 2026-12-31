@@ -185,6 +185,15 @@ impl Drop for DatabaseLease {
 pub(in crate::storage) fn try_lock_database(
     path: &Path,
 ) -> Result<std::result::Result<DatabaseLease, ()>> {
+    match try_acquire_database_lease(path)? {
+        Ok(lease) => Ok(Ok(lease)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Err(())),
+        Err(std::fs::TryLockError::Error(error)) => Err(storage(error)),
+    }
+}
+pub(in crate::storage) fn try_acquire_database_lease(
+    path: &Path,
+) -> Result<std::result::Result<DatabaseLease, std::fs::TryLockError>> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
     let admission = std::fs::OpenOptions::new()
@@ -194,11 +203,7 @@ pub(in crate::storage) fn try_lock_database(
         .truncate(false)
         .open(lock_path)
         .map_err(storage)?;
-    match admission.try_lock() {
-        Ok(()) => Ok(Ok(DatabaseLease(admission))),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(Err(())),
-        Err(std::fs::TryLockError::Error(error)) => Err(storage(error)),
-    }
+    Ok(admission.try_lock().map(|()| DatabaseLease(admission)))
 }
 pub(in crate::storage) struct Operation(pub(super) Arc<SqliteStorage>);
 impl Drop for Operation {
