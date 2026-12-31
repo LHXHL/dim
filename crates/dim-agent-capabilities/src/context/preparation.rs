@@ -5,6 +5,7 @@ use crate::{
     host::*,
     prompt::guide::{GuideComposeRequest, GuideEntries, GuideEntry, GuideScope},
     prompt::state::{PromptSnapshot, scope_is_visible},
+    workspace_tools::tool_binding::ToolProjection,
 };
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names,
@@ -434,7 +435,8 @@ pub(super) fn without_model_failure(mut error: HostError) -> HostError {
 
 struct SentSettings {
     configuration: PromptReference,
-    tool_mode: ToolMode,
+    projection: ToolProjection,
+    provider: CancellationToken,
     request: ModelRequest,
 }
 
@@ -466,41 +468,60 @@ impl ContextPreparationOwner {
     pub(crate) fn record_sent_settings(
         &self,
         configuration: Option<&PromptReference>,
-        tool_mode: ToolMode,
+        projection: Option<&ToolProjection>,
+        provider: &CancellationToken,
         request: &ModelRequest,
     ) {
-        *self.sent.lock().unwrap() = configuration.map(|configuration| SentSettings {
-            configuration: configuration.clone(),
-            tool_mode,
-            request: ModelRequest {
-                provider_id: request.provider_id.clone(),
-                model_id: request.model_id.clone(),
-                capability_snapshot: request.capability_snapshot.clone(),
-                messages: Vec::new(),
-                tools: request.tools.clone(),
-                system: request.system.clone(),
-                config: request.config.clone(),
-                metadata: request.metadata.clone(),
-            },
-        });
+        *self.sent.lock().unwrap() =
+            configuration
+                .zip(projection)
+                .map(|(configuration, projection)| SentSettings {
+                    configuration: configuration.clone(),
+                    projection: projection.clone(),
+                    provider: provider.clone(),
+                    request: ModelRequest {
+                        provider_id: request.provider_id.clone(),
+                        model_id: request.model_id.clone(),
+                        capability_snapshot: request.capability_snapshot.clone(),
+                        messages: Vec::new(),
+                        tools: request.tools.clone(),
+                        system: request.system.clone(),
+                        config: request.config.clone(),
+                        metadata: request.metadata.clone(),
+                    },
+                });
     }
 
-    pub(crate) fn manual_summary_request(
+    pub(crate) fn manual_handover_request(
         &self,
         configuration: &ContextConfiguredData,
         tool_mode: ToolMode,
-        messages: &[Arc<Message>],
+        configured: &ModelRequest,
     ) -> Option<Arc<ModelRequest>> {
         let sent = self.sent.lock().unwrap();
         let settings = sent.as_ref()?;
-        if settings.configuration.timeline != configuration.timeline
+        let last = &settings.request;
+        if self.plugin_lifecycle.is_cancelled()
+            || settings.provider.is_cancelled()
+            || settings.projection.generation.is_cancelled()
+            || settings.configuration.timeline != configuration.timeline
             || settings.configuration.revision != configuration.revision
-            || settings.tool_mode != tool_mode
+            || settings.projection.mode != tool_mode
+            || last.provider_id != configured.provider_id
+            || last.model_id != configured.model_id
+            || last.capability_snapshot != configured.capability_snapshot
+            || last.config.as_ref().and_then(|c| c.max_tokens)
+                != configured.config.as_ref().and_then(|c| c.max_tokens)
+            || last.metadata.as_ref().and_then(|m| m.startup.as_ref())
+                != configured
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.startup.as_ref())
         {
             return None;
         }
-        let mut request = settings.request.clone();
-        request.messages = messages.to_vec();
+        let mut request = last.clone();
+        request.messages = configured.messages.clone();
         request.metadata.get_or_insert_default().turn_input = None;
         Some(Arc::new(request))
     }

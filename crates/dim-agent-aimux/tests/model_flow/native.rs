@@ -7238,8 +7238,9 @@ async fn handover_preserves_the_wire_prefix() {
             request
                 .messages
                 .push(Arc::new(Message::text(Role::User, "temporary append")));
+            let request = Arc::new(request);
             let input = CompactionInput {
-                handover_prefix_len: Some(request.messages.len() - 1),
+                handover: Some((request.clone(), request.messages.len() - 1)),
                 replacement_limit: 4000.,
                 cuts: vec![CompactionCut {
                     retain_from: "end".into(),
@@ -7249,7 +7250,7 @@ async fn handover_preserves_the_wire_prefix() {
                 history,
                 checkpoint: None,
                 model: window_facts(128000, 4096., &request),
-                request: Arc::new(request),
+                request,
                 retain_limit: None,
                 trigger: CompactionTrigger::Manual,
                 estimated_input_tokens: 0.,

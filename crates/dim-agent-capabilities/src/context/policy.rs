@@ -101,7 +101,7 @@ pub(crate) struct ContextPolicy {
 }
 
 pub(crate) struct CompactionStep {
-    pub summary_request: Option<Arc<ModelRequest>>,
+    pub handover_request: Option<Arc<ModelRequest>>,
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
     pub command: Option<u64>,
@@ -1038,7 +1038,7 @@ impl ContextPolicy {
                 });
             }
             let step = CompactionStep {
-                summary_request: Some(view.prepared.clone()),
+                handover_request: Some(view.prepared.clone()),
                 turn_id: Some(source.turn_id.clone()),
                 request_id: Some(source.request_id.clone()),
                 command: None,
@@ -1209,12 +1209,10 @@ impl ContextPolicy {
                 .collect(),
             history,
             checkpoint,
-            request: step
-                .summary_request
-                .clone()
-                .unwrap_or_else(|| view.prepared.clone()),
-            handover_prefix_len: step.summary_request.as_ref().map(|request| {
-                request.messages.len() - (view.request.messages.len() - view.prefix_len)
+            request: view.prepared.clone(),
+            handover: step.handover_request.as_ref().map(|request| {
+                let appended = view.request.messages.len() - view.prefix_len;
+                (request.clone(), request.messages.len() - appended)
             }),
             model: model.clone(),
             retain_limit,

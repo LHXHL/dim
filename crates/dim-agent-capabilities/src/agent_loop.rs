@@ -1055,9 +1055,9 @@ impl NativeAgentLoop {
         let Some(request) = configured_request(&context, &history, tool_mode) else {
             return failed("Context is not configured; adopt a model first".into());
         };
-        let summary_request = context.configuration().and_then(|configuration| {
+        let handover_request = context.configuration().and_then(|configuration| {
             self.preparation
-                .manual_summary_request(configuration, tool_mode, &request.messages)
+                .manual_handover_request(configuration, tool_mode, &request)
         });
         let view = policy
             .view(request, context, history, through, Vec::new())
@@ -1080,7 +1080,7 @@ impl NativeAgentLoop {
         policy
             .compact_step(
                 CompactionStep {
-                    summary_request,
+                    handover_request,
                     turn_id,
                     request_id: None,
                     command: Some(command),
@@ -1985,6 +1985,7 @@ impl NativeAgentLoop {
                         settings
                     }
                 };
+                owner.binding.record_projection(&request_id, tool_mode, owner.lifecycle.clone());
                 let metadata = settings.metadata.get_or_insert_default();
                 metadata.session_id = Some(owner.session_id.clone());
                 let web_search = entries

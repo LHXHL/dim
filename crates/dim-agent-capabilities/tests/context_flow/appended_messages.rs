@@ -215,6 +215,11 @@ fn algorithm_tokens(request: &ModelRequest) -> f64 {
 
 #[derive(Clone, Copy)]
 enum Edit {
+    HostSession,
+    RoutedModel {
+        smaller: bool,
+    },
+    ModeSwitch,
     None,
     Same,
     Alternate,
@@ -296,7 +301,27 @@ impl PrepareContext for Editing {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let mut request = (*request).clone();
         match self.edit {
-            Edit::None => {}
+            Edit::None | Edit::ModeSwitch => {}
+            Edit::HostSession => {
+                request.metadata.get_or_insert_default().session_id = Some("host-session".into());
+            }
+            Edit::RoutedModel { smaller } => {
+                request
+                    .metadata
+                    .get_or_insert_default()
+                    .extensions
+                    .insert("route".into(), "host-route".into());
+                let config = request.config.get_or_insert_default();
+                config.temperature = Some(0.43);
+                if smaller {
+                    let snapshot = request.capability_snapshot.as_mut().unwrap();
+                    request.model_id = "smaller".into();
+                    snapshot.target.model_id = request.model_id.clone();
+                    snapshot.capabilities.context_window = 20_000;
+                    snapshot.capabilities.max_output_tokens = 6_000;
+                    config.max_tokens = Some(6_000.);
+                }
+            }
             Edit::HostField {
                 changing, append, ..
             } => {
@@ -485,6 +510,7 @@ fn session_builder(
     builder
         .session_value(Arc::new(ToolHost::new(Arc::new(ImageTools {
             large: matches!(edit, Edit::MissingTurnInput),
+            codemode: matches!(edit, Edit::ModeSwitch),
         }))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Editing::new(edit))))
@@ -2251,10 +2277,17 @@ async fn an_append_with_different_extensions_preserves_a_positive_correction() {
 
 struct ImageTools {
     large: bool,
+    codemode: bool,
 }
 impl ToolDriver for ImageTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
-        MockTools.definitions()
+        let mut tools = MockTools.definitions();
+        if self.codemode {
+            let mut entry = tools[0].clone();
+            entry.name = "run_js".into();
+            tools.push(entry);
+        }
+        tools
     }
     fn execute(
         &self,
@@ -3752,6 +3785,7 @@ async fn ordinary_override_on_text_validation_preserves_the_baseline() {
 struct Capture {
     sent: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
     trigger: Option<CompactionTrigger>,
+    reject_handover: bool,
 }
 
 impl ModelDriver for Capture {
@@ -3765,6 +3799,9 @@ impl ModelDriver for Capture {
         let n = sent.len();
         sent.push(request.clone());
         if self.trigger == Some(CompactionTrigger::ProviderOutputBudgetExhausted) && n == 1 {
+            return Box::pin(async { Err(super::overflow::context_too_long()) });
+        }
+        if self.reject_handover && request.metadata.as_ref().is_some_and(|m| m.handover) {
             return Box::pin(async { Err(super::overflow::context_too_long()) });
         }
         if self.trigger.is_some() && request.metadata.as_ref().is_some_and(|m| m.handover) {
@@ -3855,7 +3892,8 @@ async fn handover_disables_provider_search_on_every_summary_attempt() {
             trigger: Some(trigger),
             ..Default::default()
         });
-        let (agent, session) = session_with(Edit::None, driver.clone(), 100_000, 8_000).await;
+        let (agent, session) =
+            session_with(Edit::HostSession, driver.clone(), 100_000, 8_000).await;
         let mut fed = Fed::new(session);
         for text in ["x".repeat(200_000), "tail".to_owned()] {
             let mut input = InputMessageData::text(text, Some(InputMode::Queue));
@@ -3882,6 +3920,10 @@ async fn handover_disables_provider_search_on_every_summary_attempt() {
             if i < 2 {
                 assert!(request.metadata.as_ref().unwrap().handover);
                 assert_eq!(request.tools, sent[0].tools);
+                assert_eq!(
+                    request.metadata.as_ref().unwrap().session_id.as_deref(),
+                    Some("host-session")
+                );
             } else {
                 assert!(request.tools.is_none());
             }
@@ -4014,5 +4056,229 @@ async fn handover_uses_chunks_after_an_image_storage_failure() {
             .iter()
             .any(|s| s.contains("<transcript>") && s.contains("[image]"))
     );
+    agent.close().await.unwrap();
+}
+
+async fn manual_with_host_route(smaller: bool) {
+    let driver = Arc::new(Capture {
+        reject_handover: true,
+        ..Default::default()
+    });
+    let (agent, session) =
+        session_with(Edit::RoutedModel { smaller }, driver.clone(), 32_000, 8_000).await;
+    session
+        .input(transcript_input("seed".repeat(8000)), "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    complete_manual_summary(&session).await;
+    let sent = driver.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), if smaller { 2 } else { 3 });
+    let main = &sent[0];
+    assert_eq!(
+        main.metadata.as_ref().unwrap().extensions["route"],
+        "host-route"
+    );
+    if smaller {
+        assert_eq!(main.model_id, "smaller");
+        assert_eq!(main.config.as_ref().unwrap().max_tokens, Some(6_000.));
+    } else {
+        let handover = &sent[1];
+        assert!(handover.metadata.as_ref().unwrap().handover);
+        assert_eq!(
+            handover.metadata.as_ref().unwrap().extensions["route"],
+            "host-route"
+        );
+        assert_eq!(handover.config, main.config);
+    }
+    let chunk = sent.last().unwrap();
+    assert!(
+        sent_parts(chunk)
+            .iter()
+            .any(|part| part.contains("<transcript>"))
+    );
+    assert_eq!(chunk.provider_id, "local");
+    assert_eq!(chunk.model_id, "small");
+    assert_eq!(
+        chunk.capability_snapshot,
+        selection(32_000, 8_000, None).capability_snapshot
+    );
+    assert_eq!(chunk.config.as_ref().unwrap().max_tokens, Some(8_000.));
+    assert_eq!(chunk.config.as_ref().unwrap().temperature, None);
+    assert!(
+        !chunk
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.extensions.contains_key("route"))
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_skips_a_host_model_with_different_limits() {
+    manual_with_host_route(true).await;
+}
+
+#[tokio::test]
+async fn handover_rejection_restores_configured_settings_for_chunks() {
+    manual_with_host_route(false).await;
+}
+
+#[tokio::test]
+async fn handover_does_not_reuse_settings_across_plugin_reloads() {
+    let owners = ["ContextPreparation", "ModelProvider", "Loop", "ToolBinding"];
+    for name in owners {
+        let driver = Arc::new(Capture::default());
+        let (agent, session) = session_with(
+            Edit::PlainRoute { fixed: true },
+            driver.clone(),
+            100_000,
+            8_000,
+        )
+        .await;
+        session
+            .input(transcript_input("seed".repeat(2000)), "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let plugin = session
+            .branch_diagnostics("main")
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap();
+        agent
+            .root()
+            .view(plugin.id)
+            .unwrap()
+            .restart()
+            .await
+            .unwrap();
+        tokio::time::timeout(FLOW_GUARD, async {
+            loop {
+                let current = session.branch_diagnostics("main").unwrap().plugins;
+                if owners.iter().all(|owner| {
+                    current.iter().any(|p| {
+                        p.name == *owner
+                            && p.state == rutis::host::FiberState::Active
+                            && (p.name != name || p.generation > plugin.generation)
+                    })
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not finish reloading"));
+        complete_manual_summary(&session).await;
+        let sent = driver.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].metadata.as_ref().unwrap().extensions["route"], "b");
+        assert!(
+            sent_parts(&sent[1])
+                .iter()
+                .any(|s| s.contains("<transcript>")),
+            "{name}"
+        );
+        assert!(
+            !sent[1]
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.extensions.contains_key("route"))
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_checks_the_tool_mode_before_the_first_attempt() {
+    use dim_agent_capabilities::tool_registry::ToolRegistry;
+    struct Switching {
+        sent: Capture,
+        registry: std::sync::OnceLock<Arc<ToolRegistry>>,
+    }
+    impl ModelDriver for Switching {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            let registry = self.registry.get().unwrap();
+            if registry.mode() == ToolMode::Normal {
+                self.sent.sent.lock().unwrap().push(request);
+                registry.set_mode(ToolMode::Codemode).unwrap();
+                return Box::pin(async {
+                    Err(HostError::Failed {
+                        message: "temporarily unavailable".into(),
+                        kind: HostErrorKind::Http {
+                            status: Some(503),
+                            code: None,
+                        },
+                        model: Some(Box::new(ModelFailureFacts {
+                            kind: ModelFailureKind::ServerError,
+                            http_rejection: true,
+                            retry_after: Some(Duration::ZERO),
+                            ..ModelFailureFacts::unknown(None)
+                        })),
+                        presentation: None,
+                        budget: None,
+                    })
+                });
+            }
+            self.sent.invoke(request, connection, cancel)
+        }
+    }
+    let driver = Arc::new(Switching {
+        sent: Default::default(),
+        registry: Default::default(),
+    });
+    let builder = session_builder(
+        Edit::ModeSwitch,
+        Arc::new(ProductContextModel),
+        32_000,
+        8_000,
+        None,
+        None,
+    );
+    let agent = start_agent(builder, driver.clone()).await;
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["echo".into(), "run_js".into()]),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    assert!(driver.registry.set(registry.clone()).is_ok());
+    session
+        .input(transcript_input("seed".repeat(2000)), "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(registry.effective_mode(), ToolMode::Codemode);
+    complete_manual_summary(&session).await;
+    let sent = driver.sent.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].tools, sent[1].tools);
+    assert!(
+        sent[0]
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "echo")
+    );
+    assert!(
+        sent_parts(&sent[2])
+            .iter()
+            .any(|s| s.contains("<transcript>"))
+    );
+    assert!(sent[2].tools.is_none());
     agent.close().await.unwrap();
 }

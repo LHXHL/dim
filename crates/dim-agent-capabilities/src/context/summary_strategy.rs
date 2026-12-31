@@ -3,7 +3,7 @@ mod sections;
 use crate::{
     history::{summary_message, truncate_middle},
     host::*,
-    model_provider::invoke_with_recovery,
+    model_provider::{RetryObserver, invoke_with_recovery},
     prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{Names, SessionScope};
@@ -290,9 +290,16 @@ impl SummaryStrategy {
         });
         stats.chunk_tokens = input.replan_chunk_tokens.get().copied();
         let handover = if input.prior.is_none()
-            && let Some(prefix_len) = input.handover_prefix_len
+            && let Some((request, prefix_len)) = &input.handover
             && let Some(text) = self
-                .handover(&input, prefix_len, custom.as_deref(), stats, cancel)
+                .handover(
+                    input.model.as_ref(),
+                    request,
+                    *prefix_len,
+                    custom.as_deref(),
+                    stats,
+                    cancel,
+                )
                 .await?
         {
             let rendered = self
@@ -583,7 +590,8 @@ impl SummaryStrategy {
     }
     async fn handover(
         &self,
-        input: &CompactionInput,
+        model: &dyn ContextModel,
+        prepared: &ModelRequest,
         prefix_len: usize,
         custom: Option<&str>,
         stats: &mut Stats,
@@ -591,7 +599,7 @@ impl SummaryStrategy {
     ) -> Result<Option<String>, HostError> {
         let mut instruction = self.instruction(HANDOVER_PROMPT, custom, stats.target);
         for purpose in [Purpose::Handover, Purpose::TextOnly] {
-            let mut request = (*input.request).clone();
+            let mut request = prepared.clone();
             request.messages.truncate(prefix_len);
             let operator = request
                 .operator_message()
@@ -609,8 +617,7 @@ impl SummaryStrategy {
                 .push(Arc::new(Message::text(Role::User, &instruction)));
             let sent = stats.budget.sent.load(Ordering::SeqCst);
             if sent >= SUMMARY_RETRY_LIMIT
-                || input.model.count_tokens(&request) + input.model.output_tokens()
-                    > input.model.context_window()
+                || model.count_tokens(&request) + model.output_tokens() > model.context_window()
             {
                 break;
             }
@@ -756,7 +763,8 @@ impl SummaryStrategy {
         cancel: &CancellationToken,
         purpose: Purpose,
     ) -> Result<Reply, HostError> {
-        if let Some(id) = &self.session_id {
+        let handover = matches!(purpose, Purpose::Handover | Purpose::TextOnly);
+        if !handover && let Some(id) = &self.session_id {
             request.metadata.get_or_insert_default().session_id = Some(id.clone());
         }
         let request = Arc::new(request);
@@ -764,8 +772,8 @@ impl SummaryStrategy {
             .resolver
             .0
             .resolve(request.clone(), cancel.clone())
-            .await?;
-        let handover = matches!(purpose, Purpose::Handover | Purpose::TextOnly);
+            .await
+            .map_err(|error| stats.preparation_error(error))?;
         let request = if handover {
             match crate::model_provider::images::adapt(
                 &request,
@@ -838,6 +846,9 @@ fn can_use_chunks(error: &HostError, purpose: Purpose) -> bool {
     let HostError::Failed { kind, model, .. } = error else {
         return false;
     };
+    if matches!(kind, HostErrorKind::NoAvailableModel) {
+        return false;
+    }
     match model.as_ref().map(|facts| facts.kind) {
         Some(ModelFailureKind::Network | ModelFailureKind::ServerError) => {
             purpose == Purpose::TextOnly
@@ -884,7 +895,16 @@ enum Draft<'a> {
     Last(&'a str),
 }
 
-impl crate::model_provider::RetryObserver for Stats {}
+impl RetryObserver for Stats {
+    fn preparation_error(&self, error: HostError) -> HostError {
+        match error {
+            HostError::Failed { message, .. } => {
+                HostError::classified(HostErrorKind::NoAvailableModel, message)
+            }
+            cancelled => cancelled,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Stats {

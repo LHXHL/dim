@@ -2043,11 +2043,10 @@ async fn handover_skips_the_network_when_only_chunks_fit() {
             assert!(text.contains("<transcript>\n"));
             Summary("short".into())
         },
-        &[&"seed".repeat(3000), "tail"],
-        Some("Custom handover".into()),
+        &[&"seed".repeat(12_000), "tail"],
+        Some("summary ".repeat(6500).into()),
     )
     .await;
-    narrow_window(&session, 4000).await;
     let result = compact(&session).await;
     let ContextCompactionResult::Completed { diagnostics, .. } = result else {
         panic!("{result:?}")
@@ -2257,4 +2256,124 @@ async fn handover_resolution_failure_is_not_a_provider_rejection() {
     assert_eq!(diagnostics.model_call_count, 0);
     assert_eq!(projected(&session, "main").await, before);
     agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_distinguishes_failed_refresh_from_an_unknown_driver_error() {
+    struct Refresh;
+    impl ResolveModelConnection for Refresh {
+        fn resolve(
+            &self,
+            _: Arc<ModelRequest>,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ResolvedModelConnection> {
+            Box::pin(async {
+                Ok(ResolvedModelConnection {
+                    connection: ModelConnection::Local,
+                    failure_policy: None,
+                    recovery: Some(Arc::new(Refresh)),
+                })
+            })
+        }
+    }
+    impl RecoverModelConnection for Refresh {
+        fn rejection(&self, error: &HostError, _: CredentialRecoveryPhase) -> CredentialRejection {
+            if matches!(
+                error,
+                HostError::Failed {
+                    kind: HostErrorKind::Http {
+                        status: Some(401),
+                        ..
+                    },
+                    ..
+                }
+            ) {
+                CredentialRejection::Recoverable
+            } else {
+                CredentialRejection::Unrelated
+            }
+        }
+        fn recover(&self, _: CancellationToken) -> HostFuture<'_, RecoveredModelConnection> {
+            Box::pin(async { Err(HostError::failed("credential refresh failed")) })
+        }
+        fn finish_rejected(&self, _: CancellationToken) -> HostFuture<'_, ()> {
+            unreachable!()
+        }
+    }
+    struct Driver {
+        unauthorized: bool,
+        recorder: Recorder,
+    }
+    impl ModelDriver for Driver {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            if request.metadata.as_ref().is_some_and(|m| m.handover) {
+                self.recorder.requests.lock().unwrap().push(request);
+                let error = if self.unauthorized {
+                    HostError::classified(
+                        HostErrorKind::Http {
+                            status: Some(401),
+                            code: None,
+                        },
+                        "rejected",
+                    )
+                } else {
+                    HostError::failed("unknown driver failure")
+                };
+                return Box::pin(async move { Err(error) });
+            }
+            self.recorder.invoke(request, connection, cancel)
+        }
+    }
+
+    for unauthorized in [false, true] {
+        let driver = Arc::new(Driver {
+            unauthorized,
+            recorder: Recorder::default(),
+        });
+        let (agent, session) = product_session_on(
+            ProductContextModel,
+            32_000,
+            Arc::new(MockTools),
+            driver.clone(),
+            8_000,
+            Default::default(),
+            Default::default(),
+            None,
+            Arc::new(Refresh),
+            None,
+            None,
+        )
+        .await;
+        session
+            .input(transcript_input("seed".repeat(2000)), "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let before = projected(&session, "main").await;
+        let outcome = compact(&session).await;
+        let requests = driver.recorder.requests.lock().unwrap().clone();
+        if unauthorized {
+            assert_eq!(requests.len(), 1);
+            let ContextCompactionResult::Failed {
+                error,
+                diagnostics: Some(diagnostics),
+            } = outcome
+            else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(error, "credential refresh failed");
+            assert_eq!(diagnostics.model_call_count, 1);
+            assert_eq!(projected(&session, "main").await, before);
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert!(transcript(&requests[1]).contains("<transcript>"));
+            assert!(matches!(outcome, ContextCompactionResult::Completed { .. }));
+        }
+        agent.close().await.unwrap();
+    }
 }

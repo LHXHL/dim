@@ -147,6 +147,31 @@ struct NativeModelProvider {
     progress: Arc<StateCell<ModelProgress>>,
 }
 
+struct ConversationDriver {
+    host: Arc<ModelHost>,
+    context: Arc<ContextPreparation>,
+    configuration: Option<PromptReference>,
+    projection: Option<crate::workspace_tools::tool_binding::ToolProjection>,
+    generation: CancellationToken,
+}
+
+impl ModelDriver for ConversationDriver {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        self.context.record_sent_settings(
+            self.configuration.as_ref(),
+            self.projection.as_ref(),
+            &self.generation,
+            &request,
+        );
+        self.host.0.invoke(request, connection, cancel)
+    }
+}
+
 struct ConversationAttempt {
     output: Output,
     context: Arc<ContextPreparation>,
@@ -709,15 +734,15 @@ impl NativeModelProvider {
                 self.context
                     .validate(&call.request_id, request.clone(), cancel.clone())
                     .await?;
-                let outcome = recovery::invoke_on(
-                    |request, connection, cancel| {
-                        self.context.record_sent_settings(
-                            call.configuration.as_ref(),
-                            self.binding.effective_mode(),
-                            &request,
-                        );
-                        self.host.0.invoke(request, connection, cancel)
-                    },
+                let host = ModelHost(Arc::new(ConversationDriver {
+                    host: self.host.clone(),
+                    context: self.context.clone(),
+                    configuration: call.configuration.clone(),
+                    projection: self.binding.projection(&call.request_id),
+                    generation: generation.clone(),
+                }));
+                let outcome = recovery::invoke(
+                    &host,
                     &request,
                     RecoveryContext::Conversation(call.failure_chain.as_ref()),
                     &mut resolved,
