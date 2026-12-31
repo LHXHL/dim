@@ -3131,3 +3131,198 @@ async fn default_profile_with_prompt_sources_skills_and_scheduler_starts_and_rec
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_prompt_keeps_its_source_only_during_its_turn() {
+    scheduled_prompt(QueueChange::None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_prompt_keeps_its_source_after_an_earlier_edit() {
+    scheduled_prompt(QueueChange::EditEarlier).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_prompt_keeps_its_source_when_promoted_to_steering() {
+    scheduled_prompt(QueueChange::Promote).await;
+}
+
+enum QueueChange {
+    None,
+    EditEarlier,
+    Promote,
+}
+
+async fn scheduled_prompt(change: QueueChange) {
+    use dim_agent_capabilities::{
+        defaults::{
+            self,
+            adapters::{DefaultPrepareModelPlugin, MockTools},
+        },
+        history::{HistoryRenderer, summary_message},
+        host::*,
+    };
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
+    use dim_agent_types::*;
+    use tokio_util::sync::CancellationToken;
+    struct Window;
+    impl ResolveContextModel for Window {
+        fn resolve(
+            &self,
+            request: Arc<ModelRequest>,
+            _: CancellationToken,
+        ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+            Box::pin(async move {
+                Ok(dim_agent_capabilities::context::model::window_facts(
+                    8000, 1000., &request,
+                ))
+            })
+        }
+    }
+    impl CompactionStrategy for Window {
+        fn name(&self) -> &str {
+            "short"
+        }
+        fn replacement_size(&self, _: &dyn ContextModel, _: f64) -> f64 {
+            100.
+        }
+        fn compact(
+            &self,
+            input: CompactionInput,
+            _: CancellationToken,
+        ) -> HostFuture<'_, StrategyOutcome> {
+            Box::pin(async move {
+                Ok(StrategyOutcome::Completed {
+                    retain_from: input.cut().unwrap().retain_from.clone(),
+                    replacement: vec![summary_message("done")],
+                    diagnostics: StrategyDiagnostics {
+                        model_call_count: 1,
+                        model_usage: None,
+                        record: CompactionStrategyRecord {
+                            kind: "short".into(),
+                            details: Default::default(),
+                        },
+                    },
+                })
+            })
+        }
+    }
+    let model = Arc::new(Script::default());
+    model.hold("hold the current turn");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(model.clone())))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Window)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Window)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    let home = home();
+    let server = serve_scheduler(home.path(), builder, Default::default(), None).await;
+    let mut client = connect(&server).await;
+    let sid = create_session(&mut client, home.path(), true).await;
+    let live = server.agent().unwrap().get_session(&sid).unwrap();
+    if !matches!(change, QueueChange::None) {
+        live.submit("hold the current turn".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        wait_for("the current turn to run", || model.count() == 1).await;
+    }
+    let earlier = if matches!(change, QueueChange::EditEarlier) {
+        let queued = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId":sid, "branchId":"main", "mode":"queue", "text":"first"
+                }),
+            )
+            .await
+            .unwrap();
+        Some(queued["event"]["id"].clone())
+    } else {
+        None
+    };
+    let saved: Value = client.typed("schedule.save", json!({
+        "job": {
+            "name":"handoff", "prompt":format!("scheduled-work{}finish", "x".repeat(24_000)),
+            "schedule":{"at":"2030-01-01T00:00:00Z"},
+            "target":{"kind":"session","session_id":sid,"branch_id":"main"}
+        }
+    })).await.unwrap();
+    let job = saved["job"]["id"].as_str().unwrap();
+    let accepted: Value = client
+        .typed("schedule.run_now", json!({"job_id":job}))
+        .await
+        .unwrap();
+    let run = settled(&mut client, job, accepted["run_id"].as_str().unwrap()).await;
+    assert_eq!(run["state"], "delivered");
+    if let Some(id) = earlier {
+        let edit = client
+            .rpc(
+                "session.input.update",
+                json!({
+                    "sessionId":sid, "branchId":"main", "inputId":id,
+                    "user":{"content":[{"type":"text","text":"edited first"}]}
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit["status"], "updated", "{edit}");
+    } else if matches!(change, QueueChange::Promote) {
+        let events = branch_events(&mut client, &sid).await;
+        let original = events
+            .iter()
+            .find(|e| e["id"] == run["input_event_id"])
+            .unwrap();
+        let reply = client
+            .rpc(
+                "session.input.withdraw",
+                json!({
+                    "sessionId":sid, "branchId":"main", "inputId":original["id"],
+                    "steerSequence":original["sequence"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "deleted", "{reply}");
+    }
+    model.release();
+    live.idle("main").await.unwrap();
+    let mut operator = InputMessageData::text("operator request", Some(InputMode::Queue));
+    operator
+        .blocks
+        .push(dim_agent_capabilities::context::block::raw(
+            format!("<dim-hooks>{}</dim-hooks>", "z".repeat(24_000)),
+            None,
+        ));
+    live.input(operator, "main").await.unwrap();
+    live.idle("main").await.unwrap();
+    let events = branch_events(&mut client, &sid).await;
+    let replacements: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e["type"] == "context"
+                && e["name"] == "compaction"
+                && e["data"]["status"] == "completed"
+        })
+        .map(|e| e["data"]["replacement"].to_string())
+        .collect();
+    assert_eq!(replacements.len(), 2);
+    assert!(
+        replacements[0].contains("scheduled-work") && replacements[0].contains("dim-scheduler")
+    );
+    assert!(
+        !replacements[1].contains("scheduled-work") && !replacements[1].contains("dim-scheduler")
+    );
+    assert!(replacements[1].contains("operator request"));
+    assert!(!replacements[1].contains("dim-hooks"));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

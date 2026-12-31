@@ -210,6 +210,17 @@ impl Relay {
     }
 }
 
+async fn seed_compactions(peer: &mut Peer, id: &str) {
+    for n in 1..=4 {
+        peer.ok(
+            "session/prompt",
+            compaction_prompt(id, n, if n == 4 { 160 } else { 960 }),
+        )
+        .await;
+        peer.ended(n).await;
+    }
+}
+
 async fn ordered_cancel(order: Order) {
     let gate = Arc::new(CompactionGate::default());
     let server = launch_context(Some(gate.clone())).await;
@@ -218,14 +229,7 @@ async fn ordered_cancel(order: Order) {
     let home = temp_dir("acp-compact-");
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
-    for n in 1..=4 {
-        peer.ok(
-            "session/prompt",
-            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
-        )
-        .await;
-        peer.ended(n).await;
-    }
+    seed_compactions(&mut peer, id).await;
     peer.updates.clear();
     let session = server.agent().unwrap().get_session(id).unwrap();
     let mut other = Client::new_version(&server, false, 3).await;
@@ -409,14 +413,7 @@ async fn delayed_progress(successor: Successor) {
     let home = temp_dir("acp-compact-");
     let opened = peer.ok("session/new", json!({"cwd":home.path()})).await;
     let id = opened["sessionId"].as_str().unwrap();
-    for n in 1..=4 {
-        peer.ok(
-            "session/prompt",
-            prompt(id, &format!("{}-{n}", "hello ".repeat(24))),
-        )
-        .await;
-        peer.ended(n).await;
-    }
+    seed_compactions(&mut peer, id).await;
     let session = server.agent().unwrap().get_session(id).unwrap();
     let mut other = Client::new_version(&server, false, 3).await;
     let target = json!({"sessionId":id,"branchId":"main"});

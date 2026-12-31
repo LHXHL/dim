@@ -8,6 +8,7 @@ const SUMMARIZER: &str = "You summarize a coding session";
 struct Provider {
     requests: std::sync::Mutex<Vec<Value>>,
     summary: Option<String>,
+    reply: Option<String>,
     hold: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -35,7 +36,7 @@ async fn completion(State(provider): State<Arc<Provider>>, Json(body): Json<Valu
             .as_deref()
             .unwrap_or("SUMMARY OF EARLIER TURNS")
     } else {
-        "ok"
+        provider.reply.as_deref().unwrap_or("ok")
     };
     format!(
         "data: {}\n\ndata: [DONE]\n\n",
@@ -266,7 +267,11 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
         assert!(data["turn_id"].is_string() && data["request_id"].is_string());
         assert!(data.get("command").is_none());
         assert_eq!(data["strategy"], "summary");
-        assert_eq!(data["replacement"].as_array().unwrap().len(), 1);
+        let replacement = data["replacement"].as_array().unwrap();
+        assert_eq!(data["replacement_parts"]["strategy"], 1);
+        assert!(replacement[0]["content"].as_str().unwrap().starts_with("<dim-summary>"));
+        assert_eq!(replacement.len(), data["pinned_inputs"].as_array().unwrap().len() + 2);
+        assert!(replacement.last().unwrap()["content"].as_str().unwrap().starts_with("<dim-handoff>"));
         let start = events
             .iter()
             .find(|event| event["sequence"] == data["start"])
@@ -278,8 +283,15 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
             .position(|event| is(event, "context/budget"))
             .map(|_| ());
         assert!(budget.is_none(), "context/budget stays hidden from clients");
-        let position = |id: &Value| events.iter().position(|event| &event["id"] == id).unwrap();
-        let cut = position(&data["retain_from"]);
+        let blocks = events.iter().filter(|event| is(event, "input/message"))
+            .filter_map(|event| event["data"]["blocks"].as_array())
+            .map(Vec::len).sum::<usize>();
+        assert_eq!(data["diagnostics"]["entriesReplaced"], 2 * index + 1 + blocks);
+        assert_eq!(
+            events.iter().position(|event| event["id"] == data["retain_from"]),
+            events.iter().position(|event| event["sequence"] == data["through"]),
+            "the full cut is at the fixed request boundary",
+        );
         let request = provider
             .requests
             .lock()
@@ -293,9 +305,10 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
         assert!(sent.contains("SUMMARY OF EARLIER TURNS"));
         assert!(sent.contains(&format!("turn-{} ", index - 1)));
         assert!(!sent.contains("turn-0 "));
-        for (position, event) in events.iter().enumerate() {
+        for event in &events {
             if let Some(text) = event["data"]["user"]["content"][0]["text"].as_str() {
-                assert_eq!(sent.contains(text), position >= cut, "the cut keeps the declared tail");
+                let pinned = replacement.iter().any(|message| message["role"] == "user" && message["content"] == text);
+                assert_eq!(sent.matches(text).count(), usize::from(pinned), "only retained requests survive a full cut");
             }
         }
 
@@ -610,7 +623,10 @@ async fn configured_compaction_uses_the_window_declared_in_the_model_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn summary_reasoning_comes_from_factory_configuration() {
     tokio::time::timeout(Duration::from_secs(120), async {
-        let provider = Arc::new(Provider::default());
+        let provider = Arc::new(Provider {
+            reply: Some("a".repeat(600)),
+            ..Default::default()
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let app = Router::new()
@@ -627,7 +643,7 @@ async fn summary_reasoning_comes_from_factory_configuration() {
         let mut client = connect(&server).await;
         let capabilities = dim_agent_types::CatalogCapabilities {
             reasoning: true,
-            ..dim_agent_types::CatalogCapabilities::with_limits(5_000, 200)
+            ..dim_agent_types::CatalogCapabilities::with_limits(8_000, 200)
         };
         assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000005","displayName":"Reasoning","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"thinking","displayName":"thinking","status":"active","capabilities":capabilities,"metadata":{"reasoning":{"supported":true,"effortOptions":["low","high"],"off":{"kind":"thinking_type","value":"disabled"}}}}],"enabled":true})).await);
         assert_ok(
@@ -1047,7 +1063,10 @@ async fn a_replacement_under_compaction_keeps_the_replaced_turn_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_summary_overflow_splits_and_the_next_turn_completes() {
-    let provider = Arc::new(Provider::default());
+    let provider = Arc::new(Provider {
+        reply: Some("a".repeat(24_000)),
+        ..Default::default()
+    });
     let limit = Arc::new(AtomicUsize::new(1_000_000));
     let cap = limit.clone();
     let app = Router::new()
@@ -1089,7 +1108,7 @@ async fn manual_summary_overflow_splits_and_the_next_turn_completes() {
     let sid = &created["result"]["sessionId"];
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
     for i in 0..6 {
-        turn(&mut client, sid, &big(i, 8_000.)).await;
+        turn(&mut client, sid, &big(i, 2_000.)).await;
     }
     assert_eq!(provider.summaries(), 0);
     limit.store(30_000, Ordering::SeqCst);

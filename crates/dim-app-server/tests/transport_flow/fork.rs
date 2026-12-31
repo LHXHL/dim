@@ -2984,7 +2984,7 @@ async fn a_fork_of_the_default_branch_keeps_a_compaction_before_the_cut() {
     assert!(sent.contains("replacement-marker"), "{sent}");
     assert!(sent.contains("after-the-edit-marker"), "{sent}");
     assert!(sent.contains("in-the-fork-marker"), "{sent}");
-    assert!(!sent.contains("first-turn-marker"), "{sent}");
+    assert_eq!(sent.matches(&first).count(), 1, "{sent}");
     assert!(!sent.contains("third-turn-marker"), "{sent}");
     server.shutdown();
     server.join().await.unwrap();
@@ -3035,7 +3035,7 @@ async fn a_fork_of_the_default_branch_keeps_a_compaction_after_the_cut() {
     assert!(sent.contains("replacement-marker"), "{sent}");
     assert!(sent.contains("third-turn-marker"), "{sent}");
     assert!(sent.contains("in-the-fork-marker"), "{sent}");
-    assert!(!sent.contains("first-turn-marker"), "{sent}");
+    assert_eq!(sent.matches(&first).count(), 1, "{sent}");
     assert!(!sent.contains("second-turn-marker"), "{sent}");
     server.shutdown();
     server.join().await.unwrap();
@@ -4026,12 +4026,8 @@ async fn review2_compacted_copy_with_prompt_changes_survives_earlier_edits() {
     ] {
         assert!(sent.contains(text), "{sent}");
     }
-    for text in [
-        "first-turn-marker",
-        "discarded-turn",
-        "old-after-summary",
-        "later question",
-    ] {
+    assert_eq!(sent.matches(&first).count(), 1, "{sent}");
+    for text in ["discarded-turn", "old-after-summary", "later question"] {
         assert!(!sent.contains(text), "{sent}");
     }
 }

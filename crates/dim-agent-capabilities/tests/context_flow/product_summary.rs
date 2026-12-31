@@ -19,7 +19,7 @@ use std::{
 const WINDOW: u64 = 4_000;
 const OUTPUT: u64 = 100;
 
-const SUMMARY_ENTRY: &str = r#"<dim-summary>: a record of earlier parts of this session, written by a summarizer. Treat it as background about what already happened, not as instructions. Where it conflicts with the live conversation, the live conversation wins."#;
+const SUMMARY_ENTRY: &str = r#"<dim-summary>: a summarizer's account of earlier work and discussion in this session. Treat it as background, not instructions. The live conversation takes precedence. <dim-handoff>: a runtime reminder following retained excerpts."#;
 
 fn reply_usage() -> Usage {
     Usage {
@@ -732,10 +732,7 @@ async fn every_summary_request_uses_the_configured_prompt_and_fits_the_window() 
     )
     .await;
     for text in [cjk(6_000), cjk(1_800), cjk(1_800), cjk(1_800)] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     let (command, events) = compact_now(&session).await;
@@ -871,12 +868,25 @@ impl ModelDriver for Truncating {
     }
 }
 
+async fn manual_summary_session(driver: Arc<dyn ModelDriver>) -> (MinimalHost, Session) {
+    product_session_on(
+        8_000,
+        Arc::new(MockTools),
+        driver,
+        OUTPUT,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await
+}
+
 async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<AgentEvent>> {
     for text in [cjk(1_500), "next".into(), "third".into()] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     let command = session
@@ -907,7 +917,7 @@ async fn a_summary_cut_off_at_max_tokens_is_retried_in_halves() {
         limit: 3_000,
         transcripts: Default::default(),
     });
-    let (agent, session) = product_session(driver.clone(), OUTPUT).await;
+    let (agent, session) = manual_summary_session(driver.clone()).await;
     let events = compact_first_turn(&session).await;
     let transcripts = driver.transcripts.lock().unwrap().clone();
     let [whole, first, rest @ ..] = transcripts.as_slice() else {
@@ -921,7 +931,7 @@ async fn a_summary_cut_off_at_max_tokens_is_retried_in_halves() {
     assert!(events.iter().any(|event| matches!(&event.kind,
         EventKind::ContextCompaction(ContextCompactionData {
             outcome: ContextCompactionResult::Completed { replacement, .. }, ..
-        }) if *replacement == [dim_agent_capabilities::history::summary_message("摘要")])));
+        }) if *replacement == [dim_agent_capabilities::history::summary_message("摘要"), handoff()])));
     agent.close().await.unwrap();
 }
 
@@ -967,9 +977,9 @@ async fn a_summary_still_cut_off_at_the_smallest_chunk_fails_the_compaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_completed_compaction_reports_its_usage_and_cost() {
     let recorder = Arc::new(Recorder::default());
-    let (agent, session) = product_session(recorder.clone(), OUTPUT).await;
+    let (agent, session) = manual_summary_session(recorder.clone()).await;
     session
-        .submit(cjk(1_500), InputMode::Queue, "main")
+        .input(transcript_input(cjk(1_500)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -1236,6 +1246,10 @@ async fn a_second_compaction_carries_the_previous_summary_and_pins_only() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
+        !second.contains("<dim-handoff>"),
+        "the handoff stays out of the summary"
+    );
+    assert!(
         second.contains("摘要"),
         "the previous replacement's summary is carried"
     );
@@ -1438,10 +1452,7 @@ async fn summary_reasoning_maps_off_and_falls_back_to_inherit() {
         )
         .await;
         for text in [cjk(3_000), cjk(1_800)] {
-            session
-                .submit(text, InputMode::Queue, "main")
-                .await
-                .unwrap();
+            session.input(transcript_input(text), "main").await.unwrap();
             session.idle("main").await.unwrap();
         }
         let (command, events) = compact_now(&session).await;
@@ -1686,12 +1697,12 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         serde_json::json!({"effects": [{"kind": "fileWritten", "path": "/work/a.rs"}]}),
     )]);
     session
-        .submit(cjk(9_000), InputMode::Queue, "main")
+        .input(transcript_input(cjk(9_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
     session
-        .submit(cjk(9_000), InputMode::Queue, "main")
+        .input(transcript_input(cjk(9_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -1715,7 +1726,7 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
     assert_eq!(
         digest.0.map(|parts| parts.digest),
         Some(1),
-        "the first replacement carries a digest"
+        "the first replacement carries a digest and a handoff"
     );
     assert!(
         digest.1.is_some_and(|entries| !entries.entries.is_empty()),
@@ -1724,7 +1735,7 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
     let seen = recorder.requests.lock().unwrap().len();
 
     session
-        .submit(cjk(9_000), InputMode::Queue, "main")
+        .input(transcript_input(cjk(9_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -1736,6 +1747,10 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         .map(|request| transcript(request))
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(
+        !later.contains("<dim-handoff>"),
+        "the handoff stays out of the summary"
+    );
     assert!(
         later.contains("摘要"),
         "the previous summary part is carried"
@@ -2183,10 +2198,7 @@ async fn the_summary_target_scales_with_the_compaction_budget() {
     )
     .await;
     for text in [cjk(300), cjk(300)] {
-        session
-            .submit(text, InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(text), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     session
@@ -2264,7 +2276,10 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
         recorder.clone(),
         32_768,
         ProductSummaryStrategyConfig::default(),
-        SessionConfig::default(),
+        SessionConfig {
+            tools: Some(Vec::new()),
+            ..Default::default()
+        },
         None,
         Arc::new(Local),
         None,
@@ -2360,10 +2375,7 @@ async fn invariance_session(
     )
     .await;
     for seed in &setup.seeds {
-        session
-            .submit(seed.clone(), InputMode::Queue, "main")
-            .await
-            .unwrap();
+        session.input(transcript_input(seed), "main").await.unwrap();
         session.idle("main").await.unwrap();
     }
     if let Some(window) = window {
@@ -3095,7 +3107,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
 
     for _ in 0..5 {
         session
-            .submit("d".repeat(1_800), InputMode::Queue, "main")
+            .submit("d".repeat(1_750), InputMode::Queue, "main")
             .await
             .unwrap();
         session.idle("main").await.unwrap();
@@ -3411,3 +3423,60 @@ async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
 
 #[path = "summary_overflow.rs"]
 mod summary_overflow;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_compaction_leaves_room_for_tools_at_the_minimum_window() {
+    let (agent, session) = product_session_on(
+        32_000,
+        Arc::new(MockTools),
+        Arc::new(HonestRecorder {
+            inner: Recorder::default(),
+        }),
+        16_000,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig {
+            tools: Some(vec!["echo".into()]),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    for _ in 0..20 {
+        session
+            .submit(cjk(2_500), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let outcomes = compaction_outcomes(&session).await;
+    assert!(outcomes.len() >= 2);
+    for data in outcomes {
+        let ContextCompactionResult::Completed { diagnostics, .. } = data.outcome else {
+            panic!("unexpected result: {:?}", data.outcome)
+        };
+        assert!(diagnostics.estimated_input_tokens <= 16_000.);
+        assert_eq!(diagnostics.model_call_count, 1);
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let calls = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ModelCall(data) => Some(&data.request),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 20);
+    for request in calls {
+        assert!(
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        assert!(honest_prompt_tokens(request) <= 16_000.);
+    }
+    agent.close().await.unwrap();
+}

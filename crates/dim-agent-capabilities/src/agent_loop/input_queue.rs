@@ -1832,7 +1832,7 @@ impl DynPlugin for InputMethodsPlugin {
                         if !p.references.is_empty() && p.steer.is_none() {
                             return Err(RpcError::invalid("references require explicit steer"));
                         }
-                        let (user, web_search, references, steer_origin) = match (
+                        let (user, blocks, web_search, references, steer_origin) = match (
                             p.steer,
                             p.steer_sequence,
                         ) {
@@ -1851,6 +1851,10 @@ impl DynPlugin for InputMethodsPlugin {
                                 };
                                 (
                                     original.user,
+                                    crate::context::block::instruction_source(&original.blocks)
+                                        .map(|text| crate::context::block::raw(text.into(), None))
+                                        .into_iter()
+                                        .collect(),
                                     original.web_search,
                                     original.references,
                                     SteerOrigin::Promoted,
@@ -1865,7 +1869,7 @@ impl DynPlugin for InputMethodsPlugin {
                                         "client input must not supply runtime <dim-thread> blocks",
                                     ));
                                 }
-                                (user, None, p.references, SteerOrigin::Client)
+                                (user, Vec::new(), None, p.references, SteerOrigin::Client)
                             }
                         };
                         if let Some(user) = &user {
@@ -1879,6 +1883,7 @@ impl DynPlugin for InputMethodsPlugin {
                         }
                         let steer = user.map(|user| InputMessageData {
                             user: Some(user),
+                            blocks,
                             mode: Some(InputMode::Steer),
                             web_search,
                             references,

@@ -1661,7 +1661,7 @@ async fn a_declared_bookkeeping_field_survives_a_manual_compaction() {
     .await;
     let mut fed = Fed::new(session);
     for index in 0..3 {
-        fed.feed(text(index)).await;
+        fed.feed_input(transcript_input(text(index))).await;
     }
     assert_provider_delta(&fed.turns, 2);
     let command = fed
@@ -2804,7 +2804,7 @@ async fn changed_settings_restart_with_a_local_count_after_restore() {
     );
     assert_eq!(turns[3].estimate(), 100_496.5);
     assert_eq!(turns[3].result, Some("completed"));
-    assert_eq!(turns[3].usage, Some(40_638.));
+    assert_eq!(turns[3].usage, Some(46_754.));
 }
 
 struct Corrections {
@@ -2828,6 +2828,21 @@ impl ModelDriver for Corrections {
 }
 
 async fn budget_turns(edit: Edit, window: u64, amounts: [f64; 3], input: [String; 3]) -> Vec<Turn> {
+    budget_inputs(
+        edit,
+        window,
+        amounts,
+        input.map(|text| InputMessageData::text(text, Some(InputMode::Queue))),
+    )
+    .await
+}
+
+async fn budget_inputs(
+    edit: Edit,
+    window: u64,
+    amounts: [f64; 3],
+    input: [InputMessageData; 3],
+) -> Vec<Turn> {
     let driver = Arc::new(Corrections {
         next: AtomicUsize::new(0),
         amounts,
@@ -2840,8 +2855,8 @@ async fn budget_turns(edit: Edit, window: u64, amounts: [f64; 3], input: [String
     )
     .await;
     let mut fed = Fed::new(session);
-    for text in input {
-        fed.feed(text).await;
+    for message in input {
+        fed.feed_input(message).await;
     }
     printed(&fed.turns);
     agent.close().await.unwrap();
@@ -2948,14 +2963,18 @@ async fn changed_settings_do_not_block_a_first_append_with_stored_usage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_settings_leave_the_next_compaction_available() {
-    let turns = budget_turns(
+    let turns = budget_inputs(
         Edit::Sizes {
             system: [44_000, 240_000],
             suffix: [12; 2],
         },
         100_000,
         [11_000., 10_000., 23_000.],
-        ["go".into(), "a".repeat(24_000), "a".repeat(52_000)],
+        [
+            InputMessageData::text("go", Some(InputMode::Queue)),
+            transcript_input("a".repeat(24_000)),
+            InputMessageData::text("a".repeat(52_000), Some(InputMode::Queue)),
+        ],
     )
     .await;
     assert_eq!(turns[1].source(), BaselineSource::FullEstimate);
@@ -2964,7 +2983,7 @@ async fn changed_settings_leave_the_next_compaction_available() {
     assert_eq!(turns[1].start, None);
     assert_eq!(turns[2].estimate(), 89_102.);
     assert_eq!(turns[2].result, Some("completed"));
-    assert_eq!(turns[2].usage, Some(96_159.));
+    assert_eq!(turns[2].usage, Some(96_255.75));
 }
 
 struct ObservedRoutes {

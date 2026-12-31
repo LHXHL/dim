@@ -2009,7 +2009,9 @@ impl NativeAgentLoop {
                 });
                 let operator = match current {
                     Some(index) => Some(history.len() - entries.len() + index),
-                    None => streamed.pinned_operator(&owner.timeline, through, &turn_id).await?,
+                    None => streamed
+                        .pinned_operator(&owner.timeline, through, &turn_id, turn_start)
+                        .await?,
                 };
                 metadata.turn_input = Some(TurnInput::from(operator));
                 Ok((ContextPrepareData {
