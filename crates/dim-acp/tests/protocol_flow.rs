@@ -318,6 +318,24 @@ fn bind_server(home: &tempfile::TempDir) -> std::sync::Arc<UnixListener> {
     std::sync::Arc::new(listener)
 }
 
+fn gateway_line(line: std::io::Result<Option<String>>) -> Option<String> {
+    match line {
+        Ok(line) => line,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => None,
+        Err(error) => panic!("reading a gateway request: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn fixture_accepts_a_gateway_close_with_an_unread_reply() {
+    let (mut server, gateway) = tokio::net::UnixStream::pair().unwrap();
+    server.write_all(b"{}\n").await.unwrap();
+    drop(gateway);
+    let mut lines = BufReader::new(server).lines();
+    assert!(gateway_line(lines.next_line().await).is_none());
+    assert!(gateway_line(Err(std::io::ErrorKind::ConnectionReset.into())).is_none());
+}
+
 async fn start_at(
     daemon: Daemon,
     v2: bool,
@@ -364,7 +382,7 @@ async fn start_at(
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
-                        let Some(line)=line.unwrap() else{return};
+                        let Some(line)=gateway_line(line) else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
                         if scoped && frame["method"]=="session.stop" {
                             assert!(frame["params"]["turnId"].is_string(), "{frame}");
