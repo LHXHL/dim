@@ -239,19 +239,16 @@ fn option<'a>(response: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {key} in {response}"))
 }
 
-async fn assert_inactive(peer: &mut Peer, cwd: &std::path::Path, id: &str, model: &str) {
-    for (method, params) in [
-        ("session/options", json!({"cwd":cwd,"sessionId":id})),
-        (
+async fn assert_inactive(peer: &mut Peer, id: &str, model: &str) {
+    assert_eq!(
+        peer.error(
             "session/set_config_option",
             json!({"sessionId":id,"configId":"model","type":"id","value":model}),
-        ),
-    ] {
-        assert_eq!(
-            peer.error(method, params, -32002).await,
-            json!({"sessionId":id})
-        );
-    }
+            -32002,
+        )
+        .await,
+        json!({"sessionId":id})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -277,7 +274,16 @@ async fn session_configuration_title_listing_close_and_delete() {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
-    assert_inactive(&mut peer, &cwd, "missing", &beta).await;
+    assert_eq!(
+        peer.error(
+            "session/options",
+            json!({"cwd":cwd,"sessionId":"missing"}),
+            -32002
+        )
+        .await,
+        json!({"sessionId":"missing"})
+    );
+    assert_inactive(&mut peer, "missing", &beta).await;
     for method in ["session/close", "session/delete"] {
         assert_eq!(
             peer.ok(method, json!({"sessionId":"missing"})).await,
@@ -429,7 +435,22 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut other = Peer::connect(&server).await;
     other.initialize().await;
     assert_eq!(other.ok("session/close", session.clone()).await, json!({}));
-    assert_inactive(&mut other, &cwd, id, &beta).await;
+    let args = json!({"sessionId":id,"cwd":cwd});
+    let current = peer.ok("session/options", args.clone()).await;
+    peer.wait_update(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "First")
+        .await;
+    peer.updates.clear();
+    let uses = server.uses(id);
+    let before = native.rpc("session.summaries", json!({})).await;
+    let loaded = other.ok("session/options", args.clone()).await;
+    assert_eq!(loaded, current);
+    assert!(other.updates.is_empty());
+    assert_eq!(server.uses(id), uses);
+    assert_eq!(
+        native.rpc("session.summaries", json!({})).await["result"],
+        before["result"]
+    );
+    assert_inactive(&mut other, id, &beta).await;
     assert_eq!(
         other
             .ok(
@@ -441,6 +462,12 @@ async fn session_configuration_title_listing_close_and_delete() {
     );
     peer.wait_update(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed")
         .await;
+    assert_eq!(
+        peer.updates.len(),
+        1,
+        "unexpected updates: {:?}",
+        peer.updates
+    );
     other.finish().await;
     let list = peer.ok("session/list", json!({"cwd":cwd})).await;
     assert_eq!(list["sessions"][0]["sessionId"], id, "{list}");
@@ -451,7 +478,36 @@ async fn session_configuration_title_listing_close_and_delete() {
         json!([])
     );
     assert_eq!(peer.ok("session/close", session.clone()).await, json!({}));
-    assert_inactive(&mut peer, &cwd, id, &beta).await;
+    assert_inactive(&mut peer, id, &beta).await;
+    let agent = server.agent().unwrap();
+    settled("unload after close", async {
+        while agent.get_session(id).is_some() || server.has_session_slot(id) {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    peer.updates.clear();
+    let before = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&before);
+    peer.error(
+        "session/options",
+        json!({"sessionId":id,"cwd":cwd.parent().unwrap()}),
+        -32602,
+    )
+    .await;
+    let saved = peer.ok("session/options", args.clone()).await;
+    assert_eq!(saved, current);
+    assert!(peer.updates.is_empty());
+    assert!(agent.get_session(id).is_none());
+    assert!(!server.has_session_slot(id));
+    assert_eq!(
+        native.rpc("session.summaries", json!({})).await["result"],
+        before["result"]
+    );
+    let resumed = peer.ok("session/resume", args.clone()).await;
+    assert_eq!(resumed["configOptions"], saved["configOptions"]);
+    peer.ok("session/close", session.clone()).await;
     assert_eq!(
         peer.ok("session/list", json!({})).await["sessions"][0]["sessionId"],
         id
@@ -464,6 +520,7 @@ async fn session_configuration_title_listing_close_and_delete() {
     ] {
         assert_eq!(peer.ok(method, session.clone()).await, json!({}));
     }
+    peer.error("session/options", args, -32002).await;
     assert_eq!(
         peer.ok("session/list", json!({})).await["sessions"],
         json!([])
@@ -480,6 +537,240 @@ async fn session_configuration_title_listing_close_and_delete() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_options_keep_an_unspecified_effort() {
+    snapshotless_options(LegacyModel::Adopted(None), "provider-default").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_options_keep_effort_from_the_recorded_protocol() {
+    snapshotless_options(LegacyModel::Adopted(Some("low")), "low").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_options_keep_initial_effort_without_an_adopted_model() {
+    snapshotless_options(LegacyModel::Initial, "low").await;
+}
+
+enum LegacyModel {
+    Initial,
+    Adopted(Option<&'static str>),
+}
+
+async fn snapshotless_options(source: LegacyModel, expected: &str) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    use dim_app_server::agents::AgentIndex;
+
+    let home = temp_dir("dim-acp-v2-legacy-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(cwd.clone()),
+            target_home: Some(cwd.join("native")),
+            idle_unload_after: Duration::from_secs(3600),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = uuid::Uuid::new_v4().to_string();
+    super::default_effort::create_provider(
+        &mut native,
+        &provider,
+        "openai-compatible",
+        BASE,
+        vec![super::default_effort::model(
+            "alpha",
+            Some("high"),
+            &["low", "high"],
+        )],
+    )
+    .await;
+    let legacy = |effort: Option<&str>| dim_agent_types::ModelSelection {
+        provider_id: provider.clone(),
+        model_id: "alpha".into(),
+        capability_snapshot: None,
+        config: effort.map(|value| {
+            serde_json::from_value(json!({
+                "providerOptions":{"openai":{"reasoningEffort":value}}
+            }))
+            .unwrap()
+        }),
+        metadata: Some(
+            serde_json::from_value(json!({"providerProtocol":"openai-responses"})).unwrap(),
+        ),
+    };
+    let agent = server.agent().unwrap();
+    let session = agent
+        .create_session(
+            dim_agent_runtime::SessionConfig {
+                cwd: cwd.to_str().unwrap().into(),
+                model: legacy(Some("low")),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    let index = server.service::<AgentIndex>().unwrap();
+    index.insert_version(&id, index.default_agent_id(), 3);
+    if let LegacyModel::Adopted(effort) = source {
+        let prompt = session.line("main").unwrap().service::<Prompt>().unwrap();
+        prompt
+            .configure(PromptConfigure {
+                model: Some(legacy(effort)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let args = json!({"sessionId":id,"cwd":cwd});
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    let stored = adopted_model(&mut native, &args).await;
+    assert_eq!(
+        stored.is_object(),
+        matches!(source, LegacyModel::Adopted(_)),
+        "{stored}"
+    );
+    assert!(stored.get("capabilitySnapshot").is_none(), "{stored}");
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let live = peer.ok("session/options", args.clone()).await;
+    let preview = native.rpc("session.model.preview", args.clone()).await;
+    assert_ok(&preview);
+    assert_eq!(
+        preview["result"].get("capabilitySnapshot").is_some(),
+        matches!(source, LegacyModel::Initial),
+        "{preview}"
+    );
+    drop((session, native));
+    settled("unload legacy session", async {
+        while agent.get_session(&id).is_some() {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let cold = peer.ok("session/options", args.clone()).await;
+    assert!(agent.get_session(&id).is_none());
+    let resumed = peer.ok("session/resume", args).await;
+    assert_eq!(option(&resumed, "effort")["currentValue"], expected);
+    assert_eq!(live["configOptions"], cold["configOptions"]);
+    assert_eq!(cold["configOptions"], resumed["configOptions"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_options_follow_the_default_branch_and_its_inheritance_cut() {
+    let home = temp_dir("dim-acp-v2-saved-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    assert!(
+        native
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.model.preview.session"))
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .fallback(super::model_startup::endpoint)
+        .with_state(Default::default());
+    let fixture = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = reasoning_provider(&mut native, &base).await;
+    let second = reasoning_provider(&mut native, BASE).await;
+    let fresh = native
+        .rpc("session.model.preview", json!({"cwd":cwd}))
+        .await;
+    assert_ok(&fresh);
+    assert!(fresh["result"].get("agentId").is_none());
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let created = peer
+        .ok(
+            "session/new",
+            json!({"cwd":cwd,"configOptions":[
+                {"configId":"model","type":"id","value":format!("{provider}/alpha")},
+                {"configId":"effort","type":"id","value":"low"},
+                {"configId":"mode","type":"id","value":"read-only"}
+            ]}),
+        )
+        .await;
+    let id = created["sessionId"].as_str().unwrap();
+    let args = json!({"sessionId":id,"cwd":cwd});
+    for (key, value) in [
+        ("agentId", json!("a")),
+        ("model", json!({"provider":provider,"modelId":"alpha"})),
+        ("modelPreferences", json!({})),
+        ("startup", json!({})),
+    ] {
+        let mut mixed = args.clone();
+        mixed[key] = value;
+        let error = native.rpc("session.model.preview", mixed).await;
+        assert_eq!(error["error"]["code"], -32602, "{error}");
+    }
+    let history = native
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&history);
+    let child = native.rpc("session.branch_create", json!({
+        "sessionId":id,"parentBranchId":"main","at":history["result"]["through"],"prompt":"child"
+    })).await;
+    assert_ok(&child);
+    let line = json!({"sessionId":id,"branchId":child["result"]["branch"]["branchId"]});
+    assert_ok(&native.rpc("session.idle", line.clone()).await);
+    for (key, value) in [
+        ("model", format!("{second}/beta")),
+        ("mode", "workspace-write".into()),
+    ] {
+        peer.ok(
+            "session/set_config_option",
+            json!({
+                "sessionId":id,"configId":key,"type":"id","value":value
+            }),
+        )
+        .await;
+    }
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    assert_ok(&native.rpc("session.branch_set_default", line).await);
+    let view = native.rpc("session.model.preview", args.clone()).await;
+    assert_ok(&view);
+    assert!(view["result"]["agentId"].is_string());
+    assert_eq!(view["result"]["model"]["providerId"], provider);
+    assert_eq!(view["result"]["modelPreferences"]["reasoningEffort"], "low");
+    assert_eq!(view["result"]["permissionPolicy"]["preset"], "read-only");
+    settled("unload branch", async {
+        while server.agent().unwrap().get_session(id).is_some() {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let preview = peer.ok("session/options", args.clone()).await;
+    assert!(server.agent().unwrap().get_session(id).is_none());
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{provider}/alpha")
+    );
+    assert_eq!(option(&preview, "effort")["currentValue"], "low");
+    assert_eq!(option(&preview, "mode")["currentValue"], "read-only");
+    let resumed = peer.ok("session/resume", args).await;
+    assert_eq!(preview["configOptions"], resumed["configOptions"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -612,6 +903,19 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
         .await
         .unwrap();
     assert!(request.starts_with("POST "), "{request}");
+    let mut observer = Peer::connect(&server).await;
+    observer.initialize().await;
+    let before = native.rpc("session.active", json!({})).await;
+    let options = observer
+        .ok("session/options", json!({"sessionId":id,"cwd":home.path()}))
+        .await;
+    assert_eq!(options["configOptions"], opened["configOptions"]);
+    assert!(observer.updates.is_empty());
+    assert_eq!(
+        native.rpc("session.active", json!({})).await["result"],
+        before["result"]
+    );
+    observer.finish().await;
     peer.updates.clear();
     assert_eq!(
         peer.ok("session/close", json!({"sessionId":id})).await,
@@ -1373,6 +1677,14 @@ async fn v2_resume_rebinds_an_expired_route_on_real_server() {
     peer.initialize().await;
     let session_id = opened["sessionId"].as_str().unwrap();
 
+    let preview = peer
+        .ok("session/options", json!({"sessionId":session_id,"cwd":cwd}))
+        .await;
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{provider}/alpha")
+    );
+    assert!(server.agent().unwrap().get_session(session_id).is_none());
     let unrecovered = peer
         .error(
             "session/resume",
@@ -2070,10 +2382,18 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
         .await;
         peer.error("session/close", json!({"sessionId": child}), -32602)
             .await;
+        let member = json!({"sessionId":child,"cwd":cwd});
+        for method in ["session/options", "session/resume"] {
+            peer.error(method, member.clone(), -32602).await;
+        }
         peer.finish().await;
 
         let mut peer2 = Peer::connect(&server).await;
         peer2.initialize().await;
+        for method in ["session/options", "session/resume"] {
+            peer2.error(method, member.clone(), -32602).await;
+        }
+        assert!(peer2.updates.is_empty());
         let resume_id = peer2
             .send(
                 "session/resume",
@@ -2655,6 +2975,13 @@ async fn fork_accepts_archived_source_session_on_real_server() {
     )
     .await;
 
+    let preview = peer
+        .ok("session/options", json!({"sessionId":sid,"cwd":cwd}))
+        .await;
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{p}/beta")
+    );
     let forked = peer
         .ok("session/fork", json!({"sessionId": sid, "cwd": cwd}))
         .await;

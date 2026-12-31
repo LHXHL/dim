@@ -19,7 +19,7 @@ use std::{path::Path, sync::Mutex as StdMutex};
 
 type Seen = Arc<StdMutex<Vec<(Uri, HeaderMap, Value)>>>;
 
-async fn endpoint(
+pub(super) async fn endpoint(
     State(seen): State<Seen>,
     uri: Uri,
     headers: HeaderMap,

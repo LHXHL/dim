@@ -730,6 +730,8 @@ pub use dim_agent_capabilities::CreateWorktree;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPreview {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub session_id: Option<String>,
     pub cwd: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub model: Option<ModelSelection>,
@@ -1928,6 +1930,8 @@ pub struct PingResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPreviewResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub permission_policy: dim_agent_types::PermissionPolicy,
     pub model: ModelId,
     #[serde(skip_serializing_if = "Option::is_none")]
