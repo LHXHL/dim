@@ -79,7 +79,13 @@ async fn completion(State(provider): State<Arc<Provider>>, Json(body): Json<Valu
             .body(Body::from(error.to_string()))
             .unwrap();
     }
-    let reply = if summarizer { SUMMARY } else { "ok" };
+    let reply = if summarizer {
+        format!(
+            "## Current Task\n{SUMMARY}\n## Next Step\nverify\n## User Rules\nNone.\n## Key Paths\nNone.\n## Ruled-Out Approaches\nNone.\n## Completed Work\nNone."
+        )
+    } else {
+        "ok".into()
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
