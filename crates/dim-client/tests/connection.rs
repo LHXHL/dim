@@ -1207,3 +1207,25 @@ fn inherited_events_treat_a_failed_delivery_as_a_delegation_terminal() {
         "a failed delivery is terminal, a successful one still waits for its result"
     );
 }
+
+#[test]
+fn legacy_display_pages_accept_unfamiliar_compaction_strategies() {
+    use dim_client::{
+        window::Window,
+        wire::{DisplayPage, EventContent},
+    };
+    for strategy in ["summary", "fallback", "future"] {
+        let page: DisplayPage = serde_json::from_value(json!({
+            "items":[{"id":"summary","sequence":50,"create_at":2,
+                "type":"display","name":"compaction","data":{"strategy":strategy}}],
+            "through":50,"nextAfter":50,"nextBefore":50,"done":false
+        }))
+        .unwrap();
+        let mut window = Window::default();
+        assert!(window.push(page.into()).unwrap());
+        assert!(
+            matches!(&window.take()[0].content, EventContent::CompactionSummary(data)
+            if data.strategy == strategy && data.missing_sections.is_empty())
+        );
+    }
+}
