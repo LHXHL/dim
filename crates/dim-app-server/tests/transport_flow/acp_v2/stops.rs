@@ -24,14 +24,18 @@ impl Relay {
     }
 
     async fn open(server: &RunningServer, pause_after_start: bool) -> (Peer, Self) {
+        let (mut peer, relay) = Self::uninitialized(server, pause_after_start).await;
+        peer.initialize().await;
+        (peer, relay)
+    }
+
+    async fn uninitialized(server: &RunningServer, pause_after_start: bool) -> (Peer, Self) {
         let dir = private_temp_dir("acp-stop-");
         let endpoint = dir.path().join("relay");
         let listener = Arc::new(UnixListener::bind(&endpoint).unwrap());
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
         let relay = Self::listen(server, dir, listener, pause_after_start);
-        let mut peer = Peer::connect_to(endpoint, None).await;
-        peer.initialize().await;
-        (peer, relay)
+        (Peer::connect_to(endpoint, None).await, relay)
     }
 
     fn listen(
@@ -2813,4 +2817,214 @@ async fn idle_prompt_queues_before_manual_compaction_is_sent() {
     assert!(f.peer.states().ends_with(&["idle", "running", "idle"]));
     f.finish().await;
     relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_v1_withdraws_before_stopping_the_inherited_turn() {
+    for consumed in [false, true] {
+        let mut f = Fixture::start().await;
+        let first = f.hold().await;
+        f.peer.wait_update(|u| u["state"] == "running").await;
+        f.peer.finish().await;
+        settled("previous connection detached", async {
+            while f.server.uses(&f.id) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let (mut peer, mut relay) = Relay::uninitialized(&f.server, false).await;
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+        peer.ok(
+            "session/resume",
+            json!({"sessionId":f.id,"cwd":f.store.0,"mcpServers":[]}),
+        )
+        .await;
+        f.peer = peer;
+        let prompt = f
+            .peer
+            .send(
+                "session/prompt",
+                json!({
+                    "sessionId":f.id,"prompt":[{"type":"text","text":"queued"}]
+                }),
+            )
+            .await;
+        let queued = f.inputs("main", 2).await.pop().unwrap();
+        let session = f.session();
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == queued))
+        );
+        let archive = f
+            .peer
+            .send("session/archive", json!({"sessionId":f.id}))
+            .await;
+        let (target, release) = relay.next("session.input.withdraw").await;
+        assert_eq!(
+            target,
+            json!({"sessionId":f.id,"branchId":"main","inputId":queued})
+        );
+        let mut running = if consumed {
+            first.send(Ok(())).unwrap();
+            f.call().await
+        } else {
+            first
+        };
+        release.send(()).unwrap();
+        let (branch, release) = relay.next("session.stop").await;
+        assert!(branch.get("submissionId").is_none());
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputDeleted(d) if d.input_id == queued)),
+            !consumed
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == queued)),
+            consumed
+        );
+        if !consumed {
+            assert!(!running.is_closed());
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            f.peer.reply(prompt).await["result"]["stopReason"],
+            "cancelled"
+        );
+        assert_eq!(f.peer.reply(archive).await["result"], json!({}));
+        settled("running turn stopped", running.closed()).await;
+        assert!(f.calls.try_recv().is_err());
+        f.finish().await;
+        relay.forward.await.unwrap();
+    }
+}
+
+async fn archive_during_goal_write(command: &str, cancel: bool) {
+    let (mut f, mut native) = goal_fixture().await;
+    let mut relay = Relay::connect(&mut f).await;
+    let target = json!({"sessionId":f.id,"branchId":"main"});
+    if command == "/goal resume" {
+        let setup = f.send("/goal set Reach orbit").await;
+        f.peer.accepted(setup).await;
+        let call = f.call().await;
+        assert_ok(&native.rpc("session.goal.pause", target.clone()).await);
+        call.send(Ok(())).unwrap();
+        f.session().idle("main").await.unwrap();
+        f.peer.wait_update(|u| u["stopReason"] == "end_turn").await;
+    }
+    let first = if cancel { None } else { Some(f.hold().await) };
+    let session = f.session();
+    let before = session.sequence("main").unwrap();
+    let mut change = dim_goal::testing::hold_stage(
+        &f.id,
+        "main",
+        dim_goal::testing::Stage::Change,
+        before,
+        None,
+    );
+    let goal = f.send(command).await;
+    f.peer.accepted(goal).await;
+    assert!(settled("goal write", change.arrived()).await >= before);
+    let archive = f
+        .peer
+        .send("session/archive", json!({"sessionId":f.id}))
+        .await;
+    if cancel {
+        let empty = json!({"sessionId":f.id,"prompt":[]});
+        settled("archive rejects new prompts", async {
+            loop {
+                let id = f.peer.send("session/prompt", empty.clone()).await;
+                let reply = f.peer.reply(id).await;
+                if reply["error"]["code"] == -32002 {
+                    break;
+                }
+                assert_eq!(reply["error"]["code"], -32602, "{reply}");
+            }
+        })
+        .await;
+        f.peer
+            .notify("session/cancel", json!({"sessionId":f.id}))
+            .await;
+    }
+    tokio::select! {
+        request = relay.calls.recv() => {
+            panic!("premature stop during goal write: {:?}", request.unwrap().0)
+        },
+        () = async {
+            for _ in 0..8 {
+                f.peer.ok("session/list",json!({})).await;
+            }
+        } => {}
+    }
+    let first = match first {
+        Some(first) => first,
+        None => {
+            let mut input = target.clone();
+            input["text"] = json!("hold the turn while the goal is queued");
+            assert_ok(&native.rpc("session.submit", input).await);
+            f.call().await
+        }
+    };
+    change.release();
+    let (withdraw, release) = relay.next("session.input.withdraw").await;
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let queued = events.iter().find(|event| event.sequence > before && matches!(&event.kind,
+        EventKind::InputMessage(data) if data.mode == Some(dim_agent_types::InputMode::Queue)
+            && data.user.is_none()
+    )).unwrap();
+    assert_eq!(withdraw["inputId"], queued.id);
+    release.send(()).unwrap();
+    let (_, release) = relay.next("session.stop").await;
+    release.send(()).unwrap();
+    tokio::select! {
+        _ = f.calls.recv() => panic!("goal started a second model call"),
+        reply = f.peer.reply(archive) => assert_eq!(reply["result"],json!({}),"{reply}"),
+    }
+    assert!(first.is_closed());
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputDeleted(d) if d.input_id == queued.id))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == queued.id))
+    );
+    assert!(f.calls.try_recv().is_err());
+    assert_ok(
+        &native
+            .rpc("session.attach", json!({"sessionId":f.id}))
+            .await,
+    );
+    let goal = native.rpc("session.goal.get", target).await;
+    assert_eq!(goal["result"]["goal"]["status"]["kind"], "paused", "{goal}");
+    drop(native);
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_v2_waits_for_goal_set() {
+    archive_during_goal_write("/goal set Reach orbit", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_v2_waits_for_goal_resume() {
+    archive_during_goal_write("/goal resume", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_keeps_waiting_for_goal_set_after_cancel() {
+    archive_during_goal_write("/goal set Reach orbit", true).await;
 }

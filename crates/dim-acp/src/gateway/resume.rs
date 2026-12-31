@@ -1676,6 +1676,7 @@ fn replay_session(
         subagents: Default::default(),
         stopping: false,
         removal: None,
+        archive_check: None,
         pending_remove: None,
         recovery: None,
         chain: None,
@@ -3551,7 +3552,7 @@ impl Gateway {
                 let id = id.to_owned();
                 let rpc = self.rpc.clone();
                 self.spawn(async move {
-                    let result = Self::delete_inactive(&rpc, &id).await;
+                    let result = Self::require_inactive(&rpc, "session.delete", &id).await;
                     Work::Closed { id, stop, result }
                 });
                 return Ok(());
@@ -4104,6 +4105,7 @@ impl Gateway {
                         subagents: Default::default(),
                         stopping: false,
                         removal: None,
+                        archive_check: None,
                         pending_remove: None,
                         recovery: None,
                         chain: None,

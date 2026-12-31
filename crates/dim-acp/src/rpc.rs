@@ -229,6 +229,21 @@ struct State {
     delivery: Delivery,
 }
 
+impl State {
+    fn archive_supported(&self) -> bool {
+        [
+            "session.archive",
+            "session.archive.liveLoops",
+            "session.unarchive",
+            "session.summaries",
+            "session.branches",
+            "session.turn.get",
+        ]
+        .into_iter()
+        .all(|method| self.features.iter().any(|feature| feature == method))
+    }
+}
+
 pub(crate) fn unavailable() -> Error {
     Error::new(
         -32001,
@@ -344,6 +359,12 @@ impl Rpc {
         Ok(())
     }
 
+    pub(crate) fn archive_supported(&self) -> bool {
+        self.state
+            .read()
+            .is_ok_and(|state| state.archive_supported())
+    }
+
     pub(crate) fn supports(&self, method: &str) -> bool {
         let offered = |features: &[String]| features.iter().any(|feature| feature == method);
         matches!(
@@ -370,6 +391,11 @@ impl Rpc {
             let state = self.state.read().map_err(|_| unavailable())?;
             if !state.ready {
                 return Err(unavailable());
+            }
+            if matches!(method, "session.archive" | "session.unarchive")
+                && !state.archive_supported()
+            {
+                return Err(Error::method_not_found());
             }
             state.generation
         };
@@ -526,6 +552,7 @@ async fn drive(
                 call = calls.recv(), if pending.len() < 128 => {
                     let Some(call) = call else { break 'connection };
                     if call.generation != state.read().unwrap().generation
+                        || call.method == "session.archive" && call.reply.is_closed()
                         || call.sent.as_ref().is_some_and(oneshot::Sender::is_closed) {
                         continue;
                     }

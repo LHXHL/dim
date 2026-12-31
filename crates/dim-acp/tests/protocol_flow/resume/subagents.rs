@@ -4834,3 +4834,397 @@ async fn failed_member_recheck_waits_for_the_switch_that_aborted_replay() {
         h.finish().await;
     }
 }
+
+pub(super) async fn resume_for_archive(h: &mut Harness, c: &mut Controls, request: u64) {
+    let first = begin(h, c, request).await;
+    c.ok(&first, page(8, json!([])));
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":8,"tasks":[]}),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":8,"requests":[]}),
+    )
+    .await;
+    c.directory("main").await;
+    update(h, "replay_complete").await;
+    h.state("idle").await;
+    assert!(h.answer(request).await["result"].is_object());
+}
+
+#[tokio::test]
+async fn archive_check_cannot_stop_a_reopened_session() {
+    let (mut h, mut c) = initialized_with(Daemon::Archive(ArchiveServer::Current)).await;
+    resume_for_archive(&mut h, &mut c, 2).await;
+    let session = json!({"sessionId":"session"});
+    let clients = json!([{"sessionId":"session","attachedClients":1}]);
+    h.request(3, "session/archive", session.clone()).await;
+    let read = c.call("session.summaries").await;
+    h.request(4, "session/close", session).await;
+    c.directory("main").await;
+    for _ in 0..2 {
+        c.answer("session.summaries", clients.clone()).await;
+    }
+    c.answer("session.stop", json!({})).await;
+    c.answer("session.idle", json!({})).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":9,"requests":[]}),
+    )
+    .await;
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":9,"tasks":[]}),
+    )
+    .await;
+    c.answer("session.idle", json!({})).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.answer(4).await["result"], json!({}));
+    resume_for_archive(&mut h, &mut c, 5).await;
+    c.ok(&read, clients);
+    assert_eq!(h.answer(3).await["error"]["code"], -32001);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn archive_stops_live_loops_delegations_and_commands_before_guarded_detach() {
+    archive_during_loop_start(false).await;
+}
+
+#[tokio::test]
+async fn archive_keeps_waiting_for_loop_start_after_cancel() {
+    archive_during_loop_start(true).await;
+}
+
+async fn archive_during_loop_start(cancel: bool) {
+    for other_attached in [false, true] {
+        let (mut h, mut c) = initialized_with(Daemon::Archive(ArchiveServer::Current)).await;
+        resume_for_archive(&mut h, &mut c, 2).await;
+        let session = json!({"sessionId":"session"});
+        let clients = |count| json!([{"sessionId":"session","attachedClients":count}]);
+        h.unkeyed(10, "/loop 5m check again").await;
+        let start = c.call("session.loop.start").await;
+        assert!(h.answer(10).await["result"].is_object());
+        h.state("running").await;
+        h.request(3, "session/archive", session.clone()).await;
+        c.answer("session.summaries", clients(1)).await;
+        if cancel {
+            for id in 20.. {
+                h.request(
+                    id,
+                    "session/prompt",
+                    json!({"sessionId":"session","prompt":[]}),
+                )
+                .await;
+                let response = h.answer(id).await;
+                if response["error"]["code"] == -32002 {
+                    break;
+                }
+                assert_eq!(response["error"]["code"], -32602, "{response}");
+            }
+            h.cancel().await;
+        }
+        for request in [11, 12] {
+            h.request(request, "session/list", json!({})).await;
+            c.answer("session.summaries", json!([])).await;
+            assert!(h.answer(request).await["result"].is_object());
+        }
+        c.ok(
+            &start,
+            json!({"loop":{"loopId":"running","state":"running","round":1}}),
+        );
+        c.directory("main").await;
+        for _ in 0..2 {
+            c.answer("session.summaries", clients(1)).await;
+        }
+        let list = c.call("session.loop.list").await;
+        assert_eq!(
+            list["params"],
+            json!({"sessionId":"session","branchId":"main"})
+        );
+        let loops = ["running", "stopped", "waiting", "expired"]
+            .map(|state| json!({"loopId":state,"state":state,"round":1}));
+        c.ok(&list, json!({"loops":loops}));
+        for id in ["running", "waiting"] {
+            let stop = c.call("session.loop.stop").await;
+            assert_eq!(stop["params"], json!({"sessionId":"session","loopId":id}));
+            c.ok(&stop, json!({}));
+        }
+        let target = json!({"sessionId":"session","branchId":"main"});
+        let read = c.call("session.input.pending").await;
+        assert_eq!(read["params"], target);
+        c.ok(
+            &read,
+            json!({"branchId":"main","through":12,"next":"more","inputs":[
+                {"inputId":"report","mode":"steer","sequence":8,"applied":false},
+                {"inputId":"record","mode":"append","sequence":9,"applied":false},
+                {"inputId":"released","mode":"queue","sequence":10,"applied":true}
+            ]}),
+        );
+        let page = c.call("session.input.pending").await;
+        assert_eq!(page["params"]["through"], 12);
+        assert_eq!(page["params"]["after"], "more");
+        c.ok(
+            &page,
+            json!({"branchId":"main","through":12,"inputs":[
+                {"inputId":"queued","mode":"queue","sequence":11,"applied":false},
+                {"inputId":"other","mode":"queue","sequence":12,"applied":false}
+            ]}),
+        );
+        let requests = json!([pending_delegation("request", 8, None, Some("member"))]);
+        for pass in 0..3 {
+            if pass > 0 {
+                c.directory("main").await;
+                c.answer("session.loop.list", json!({"loops":[]})).await;
+                let check = c.call("session.input.pending").await;
+                assert_eq!(check["params"], target);
+                let inputs = if pass == 1 {
+                    json!([{"inputId":"late","mode":"queue","sequence":15,"applied":false}])
+                } else {
+                    json!([])
+                };
+                c.ok(
+                    &check,
+                    json!({"branchId":"main","through":17,"inputs":inputs}),
+                );
+            }
+            for (input, sequence) in [("queued", 13), ("other", 14), ("late", 16)] {
+                if pass != usize::from(input == "late") {
+                    continue;
+                }
+                let withdraw = c.call("session.input.withdraw").await;
+                assert_eq!(
+                    withdraw["params"],
+                    json!({"sessionId":"session","branchId":"main","inputId":input})
+                );
+                c.ok(&withdraw, json!({"status":"deleted","sequence":sequence}));
+            }
+            let turn = (pass == 1).then(|| json!({"turnId":"new","sequence":16,"ended":false}));
+            c.answer(
+                "session.turn.get",
+                json!({"branchId":"main","through":17,"turn":turn}),
+            )
+            .await;
+            if pass < 2 {
+                let stop = c.call("session.stop").await;
+                assert_eq!(stop["params"], target);
+                c.ok(&stop, json!({}));
+            }
+            let pending = if pass < 2 {
+                requests.clone()
+            } else {
+                json!([])
+            };
+            c.answer(
+                "session.collaboration.pending",
+                json!({"branchId":"main","through":17,"requests":pending}),
+            )
+            .await;
+            if pass == 0 {
+                let cancel = c.call("session.collaboration.cancel").await;
+                assert_eq!(cancel["params"]["memberSessionId"], "member");
+                c.ok(&cancel, json!({}));
+            }
+            let tasks = if pass < 2 {
+                tasks("main", 17)
+            } else {
+                json!({"branchId":"main","through":17,"tasks":[]})
+            };
+            c.answer("session.exec.pending", tasks).await;
+            if pass == 0 {
+                let stop = c.call("session.exec.stop").await;
+                assert_eq!(stop["params"]["taskId"], "task");
+                c.ok(&stop, json!({}));
+            }
+        }
+        assert_eq!(c.next_method().await, "session.detach");
+        let write = c.call("session.archive").await;
+        assert_eq!(
+            write["params"],
+            json!({"sessionId":"session","requireInactive":true})
+        );
+        c.reject(&write, "session_active");
+        c.answer("session.summaries", clients(usize::from(other_attached)))
+            .await;
+        if other_attached {
+            assert_eq!(h.answer(3).await["error"]["code"], -32001);
+            h.request(4, "session/archive", session).await;
+            c.answer("session.summaries", clients(0)).await;
+        }
+        let retry = c.call("session.archive").await;
+        assert_eq!(retry["params"], write["params"]);
+        c.ok(&retry, json!({"sessionId":"session","archivedAt":1}));
+        assert_eq!(
+            h.answer(if other_attached { 4 } else { 3 }).await["result"],
+            json!({})
+        );
+        h.request(13, "session/list", json!({})).await;
+        c.answer("session.summaries", json!([])).await;
+        assert!(h.answer(13).await["result"].is_object());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn archive_timeout_prevents_a_late_detach_from_reversing_unarchive() {
+    let (mut h, mut c) = initialized_with(Daemon::Archive(ArchiveServer::HoldDetach)).await;
+    resume_for_archive(&mut h, &mut c, 2).await;
+    let session = json!({"sessionId":"session"});
+    let clients = json!([{"sessionId":"session","attachedClients":1}]);
+    h.request(3, "session/archive", session.clone()).await;
+    c.answer("session.summaries", clients.clone()).await;
+    c.directory("main").await;
+    for _ in 0..2 {
+        c.answer("session.summaries", clients.clone()).await;
+    }
+    c.answer("session.loop.list", json!({"loops":[]})).await;
+    let empty = json!({"branchId":"main","through":9,"inputs":[]});
+    c.answer("session.input.pending", empty).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":9,"turn":null}),
+    )
+    .await;
+    c.answer("session.stop", json!({})).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":9,"requests":[]}),
+    )
+    .await;
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":9,"tasks":[]}),
+    )
+    .await;
+    let detach = c.call("session.detach").await;
+    advance_close_clock(&mut h, &mut c, 31).await;
+    let error = h.answer(3).await;
+    assert_eq!(error["error"]["code"], -32001);
+    assert_eq!(error["error"]["message"], "Session close timed out");
+    h.request(4, "session/unarchive", session).await;
+    c.answer("session.summaries", clients).await;
+    c.answer("session.unarchive", json!({})).await;
+    assert_eq!(h.answer(4).await["result"], json!({}));
+    c.ok(&detach, json!({}));
+    for id in [5, 6] {
+        h.request(id, "session/list", json!({})).await;
+        c.answer("session.summaries", json!([])).await;
+        assert!(h.answer(id).await["result"].is_object());
+    }
+    resume_for_archive(&mut h, &mut c, 7).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn archive_requires_live_loop_protection_on_every_connection() {
+    for v2 in [false, true] {
+        for reconnect in [false, true] {
+            let daemon = Daemon::Archive(if reconnect {
+                ArchiveServer::Current
+            } else {
+                ArchiveServer::Legacy
+            });
+            let (mut h, mut c) = start_with(daemon, v2, 64 * 1024, String::new()).await;
+            let session = if v2 {
+                let init = h
+                    .initialize(
+                        1,
+                        json!({"protocolVersion":2,"info":{"name":"client","version":"1"}}),
+                    )
+                    .await;
+                init["result"]["capabilities"]["session"].clone()
+            } else {
+                let init = h
+                    .initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+                    .await;
+                init["result"]["agentCapabilities"]["sessionCapabilities"].clone()
+            };
+            assert!(session.is_object());
+            if reconnect {
+                assert_eq!(session["archive"], json!({}));
+                c.frames.send(json!("legacy")).unwrap();
+                assert_eq!(c.next_method().await, "reconnected");
+                loop {
+                    h.request(2, "session/list", json!({})).await;
+                    tokio::select! {
+                        frame = c.call("session.summaries") => {
+                            c.ok(&frame, json!([]));
+                            assert!(h.answer(2).await["result"].is_object());
+                            break;
+                        }
+                        frame = h.answer(2) => assert_eq!(frame["error"]["data"]["code"], "daemon_unavailable", "{frame}"),
+                    }
+                }
+            } else {
+                assert!(session.get("archive").is_none(), "{session}");
+            }
+            for (id, method) in [(3, "session/archive"), (4, "session/unarchive")] {
+                h.request(id, method, json!({"sessionId":"session"})).await;
+                tokio::select! {
+                    response = h.answer(id) => assert_eq!(response["error"]["code"], -32601, "{response}"),
+                    request = c.native.recv() => panic!("unsupported archive request: {request:?}"),
+                }
+            }
+            h.request(5, "session/list", json!({"archived":"include"}))
+                .await;
+            assert_eq!(h.answer(5).await["error"]["code"], -32602);
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn archive_times_out_if_a_cancelled_member_never_finishes() {
+    let (mut h, mut c) = initialized_with(Daemon::Archive(ArchiveServer::Current)).await;
+    resume_for_archive(&mut h, &mut c, 2).await;
+    let clients = json!([{"sessionId":"session","attachedClients":1}]);
+    h.request(3, "session/archive", json!({"sessionId":"session"}))
+        .await;
+    c.answer("session.summaries", clients.clone()).await;
+    for first in [true, false] {
+        c.directory("main").await;
+        if first {
+            for _ in 0..2 {
+                c.answer("session.summaries", clients.clone()).await;
+            }
+        }
+        c.answer("session.loop.list", json!({"loops":[]})).await;
+        c.answer(
+            "session.input.pending",
+            json!({"branchId":"main","through":9,"inputs":[]}),
+        )
+        .await;
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":9,"turn":null}),
+        )
+        .await;
+        if first {
+            c.answer("session.stop", json!({})).await;
+        }
+        c.answer(
+            "session.collaboration.pending",
+            json!({"branchId":"main","through":9,
+          "requests":[pending_delegation("request",8,None,Some("member"))]}),
+        )
+        .await;
+        if first {
+            c.answer("session.collaboration.cancel", json!({})).await;
+        }
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"main","through":9,"tasks":[]}),
+        )
+        .await;
+    }
+    advance_close_clock(&mut h, &mut c, 30).await;
+    let error = h.answer(3).await;
+    assert_eq!(error["error"]["code"], -32001);
+    assert_eq!(error["error"]["message"], "Session close timed out");
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert!(h.answer(4).await["result"].is_object());
+    h.finish().await;
+}

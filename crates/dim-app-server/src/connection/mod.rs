@@ -1093,6 +1093,7 @@ impl Connection {
                                                 "session.create",
                                                 "session.delete",
                                                 "session.archive",
+                                                "session.archive.liveLoops",
                                                 "session.unarchive",
                                                 "agent.get",
                                                 "agent.update",

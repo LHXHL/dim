@@ -260,9 +260,18 @@ struct Loop {
     prompt: String,
 }
 #[derive(Deserialize)]
-struct LoopList {
+pub(crate) struct LoopList {
     loops: Vec<Loop>,
 }
+impl LoopList {
+    pub(crate) fn live_ids(&self) -> impl Iterator<Item = &str> {
+        self.loops
+            .iter()
+            .filter(|record| matches!(record.state.as_str(), "waiting" | "running"))
+            .map(|record| record.loop_id.as_str())
+    }
+}
+
 fn loop_report(loops: &[Loop]) -> String {
     if loops.is_empty() {
         return "No loop on main.".into();
@@ -316,11 +325,7 @@ async fn loops(
             return Ok(format!("{LOOP_USAGE}\n{}", loop_report(&listed.loops)));
         }
         let target = if rest.is_empty() {
-            let live: Vec<_> = listed
-                .loops
-                .iter()
-                .filter(|record| matches!(record.state.as_str(), "waiting" | "running"))
-                .collect();
+            let live: Vec<_> = listed.live_ids().collect();
             if live.is_empty() {
                 return Ok("No live loop on main.".into());
             }
@@ -330,7 +335,7 @@ async fn loops(
                     loop_report(&listed.loops)
                 ));
             }
-            &live[0].loop_id
+            live[0]
         } else {
             let Some(record) = listed.loops.iter().find(|record| record.loop_id == rest) else {
                 return Ok(format!(

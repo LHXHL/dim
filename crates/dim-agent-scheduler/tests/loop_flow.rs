@@ -2221,3 +2221,67 @@ async fn loop_list_rejects_invalid_cursors_and_out_of_range_limits() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_loop_blocks_inactive_archive() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut admin = connect(&server).await;
+    let opened = admin
+        .rpc(
+            "session.create",
+            json!({"cwd":home.path(),"origin":"acp","interactive":true}),
+        )
+        .await
+        .unwrap();
+    let sid = opened["sessionId"].as_str().unwrap();
+    let started = admin
+        .rpc(
+            "session.loop.start",
+            json!({
+                "sessionId":sid,"branchId":"main","prompt":"poll the build","everySeconds":3600
+            }),
+        )
+        .await
+        .unwrap();
+    wait_for("next round scheduled", || {
+        stored_loops(home.path())
+            .first()
+            .is_some_and(|record| record["round"] == 2)
+    })
+    .await;
+    let target = json!({"sessionId":sid,"branchId":"main"});
+    admin.rpc("session.idle", target.clone()).await.unwrap();
+    drop(admin);
+    wait_for("detached", || server.uses(sid) == 0).await;
+    let mut other = connect(&server).await;
+    let guard = json!({"sessionId":sid,"requireInactive":true});
+    let error = other
+        .rpc("session.archive", guard.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&error), Some("session_active"));
+    let rows = other
+        .rpc("session.summaries", json!({"archived":"only"}))
+        .await
+        .unwrap();
+    assert_eq!(rows, json!([]));
+    let before = model.count();
+    dim_agent_scheduler::testing::clock(home.path()).advance(jiff::SignedDuration::from_secs(3610));
+    dim_agent_scheduler::testing::step(home.path(), 1).await;
+    wait_for("second round", || model.count() > before).await;
+    assert_eq!(loop_rounds(&history(&mut other, sid).await).len(), 2);
+    other
+        .rpc(
+            "session.loop.stop",
+            json!({"sessionId":sid,"loopId":started["loop"]["loopId"]}),
+        )
+        .await
+        .unwrap();
+    other.rpc("session.idle", target).await.unwrap();
+    assert!(other.rpc("session.archive", guard).await.unwrap()["archivedAt"].is_number());
+    drop(other);
+    server.shutdown();
+    server.join().await.unwrap();
+}

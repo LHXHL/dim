@@ -103,6 +103,8 @@ pub(crate) enum Work {
         reply: Responder,
         result: Result<Value, Error>,
     },
+    ArchiveChecked(String, u64, Responder, Result<Option<usize>, Error>),
+    ArchiveChanged(String, Responder, bool, Result<Value, Error>),
     CloseDeadline(String, tokio::time::Instant),
     Closed {
         id: String,
@@ -243,6 +245,7 @@ pub(crate) struct SessionInfo {
     cwd: String,
     title: Option<String>,
     updated_at: Option<u64>,
+    archived_at: Option<u64>,
     branches: Option<BranchSummary>,
 }
 
@@ -544,6 +547,7 @@ struct Prompt {
     recovered: bool,
     terminal: Option<PromptResult>,
     uploading: CancellationToken,
+    submitted: CancellationToken,
     cancel_uncertain: bool,
     applied: HashMap<String, goal::Input>,
     consumed: HashMap<String, String>,
@@ -762,6 +766,7 @@ struct Command {
     id: uuid::Uuid,
     reply: Responder,
     compact: bool,
+    finished: CancellationToken,
     cancelled: CancellationToken,
 }
 #[derive(Default)]
@@ -802,6 +807,7 @@ struct Session {
     subagents: crate::lody::Subagents,
     stopping: bool,
     removal: Option<Removal>,
+    archive_check: Option<u64>,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
     chain: Option<(Arc<LoadedHistory>, ShownTools)>,
@@ -1199,6 +1205,10 @@ impl Gateway {
         session.title = rpc
             .supports("session.rename")
             .then(v2::SessionTitleCapabilities::new);
+        session.archive = self
+            .rpc
+            .archive_supported()
+            .then(v2::SessionArchiveCapabilities::new);
         session.delete = rpc
             .supports("session.delete")
             .then(v2::SessionDeleteCapabilities::new);
@@ -1255,6 +1265,11 @@ impl Gateway {
                     .list(acp::SessionListCapabilities::default())
                     .close(acp::SessionCloseCapabilities::default())
                     .fork(fork.then(acp::SessionForkCapabilities::default))
+                    .archive(
+                        self.rpc
+                            .archive_supported()
+                            .then(acp::SessionArchiveCapabilities::new),
+                    )
                     .delete(
                         self.rpc
                             .supports("session.delete")
@@ -1993,6 +2008,8 @@ impl Gateway {
                 | "session/fork"
                 | "session/list"
                 | "session/close"
+                | "session/archive"
+                | "session/unarchive"
                 | "session/delete"
                 | "session/set_config_option" => crate::lody::Controls::default(),
                 _ => return reply.respond_with_error(Error::method_not_found()),
@@ -2315,6 +2332,9 @@ impl Gateway {
                     return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
                 }
                 let cwd = cwd.to_string_lossy().into_owned();
+                if self.closing.contains_key(&id) {
+                    return reply.respond_with_error(busy());
+                }
                 match self.sessions.get_mut(&id) {
                     Some(Slot::Loading(loading)) => {
                         if loading.cwd != cwd {
@@ -2334,6 +2354,7 @@ impl Gateway {
                         if session.prompt.is_some()
                             || session.command.is_some()
                             || session.removal.is_some()
+                            || session.archive_check.is_some()
                             || session.stopping
                             || session.configuring
                         {
@@ -2508,7 +2529,9 @@ impl Gateway {
                     let conversation = session.projection.branch.clone();
                     let command_id = uuid::Uuid::new_v4();
                     let cancelled = CancellationToken::new();
+                    let finished = CancellationToken::new();
                     session.command = Some(Command {
+                        finished: finished.clone(),
                         id: command_id,
                         reply,
                         compact: name == "compact"
@@ -2517,6 +2540,7 @@ impl Gateway {
                         cancelled: cancelled.clone(),
                     });
                     self.spawn(async move {
+                        let _finished = finished.drop_guard();
                         let result = crate::commands::run(
                             &rpc,
                             &id,
@@ -2559,7 +2583,9 @@ impl Gateway {
                     .map(|method| method.provider.clone())
                     .collect();
                 let uploading = CancellationToken::new();
+                let submitted = CancellationToken::new();
                 session.prompt = Some(Prompt {
+                    submitted: submitted.clone(),
                     generation: rpc.generation(),
                     goal: controls
                         .goal
@@ -2586,6 +2612,7 @@ impl Gateway {
                 let conversation = session.projection.branch.clone();
                 let mcp = self.mcp.clone();
                 self.spawn(async move {
+                    let _submitted = submitted.drop_guard();
                     let mut sent = false;
                     let result = async {
                         if controls.goal.as_ref().is_none_or(|c| c.action.driving()) {
@@ -2634,6 +2661,50 @@ impl Gateway {
                     Work::Submitted { id, submission, result,sent }
                 });
             }
+            "session/archive" | "session/unarchive" if self.rpc.archive_supported() => {
+                let archive = request.method == "session/archive";
+                let id = match (v2, archive) {
+                    (true, true) => read!(v2::ArchiveSessionRequest).session_id.to_string(),
+                    (true, false) => read!(v2::UnarchiveSessionRequest).session_id.to_string(),
+                    (false, true) => read!(acp::ArchiveSessionRequest).session_id.to_string(),
+                    (false, false) => read!(acp::UnarchiveSessionRequest).session_id.to_string(),
+                };
+                if self.is_child_session(&id) {
+                    return reply.respond_with_error(Error::invalid_params());
+                }
+                if archive && let Some(slot) = self.sessions.get_mut(&id) {
+                    let Slot::Ready(session) = slot else {
+                        return reply.respond_with_error(busy());
+                    };
+                    if session.removal.is_some() || session.archive_check.is_some() {
+                        return reply.respond_with_error(busy());
+                    }
+                    self.next_preparation += 1;
+                    let check = self.next_preparation;
+                    session.archive_check = Some(check);
+                    self.spawn(async move {
+                        let clients = close::archive_clients(&rpc, &id).await;
+                        Work::ArchiveChecked(id, check, reply, clients)
+                    });
+                } else {
+                    self.spawn(async move {
+                        let result = async {
+                            close::archive_clients(&rpc, &id).await?;
+                            if archive {
+                                Self::require_inactive(&rpc, "session.archive", &id).await
+                            } else {
+                                rpc.call(
+                                    "session.unarchive",
+                                    encode_native(SessionId { session_id: &id })?,
+                                )
+                                .await
+                            }
+                        }
+                        .await;
+                        Work::ArchiveChanged(id, reply, archive, result)
+                    });
+                }
+            }
             "session/close" | "session/delete" => {
                 let id = match (v2, request.method.as_str()) {
                     (true, "session/close") => {
@@ -2670,28 +2741,8 @@ impl Gateway {
                         }
                         return Ok(());
                     }
-                    if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                        if session.configuring {
-                            return reply.respond_with_error(busy());
-                        }
-                        if let Some(idle) = session.stop_waiting_for_images() {
-                            session.send_update(&self.cx, &self.outbox, &id, idle)?;
-                        }
-                        session.removal = Some(Removal::Requested);
-                        session.v2.close(&session.projection);
-                        for (queued, reply) in session.v2.after_fork.drain(..) {
-                            let error = if reply.cancellation().is_cancelled() {
-                                Error::request_cancelled()
-                            } else if method == "session.delete" {
-                                v2::Error::session_not_found(id.clone()).into()
-                            } else if queued.method == "session/resume" {
-                                Error::request_cancelled()
-                            } else {
-                                busy()
-                            };
-                            reply.respond_with_error(error)?;
-                        }
-                        self.withdraw_interactions(&id);
+                    if matches!(self.sessions.get(&id), Some(Slot::Ready(_))) {
+                        return self.close_open(id, method, reply);
                     }
                     if let Some(pending) = self.resumes.get(&id) {
                         pending.interrupt();
@@ -2706,13 +2757,15 @@ impl Gateway {
                 }
                 if method == "session.delete" && !self.sessions.contains_key(&id) {
                     self.spawn(async move {
-                        let result = Self::delete_inactive(&rpc, &id).await.and_then(|result| {
-                            if !v2 && result["deleted"] == false {
-                                Err(crate::protocol::session_not_found(id.clone()))
-                            } else {
-                                Ok(result)
-                            }
-                        });
+                        let result = Self::require_inactive(&rpc, "session.delete", &id)
+                            .await
+                            .and_then(|result| {
+                                if !v2 && result["deleted"] == false {
+                                    Err(crate::protocol::session_not_found(id.clone()))
+                                } else {
+                                    Ok(result)
+                                }
+                            });
                         Work::Removed {
                             id,
                             method,
@@ -2883,29 +2936,53 @@ impl Gateway {
                 });
             }
             "session/list" if self.rpc.supports("session.list") => {
-                let (cwd, invalid) = if v2 {
+                let (cwd, invalid, archived) = if v2 {
                     let args = read!(v2::ListSessionsRequest);
                     (
                         args.cwd.map(v2::AbsolutePath::into_inner),
                         args.cursor.is_some(),
+                        match args.archived {
+                            None => None,
+                            Some(v2::SessionArchiveFilter::Exclude) => Some("exclude"),
+                            Some(v2::SessionArchiveFilter::Include) => Some("include"),
+                            Some(v2::SessionArchiveFilter::Only) => Some("only"),
+                            _ => return reply.respond_with_error(Error::invalid_params()),
+                        },
                     )
                 } else {
                     let args = read!(acp::ListSessionsRequest);
                     (
                         args.cwd,
                         args.cursor.is_some_and(|cursor| !cursor.is_empty()),
+                        match args.archived {
+                            None => None,
+                            Some(acp::SessionArchiveFilter::Exclude) => Some("exclude"),
+                            Some(acp::SessionArchiveFilter::Include) => Some("include"),
+                            Some(acp::SessionArchiveFilter::Only) => Some("only"),
+                            _ => return reply.respond_with_error(Error::invalid_params()),
+                        },
                     )
                 };
-                if invalid || v2 && cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+                if invalid
+                    || archived.is_some() && !self.rpc.archive_supported()
+                    || v2 && cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute())
+                {
                     return reply.respond_with_error(Error::invalid_params());
                 }
-                let agent = self.agent_id.clone();
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Filter {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    agent_id: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    archived: Option<&'static str>,
+                }
+                let args = encode_native(Filter {
+                    agent_id: self.agent_id.clone(),
+                    archived,
+                })?;
                 self.spawn(async move {
                     let result = async {
-                        let mut args = json!({});
-                        if let Some(agent) = agent {
-                            args["agentId"] = json!(agent);
-                        }
                         let method = if rpc.supports("session.summaries") {
                             "session.summaries"
                         } else {
@@ -3207,6 +3284,13 @@ impl Gateway {
     }
 
     fn cancel_input(&mut self, id: String) {
+        if self
+            .closing
+            .get(&id)
+            .is_some_and(|close| close.method == "session.archive")
+        {
+            return;
+        }
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -3338,6 +3422,8 @@ impl Gateway {
                 | Work::Goal(_, _, reply, _)
                 | Work::Providers { reply, .. }
                 | Work::Response { reply, .. }
+                | Work::ArchiveChecked(_, _, reply, _)
+                | Work::ArchiveChanged(_, reply, _, _)
                 | Work::Listed { reply, .. }
                 | Work::History { reply, .. }
                 | Work::Removed { reply, .. }
@@ -3771,6 +3857,7 @@ impl Gateway {
                             title_revision: None,
                             stopping: false,
                             removal: None,
+                            archive_check: None,
                             pending_remove: None,
                             recovery: None,
                             chain: None,
@@ -4202,6 +4289,30 @@ impl Gateway {
                 self.remove(&id);
                 self.questions(&id);
             }
+            Work::ArchiveChanged(id, reply, archive, result) => {
+                return match result {
+                    Err(error) => reply.respond_with_error(self.archive_error(id, error)),
+                    Ok(_) => self.archive_reply(reply, archive),
+                };
+            }
+            Work::ArchiveChecked(id, check, reply, clients) => {
+                let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    return reply.respond_with_error(busy());
+                };
+                if session.archive_check != Some(check) {
+                    return reply.respond_with_error(busy());
+                }
+                session.archive_check = None;
+                return match clients {
+                    Ok(Some(1))
+                        if !self.closing.contains_key(&id) && !self.resumes.contains_key(&id) =>
+                    {
+                        self.close_open(id, "session.archive", reply)
+                    }
+                    Ok(_) => reply.respond_with_error(busy()),
+                    Err(e) => reply.respond_with_error(e),
+                };
+            }
             Work::CloseDeadline(id, deadline) => {
                 let Some(close) = self.closing.get_mut(&id) else {
                     return Ok(());
@@ -4215,7 +4326,7 @@ impl Gateway {
                     close.queued.take().unwrap().1.respond_with_error(busy())?;
                 }
                 if close.deadline == deadline {
-                    if close.stage == CloseStage::Sent && close.method == "session.close" {
+                    if close.stage == CloseStage::Sent && close.method != "session.delete" {
                         for reply in close.replies.drain(..) {
                             reply.respond_with_error(error.clone())?;
                         }
@@ -4241,12 +4352,36 @@ impl Gateway {
                 }
                 if let Some(close) = self.closing.get_mut(&id) {
                     close.stage = CloseStage::Acknowledged;
-                    if close.method == "session.close" && result.is_ok() {
+                    if close.method != "session.delete"
+                        && result.is_ok()
+                        && self.sessions.contains_key(&id)
+                    {
+                        let archive =
+                            close.method == "session.archive" && !close.replies.is_empty();
+                        let deadline = close.deadline;
                         self.release_interactions(&id);
+                        let v2 = self.protocol == ProtocolVersion::V2;
                         if let Some(Slot::Ready(mut s)) = self.sessions.remove(&id) {
-                            for update in s.closed_v2(&id)? {
-                                self.update_v2(&id, update)?;
+                            if v2 {
+                                for update in s.closed_v2(&id)? {
+                                    self.update_v2(&id, update)?;
+                                }
+                            } else {
+                                s.cancel_pending(None)?;
                             }
+                        }
+                        if archive {
+                            let rpc = self.rpc.clone();
+                            self.spawn(async move {
+                                let result = tokio::select! {
+                                    biased;
+                                    () = stop.cancelled() => Err(busy()),
+                                    () = tokio::time::sleep_until(deadline) => Err(Error::new(-32001, "Session close timed out")),
+                                    result = close::archive_detached(&rpc, &id) => result,
+                                };
+                                Work::Closed { id, stop, result }
+                            });
+                            return Ok(());
                         }
                     }
                     if result.is_err() || !self.sessions.contains_key(&id) {
@@ -4777,6 +4912,7 @@ impl Gateway {
                 Ok(sessions) => {
                     let mut v1_list = Vec::new();
                     let mut v2_list = Vec::new();
+                    let archive = self.rpc.archive_supported();
                     for row in sessions {
                         let updated_at = row
                             .updated_at
@@ -4793,12 +4929,14 @@ impl Gateway {
                             v2_list.push(
                                 v2::SessionInfo::new(row.session_id, row.cwd)
                                     .title(row.title)
+                                    .archived(archive.then_some(row.archived_at.is_some()))
                                     .updated_at(updated_at),
                             );
                         } else {
                             v1_list.push(
                                 acp::SessionInfo::new(row.session_id, row.cwd)
                                     .title(row.title)
+                                    .archived(archive.then_some(row.archived_at.is_some()))
                                     .updated_at(updated_at),
                             );
                         }
@@ -4814,21 +4952,96 @@ impl Gateway {
         Ok(())
     }
 
-    async fn delete_inactive(rpc: &Rpc, id: &str) -> Result<Value, Error> {
+    fn archive_error(&self, id: String, error: Error) -> Error {
+        match error
+            .data
+            .as_ref()
+            .and_then(|d| d["nativeAppError"].as_str())
+        {
+            Some("session_not_found") => self.missing(id),
+            Some("session_invalid_input") => Error::invalid_params(),
+            _ => error,
+        }
+    }
+
+    fn archive_reply(&self, reply: Responder, archive: bool) -> Result<(), Error> {
+        match (self.protocol == ProtocolVersion::V2, archive) {
+            (true, true) => reply.respond(v2::ArchiveSessionResponse::new()),
+            (false, true) => reply.respond(acp::ArchiveSessionResponse::new()),
+            (true, false) => reply.respond(v2::UnarchiveSessionResponse::new()),
+            (false, false) => reply.respond(acp::UnarchiveSessionResponse::new()),
+        }
+    }
+
+    async fn require_inactive(rpc: &Rpc, method: &'static str, id: &str) -> Result<Value, Error> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
-        struct Delete<'a> {
+        struct Inactive<'a> {
             session_id: &'a str,
             require_inactive: bool,
         }
         rpc.call(
-            "session.delete",
-            encode_native(Delete {
+            method,
+            encode_native(Inactive {
                 session_id: id,
                 require_inactive: true,
             })?,
         )
         .await
+    }
+
+    fn close_open(
+        &mut self,
+        id: String,
+        method: &'static str,
+        reply: Responder,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+            return reply.respond_with_error(busy());
+        };
+        if session.configuring || session.removal.is_some() || session.stopping {
+            return reply.respond_with_error(busy());
+        }
+        session.removal = Some(Removal::Requested);
+        if self.protocol == ProtocolVersion::V2 {
+            if let Some(idle) = session.stop_waiting_for_images() {
+                session.send_update(&self.cx, &self.outbox, &id, idle)?;
+            }
+            session
+                .v2
+                .close(&session.projection, method == "session.archive");
+            for (queued, reply) in session.v2.after_fork.drain(..) {
+                let error = if reply.cancellation().is_cancelled() {
+                    Error::request_cancelled()
+                } else if method == "session.delete" {
+                    v2::Error::session_not_found(id.clone()).into()
+                } else if queued.method == "session/resume" {
+                    Error::request_cancelled()
+                } else {
+                    busy()
+                };
+                reply.respond_with_error(error)?;
+            }
+        } else {
+            if let Some(prompt) = &mut session.prompt {
+                prompt.cancelled = true;
+                prompt.uploading.cancel();
+            }
+            if let Some(command) = &session.command {
+                command.cancelled.cancel();
+            }
+        }
+        self.withdraw_interactions(&id);
+        if let Some(pending) = self.resumes.get(&id) {
+            pending.interrupt();
+        }
+        self.start_closing(&id, method, vec![reply]);
+        if self.protocol == ProtocolVersion::V2 {
+            self.drive_v2(id)
+        } else {
+            self.closing.get_mut(&id).unwrap().stage = CloseStage::Sent;
+            self.shutdown_session(id)
+        }
     }
 
     fn start_closing(&mut self, id: &str, method: &'static str, replies: Vec<Responder>) {
@@ -4862,7 +5075,9 @@ impl Gateway {
             if std::mem::take(&mut session.v2.switch_pending) && result.is_err() {
                 session.v2.switching.get_or_insert_default().refresh = true;
                 self.begin_switch(id.to_owned(), None);
-            } else if let Some(update) = session.reopen_v2() {
+            } else if self.protocol == ProtocolVersion::V2
+                && let Some(update) = session.reopen_v2()
+            {
                 self.update_v2(id, update)?;
             }
         }
@@ -4873,7 +5088,12 @@ impl Gateway {
             }
             for reply in close.replies {
                 match &result {
+                    Err(error) if close.method == "session.archive" => reply
+                        .respond_with_error(self.archive_error(id.to_owned(), error.clone()))?,
                     Err(error) => reply.respond_with_error(error.clone())?,
+                    Ok(()) if close.method == "session.archive" => {
+                        self.archive_reply(reply, true)?
+                    }
                     Ok(()) if close.method == "session.close" => {
                         reply.respond(v2::CloseSessionResponse::new())?
                     }
@@ -4937,13 +5157,14 @@ impl Gateway {
         }
         if let Some(close) = self.closing.get_mut(&id) {
             match close.stage {
+                _ if close.method == "session.archive" => self.finish_close(&id, Err(busy()))?,
                 CloseStage::Sent if close.method == "session.delete" => {}
                 CloseStage::Waiting if close.method == "session.delete" => {
                     close.stage = CloseStage::Sent;
                     let stop = close.stop.token().clone();
                     let rpc = self.rpc.clone();
                     self.spawn(async move {
-                        let result = Self::delete_inactive(&rpc, &id).await;
+                        let result = Self::require_inactive(&rpc, "session.delete", &id).await;
                         Work::Closed { id, stop, result }
                     });
                 }
@@ -5405,6 +5626,7 @@ impl Gateway {
                     session.send_update(&self.cx, &self.outbox, &id, update)?;
                 }
             }
+            session.archive_check = None;
             session.stopping = false;
             if self.protocol == ProtocolVersion::V2
                 && session.removal.is_some()

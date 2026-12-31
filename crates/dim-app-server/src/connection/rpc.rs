@@ -874,6 +874,12 @@ impl RpcService {
                         }
                     };
                     record.attached_clients = connection.hub.attached_clients(&record.session_id);
+                    if connection.protocol_version() >= 3
+                        && let crate::agents::MemberLineage::LocalParent(parent) =
+                            self.index.directory.lineage(&record.session_id)
+                    {
+                        record.parent_session_id = Some(parent);
+                    }
                     record.archived_at = self.index.archived_at_in_memory(&record.session_id);
                     match archived.unwrap_or_default() {
                         ArchivedFilter::Exclude if record.archived_at.is_some() => continue,
@@ -1105,6 +1111,9 @@ impl RpcService {
                         Ok(crate::agents::ArchiveOutcome::InUse(reason)) => {
                             Err(RpcError::app(-32000, "session_active", reason))
                         }
+                        Ok(crate::agents::ArchiveOutcome::LoopReadFailed(code)) => Err(
+                            RpcError::service(code, "Could not read Session loop records"),
+                        ),
                         Ok(crate::agents::ArchiveOutcome::NotFound) => Err(RpcError::app(
                             -32000,
                             "session_not_found",

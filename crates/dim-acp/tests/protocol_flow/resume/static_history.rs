@@ -1220,3 +1220,50 @@ async fn generated_sessions_allow_unrelated_reads_and_opens() {
         }
     }
 }
+
+#[tokio::test]
+async fn archive_leaves_a_detached_history_read_running() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = history_client(v2, Daemon::Archive(ArchiveServer::Current)).await;
+        let session = json!({"sessionId":"session"});
+        h.request(2, READ, session.clone()).await;
+        let pending = c.call(STATIC).await;
+        h.request(3, "session/archive", session.clone()).await;
+        c.answer(
+            "session.summaries",
+            json!([{"sessionId":"session","attachedClients":0}]),
+        )
+        .await;
+        let write = c.call("session.archive").await;
+        assert_eq!(
+            write["params"],
+            json!({"sessionId":"session","requireInactive":true})
+        );
+        c.ok(&write, json!({"sessionId":"session","archivedAt":1}));
+        assert_eq!(h.answer(3).await["result"], json!({}));
+        c.ok(
+            &pending,
+            first(
+                2,
+                json!([message("saved", 1), terminal("saved", 2, "consumed")]),
+            ),
+        );
+        let updates = complete(&mut h, 2).await;
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].to_string().contains("saved"));
+        if v2 {
+            super::subagents::resume_for_archive(&mut h, &mut c, 4).await;
+            h.request(5, "session/archive", session.clone()).await;
+            c.answer(
+                "session.summaries",
+                json!([{"sessionId":"session","attachedClients":1}]),
+            )
+            .await;
+            let branches = c.call("session.branches").await;
+            expect_busy(&mut h, &mut c, 6, READ, session).await;
+            c.reject(&branches, "storage_failed");
+            assert!(h.answer(5).await["error"].is_object());
+        }
+        h.finish().await;
+    }
+}

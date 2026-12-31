@@ -575,6 +575,7 @@ pub(crate) enum DeleteOutcome {
 pub(crate) enum ArchiveOutcome {
     Archived { archived_at: u64, changed: bool },
     InUse(String),
+    LoopReadFailed(&'static str),
     NotFound,
     MemberRefused,
 }
@@ -3530,6 +3531,20 @@ impl AgentIndex {
             .copied()
     }
 
+    async fn archive_blocker(&self, id: &str) -> dim_agent_runtime::Result<Option<ArchiveOutcome>> {
+        if let Some(reason) = self.in_use_reason(id).await? {
+            return Ok(Some(ArchiveOutcome::InUse(reason)));
+        }
+        let Some(loops) = self.admission_ctx().get::<dim_agent_scheduler::Loops>() else {
+            return Ok(None);
+        };
+        Ok(match loops.has_live_loop(id).await {
+            Ok(false) => None,
+            Ok(true) => Some(ArchiveOutcome::InUse("a Session loop is active".to_owned())),
+            Err(error) => Some(ArchiveOutcome::LoopReadFailed(error.code())),
+        })
+    }
+
     pub(crate) async fn archive_session(
         &self,
         id: &str,
@@ -3539,8 +3554,10 @@ impl AgentIndex {
             dim_agent_runtime::check_session_id(id)?;
             let slot = self.slot(id);
             let gate = slot.gate.lock().await;
-            let outcome = if require_inactive && let Some(reason) = self.in_use_reason(id).await? {
-                ArchiveOutcome::InUse(reason)
+            let outcome = if require_inactive
+                && let Some(blocker) = self.archive_blocker(id).await?
+            {
+                blocker
             } else {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
