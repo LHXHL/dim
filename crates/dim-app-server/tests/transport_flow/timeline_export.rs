@@ -570,7 +570,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
         }
         std::fs::set_permissions(directory.join("home"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
-        std::fs::write(directory.join("work/note.txt"), "note contents\n").unwrap();
+        std::fs::write(directory.join("work/note.txt"), "note contents\n".repeat(120)).unwrap();
         let database = directory.join("state/dimcode.sqlite");
         let (mut daemon, socket) = launch_product(&directory).await;
         let mut client = connect(&socket).await;

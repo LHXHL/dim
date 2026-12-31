@@ -4879,7 +4879,7 @@ async fn ordinary_stop_before_submission_delete_releases_queued_followup() {
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
@@ -5087,7 +5087,7 @@ async fn ordinary_withdraw_during_submission_delete_withdraws_and_runs_followup(
                         "sessionId": id,
                         "branchId": "main",
                         "mode": "queue",
-                        "text": "hello ".repeat(24),
+                        "text": "hello ".repeat(160),
                     }),
                 )
                 .await,
