@@ -1,5 +1,6 @@
 mod compact_order;
 mod fork;
+mod steering;
 mod stops;
 use super::*;
 use dim_agent_capabilities::host::{HostError, ModelConnection, ModelStream};
@@ -52,6 +53,14 @@ fn compaction_prompt(id: &str, n: usize, repeats: usize) -> Value {
 }
 
 impl Peer {
+    async fn compaction_unavailable(&mut self) {
+        self.wait_update(|u| {
+            u["sessionUpdate"] == "compaction_update"
+                && u["status"] == "failed"
+                && u["error"] == "Context compaction is not available"
+        })
+        .await;
+    }
     async fn ended(&mut self, count: usize) {
         while self
             .updates
@@ -155,6 +164,27 @@ impl Fixture {
     }
     async fn call(&mut self) -> Reply {
         settled("model call", self.calls.recv()).await.unwrap()
+    }
+    async fn queue_behind_compaction(&mut self, branch: &str) {
+        self.session()
+            .line(branch)
+            .unwrap()
+            .service::<dim_agent_capabilities::agent_loop::AgentLoop>()
+            .unwrap()
+            .compact()
+            .unwrap();
+        let mut client = Client::new_version(&self.server, false, 3).await;
+        let marker = client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId":self.id,"branchId":branch,"mode":"append","text":"after compact"
+                }),
+            )
+            .await;
+        assert_ok(&marker);
+        let id = marker["result"]["event"]["id"].as_str().unwrap();
+        self.peer.wait_update(|u| u["messageId"] == id).await;
     }
     async fn hold(&mut self) -> Reply {
         let first = self.send("first").await;
@@ -273,7 +303,7 @@ async fn v2_prompt_stores_the_image_and_embedded_text_in_one_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queued_prompts_acknowledge_each_release_in_order() {
+async fn steering_acknowledges_each_release_in_order() {
     let mut f = Fixture::start().await;
     for key in ["".to_owned(), "x".repeat(256)] {
         f.peer
@@ -281,28 +311,34 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
             .await;
     }
     let first = f.hold().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
     let second = f.send("second").await;
     let duplicate = f.send("second").await;
     let third = f.send("third").await;
     let ids = f.inputs("main", 3).await;
     assert_eq!(ids.len(), 3);
-    f.peer.ok("session/list", json!({})).await;
-    first.send(Ok(())).unwrap();
+    let events = branch_events(&f.session(), "main", ..).await.unwrap();
+    for id in &ids[1..] {
+        assert!(events.iter().any(|e| &e.id == id
+            && matches!(&e.kind,
+            EventKind::InputMessage(d) if d.mode == Some(dim_agent_types::InputMode::Steer))));
+    }
     assert_eq!(f.peer.accepted(second).await, ids[1]);
     assert_eq!(f.peer.accepted(duplicate).await, ids[1]);
-    assert_eq!(f.peer.updates.last().unwrap()["messageId"], ids[1]);
-    assert_eq!(
-        f.peer.updates.iter().rev().nth(1).unwrap()["stopReason"],
-        "end_turn"
+    assert_eq!(f.peer.accepted(third).await, ids[2]);
+    assert!(
+        !f.peer
+            .updates
+            .iter()
+            .any(|u| u["messageId"] == ids[1] || u["messageId"] == ids[2])
     );
+    first.send(Ok(())).unwrap();
     let call = f.call().await;
     let retry = f.send("second").await;
     assert_eq!(f.peer.accepted(retry).await, ids[1]);
     call.send(Ok(())).unwrap();
-    assert_eq!(f.peer.accepted(third).await, ids[2]);
-    f.call().await.send(Ok(())).unwrap();
     f.session().idle("main").await.unwrap();
-    f.peer.ended(3).await;
+    f.peer.ended(1).await;
     let flow: Vec<_> = f
         .peer
         .updates
@@ -313,20 +349,7 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        flow,
-        [
-            ids[0].as_str(),
-            "running",
-            "idle",
-            &ids[1],
-            "running",
-            "idle",
-            &ids[2],
-            "running",
-            "idle"
-        ]
-    );
+    assert_eq!(flow, [ids[0].as_str(), "running", &ids[1], &ids[2], "idle"]);
     f.reconnect().await;
     let mut updates = f
         .peer
@@ -347,6 +370,7 @@ async fn queued_prompts_acknowledge_each_release_in_order() {
 async fn withdrawing_one_request_leaves_the_first_turn_running() {
     let mut f = Fixture::start().await;
     let first = f.hold().await;
+    f.queue_behind_compaction("main").await;
     let req = f.send("withdraw").await;
     let dup = f.send("withdraw").await;
     let ids = f.inputs("main", 2).await;
@@ -377,6 +401,7 @@ async fn withdrawing_one_request_leaves_the_first_turn_running() {
 async fn session_cancel_does_not_cover_a_following_retry() {
     let mut f = Fixture::start().await;
     let mut first = f.hold().await;
+    f.queue_behind_compaction("main").await;
     let old = f.send("again").await;
     let ids = f.inputs("main", 2).await;
     f.peer
@@ -412,6 +437,7 @@ async fn close_withdrawal_survives_server_restart() {
 async fn check_withdrawal_after_close(restart: bool) {
     let mut f = Fixture::start().await;
     let mut first = f.hold().await;
+    f.queue_behind_compaction("main").await;
     let old = f.send("again").await;
     let ids = f.inputs("main", 2).await;
     let close = f
@@ -497,6 +523,7 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     let a = f.send("accepted").await;
     let mid = f.peer.accepted(a).await;
     let call = f.call().await;
+    f.queue_behind_compaction(child).await;
     let b = f.send("withdrawn").await;
     let ids = f.inputs(child, 2).await;
     assert!(ids.contains(&mid));
@@ -508,6 +535,7 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     call.send(Ok(())).unwrap();
     session.idle(child).await.unwrap();
     f.peer.ended(1).await;
+    f.peer.compaction_unavailable().await;
     let after_turn = f.peer.updates.len();
     assert_ok(
         &native
@@ -692,6 +720,7 @@ async fn local_commands_are_immediate_and_their_keys_expire_on_disconnect() {
     assert_eq!(again["messageId"], mid);
     assert!(f.peer.updates.is_empty());
     let call = f.hold().await;
+    f.queue_behind_compaction("main").await;
     let queued = f.send("waiting").await;
     let ids = f.inputs("main", 2).await;
     let a = f.peer.send("session/prompt", usage(&f.id, "a")).await;
@@ -978,13 +1007,28 @@ async fn another_clients_work_remains_live_after_the_replay_marker() {
     reader
         .wait_update(|u| u["sessionUpdate"] == "user_message")
         .await;
-    let queued = f.send("second").await;
+    let turn = f.session().state("main").unwrap().turn_id.unwrap();
+    let second = f.send("second").await;
     let ids = f.inputs("main", 2).await;
+    assert_eq!(f.peer.accepted(second).await, ids[1]);
     held.send(Ok(())).unwrap();
-    assert_eq!(f.peer.accepted(queued).await, ids[1]);
     f.call().await.send(Ok(())).unwrap();
     assert!(reader.reply(request).await["result"].is_object());
-    reader.ended(2).await;
+    reader.ended(1).await;
+    f.peer.ended(1).await;
+    let events = branch_events(&f.session(), "main", ..).await.unwrap();
+    let consumed = events
+        .iter()
+        .position(|e| matches!(&e.kind, EventKind::InputConsumed(d) if d.input_id == ids[1]))
+        .unwrap();
+    assert!(
+        events[consumed + 1..]
+            .iter()
+            .any(|e| matches!(&e.kind,EventKind::ModelStart(d) if d.turn_id==turn))
+    );
+    for peer in [&f.peer, &reader] {
+        assert_eq!(peer.states(), ["running", "idle"]);
+    }
     let replayed = history(&reader.updates);
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0]["messageId"], ids[0]);
@@ -998,7 +1042,20 @@ async fn another_clients_work_remains_live_after_the_replay_marker() {
             1
         );
     }
-    f.peer.ended(2).await;
+    let next = f.send("next").await;
+    let next = f.peer.accepted(next).await;
+    f.call().await.send(Ok(())).unwrap();
+    for peer in [&mut f.peer, &mut reader] {
+        peer.ended(2).await;
+        assert_eq!(peer.states(), ["running", "idle", "running", "idle"]);
+        assert_eq!(
+            peer.updates
+                .iter()
+                .filter(|u| u["messageId"] == next)
+                .count(),
+            1
+        );
+    }
     reader.finish().await;
     f.finish().await;
 }
@@ -1065,24 +1122,14 @@ async fn shared_close_after_steering_leaves_the_other_clients_turn_running() {
     other
         .ok("session/resume", json!({"sessionId":f.id,"cwd":f.store.0}))
         .await;
-    let mut native = Client::new_version(&f.server, false, 3).await;
     let first = f.hold().await;
     let session = f.session();
     let turn = session.state("main").unwrap().turn_id.unwrap();
+    other.wait_update(|u| u["state"] == "running").await;
     let pending = other.send("session/prompt", prompt(&f.id, "later")).await;
     let inputs = f.inputs("main", 2).await;
-    let steered = native
-        .rpc(
-            "session.input.withdraw",
-            json!({
-                "sessionId":f.id,"branchId":"main","inputId":inputs[1],
-                "steer":{"content":[{"type":"text","text":"later"}]}
-            }),
-        )
-        .await;
-    assert_ok(&steered);
     let mid = other.accepted(pending).await;
-    assert_eq!(steered["result"]["steer"]["inputId"], mid);
+    assert_eq!(inputs[1], mid);
     let _ = first.send(Ok(()));
     let next = f.call().await;
     assert_eq!(session.state("main").unwrap().turn_id, Some(turn));
@@ -1626,6 +1673,7 @@ async fn cancelling_after_another_client_released_the_key_returns_its_id() {
 async fn cancelling_after_another_client_queued_the_key_withdraws_it_for_both() {
     let mut f = Fixture::start().await;
     let first = f.hold().await;
+    f.queue_behind_compaction("main").await;
     let (mut other, pending, release) = pause_shared_prompt(&mut f).await;
     let second = other.send("session/prompt", prompt(&f.id, "shared")).await;
     f.inputs("main", 2).await;
@@ -1641,6 +1689,8 @@ async fn cancelling_after_another_client_queued_the_key_withdraws_it_for_both() 
     f.session().idle("main").await.unwrap();
     f.peer.ended(1).await;
     other.ended(1).await;
+    f.peer.compaction_unavailable().await;
+    other.compaction_unavailable().await;
     assert!(f.calls.try_recv().is_err());
     other.finish().await;
     f.finish().await;
@@ -1919,18 +1969,11 @@ async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
             }
         })
         .await;
+        other.wait_update(|u| u["state"] == "running").await;
         let shared = other.send("session/prompt", prompt(&f.id, "shared")).await;
         let inputs = f.inputs("main", 2).await;
-        let steer = json!({
-            "sessionId":f.id, "branchId":"main", "inputId":inputs[1],
-            "steer":{"content":[{"type":"text","text":"shared"}]}
-        });
-        let steered = native.rpc("session.input.withdraw", steer).await;
-        assert_ok(&steered);
         let mid = other.accepted(shared).await;
-        assert_eq!(steered["result"]["steer"]["inputId"], mid);
-        f.peer.wait_update(|u| u["messageId"] == mid).await;
-
+        assert_eq!(inputs[1], mid);
         if cancel_retry {
             f.peer
                 .notify("session/cancel", json!({"sessionId":f.id}))
@@ -1944,6 +1987,14 @@ async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
         }
         other.ended(1).await;
         f.peer.ended(1).await;
+        assert_eq!(
+            f.peer
+                .updates
+                .iter()
+                .filter(|u| u["messageId"] == mid)
+                .count(),
+            1
+        );
         let history = events().await.unwrap();
         assert!(
             history
@@ -1981,6 +2032,7 @@ async fn cancelled_retry_after_steer_leaves_the_next_turn_running() {
         );
         assert_eq!(reasons, ["cancelled", "end_turn"]);
         other.finish().await;
+        drop(native);
         f.finish().await;
     }
 }

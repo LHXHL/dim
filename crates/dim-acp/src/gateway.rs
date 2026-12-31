@@ -5844,7 +5844,7 @@ impl Gateway {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
         );
         if self.protocol == ProtocolVersion::V2 {
-            let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
+            let mut images = session.live_images(&notice.event, session.projection.turn.as_deref());
             let updates = session.project_v2(&notice.event, &mut images);
             let subagents = session.subagent_updates(&notice.session_id, None, &notice.event);
             let state = session.interaction_update(

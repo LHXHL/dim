@@ -5,6 +5,7 @@ pub(super) mod tools;
 use super::*;
 pub(crate) use activity::Live;
 pub(super) use activity::{ImageRead, InteractionChange};
+use dim_agent_types::InputMode;
 use receipts::{Disposition, Receipt, lookup, stop_submission, submit};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -420,6 +421,7 @@ struct Operation {
 }
 enum Stage {
     Queued,
+    Prepared(UserInput),
     Changed,
     Sending(Arc<OnceLock<bool>>, CancellationToken),
     Reading(Operation),
@@ -473,6 +475,7 @@ pub(crate) enum Action {
     Retry(Uuid),
 }
 pub(crate) enum Delivery {
+    Prepared(UserInput),
     Found(Receipt),
     Submitted(Receipt),
     Rejected(Error),
@@ -499,6 +502,29 @@ fn submission(id: &str, key: &v2::IdempotencyKey, n: u32) -> String {
 }
 
 impl State {
+    fn input_mode(&self, branch: &str, agent: Option<&str>) -> Option<InputMode> {
+        if agent.is_none_or(|id| id.is_empty() || id.starts_with("external:"))
+            || !self
+                .branches
+                .get(branch)
+                .is_some_and(|b| b.turn.is_some() && !b.turn_unverified && b.manual().is_none())
+        {
+            return Some(InputMode::Queue);
+        }
+        for local in self.commands.iter().filter(|local| local.branch == branch) {
+            if let LocalKind::Slash { name, words } = &local.kind
+                && (name == "usage" || words.is_empty() && matches!(name.as_str(), "loop" | "goal"))
+            {
+                continue;
+            }
+            local.sent.get()?;
+            if local.sent_compaction(branch).is_some() {
+                return None;
+            }
+        }
+        Some(InputMode::Steer)
+    }
+
     pub(super) fn observe_progress(&mut self, notice: &EventNotice) {
         if matches!(
             notice.event.content,
@@ -647,7 +673,7 @@ impl State {
                     p.stage = Stage::Held;
                 }
                 Stage::Sending(..) | Stage::Reading(_) => p.recheck = true,
-                Stage::Queued | Stage::Changed => {}
+                Stage::Queued | Stage::Prepared(_) | Stage::Changed => {}
             }
         }
     }
@@ -1789,7 +1815,7 @@ impl Gateway {
                         }
                         continue 'drive;
                     }
-                    Stage::Queued => {
+                    Stage::Queued | Stage::Prepared(_) => {
                         if let Some(mid) = p.key.as_ref().and_then(|key| v.done.get(key)) {
                             let mid = mid.clone();
                             v.finish(i, Ok(mid))?;
@@ -1986,9 +2012,19 @@ impl Gateway {
             else {
                 return Ok(());
             };
+            let mode = if matches!(v.pending[i].stage, Stage::Prepared(_))
+                && let Some(branch) = &v.pending[i].branch
+            {
+                let Some(mode) = v.input_mode(branch, s.agent_id.as_deref()) else {
+                    return Ok(());
+                };
+                mode
+            } else {
+                InputMode::Queue
+            };
             let (prior, rest) = v.pending.split_at_mut(i);
             let p = &mut rest[0];
-            if !matches!(p.stage, Stage::Queued)
+            if !matches!(p.stage, Stage::Queued | Stage::Prepared(_))
                 || p.cancelled
                 || p.key.is_some() && prior.iter().any(|q| q.key == p.key)
             {
@@ -1998,12 +2034,10 @@ impl Gateway {
             let sid = p.sid.clone();
             let check = p.key.is_some() || p.sent;
             let branch = p.branch.clone();
-            let blocks = p.blocks.clone();
-            let goal = p.goal.clone();
-            let config = s.config.clone();
             let abort = CancellationToken::new();
             let sent = Arc::new(OnceLock::new());
-            p.stage = Stage::Sending(sent.clone(), abort.clone());
+            let stage =
+                std::mem::replace(&mut p.stage, Stage::Sending(sent.clone(), abort.clone()));
             v.writes.insert(
                 token,
                 SentWrite {
@@ -2020,6 +2054,19 @@ impl Gateway {
                 .phase
                 .input()
                 .map(str::to_owned);
+            if let Stage::Prepared(user) = stage {
+                self.spawn(async move {
+                    let result = match branch {
+                        Some(branch) => submit(&rpc, &id, &sid, &branch, user, mode, &sent).await,
+                        None => Ok(Delivery::Changed),
+                    };
+                    Work::PromptV2(id, Action::Delivered(token, known, result))
+                });
+                return Ok(());
+            }
+            let config = s.config.clone();
+            let blocks = p.blocks.clone();
+            let goal = p.goal.clone();
             let managed = self.managed();
             let mcp = self.mcp.clone();
             self.spawn(async move {
@@ -2032,9 +2079,9 @@ impl Gateway {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&id).await;
                     }
-                    let Some(branch) = branch else {
+                    if branch.is_none() {
                         return Ok(Delivery::Changed);
-                    };
+                    }
                     if abort.is_cancelled() {
                         return Ok(Delivery::Aborted);
                     }
@@ -2075,7 +2122,7 @@ impl Gateway {
                         },
                     };
 
-                    submit(&rpc, &id, &sid, &branch, user, &sent).await
+                    Ok(Delivery::Prepared(user))
                 }
                 .await;
                 Work::PromptV2(id, Action::Delivered(token, known, result))
@@ -2413,6 +2460,7 @@ impl Gateway {
                     Ok(Delivery::Rejected(_) | Delivery::Refused(_)) => {
                         v.finish(i, Err(Error::request_cancelled()))?
                     }
+                    Ok(Delivery::Prepared(user)) => p.stage = Stage::Prepared(user),
                     Ok(Delivery::Aborted) => p.stage = Stage::Queued,
                     Ok(Delivery::Changed) => {
                         let sync = p.branch.is_some();
@@ -2506,13 +2554,23 @@ impl Gateway {
                                 if r.branch_id == s.projection.branch {
                                     let unseen =
                                         (p.sent || p.input.is_some()) && !v.seen.contains_key(&mid);
-                                    if unseen && r.replaced_by.is_none() {
-                                        let message = v2::UserMessage::new(mid.clone())
-                                            .content(std::mem::take(&mut p.blocks));
-                                        if self.declarations.fork_at_turn {
-                                            v.activity.user_messages.insert(mid.clone());
+                                    if unseen
+                                        && r.replaced_by.is_none()
+                                        && !v.delivery.shown.messages.contains(&mid)
+                                    {
+                                        let blocks = std::mem::take(&mut p.blocks);
+                                        if matches!(&r.event.content, EventContent::Input(input)
+                                            if input.mode == Some(InputMode::Steer))
+                                        {
+                                            v.activity.inline.insert(mid.clone(), blocks);
+                                        } else {
+                                            let message =
+                                                v2::UserMessage::new(mid.clone()).content(blocks);
+                                            if self.declarations.fork_at_turn {
+                                                v.activity.user_messages.insert(mid.clone());
+                                            }
+                                            notify(s, v2::SessionUpdate::UserMessage(message))?;
                                         }
-                                        notify(s, v2::SessionUpdate::UserMessage(message))?;
                                     }
                                     s.v2.discard_compaction_stop(&r.branch_id, |operation| {
                                         unseen || r.event.sequence > operation.unwrap_or(received)

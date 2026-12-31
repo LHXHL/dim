@@ -455,6 +455,7 @@ async fn same_key_retry_follows_two_edits_before_the_original_receipt() {
     assert_ok(&other.rpc("session.submit", busy).await);
     let running = f.call().await;
     f.peer.wait_update(|u| u["state"] == "running").await;
+    f.queue_behind_compaction("main").await;
     let key = "edited";
     let req = f.send(key).await;
     let (submit, send) = relay.next("session.submit").await;
