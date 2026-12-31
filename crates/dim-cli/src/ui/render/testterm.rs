@@ -5,6 +5,8 @@ pub struct Emu {
     pub cols: usize,
     pub rows: usize,
     pub screen: Vec<Vec<char>>,
+    pub styles: Vec<Vec<String>>,
+    style: String,
     pub scrollback: Vec<String>,
     pub cx: usize,
     pub cy: usize,
@@ -27,6 +29,8 @@ impl Emu {
             cols,
             rows,
             screen: vec![vec![' '; cols]; rows],
+            styles: vec![vec![String::new(); cols]; rows],
+            style: String::new(),
             scrollback: Vec::new(),
             cx: 0,
             cy: 0,
@@ -82,6 +86,9 @@ impl Emu {
         self.had_text.insert(self.scroll_bottom, false);
         self.blanked.remove(self.scroll_top);
         self.blanked.insert(self.scroll_bottom, false);
+        self.styles.remove(self.scroll_top);
+        self.styles
+            .insert(self.scroll_bottom, vec![self.style.clone(); self.cols]);
         let top = self.screen.remove(self.scroll_top);
         if self.scroll_top == 0 {
             self.scrollback
@@ -112,6 +119,7 @@ impl Emu {
             self.cx = 0;
             self.line_feed();
         }
+        self.styles[self.cy][self.cx..self.cx + width].fill(self.style.clone());
         self.screen[self.cy][self.cx] = c;
         if width == 2 {
             self.screen[self.cy][self.cx + 1] = '\u{0}';
@@ -167,6 +175,23 @@ impl Emu {
 
     fn escape(&mut self, chars: &[char], start: usize) -> usize {
         match chars.get(start + 1) {
+            Some('M') => {
+                self.wrap_pending = false;
+                if self.cy == self.scroll_top {
+                    self.had_text.remove(self.scroll_bottom);
+                    self.had_text.insert(self.scroll_top, false);
+                    self.blanked.remove(self.scroll_bottom);
+                    self.blanked.insert(self.scroll_top, false);
+                    self.screen.remove(self.scroll_bottom);
+                    self.screen.insert(self.scroll_top, vec![' '; self.cols]);
+                    self.styles.remove(self.scroll_bottom);
+                    self.styles
+                        .insert(self.scroll_top, vec![self.style.clone(); self.cols]);
+                } else {
+                    self.cy = self.cy.saturating_sub(1);
+                }
+                start + 2
+            }
             Some('[') => {
                 let mut end = start + 2;
                 while end < chars.len() && !('\u{40}'..='\u{7e}').contains(&chars[end]) {
@@ -237,12 +262,22 @@ impl Emu {
                 self.cy = 0;
                 self.wrap_pending = false;
             }
+            (false, 'm') => {
+                if nums.first().is_none_or(|n| *n == 0) {
+                    self.style.clear();
+                }
+                if !matches!(params, "" | "0") {
+                    self.style.push_str(params);
+                    self.style.push('m');
+                }
+            }
             (false, 'K') => {
                 let (from, to) = match nums.first().copied().unwrap_or(0) {
                     1 => (0, self.cx + 1),
                     2 => (0, self.cols),
                     _ => (self.cx, self.cols),
                 };
+                self.styles[self.cy][from..to].fill(self.style.clone());
                 for cell in &mut self.screen[self.cy][from..to] {
                     *cell = ' ';
                 }
@@ -260,9 +295,11 @@ impl Emu {
                     _ => (self.cy + 1..self.rows).collect(),
                 };
                 for &y in &rows {
+                    self.styles[y].fill(self.style.clone());
                     self.screen[y] = vec![' '; self.cols];
                 }
                 if mode == 0 {
+                    self.styles[self.cy][self.cx..].fill(self.style.clone());
                     for x in self.cx..self.cols {
                         self.screen[self.cy][x] = ' ';
                     }
