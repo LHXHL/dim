@@ -851,6 +851,8 @@ pub(super) async fn step<T>(future: impl Future<Output = Result<T, Error>>) -> R
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Read<'a> {
+    #[serde(skip)]
+    time_each_page: bool,
     session_id: &'a str,
     branch_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -862,10 +864,32 @@ pub(super) struct Read<'a> {
 impl<'a> Read<'a> {
     pub(super) fn new(session_id: &'a str, branch_id: &'a str) -> Self {
         Self {
+            time_each_page: true,
             session_id,
             branch_id,
             through: None,
             after: None,
+        }
+    }
+
+    pub(super) fn opening(session_id: &'a str, branch_id: &'a str, through: Option<u64>) -> Self {
+        Self {
+            time_each_page: false,
+            through,
+            ..Self::new(session_id, branch_id)
+        }
+    }
+
+    async fn page<T: serde::de::DeserializeOwned>(
+        &self,
+        rpc: &Rpc,
+        method: &'static str,
+    ) -> Result<T, Error> {
+        let read = rpc.typed(method, encode_native(self)?);
+        if self.time_each_page {
+            step(read).await
+        } else {
+            read.await
         }
     }
 
@@ -892,8 +916,7 @@ impl<'a> Read<'a> {
     ) -> Result<Vec<dim_agent_types::PendingExec>, Error> {
         let mut tasks = Vec::new();
         loop {
-            let page: PendingTasks =
-                step(rpc.typed("session.exec.pending", encode_native(&*self)?)).await?;
+            let page: PendingTasks = self.page(rpc, "session.exec.pending").await?;
             tasks.extend(page.tasks);
             if !self.advance(page.branch_id, page.through, page.next)? {
                 return Ok(tasks);
@@ -907,8 +930,7 @@ impl<'a> Read<'a> {
         pages: &mut Vec<PendingQuestions>,
     ) -> Result<(), Error> {
         loop {
-            let mut page: PendingQuestions =
-                step(rpc.typed("session.question.pending", encode_native(&*self)?)).await?;
+            let mut page: PendingQuestions = self.page(rpc, "session.question.pending").await?;
             let more = self.advance(page.branch_id.clone(), page.through, page.next.take())?;
             pages.push(page);
             if !more {
@@ -923,8 +945,7 @@ impl<'a> Read<'a> {
     ) -> Result<Vec<dim_agent_types::PendingDelegation>, Error> {
         let mut requests = Vec::new();
         loop {
-            let page: PendingDelegations =
-                step(rpc.typed("session.collaboration.pending", encode_native(&*self)?)).await?;
+            let page: PendingDelegations = self.page(rpc, "session.collaboration.pending").await?;
             requests.extend(page.requests);
             if !self.advance(page.branch_id, page.through, page.next)? {
                 return Ok(requests);

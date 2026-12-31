@@ -8,6 +8,10 @@ enum Scenario {
     Recover(u64),
     HeldResume(u64),
     SlowMcp,
+    SlowQuestions,
+    PendingResume,
+    PagedResume,
+    ResumeFault(bool),
     LargeInputs,
     CatchUp {
         first: u64,
@@ -57,6 +61,7 @@ impl History {
         } else {
             json!([])
         };
+        let slow = matches!(scenario, Scenario::SlowQuestions);
         let server = tokio::spawn(async move {
             let _home = home;
             let (stream, _) = listener.accept().await.unwrap();
@@ -69,7 +74,10 @@ impl History {
                 features.push("mcp.temporary.capabilities");
             } else if matches!(
                 scenario,
-                Scenario::McpResume(_)
+                Scenario::PendingResume
+                    | Scenario::PagedResume
+                    | Scenario::ResumeFault(_)
+                    | Scenario::McpResume(_)
                     | Scenario::HeldResume(_)
                     | Scenario::Recover(_)
                     | Scenario::SlowMcp
@@ -131,6 +139,7 @@ impl History {
                 if method == "session.attach" {
                     attaches += 1;
                     let first = match scenario {
+                        Scenario::PagedResume if attaches == 2 => Some(10),
                         Scenario::HeldResume(first) if attaches == 2 => {
                             requests.send(request.clone()).unwrap();
                             incoming.recv().await.unwrap();
@@ -161,6 +170,11 @@ impl History {
                     }
                 }
                 let head = match scenario {
+                    Scenario::PendingResume | Scenario::PagedResume | Scenario::ResumeFault(_)
+                        if attaches == 1 =>
+                    {
+                        10
+                    }
                     Scenario::SlowMcp | Scenario::LargeInputs if attaches == 1 => 4,
                     Scenario::Recover(first)
                     | Scenario::HeldResume(first)
@@ -200,6 +214,16 @@ impl History {
                             send(&mut write,json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"not a batch boundary"}})).await;
                             continue;
                         }
+                        if let Scenario::ResumeFault(timeout) = scenario
+                            && args["before"] == 13
+                            && !parent_failed
+                        {
+                            parent_failed = true;
+                            if !timeout {
+                                send(&mut write,json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"page unavailable"}})).await;
+                            }
+                            continue;
+                        }
                         if let Scenario::ParentFault(timeout) = scenario
                             && args["branchId"] == "main"
                         {
@@ -225,7 +249,10 @@ impl History {
                         if matches!(scenario, Scenario::LargeInputs) && args["before"].is_number() {
                             args["limit"] = json!(1);
                         }
-                        if matches!(scenario, Scenario::Sparse) {
+                        if matches!(scenario, Scenario::Sparse)
+                            || matches!(scenario, Scenario::PagedResume | Scenario::ResumeFault(_))
+                                && args["limit"] != 64
+                        {
                             args["limit"] = json!(1);
                         }
                         if args["through"].is_null() && cut == 0 {
@@ -270,6 +297,27 @@ impl History {
                         serve_methods(&mut write, &request).await;
                         continue;
                     }
+                    "attachment.read" => {
+                        requests.send(request.clone()).unwrap();
+                        if args["offset"] == 0 {
+                            json!({"data":"YWJj","eof":false})
+                        } else {
+                            json!({"data":"","eof":true})
+                        }
+                    }
+                    "session.input.pending"
+                        if attaches == 2 && matches!(scenario, Scenario::PendingResume) =>
+                    {
+                        json!({"branchId":branch,"through":through,"inputs":[{
+                            "inputId":"A","sequence":11,"mode":"queue","applied":false,
+                            "user":queued(11,"A")["data"]["user"]
+                        }],"next":null})
+                    }
+                    "session.question.pending" if slow && args["branchId"] == "main" => {
+                        tokio::time::sleep(Duration::from_secs(31)).await;
+                        serve_empty(&mut write, method, &request).await;
+                        continue;
+                    }
                     "session.question.pending"
                     | "session.input.pending"
                     | "session.exec.pending"
@@ -294,7 +342,12 @@ impl History {
         send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":method,"params":{"sessionId":"session","cwd":cwd,"mcpServers":servers}})).await;
         let mut loaded = Vec::new();
         let cursor = loop {
-            let message = read_frame_long(&mut read).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(45), read.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
             if message["id"] == 2 {
                 assert!(message["error"].is_null(), "{message}");
                 break message["result"]["_meta"]["dim/history"].clone();
@@ -1236,8 +1289,8 @@ async fn a_replacement_cursor_never_reopens_a_finished_card() {
             let cursor = history.cursor.clone();
             frames.extend(history.older(4).await);
             check_card(&frames, status, Some("done"));
-            assert_eq!(cursor["before"], if head == 15 { 5 } else { 25 });
-            if head == 15 {
+            assert_eq!(cursor["before"], if resume || head == 15 { 5 } else { 25 });
+            if resume || head == 15 {
                 assert!(tools(&history.page(5, 8, head, 64).await).is_empty());
             }
             history.close().await;
@@ -1563,5 +1616,186 @@ async fn only_a_projected_placeholder_needs_the_older_name() {
             assert_eq!(calls[0]["name"], "read");
             assert!(tools(&older).is_empty());
         }
+    }
+}
+
+fn delta(n: u64, request: &str, text: &str) -> Value {
+    item(
+        n,
+        &format!("text-{n}"),
+        "step",
+        "text",
+        json!({"turn_id":"t","request_id":request,"delta":text}),
+    )
+}
+
+async fn resume_queued_message(pending: bool) {
+    let mut events: Vec<_> = (1..=10).map(note).collect();
+    let scenario = if pending {
+        Scenario::PendingResume
+    } else {
+        events.push(queued(11, "A"));
+        Scenario::CatchUp {
+            first: 10,
+            stall_load: false,
+            stall_recovery: false,
+        }
+    };
+    events.extend([note(12), note(13)]);
+    let mut history = History::load("main", events, 2, scenario).await;
+    let mut frames = history.reopen(3, "session/resume").await;
+    history.live.send(consumed(14, "A")).unwrap();
+    history.live.send(delta(15, "r", "end")).unwrap();
+    while update_text(&frames, "agent_message_chunk").is_empty() {
+        frames.push(frame(&mut history.read).await);
+    }
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    assert_eq!(history.cursor["before"], 9);
+    assert_eq!(history.reads.len(), 3);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn resume_keeps_a_queued_message_from_an_older_page() {
+    resume_queued_message(false).await;
+}
+
+#[tokio::test]
+async fn resume_keeps_a_queued_message_from_the_pending_snapshot() {
+    resume_queued_message(true).await;
+}
+
+#[tokio::test]
+async fn resume_aligns_a_streamed_prefix_on_the_second_page() {
+    let events = vec![
+        item(1, "start", "turn", "start", json!({"turn_id":"t"})),
+        delta(2, "r", "abc"),
+        note(3),
+        delta(4, "r", "DEF"),
+    ];
+    let mut history = History::load(
+        "main",
+        events,
+        2,
+        Scenario::CatchUp {
+            first: 1,
+            stall_load: false,
+            stall_recovery: false,
+        },
+    )
+    .await;
+    history.live.send(json!({"jsonrpc":"2.0","method":"session.model.progress","params":{"sessionId":"session","branchId":"main","requestId":"r","text":"abc","textOffset":0,"thinking":"","thinkingOffset":0}})).unwrap();
+    let mut frames = vec![frame(&mut history.read).await];
+    assert_eq!(update_text(&frames, "agent_message_chunk"), ["abc"]);
+    frames.extend(history.reopen(3, "session/resume").await);
+    frames.extend(history.page(4, 2, 4, 1).await);
+    assert_eq!(update_text(&frames, "agent_message_chunk"), ["abc", "DEF"]);
+    assert_eq!(history.reads.len(), 4);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn resume_leaves_the_gap_before_eight_extra_pages_for_scrolling() {
+    let mut events: Vec<_> = (1..=10).map(note).collect();
+    events.extend((11..=21).map(|n| delta(n, &format!("r{n}"), &n.to_string())));
+    let mut history = History::load("main", events, 1, Scenario::PagedResume).await;
+    let mut frames = history.reopen(3, "session/resume").await;
+    assert_eq!(history.cursor["before"], 13);
+    assert_eq!(history.reads.len(), 10);
+    frames.extend(history.page(4, 2, 21, 1).await);
+    assert_eq!(
+        update_text(&frames, "agent_message_chunk"),
+        ["13", "14", "15", "16", "17", "18", "19", "20", "21"]
+    );
+    let older = history.page(5, 13, 21, 64).await;
+    assert_eq!(update_text(&older, "agent_message_chunk"), ["11", "12"]);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn resume_uses_the_page_boundary_across_hidden_events() {
+    let mut events: Vec<_> = (1..=10).map(note).collect();
+    events.extend([
+        note(11),
+        queued(13, "A"),
+        consumed(15, "A"),
+        delta(16, "r", "ok"),
+    ]);
+    let mut history = History::load(
+        "main",
+        events,
+        4,
+        Scenario::CatchUp {
+            first: 10,
+            stall_load: false,
+            stall_recovery: false,
+        },
+    )
+    .await;
+    let mut frames = history.reopen(3, "session/resume").await;
+    assert_eq!(history.cursor["before"], 7);
+    assert_eq!(history.reads.len(), 2);
+    frames.extend(history.older(4).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    assert_eq!(update_text(&frames, "agent_message_chunk"), ["ok"]);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn reconnect_defers_a_file_image_lookup_until_scrolling() {
+    let mut image = queued(2, "A");
+    image["data"]["user"]["content"][0] =
+        json!({"type":"image","source":{"type":"file","fileId":"img","mediaType":"image/png"}});
+    let mut history = History::load(
+        "main",
+        vec![note(1), image, note(3), note(4), note(5), consumed(6, "A")],
+        2,
+        Scenario::Recover(4),
+    )
+    .await;
+    let frames = history.reconnect().await;
+    assert!(
+        frames
+            .iter()
+            .all(|f| f["params"]["update"]["sessionUpdate"] != "user_message_chunk")
+    );
+    assert_eq!(history.cursor["before"], 7);
+    while let Ok(request) = history.reads.try_recv() {
+        assert_ne!(request["method"], "attachment.read");
+    }
+    let older = history.older(3).await;
+    let images: Vec<_> = older
+        .iter()
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "user_message_chunk")
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0]["params"]["update"]["content"]["data"], "YWJj");
+    history.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_waits_for_a_slow_pending_questions_page() {
+    let history = History::load("main", vec![note(1)], 2, Scenario::SlowQuestions).await;
+    history.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_keeps_the_last_page_on_timeout_and_propagates_read_errors() {
+    for timeout in [false, true] {
+        let mut events: Vec<_> = (1..=10).map(note).collect();
+        events.extend((11..=14).map(|n| delta(n, &format!("r{n}"), &n.to_string())));
+        let mut history = History::load("main", events, 1, Scenario::ResumeFault(timeout)).await;
+        send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"session","cwd":history.cwd,"mcpServers":[]}})).await;
+        let response = reply_long(&mut history.read, 3).await;
+        if timeout {
+            assert_eq!(response["result"]["_meta"]["dim/history"]["before"], 13);
+            let frames = history.page(4, 2, 14, 1).await;
+            assert_eq!(update_text(&frames, "agent_message_chunk"), ["13", "14"]);
+            let older = history.page(5, 13, 14, 64).await;
+            assert_eq!(update_text(&older, "agent_message_chunk"), ["11", "12"]);
+        } else {
+            assert!(response["error"].is_object(), "{response}");
+        }
+        history.close().await;
     }
 }

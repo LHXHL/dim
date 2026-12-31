@@ -1541,11 +1541,12 @@ impl Gateway {
         let kind = loading.waiters[0].kind;
         let expected_cwd = (!matches!(kind, Preparation::New)).then(|| loading.cwd.clone());
         let expected_config = loading.expected_config.clone();
-        let resume = loading
+        let opening = loading
             .previous
             .as_ref()
             .filter(|_| !v2 && matches!(kind, Preparation::Resume))
-            .map(|s| s.projection.branch.clone());
+            .map(|s| Opening::Resume(s.projection.branch.clone(), s.projection.through))
+            .unwrap_or(Opening::Load);
         let mcp = self.mcp.clone();
         self.sessions.insert(id.clone(), Slot::Loading(loading));
         let reads = self.live_reads(preparation);
@@ -1564,7 +1565,7 @@ impl Gateway {
                     &id,
                     attached,
                     directory,
-                    resume.map_or(Opening::Load, Opening::Resume),
+                    opening,
                     capabilities,
                     v2.then_some(&reads),
                 )
@@ -3516,9 +3517,6 @@ impl Gateway {
                             if let Some(output) = prepared.output {
                                 session.projection.active_output(&output);
                             }
-                            for input in prepared.inputs {
-                                session.projection.pending_input(input);
-                            }
                             for task in prepared.tasks {
                                 let update = session.projection.pending_exec(&task);
                                 if replay {
@@ -3526,6 +3524,9 @@ impl Gateway {
                                     self.send_step(&id, update, ToolSource::Other, sink).await?;
                                 }
                             }
+                        }
+                        for input in prepared.inputs {
+                            session.projection.pending_input(input);
                         }
                         for request in prepared.delegations {
                             let snapshot = session.subagents.pending(&id, &branch, &request);
@@ -5238,6 +5239,12 @@ impl Gateway {
                         {
                             let mut size = 0;
                             for block in &user.content {
+                                if let dim_agent_types::ContentBlock::Image { source } = block
+                                    && source.file_id.is_some()
+                                {
+                                    size = crate::FRAME_LIMIT;
+                                    break;
+                                }
                                 size += match block.text() {
                                     Some(text) => serde_json::to_vec(text).map(|v| v.len() - 2),
                                     None => serde_json::to_vec(block).map(|v| v.len()),
@@ -6953,7 +6960,7 @@ async fn restore_inputs(
 
 enum Opening {
     Load,
-    Resume(String),
+    Resume(String, u64),
     Recover,
 }
 
@@ -6989,26 +6996,38 @@ async fn read_history(
     };
 
     let context = PageContext::new(rpc, id);
-    let (history, through, before) = {
-        if !rpc.supports("session.history.latestTurn") {
-            return Err(Error::internal_error().data(json!({"code":"bounded_history_unavailable"})));
-        }
-        let mut window = Window::default();
-        let done = conversation != ROOT_BRANCH_ID;
-        loop {
-            if history_page(&context, &conversation, &mut window, done, None).await? {
-                break;
+    if !rpc.supports("session.history.latestTurn") {
+        return Err(Error::internal_error().data(json!({"code":"bounded_history_unavailable"})));
+    }
+    let mut window = Window::default();
+    let done = conversation != ROOT_BRANCH_ID;
+    while !history_page(&context, &conversation, &mut window, done, None).await? {}
+    let mut history = window.take();
+    let through = window.through.expect("window cutoff");
+    let deadline = tokio::time::Instant::now() + ANCESTOR_TIMEOUT;
+    let recovering = match opening {
+        Opening::Resume(branch, after) if branch == conversation => {
+            for _ in 0..MAX_ANCESTOR_PAGES {
+                if window.before.is_none_or(|low| low <= after + 1) {
+                    break;
+                }
+                let page = history_page(&context, &conversation, &mut window, done, None);
+                let Ok(result) = tokio::time::timeout_at(deadline, page).await else {
+                    break;
+                };
+                result?;
+                let mut older = window.take();
+                older.append(&mut history);
+                history = older;
             }
+            true
         }
-        (
-            window.take(),
-            window.through.expect("window cutoff"),
-            window.before,
-        )
+        Opening::Recover => true,
+        _ => false,
     };
+    let before = window.before;
     let chain = Chain::new(directory.as_ref(), &conversation);
     let current = chain.current();
-    let deadline = tokio::time::Instant::now() + ANCESTOR_TIMEOUT;
     let mut child_low = before;
     let mut child = SegmentHistory {
         offset: chain.offset(current),
@@ -7016,8 +7035,6 @@ async fn read_history(
         events: history,
         inputs: HashMap::new(),
     };
-    let recovering = matches!(opening, Opening::Recover)
-        || matches!(opening, Opening::Resume(branch) if branch == conversation);
     let mut replay_history = !recovering && live_reads.is_none();
     if !recovering && (conversation != ROOT_BRANCH_ID || replay_history) {
         let mut missing = missing_inputs(&child.events, 0);
@@ -7115,14 +7132,13 @@ async fn read_history(
         config.model = adopted;
         model_through = cutoff;
     }
-    let mut read = resume::Read::new(id, &conversation);
-    read.through = Some(through);
+    let mut read = resume::Read::opening(id, &conversation, Some(through));
     let mut questions = Vec::new();
     if config.methods.contains("session.question.pending") {
         if let Some(tree) = &directory {
             for branch in tree.branches.iter().filter(|b| b.state != "ended") {
-                let mut read = resume::Read::new(id, &branch.branch_id);
-                read.through = (branch.branch_id == conversation).then_some(through);
+                let cut = (branch.branch_id == conversation).then_some(through);
+                let mut read = resume::Read::opening(id, &branch.branch_id, cut);
                 read.questions(rpc, &mut questions).await?;
             }
         } else {
