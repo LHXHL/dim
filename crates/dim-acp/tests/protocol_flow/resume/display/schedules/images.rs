@@ -331,6 +331,7 @@ async fn a_tool_result_that_needs_the_whole_queue_precedes_idle() {
         }
         let photo = blocks.len();
         blocks.push(stored_photo("photo"));
+        let clock = freeze_backlog_time();
         c.event("main", result(11, Value::Array(blocks), false));
         let mut read = c.call("attachment.read").await;
         if early_end {
@@ -363,6 +364,8 @@ async fn a_tool_result_that_needs_the_whole_queue_precedes_idle() {
             Some(c.call("session.list").await)
         };
         let card = update(&mut h, "tool_call_update").await;
+        clock.abort();
+        tokio::time::resume();
         assert_eq!(card["toolCallId"], id);
         assert_eq!(card["status"], "completed");
         let image = &card["content"][photo]["content"];
@@ -434,6 +437,7 @@ async fn read_cancelled_card(h: &mut Harness) {
 #[tokio::test]
 async fn a_large_card_preserves_local_command_order() {
     let (mut h, mut c) = open(false).await;
+    let clock = freeze_backlog_time();
     stall_card(&mut h, &mut c).await;
     h.unkeyed(3, "/compact").await;
     c.answer(
@@ -444,6 +448,8 @@ async fn a_large_card_preserves_local_command_order() {
     h.request(4, "session/list", json!({})).await;
     let list = c.call("session.list").await;
     read_cancelled_card(&mut h).await;
+    clock.abort();
+    tokio::time::resume();
     assert!(h.answer(3).await["result"]["messageId"].is_string());
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
     assert_eq!(
@@ -460,6 +466,7 @@ async fn a_large_card_preserves_local_command_order() {
 async fn a_large_card_leaves_room_for_another_session() {
     let (mut h, mut c) = open(false).await;
     add_other(&mut h, &mut c).await;
+    let clock = freeze_backlog_time();
     stall_card(&mut h, &mut c).await;
     c.event("main", turn("next", 13, None));
     other_event(&c, turn("other", 9, None));
@@ -474,6 +481,8 @@ async fn a_large_card_leaves_room_for_another_session() {
     c.answer("session.list", json!([])).await;
     complete_image(&mut c, &second, "AQID").await;
     read_cancelled_card(&mut h).await;
+    clock.abort();
+    tokio::time::resume();
     for id in ["session", "other"] {
         let frame = h.frame().await;
         assert_eq!(frame["params"]["sessionId"], id);
@@ -492,6 +501,7 @@ async fn a_large_card_leaves_room_for_another_session() {
 
 async fn close_with_large_card(external: bool) {
     let (mut h, mut c) = open(false).await;
+    let clock = freeze_backlog_time();
     stall_card(&mut h, &mut c).await;
     if external {
         h.request(3, "session/list", json!({})).await;
@@ -508,6 +518,8 @@ async fn close_with_large_card(external: bool) {
     h.request(4, "session/list", json!({})).await;
     let list = c.call("session.list").await;
     read_cancelled_card(&mut h).await;
+    clock.abort();
+    tokio::time::resume();
     let reply = h.frame().await;
     assert_eq!(reply["id"], 3);
     assert!(reply["error"].is_null(), "{reply}");
@@ -530,6 +542,7 @@ async fn an_external_close_preserves_the_large_card_ending() {
 #[tokio::test]
 async fn a_failed_replay_after_a_large_card_keeps_live_images() {
     let (mut h, mut c) = open(false).await;
+    let clock = freeze_backlog_time();
     stall_card(&mut h, &mut c).await;
     let history = begin(&mut h, &mut c, 3).await;
     let mut input = message("live", 13);
@@ -544,6 +557,8 @@ async fn a_failed_replay_after_a_large_card_keeps_live_images() {
     let image = c.call("attachment.read").await;
     complete_image(&mut c, &image, "AQID").await;
     read_cancelled_card(&mut h).await;
+    clock.abort();
+    tokio::time::resume();
     assert_eq!(h.frame().await["id"], 4);
     assert_eq!(h.frame().await["error"]["code"], -32001);
     let initial = update(&mut h, "user_message").await;
@@ -612,6 +627,7 @@ async fn replay_replaces_a_pending_image_without_repeating_the_ending() {
 async fn idle_follows_both_tool_results_when_output_is_backed_up() {
     let (mut h, mut c) = open(false).await;
     open_command(&mut h, &c).await;
+    let clock = freeze_backlog_time();
     c.event("main", result(11, json!([stored_photo("first")]), false));
     let first = c.call("attachment.read").await;
     let mut next = result(12, json!([stored_photo("second")]), false);
@@ -633,6 +649,8 @@ async fn idle_follows_both_tool_results_when_output_is_backed_up() {
             data.len()
         );
     }
+    clock.abort();
+    tokio::time::resume();
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     h.finish().await;
 }
@@ -676,6 +694,7 @@ async fn deferred_ending_behind_another_card(resume: bool) {
     other_event(&c, command_call());
     let pending = update(&mut h, "tool_call_update").await;
     assert_eq!(pending["status"], "pending");
+    let clock = freeze_backlog_time();
     other_event(&c, result(11, json!([stored_photo("small")]), false));
     let small = c.call("attachment.read").await;
     other_event(&c, turn("turn", 12, Some("cancelled")));
@@ -697,6 +716,8 @@ async fn deferred_ending_behind_another_card(resume: bool) {
     c.answer("session.list", json!([])).await;
     complete_image(&mut c, &small, "AQID").await;
     read_cancelled_card(&mut h).await;
+    clock.abort();
+    tokio::time::resume();
     let ending = h.frame().await;
     assert_eq!(ending["params"]["sessionId"], "other");
     assert_eq!(ending["params"]["update"]["state"], "idle");
@@ -730,6 +751,7 @@ async fn another_session_can_release_its_ending_on_replay() {
 #[tokio::test]
 async fn a_large_card_still_bounds_subsequent_output() {
     let (mut h, mut c) = open(false).await;
+    let clock = freeze_backlog_time();
     stall_card(&mut h, &mut c).await;
     let text = "x".repeat(1024 * 1024);
     for seq in 13..16 {
@@ -738,6 +760,8 @@ async fn a_large_card_still_bounds_subsequent_output() {
     h.request(3, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     c.event("main", delta(16, "text", &text));
+    clock.abort();
+    tokio::time::resume();
     let error = timeout_at(h.deadline, &mut h.finished)
         .await
         .unwrap()
