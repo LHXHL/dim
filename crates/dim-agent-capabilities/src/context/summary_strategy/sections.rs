@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 pub(super) const TITLES: [&str; 6] = [
     "Current Task",
@@ -35,37 +36,18 @@ impl Sections {
         let mut sections = Self::default();
         let mut body = &mut sections.extra;
         let mut fence = None;
-        let mut list = None;
         for line in text.lines() {
-            let trimmed = line.trim_start();
-            let fenced = fence.is_some();
-            let code = in_code(&mut fence, line);
-            if !code && let Some(index) = heading(trimmed) {
+            if !in_code(&mut fence, line)
+                && let Some(index) = heading(line.trim_start())
+            {
                 body = &mut sections.bodies[index];
-                list = LISTS.iter().find(|(i, ..)| *i == index);
-                continue;
-            }
-            if let Some(&(_, prefix, ..)) = list {
-                if fenced != fence.is_some() || trimmed.is_empty() {
-                    continue;
-                }
-                let bullet = BULLETS.iter().any(|p| trimmed.starts_with(p))
-                    || item(trimmed, prefix).0.is_some();
-                if code && (fenced || !bullet) {
-                    if !body.is_empty() {
-                        body.pop();
-                        body.push_str(" | ");
-                    } else if bullet || empty_marker(trimmed.trim_end()) {
-                        body.push_str(&format!("`{}`", trimmed.trim_end()));
-                        body.push('\n');
-                        continue;
-                    }
-                }
-                body.push_str(trimmed.trim_end());
             } else {
                 body.push_str(line);
+                body.push('\n');
             }
-            body.push('\n');
+        }
+        if let Some((marker, width)) = fence {
+            body.push_str(&char::from(marker).to_string().repeat(width));
         }
         sections
     }
@@ -143,7 +125,7 @@ impl Sections {
         let mut parts = Vec::new();
         for (index, title) in TITLES.iter().enumerate() {
             if !self.absent(index) {
-                parts.push(format!("## {title}\n{}", self.bodies[index].trim()));
+                parts.push(format!("## {title}\n{}", self.bodies[index].trim_end()));
             }
         }
         if !self.extra.trim().is_empty() {
@@ -170,6 +152,8 @@ fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
         }
     } else if let Some(kind @ (b'`' | b'~')) = marker
         && width >= 3
+        && line.len() - trimmed.len() < 4
+        && (kind != b'`' || !trimmed[width..].contains(char::from(kind)))
     {
         *fence = Some((kind, width));
     } else {
@@ -181,35 +165,71 @@ fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
 const LISTS: [(usize, char, usize, f64); 3] =
     [(2, 'R', 16, 0.40), (3, 'P', 24, 0.25), (4, 'F', 12, 0.35)];
 
-const BULLETS: [&str; 3] = ["- ", "* ", "+ "];
-
-fn item(line: &str, prefix: char) -> (Option<u32>, &str) {
-    let line = line.trim();
-    let line = BULLETS
-        .iter()
-        .find_map(|p| line.strip_prefix(p))
-        .unwrap_or(line)
-        .trim();
-    if let Some((id, body)) = line.strip_prefix('[').and_then(|s| s.split_once(']'))
-        && let Some(number) = id.strip_prefix([prefix, prefix.to_ascii_lowercase()])
-        && let Ok(number @ 1..=999_999) = number.parse()
-    {
-        (Some(number), body.trim())
-    } else {
-        (None, line)
-    }
+#[derive(Default)]
+struct Item {
+    id: Option<u64>,
+    text: String,
+    dropped: bool,
 }
 
-fn clipped(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_owned();
+fn items(body: &str, prefix: char) -> Vec<Item> {
+    let mut result = Vec::<Item>::new();
+    let mut fence = None;
+    for line in body.lines() {
+        let mut text = line;
+        let mut id = None;
+        let mut start = false;
+        if !in_code(&mut fence, line) {
+            let left = line.trim_start();
+            let number = left.trim_start_matches(|c: char| c.is_ascii_digit());
+            let bullet = if number.len() < left.len() {
+                number.strip_prefix(['.', ')'])
+            } else {
+                left.strip_prefix(['-', '*', '+'])
+            }
+            .filter(|tail| tail.starts_with(char::is_whitespace));
+            let content = bullet.unwrap_or(left).trim_start();
+            if let Some((label, rest)) = content.strip_prefix('[').and_then(|s| s.split_once(']'))
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                && let Some(digits) = label.strip_prefix([prefix, prefix.to_ascii_lowercase()])
+                && let Ok(n @ 1..) = digits.parse::<u32>()
+            {
+                id = Some(u64::from(n));
+                text = rest.trim_start();
+                start = true;
+            } else if bullet.is_some() && left == line {
+                text = content;
+                start = true;
+            }
+        }
+        if result.is_empty() && line.trim().is_empty() {
+            continue;
+        }
+        if start || result.is_empty() {
+            result.push(Item {
+                id,
+                ..Default::default()
+            });
+        }
+        let entry = result.last_mut().unwrap();
+        if !entry.text.is_empty() {
+            entry.text.push('\n');
+        }
+        entry.text.push_str(text);
     }
-    let half = (cap - 3) / 2;
-    format!(
-        "{}…{}",
-        &text[..text.floor_char_boundary(half)],
-        &text[text.ceil_char_boundary(text.len() - half)..]
-    )
+    result.retain_mut(|item| {
+        item.text.truncate(item.text.trim_end().len());
+        let text = item.text.trim_start();
+        if let Some(word) = text.split_whitespace().next()
+            && word.eq_ignore_ascii_case("[DROPPED]")
+        {
+            item.text = text[word.len()..].trim().to_owned();
+            item.dropped = true;
+            return true;
+        }
+        !text.is_empty() && !empty_marker(text)
+    });
+    result
 }
 
 impl Sections {
@@ -217,99 +237,77 @@ impl Sections {
         let allowance = (budget * 0.03).min(4096.) * 4.;
         for (index, prefix, limit, share) in LISTS {
             let body = &mut self.bodies[index];
-            let mut entries = std::collections::BTreeMap::<u32, (bool, String)>::new();
-            let mut dropped = false;
-            let mut ids = std::collections::HashMap::new();
-            let mut next = 0;
-            for (current, source) in [
-                (false, previous.bodies[index].as_str()),
-                (true, body.as_str()),
-            ] {
-                let mut lines = source
-                    .lines()
-                    .map(|line| item(line, prefix))
-                    .filter(|(_, text)| !text.is_empty() && !empty_marker(text))
-                    .collect::<Vec<_>>();
-                let reserved: std::collections::BTreeSet<_> =
-                    lines.iter().filter_map(|(id, _)| *id).collect();
-                lines.retain(|(id, text)| {
-                    let (marker, reason) =
-                        text.split_once(char::is_whitespace).unwrap_or((text, ""));
-                    if let Some(id) = id
-                        && marker.eq_ignore_ascii_case("[DROPPED]")
-                    {
-                        let id = ids
-                            .get(&clipped(reason.trim(), 500))
-                            .copied()
-                            .unwrap_or(*id);
-                        if let Some((_, old)) = entries.remove(&id) {
-                            ids.remove(&old);
-                        }
-                        dropped = true;
-                        return false;
-                    }
-                    true
-                });
-                let lines: Vec<_> = lines
-                    .into_iter()
-                    .map(|(id, text)| (id, clipped(text, 500)))
-                    .collect();
-                let mut stable = false;
-                for (id, text) in &lines {
-                    if let (Some(id), Some(old)) = (id, ids.get(text)) {
-                        stable = id == old;
-                        if !stable {
-                            break;
-                        }
-                    }
+            let mut old = items(&previous.bodies[index], prefix);
+            let draft = items(body, prefix);
+            let mut used = HashSet::new();
+            let taken: HashSet<_> = old.iter().filter_map(|i| i.id).collect();
+            let mut free = (1..).filter(|n| !taken.contains(n));
+            for item in &mut old {
+                if !item.id.is_some_and(|id| used.insert(id)) {
+                    item.id = free.next();
                 }
-                for (id, text) in lines {
-                    let reusable = id.filter(|id| {
-                        entries
-                            .get(id)
-                            .is_none_or(|(written, _)| !written && prefix != 'P' && stable)
-                    });
-                    let id = ids.get(&text).copied().or(reusable).unwrap_or_else(|| {
-                        next += 1;
-                        while reserved.contains(&next) || entries.contains_key(&next) {
-                            next += 1;
-                        }
-                        next
-                    });
-                    if let Some((_, old)) = entries.insert(id, (current, text.clone())) {
-                        ids.remove(&old);
-                    }
-                    ids.insert(text, id);
-                }
-                next = next.max(reserved.last().copied().unwrap_or_default());
             }
-            let mut ranked: Vec<_> = entries.into_iter().collect();
-            ranked.sort_by_key(|(id, (current, _))| (*current, *id));
-            let mut room = (allowance * share) as usize;
-            let mut kept = Vec::new();
-            for (id, (_, text)) in ranked.into_iter().rev() {
-                let label = format!("- [{prefix}{id}] ");
-                let cap = room.saturating_sub(label.len() + 1).min(500);
-                if cap < text.len().min(48) {
+            used.clear();
+            let reserved: HashSet<_> = draft.iter().filter_map(|i| i.id).collect();
+            let ids = old.iter().chain(&draft).filter_map(|item| item.id);
+            let mut next = ids.max().unwrap_or_default();
+            let trusted = draft.iter().all(|new| {
+                new.id.is_none() || !old.iter().any(|o| o.text == new.text && o.id != new.id)
+            });
+            let mut output = String::new();
+            let mut seen = HashSet::new();
+            for (i, item) in draft.iter().chain(&old).enumerate() {
+                let current = i < draft.len();
+                if item.dropped {
                     continue;
                 }
-                let line = format!("{label}{}", clipped(&text, cap));
-                room -= line.len() + 1;
-                kept.push((id, line));
-                if kept.len() == limit {
-                    break;
+                if !current
+                    && (used.len() >= limit
+                        || !seen.insert(&item.text)
+                        || draft.iter().any(|new| {
+                            new.text == item.text || (trusted && new.dropped && new.id == item.id)
+                        }))
+                {
+                    continue;
+                }
+                let mut matches = old
+                    .iter()
+                    .filter(|o| o.text == item.text)
+                    .filter_map(|o| o.id);
+                let id = if let Some(id) = item.id
+                    && current
+                    && !used.contains(&id)
+                {
+                    id
+                } else if let Some(id) =
+                    matches.find(|n| !used.contains(n) && !reserved.contains(n))
+                {
+                    id
+                } else {
+                    next += 1;
+                    next
+                };
+                let text = &item.text;
+                let sep = if text.starts_with(char::is_whitespace)
+                    || in_code(&mut None, text.lines().next().unwrap())
+                {
+                    "\n"
+                } else {
+                    " "
+                };
+                let line = format!("- [{prefix}{id}]{sep}{text}\n");
+                if current || output.len() + line.len() <= (allowance * share) as usize {
+                    output.push_str(&line);
+                    used.insert(id);
                 }
             }
-            if !kept.is_empty() {
-                kept.sort_by_key(|(id, _)| *id);
-                *body = kept
-                    .into_iter()
-                    .map(|(_, line)| line)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            } else if dropped || !body.trim().is_empty() {
-                *body = "None.".into();
+            if output.is_empty() && !body.trim().is_empty() {
+                output.push_str("None.");
             }
+            *body = output;
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

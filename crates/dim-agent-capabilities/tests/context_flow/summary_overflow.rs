@@ -11,11 +11,13 @@ enum Reply {
 use ModelFailureKind::{ContextTooLong, InvalidRequest, ServerError};
 use Reply::*;
 
+type Respond = dyn Fn(usize, &str) -> Reply + Send + Sync;
+
 struct Provider {
     failures: std::sync::Mutex<Vec<ModelFailureKind>>,
     rejected_sizes: std::sync::Mutex<Vec<Option<f64>>>,
     requests: std::sync::Mutex<Vec<String>>,
-    respond: fn(usize, &str) -> Reply,
+    respond: Box<Respond>,
     waiting: Notify,
 }
 
@@ -98,7 +100,7 @@ impl ModelDriver for Provider {
 async fn seeded(
     window: u64,
     output: u64,
-    respond: fn(usize, &str) -> Reply,
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
     texts: &[&str],
 ) -> (MinimalHost, Session, Arc<Provider>) {
     with_summary(window, output, respond, texts, None).await
@@ -107,7 +109,7 @@ async fn seeded(
 async fn fixed_prompt(
     window: u64,
     output: u64,
-    respond: fn(usize, &str) -> Reply,
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
     texts: &[&str],
 ) -> (MinimalHost, Session, Arc<Provider>) {
     with_summary(window, output, respond, texts, Some("s".repeat(563).into())).await
@@ -116,7 +118,7 @@ async fn fixed_prompt(
 async fn with_summary(
     window: u64,
     output: u64,
-    respond: fn(usize, &str) -> Reply,
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
     texts: &[&str],
     system_prompt: Option<Arc<str>>,
 ) -> (MinimalHost, Session, Arc<Provider>) {
@@ -124,7 +126,7 @@ async fn with_summary(
         failures: Default::default(),
         rejected_sizes: Default::default(),
         requests: Default::default(),
-        respond,
+        respond: Box::new(respond),
         waiting: Notify::new(),
     });
     let (agent, session) = product_session_on(
@@ -1200,7 +1202,7 @@ async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn(
                 match n {
                     0 => Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] {obsolete}\n## Key Paths\n- src/a.rs\n## Ruled-Out Approaches\n- {failed}\n## Completed Work\n{done}")),
                     1 => {
-                        assert!(text.contains("[R1]") && text.contains("[P1]") && text.contains("[F1]"));
+                        assert!(text.contains("[R3]") && text.contains("[P1]") && text.contains("[F1]"));
                         Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] [DROPPED] {obsolete}\n## Completed Work\n{done}"))
                     }
                     2 => Summary(head),
@@ -1237,7 +1239,7 @@ async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn(
                     .as_str(),
                 "src/a.rs",
                 failed,
-                "[R1]",
+                "[R3]",
                 "[P1]",
                 "[F1]",
             ] {
@@ -1308,18 +1310,22 @@ async fn restarted_numbering_keeps_unrelated_items_and_unanchored_shortenings() 
             };
             if round > 0 {
                 assert!(
-                    text.contains(&format!("[R1] {original}\n- [R2] {second}\n- [R3] {new}")),
+                    text.contains(&format!("[R3] {original}\n- [R2] {second}")),
                     "{text}"
                 );
-                assert!(text.contains("[P1] src/api.rs\n- [P2] src/a.rs"), "{text}");
+                assert!(text.contains("[P1] src/a.rs\n- [P2] src/api.rs"), "{text}");
                 assert!(
-                    text.contains(&format!("[F1] {failed}\n- [F2] {other}")),
+                    text.contains(&format!("[F1] {other}\n- [F2] {failed}")),
                     "{text}"
                 );
                 assert_eq!(text.matches("[R").count(), 2 + round);
                 assert_eq!(text.matches("[P").count(), 2);
                 assert_eq!(text.matches("[F").count(), 2);
-                assert_eq!(text.contains(&format!("[R4] {short}")), round == 2);
+                if round == 1 {
+                    assert!(text.contains(&format!("[R1] {new}")));
+                } else {
+                    assert!(text.contains(&format!("[R1] {short}\n- [R4] {new}")));
+                }
             }
         }
         assert_eq!(provider.requests.lock().unwrap().len(), 3);
@@ -1328,7 +1334,7 @@ async fn restarted_numbering_keeps_unrelated_items_and_unanchored_shortenings() 
 }
 
 #[tokio::test]
-async fn stable_numbering_updates_rules_unless_an_old_item_moves() {
+async fn rewrites_keep_both_versions_until_an_explicit_withdrawal() {
     for port in ["Port", "端口"] {
         let seed = format!("{port} 3000\n{}", "x".repeat(5000));
         let (agent, session, provider) = seeded(
@@ -1360,17 +1366,19 @@ async fn stable_numbering_updates_rules_unless_an_old_item_moves() {
                 unreachable!()
             };
             if round > 0 {
-                assert!(
-                    text.contains(&format!("[R1] {port} 4000\n- [R2] API\n- [R3] UTF-8")),
-                    "{text}"
-                );
-                assert!(!text.contains("3000"));
-                assert_eq!(text.matches("[R").count(), 2 + round);
-                assert_eq!(text.contains("[R4] TLS"), round == 2);
+                let expected = if round == 1 {
+                    format!("[R1] {port} 4000\n- [R2] API\n- [R4] {port} 3000\n- [R3] UTF-8")
+                } else {
+                    format!(
+                        "[R1] TLS\n- [R2] API\n- [R7] UTF-8\n- [R8] {port} 4000\n- [R4] {port} 3000"
+                    )
+                };
+                assert!(text.contains(&expected), "{text}");
+                assert_eq!(text.matches("[R").count(), 3 + round);
                 assert_eq!(text.matches("UTF-8").count(), 1);
-                assert!(text.contains("[P1] src/api.rs\n- [P2] README.md\n- [P3] src/a.rs"));
-                assert!(text.contains("[F1] Timeout after 5s\n- [F2] EIO"));
-                assert_eq!(text.matches("[F").count(), 2);
+                assert!(text.contains("[P1] src/a.rs\n- [P2] README.md\n- [P3] src/api.rs"));
+                assert!(text.contains("[F1] Timeout after 5s\n- [F2] EIO\n- [F3] Timeout"));
+                assert_eq!(text.matches("[F").count(), 3);
             }
         }
         assert_eq!(provider.requests.lock().unwrap().len(), 3);
@@ -1379,11 +1387,12 @@ async fn stable_numbering_updates_rules_unless_an_old_item_moves() {
 }
 
 #[tokio::test]
-async fn summary_lists_bound_item_count_and_preserve_both_ends_of_long_entries() {
-    let (agent,session,_) = seeded(128_000, 12_000, |_,_| {
+async fn only_carryovers_are_limited_and_long_items_stay_whole() {
+    let (agent,session,_) = seeded(128_000, 12_000, |n,_| {
+        if n > 0 {return Summary(COMPLETE.into());}
         let entries = |label| (1..=30).map(|n| format!("- {label} {n}\n")).collect::<String>();
         Summary(format!("## Current Task\nship\n## Next Step\nverify\n## User Rules\n{}- start{}end\n## Key Paths\n{}## Ruled-Out Approaches\n{}## Completed Work\ntested", entries("rule"), "读".repeat(500), entries("path"), entries("failure")))
-    }, &[&"seed".repeat(2000), "tail"]).await;
+    }, &[&"seed".repeat(6000), "tail"]).await;
     let ContextCompactionResult::Completed {
         replacement,
         diagnostics,
@@ -1396,12 +1405,16 @@ async fn summary_lists_bound_item_count_and_preserve_both_ends_of_long_entries()
         unreachable!()
     };
     assert_eq!(diagnostics.model_call_count, 1);
+    for (prefix, count) in [("[R", 31), ("[P", 30), ("[F", 30)] {
+        assert_eq!(text.matches(prefix).count(), count, "{text}");
+    }
+    assert!(text.contains(&format!("start{}end", "读".repeat(500))));
+    let text = compact_more(&session).await;
     for (prefix, count) in [("[R", 16), ("[P", 24), ("[F", 12)] {
         assert_eq!(text.matches(prefix).count(), count, "{text}");
     }
-    assert!(!text.contains("[R1]") && text.contains("[R30]"));
-    let line = text.lines().find(|line| line.contains("start")).unwrap();
-    assert!(line.ends_with("end") && line.contains('…') && line.len() <= 508);
+    assert!(text.contains("[R1] rule 1") && !text.contains("[R17]"));
+    assert!(!text.contains("start"));
     agent.close().await.unwrap();
 }
 
@@ -1432,7 +1445,7 @@ async fn an_unanchored_edit_cannot_reverse_a_prohibition() {
         ));
         let text = compact_more(&session).await;
         assert!(
-            text.contains(&format!("[R1] {rule}\n- [R2] {opposite}")),
+            text.contains(&format!("[R1] {opposite}\n- [R2] {rule}")),
             "{text}"
         );
         agent.close().await.unwrap();
@@ -1523,7 +1536,7 @@ async fn list_code_and_nested_items_survive_three_compactions() {
             let path = format!("src/{}file.rs", "z".repeat(600));
             let extra = if n == 0 {
                 format!(
-                    "## User Rules\n- Keep config\n~~~toml\n## Next Step\nmode = 1\n{}\n~~~\n    - Never publish\n    [private]\n    target = local\n## Key Paths\n    - {path}\n## Ruled-Out Approaches\n~~~\nbuild --release\n~~~",
+                    "## User Rules\n- Keep config\n~~~toml\n## Next Step\nmode = 1\n{}\n~~~\n    - Never publish\n    [private]\n    target = local\n## Key Paths\n- {path}\n## Ruled-Out Approaches\n~~~\nbuild --release\n~~~",
                     "limit = 2\n".repeat(18)
                 )
             } else {
@@ -1543,18 +1556,18 @@ async fn list_code_and_nested_items_survive_three_compactions() {
     for _ in 0..2 {
         let text = compact_more(&session).await;
         assert!(
-            text.contains("[R1] Keep config | ## Next Step | mode = 1"),
+            text.contains("[R1] Keep config\n~~~toml\n## Next Step\nmode = 1"),
             "{text}"
         );
         assert!(
-            text.contains("[R2] Never publish | [private] | target = local"),
+            text.contains("    - Never publish\n    [private]\n    target = local"),
             "{text}"
         );
-        assert!(text.contains("[F1] build --release"), "{text}");
+        assert!(text.contains("[F1]\n~~~\nbuild --release\n~~~"), "{text}");
         assert_eq!(text.matches("limit = 2").count(), 18);
-        assert_eq!(text.matches("[R").count(), 2);
+        assert_eq!(text.matches("[R").count(), 1);
         assert_eq!(text.matches("[P").count(), 1);
-        assert!(!text.contains("~~~"));
+        assert_eq!(text.matches("~~~").count(), 4);
     }
     {
         let requests = provider.requests.lock().unwrap();
@@ -1605,14 +1618,13 @@ async fn an_oversized_repair_keeps_the_usable_draft_and_its_missing_sections() {
 }
 
 #[tokio::test]
-async fn a_failed_repair_cannot_spend_the_replanned_pass_reserve() {
+async fn a_rejection_disables_repair_across_both_passes() {
     let (agent, session, provider) = seeded(
         1_000_000,
         8_000,
         |n, text| match n {
             0..=5 => Reject(ServerError),
             6 => Reject(ContextTooLong),
-            12 => Reject(ServerError),
             _ => {
                 let task = if piece(text).contains("Assistant: ok") && !text.contains("yyyy") {
                     "S".repeat(13_000)
@@ -1638,10 +1650,10 @@ async fn a_failed_repair_cannot_spend_the_replanned_pass_reserve() {
     };
     assert_eq!(
         *provider.failures.lock().unwrap(),
-        [vec![ServerError; 6], vec![ContextTooLong, ServerError]].concat()
+        [vec![ServerError; 6], vec![ContextTooLong]].concat()
     );
-    assert_eq!(diagnostics.model_call_count, 13);
-    assert_eq!(diagnostics.strategy.details["repairCount"], 1);
+    assert_eq!(diagnostics.model_call_count, 12);
+    assert!(diagnostics.strategy.details.get("repairCount").is_none());
     assert_eq!(
         diagnostics.strategy.details["missingSections"],
         serde_json::json!(["Completed Work"])
@@ -1652,7 +1664,155 @@ async fn a_failed_repair_cannot_spend_the_replanned_pass_reserve() {
             [piece(&requests[10]), piece(&requests[11])].concat(),
             format!("User: {}", "y".repeat(8_000))
         );
-        assert!(requests[12].contains("merged") && requests[12].contains("yyyy"));
     }
     agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_section_does_not_prevent_splitting_the_second_pass() {
+    for missing in [false, true] {
+        let (agent, session, provider) = seeded(
+            1_000_000,
+            8_000,
+            move |n, text| {
+                if n < 6 || (text.contains("SSSS") && piece(text).contains("xxxx")) {
+                    return Reject(ServerError);
+                }
+                if text.contains("yyyy") && text.len() > 20_500 {
+                    return Reject(ContextTooLong);
+                }
+                let task = if n == 6 {
+                    "S".repeat(11_500)
+                } else {
+                    "merged".into()
+                };
+                let draft = if missing {
+                    COMPLETE.split_once("## Completed Work").unwrap().0
+                } else {
+                    COMPLETE
+                };
+                Summary(draft.replace("摘要", &task))
+            },
+            &[&"x".repeat(16_000), &"y".repeat(11_000)],
+        )
+        .await;
+        narrow_window(&session, 20_000).await;
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(diagnostics.model_call_count, 10);
+        assert!(diagnostics.strategy.details.get("repairCount").is_none());
+        assert_eq!(
+            *provider.failures.lock().unwrap(),
+            [vec![ServerError; 6], vec![ContextTooLong]].concat()
+        );
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(
+                [piece(&requests[8]), piece(&requests[9])].concat(),
+                format!("User: {}", "y".repeat(11_000))
+            );
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repair_never_turns_a_successful_primary_summary_into_a_failure() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Clean,
+        Rejected,
+        CutOff,
+        LargeDraft,
+        LargeRepair,
+    }
+    for failures in 0..=7 {
+        for case in [
+            Case::Clean,
+            Case::Rejected,
+            Case::CutOff,
+            Case::LargeDraft,
+            Case::LargeRepair,
+        ] {
+            let mut baseline = None;
+            for missing in [false, true] {
+                let (agent, session, provider) = seeded(
+                    32_000,
+                    8_000,
+                    move |n, text| {
+                        if n < failures {
+                            return Reject(ServerError);
+                        }
+                        if n == failures {
+                            match case {
+                                Case::Rejected => return Reject(ContextTooLong),
+                                Case::CutOff => return CutOff,
+                                _ => {}
+                            }
+                        }
+                        if text.contains("## Current Task")
+                            && !matches!(case, Case::Rejected | Case::CutOff)
+                        {
+                            return if case == Case::LargeRepair {
+                                Summary(format!("## Completed Work\n{}", "z".repeat(12_000)))
+                            } else {
+                                Reject(ServerError)
+                            };
+                        }
+                        let draft = if missing {
+                            COMPLETE.split_once("## Completed Work").unwrap().0
+                        } else {
+                            COMPLETE
+                        };
+                        let task = if case == Case::LargeDraft {
+                            "s".repeat(11_000)
+                        } else {
+                            "ship".into()
+                        };
+                        Summary(draft.replace("摘要", &task))
+                    },
+                    &[&"x".repeat(16_000), "tail"],
+                )
+                .await;
+                let result = compact(&session).await;
+                let completed = matches!(result, ContextCompactionResult::Completed { .. });
+                if let Some(expected) = baseline {
+                    assert_eq!(
+                        completed, expected,
+                        "{case:?} failures={failures} {result:?}"
+                    );
+                } else {
+                    assert!(
+                        completed || (case == Case::Rejected && failures == 7),
+                        "{case:?} {failures} {result:?}"
+                    );
+                    baseline = Some(completed);
+                }
+                if let ContextCompactionResult::Completed { diagnostics, .. } = result {
+                    let repair =
+                        missing && failures == 0 && matches!(case, Case::Clean | Case::LargeRepair);
+                    assert_eq!(
+                        diagnostics.strategy.details.get("repairCount").is_some(),
+                        repair,
+                        "{case:?} failures={failures}"
+                    );
+                    assert_eq!(
+                        diagnostics
+                            .strategy
+                            .details
+                            .get("missingSections")
+                            .is_some(),
+                        missing
+                    );
+                    assert_eq!(
+                        provider.requests.lock().unwrap().len(),
+                        diagnostics.model_call_count as usize
+                    );
+                }
+                agent.close().await.unwrap();
+            }
+        }
+    }
 }
