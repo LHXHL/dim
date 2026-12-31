@@ -3027,17 +3027,46 @@ impl Gateway {
             }
             None => (None, Cancel::Stop),
         };
+        let goal = session
+            .prompt
+            .as_ref()
+            .filter(|prompt| prompt.tracks_goal_run(&self.rpc))
+            .and_then(|prompt| prompt.goal.as_ref());
+        let run = goal
+            .and_then(|goal| goal.sequence)
+            .filter(|_| self.rpc.supports("session.goal.pause.run"));
+        let turn_id = goal
+            .filter(|_| matches!(cancel, Cancel::Stop) && self.rpc.supports("session.stop.turnId"))
+            .and_then(|goal| goal.turn.clone());
         session.stopping = true;
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let mut paused = None;
             let result = match &cancel {
-                Cancel::Pause => change_goal(&rpc, &id, &conversation, ActionName::Pause, None)
-                    .await
-                    .map(|sequence| {
-                        paused = Some(sequence);
-                        Value::Null
-                    }),
+                Cancel::Pause => {
+                    let query = GoalQuery {
+                        session_id: &id,
+                        branch_id: &conversation,
+                        objective: None,
+                        run,
+                    };
+                    match query.change(&rpc, ActionName::Pause).await {
+                        Ok(sequence) => {
+                            paused = Some(sequence);
+                            Ok(Value::Null)
+                        }
+                        Err(error)
+                            if query.run.is_some()
+                                && error.data.as_ref().is_some_and(|data| {
+                                    data["nativeAppError"] == "goal_run_not_active"
+                                }) =>
+                        {
+                            paused = query.run;
+                            Ok(Value::Null)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 Cancel::Finish(_) => Ok(Value::Null),
                 Cancel::Withdraw(input) => {
                     rpc.call(
@@ -3047,11 +3076,17 @@ impl Gateway {
                     .await
                 }
                 Cancel::Stop => {
-                    rpc.call(
-                        "session.stop",
-                        json!({"sessionId":id,"branchId":conversation}),
-                    )
-                    .await
+                    let request = prompts::StopRequest {
+                        target: Target {
+                            session_id: &id,
+                            branch_id: &conversation,
+                        },
+                        turn_id: turn_id.as_deref(),
+                    };
+                    match encode_native(request) {
+                        Ok(params) => rpc.call("session.stop", params).await,
+                        Err(error) => Err(error),
+                    }
                 }
             };
             Work::Cancelled {
@@ -6801,18 +6836,25 @@ pub(super) async fn change_goal(
     action: ActionName,
     objective: Option<String>,
 ) -> Result<u64, Error> {
-    #[derive(Deserialize)]
-    struct Changed {
-        sequence: u64,
-    }
-    let query = GoalQuery {
+    GoalQuery {
         session_id: id,
         branch_id: branch,
         objective,
         run: None,
-    };
-    let result: Changed = rpc.typed(action.method(), encode_native(query)?).await?;
-    Ok(result.sequence)
+    }
+    .change(rpc, action)
+    .await
+}
+
+impl GoalQuery<'_> {
+    async fn change(&self, rpc: &Rpc, action: ActionName) -> Result<u64, Error> {
+        #[derive(Deserialize)]
+        struct Changed {
+            sequence: u64,
+        }
+        let result: Changed = rpc.typed(action.method(), encode_native(self)?).await?;
+        Ok(result.sequence)
+    }
 }
 
 #[derive(Serialize)]

@@ -1713,15 +1713,27 @@ pub(super) fn native(
 
 #[test]
 fn revision_cancel_only_withdraws_the_original_goal() {
-    cancel_queued_original(false);
+    cancel_queued_original(QueuedSuccessor::Withdraw);
 }
 
 #[test]
 fn legacy_cancel_only_withdraws_the_original_goal() {
-    cancel_queued_original(true);
+    cancel_queued_original(QueuedSuccessor::Legacy);
 }
 
-fn cancel_queued_original(legacy: bool) {
+#[test]
+fn cancelled_goal_leaves_its_successor_active_and_ready_to_run() {
+    cancel_queued_original(QueuedSuccessor::Run);
+}
+
+enum QueuedSuccessor {
+    Legacy,
+    Withdraw,
+    Run,
+}
+
+fn cancel_queued_original(successor: QueuedSuccessor) {
+    let legacy = matches!(successor, QueuedSuccessor::Legacy);
     let home = Home::new();
     let model = Model::new(&home);
     let mut a = real(&home, false);
@@ -1783,15 +1795,36 @@ fn cancel_queued_original(legacy: bool) {
         both[1..],
         "the newer goal must remain queued"
     );
-    native(
-        &model,
-        &mut c,
-        "session.input.withdraw",
-        &id,
-        json!({"inputId":both[1]}),
-    );
+    if !legacy {
+        let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+        assert_eq!(goal["goal"]["objective"], "Reach Pluto");
+        assert_eq!(goal["goal"]["status"]["kind"], "active", "{goal}");
+    }
+    if !matches!(successor, QueuedSuccessor::Run) {
+        native(
+            &model,
+            &mut c,
+            "session.input.withdraw",
+            &id,
+            json!({"inputId":both[1]}),
+        );
+    }
     answer(held, "Other reply");
     expect_stop(&mut a, 3, "end_turn");
+    if matches!(successor, QueuedSuccessor::Run) {
+        let next = model.next("Reach Pluto");
+        let turn = native(
+            &model,
+            &mut c,
+            "session.turn.get",
+            &id,
+            json!({"inputId":both[1]}),
+        );
+        assert_eq!(turn["turn"]["ended"], false, "{turn}");
+        finish_goal(next);
+        answer(model.next("goal_update recorded"), "At Pluto");
+        native(&model, &mut c, "session.idle", &id, json!({}));
+    }
     close(b);
     if let Some(daemon) = daemon {
         daemon.join().unwrap();
@@ -1993,7 +2026,8 @@ fn goal_bridge(
                 let line = if legacy
                     && let Some(Value::Array(features)) = frame.pointer_mut("/result/features")
                 {
-                    features.retain(|f| f != "session.goal.get.run");
+                    features
+                        .retain(|f| f != "session.goal.get.run" && f != "session.goal.pause.run");
                     frame.to_string()
                 } else {
                     line
@@ -3294,6 +3328,11 @@ fn goal_run_turns_survive_a_daemon_restart_and_subsequent_changes() {
             .iter()
             .any(|name| name == "session.goal.get.run")
     );
+    assert!(
+        c.features()
+            .iter()
+            .any(|name| name == "session.goal.pause.run")
+    );
     let mut runs = Vec::new();
     let mut next = None;
     for action in ["pause", "complete", "replace", "clear"] {
@@ -3352,6 +3391,14 @@ fn goal_run_turns_survive_a_daemon_restart_and_subsequent_changes() {
     );
     assert!(plain["goal"].is_null());
     for (run, turn_id) in runs {
+        let error = model
+            ._runtime
+            .block_on(c.rpc(
+                "session.goal.pause",
+                json!({"sessionId":id,"branchId":"main","run":run}),
+            ))
+            .unwrap_err();
+        assert_eq!(dim_client::app_error(&error), Some("goal_run_not_active"));
         let read = native(&model, &mut c, "session.goal.get", &id, json!({"run":run}));
         assert_eq!(
             read["run"],
