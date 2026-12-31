@@ -4447,7 +4447,16 @@ type SessionFileFuture<'a, T> =
     Pin<Box<dyn Future<Output = std::result::Result<T, SessionFileError>> + Send + 'a>>;
 
 #[derive(Default)]
-pub(super) struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
+pub(super) struct StoredImages(
+    Mutex<HashMap<(String, String), Vec<u8>>>,
+    std::sync::atomic::AtomicBool,
+);
+
+impl StoredImages {
+    pub(super) fn fail_reads(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl SessionFilesService for StoredImages {
     fn put(
@@ -4473,6 +4482,14 @@ impl SessionFilesService for StoredImages {
         offset: u64,
         _: CancellationToken,
     ) -> SessionFileFuture<'_, Vec<u8>> {
+        if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(async {
+                Err(SessionFileError {
+                    code: SessionFileErrorCode::Storage,
+                    message: "image store offline".into(),
+                })
+            });
+        }
         let files = self.0.lock().unwrap();
         let result = files
             .get(&(session_id, file_id))

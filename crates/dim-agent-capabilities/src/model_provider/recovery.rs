@@ -46,6 +46,32 @@ pub async fn invoke<S: Send + RetryObserver, T>(
     host: &ModelHost,
     request: &Arc<ModelRequest>,
     context: RecoveryContext<'_>,
+    resolved: impl std::borrow::BorrowMut<ResolvedModelConnection> + Send,
+    cancel: &CancellationToken,
+    state: &mut S,
+    consume: Consume<S, T>,
+) -> Result<T, HostError> {
+    invoke_on(
+        |request, connection, cancel| host.0.invoke(request, connection, cancel),
+        request,
+        context,
+        resolved,
+        cancel,
+        state,
+        consume,
+    )
+    .await
+}
+
+pub(super) async fn invoke_on<'a, S: Send + RetryObserver, T>(
+    mut send: impl FnMut(
+        Arc<ModelRequest>,
+        ModelConnection,
+        CancellationToken,
+    ) -> HostFuture<'a, ModelStream>
+    + Send,
+    request: &Arc<ModelRequest>,
+    context: RecoveryContext<'_>,
     mut resolved: impl std::borrow::BorrowMut<ResolvedModelConnection> + Send,
     cancel: &CancellationToken,
     state: &mut S,
@@ -79,11 +105,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 authorization.await?;
                 check_cancel(cancel)?;
             }
-            let result = match host
-                .0
-                .invoke(request.clone(), connection.clone(), attempt.clone())
-                .await
-            {
+            let result = match send(request.clone(), connection.clone(), attempt.clone()).await {
                 Ok(stream) => consume(stream, state, attempt.clone(), &mut replay_safe).await,
                 Err(error) => Err(error),
             };

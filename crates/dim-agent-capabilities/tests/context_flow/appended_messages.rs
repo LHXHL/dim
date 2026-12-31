@@ -1194,6 +1194,15 @@ async fn image_session(
     driver: Arc<dyn ModelDriver>,
     images: Images,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
+    image_session_with_files(edit, driver, images, Arc::default()).await
+}
+
+async fn image_session_with_files(
+    edit: Edit,
+    driver: Arc<dyn ModelDriver>,
+    images: Images,
+    files: Arc<StoredImages>,
+) -> (MinimalHost, dim_agent_runtime::Session) {
     let mut builder = session_builder(
         edit,
         Arc::new(ProductContextModel),
@@ -1202,7 +1211,6 @@ async fn image_session(
         None,
         None,
     );
-    let files = Arc::new(StoredImages::default());
     builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let (agent, session) = start(builder, driver).await;
     let (max_images, max_request_bytes) = match images {
@@ -3740,26 +3748,68 @@ async fn ordinary_override_on_text_validation_preserves_the_baseline() {
     .await;
 }
 
+#[derive(Default)]
+struct Capture {
+    sent: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
+    trigger: Option<CompactionTrigger>,
+}
+
+impl ModelDriver for Capture {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let mut sent = self.sent.lock().unwrap();
+        let n = sent.len();
+        sent.push(request.clone());
+        if self.trigger == Some(CompactionTrigger::ProviderOutputBudgetExhausted) && n == 1 {
+            return Box::pin(async { Err(super::overflow::context_too_long()) });
+        }
+        if self.trigger.is_some() && request.metadata.as_ref().is_some_and(|m| m.handover) {
+            return Box::pin(async {
+                Ok(
+                    Box::pin(futures_util::stream::iter([Ok(ModelChunk::ToolStart {
+                        id: "call".into(),
+                        name: "echo".into(),
+                    })])) as ModelStream,
+                )
+            });
+        }
+        let reply = if is_summarizer(&request) {
+            super::product_summary::COMPLETE
+        } else {
+            "ok"
+        };
+        let tokens = if n == 0 && self.trigger == Some(CompactionTrigger::Threshold) {
+            86_000.
+        } else {
+            local_tokens(&request)
+        };
+        Box::pin(async move { Ok(stream(reply, usage(tokens))) })
+    }
+}
+
+async fn complete_manual_summary(session: &Session) {
+    let (command, events) = super::product_summary::compact_now(session).await;
+    let outcome = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(data) if data.command == Some(command) => {
+                Some(&data.outcome)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, ContextCompactionResult::Completed { .. }),
+        "{outcome:?}"
+    );
+}
+
 #[tokio::test]
 async fn handover_materializes_file_images_and_omits_temporary_appends() {
-    #[derive(Default)]
-    struct Capture(std::sync::Mutex<Vec<Arc<ModelRequest>>>);
-    impl ModelDriver for Capture {
-        fn invoke(
-            &self,
-            request: Arc<ModelRequest>,
-            _: ModelConnection,
-            _: CancellationToken,
-        ) -> HostFuture<'_, ModelStream> {
-            let reply = if is_summarizer(&request) {
-                super::product_summary::COMPLETE
-            } else {
-                "ok"
-            };
-            self.0.lock().unwrap().push(request);
-            Box::pin(async move { Ok(stream(reply, usage(1000.))) })
-        }
-    }
     let driver = Arc::new(Capture::default());
     let (agent, session) = image_session(
         Edit::HostField {
@@ -3771,10 +3821,13 @@ async fn handover_materializes_file_images_and_omits_temporary_appends() {
         Images::Count(3),
     )
     .await;
-    session.input(history_images(10_000), "main").await.unwrap();
+    session
+        .input(history_images(140_000), "main")
+        .await
+        .unwrap();
     session.idle("main").await.unwrap();
-    super::product_summary::compact_now(&session).await;
-    let sent = driver.0.lock().unwrap().clone();
+    complete_manual_summary(&session).await;
+    let sent = driver.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 2);
     assert!(sent_parts(&sent[0]).iter().any(|p| p == "host context"));
     assert!(!sent_parts(&sent[1]).iter().any(|p| p == "host context"));
@@ -3791,5 +3844,175 @@ async fn handover_materializes_file_images_and_omits_temporary_appends() {
     );
     assert!(!format!("{:?}", sent[1].messages).contains("source_type: File"));
     assert!(sent[1].metadata.as_ref().unwrap().handover);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_disables_provider_search_on_every_summary_attempt() {
+    use CompactionTrigger::*;
+    for trigger in [Threshold, ProviderOutputBudgetExhausted, Manual] {
+        let driver = Arc::new(Capture {
+            trigger: Some(trigger),
+            ..Default::default()
+        });
+        let (agent, session) = session_with(Edit::None, driver.clone(), 100_000, 8_000).await;
+        let mut fed = Fed::new(session);
+        for text in ["x".repeat(200_000), "tail".to_owned()] {
+            let mut input = InputMessageData::text(text, Some(InputMode::Queue));
+            input.web_search = Some(true);
+            fed.feed_input(input).await;
+        }
+        if trigger == Manual {
+            complete_manual_summary(&fed.session).await;
+        } else {
+            let turn = &fed.turns[1];
+            assert_eq!(turn.start, Some(trigger), "{turn:?}");
+            assert_eq!(turn.result, Some("completed"), "{turn:?}");
+        }
+        let sent = driver.sent.lock().unwrap().clone();
+        assert_eq!(sent[0].metadata.as_ref().unwrap().web_search, Some(true));
+        let summaries: Vec<_> = sent.iter().filter(|r| is_summarizer(r)).collect();
+        assert_eq!(summaries.len(), 3, "{trigger:?}");
+        for (i, request) in summaries.iter().enumerate() {
+            assert_eq!(
+                request.metadata.as_ref().and_then(|m| m.web_search),
+                None,
+                "{trigger:?} {i}"
+            );
+            if i < 2 {
+                assert!(request.metadata.as_ref().unwrap().handover);
+                assert_eq!(request.tools, sent[0].tools);
+            } else {
+                assert!(request.tools.is_none());
+            }
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_reuses_the_last_host_prepared_settings_only() {
+    for edit in [
+        Edit::System {
+            first: "A",
+            append: true,
+        },
+        Edit::MatchingTools,
+        Edit::PlainRoute { fixed: true },
+    ] {
+        let driver = Arc::new(Capture::default());
+        let (agent, session) = session_with(edit, driver.clone(), 100_000, 8_000).await;
+        for text in ["seed".repeat(2000), "tail".to_owned()] {
+            session.input(transcript_input(text), "main").await.unwrap();
+            session.idle("main").await.unwrap();
+        }
+        let history = super::manual_compaction::projected(&session, "main").await;
+        complete_manual_summary(&session).await;
+        let sent = driver.sent.lock().unwrap().clone();
+        let [_, main, summary] = sent.as_slice() else {
+            panic!("{} calls", sent.len())
+        };
+        assert_eq!(summary.system, main.system);
+        assert_eq!(summary.tools, main.tools);
+        assert_eq!(summary.config, main.config);
+        let metadata = summary.metadata.as_ref().unwrap();
+        assert!(metadata.handover);
+        let previous = main.metadata.as_ref().unwrap();
+        assert_eq!(metadata.session_id, previous.session_id);
+        assert_eq!(
+            metadata.extensions.get("route"),
+            previous.extensions.get("route")
+        );
+        assert_eq!(summary.messages.len(), history.len() + 1);
+        assert!(
+            summary
+                .messages
+                .iter()
+                .map(AsRef::as_ref)
+                .take(history.len())
+                .eq(&history)
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_is_unavailable_after_restore_or_model_change() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    for restore in [true, false] {
+        let store = Arc::new(super::context_reads::CountContextReads::default());
+        let builder = || {
+            session_builder(
+                Edit::Same,
+                Arc::new(ProductContextModel),
+                100_000,
+                8_000,
+                Some(store.clone()),
+                None,
+            )
+        };
+        let driver = Arc::new(Capture::default());
+        let (agent, session) = start(builder(), driver.clone()).await;
+        session
+            .input(transcript_input("seed".repeat(2000)), "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let (agent, session) = if restore {
+            let id = session.id().to_owned();
+            agent.close().await.unwrap();
+            let agent = start_agent(builder(), driver.clone()).await;
+            let session = agent.restore_session(id, Default::default()).await.unwrap();
+            (agent, session)
+        } else {
+            let mut model = selection(100_000, 8_000, None);
+            model.model_id = "other".into();
+            model.capability_snapshot.as_mut().unwrap().target.model_id = model.model_id.clone();
+            session
+                .line("main")
+                .unwrap()
+                .service::<Prompt>()
+                .unwrap()
+                .configure(PromptConfigure {
+                    model: Some(model),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            (agent, session)
+        };
+        complete_manual_summary(&session).await;
+        let sent = driver.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent_parts(&sent[1])
+                .iter()
+                .any(|s| s.contains("<transcript>")),
+            "restore={restore}"
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_uses_chunks_after_an_image_storage_failure() {
+    let driver = Arc::new(Capture::default());
+    let files = Arc::new(StoredImages::default());
+    let (agent, session) =
+        image_session_with_files(Edit::None, driver.clone(), Images::Count(3), files.clone()).await;
+    session
+        .input(history_images(140_000), "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    files.fail_reads();
+    complete_manual_summary(&session).await;
+    let sent = driver.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent_parts(&sent[1])
+            .iter()
+            .any(|s| s.contains("<transcript>") && s.contains("[image]"))
+    );
     agent.close().await.unwrap();
 }

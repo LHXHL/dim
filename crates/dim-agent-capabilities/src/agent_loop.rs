@@ -1051,21 +1051,16 @@ impl NativeAgentLoop {
             .rendered_context(&self.timeline, through)
             .await?;
         let tool_mode = self.binding.effective_mode();
-        let Some(request) = configured_request(
-            &crate::context::policy::PolicyContext::from_context(context.clone()),
-            &history,
-            tool_mode,
-        ) else {
+        let context = crate::context::policy::PolicyContext::from_context(context);
+        let Some(request) = configured_request(&context, &history, tool_mode) else {
             return failed("Context is not configured; adopt a model first".into());
         };
+        let summary_request = context.configuration().and_then(|configuration| {
+            self.preparation
+                .manual_summary_request(configuration, tool_mode, &request.messages)
+        });
         let view = policy
-            .view(
-                request,
-                crate::context::policy::PolicyContext::from_context(context),
-                history,
-                through,
-                Vec::new(),
-            )
+            .view(request, context, history, through, Vec::new())
             .await
             .map_err(|error| AgentError::fault("Loop", error.to_string()))?;
         let model = match policy
@@ -1082,14 +1077,6 @@ impl NativeAgentLoop {
             Err(error) => return failed(error.to_string()),
         };
         let estimate = ContextPolicy::local_estimate(&view.prepared, model.as_ref());
-        let mut summary_request = view.prepared.clone();
-        if summary_request.tools.is_none() {
-            let tools = match self.binding.current_definitions(tool_mode) {
-                Ok(tools) => tools,
-                Err(error) => return failed(error.to_string()),
-            };
-            Arc::make_mut(&mut summary_request).tools = Some(Arc::new(tools));
-        }
         policy
             .compact_step(
                 CompactionStep {

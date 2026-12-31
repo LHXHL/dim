@@ -709,8 +709,15 @@ impl NativeModelProvider {
                 self.context
                     .validate(&call.request_id, request.clone(), cancel.clone())
                     .await?;
-                let outcome = recovery::invoke(
-                    &self.host,
+                let outcome = recovery::invoke_on(
+                    |request, connection, cancel| {
+                        self.context.record_sent_settings(
+                            call.configuration.as_ref(),
+                            self.binding.effective_mode(),
+                            &request,
+                        );
+                        self.host.0.invoke(request, connection, cancel)
+                    },
                     &request,
                     RecoveryContext::Conversation(call.failure_chain.as_ref()),
                     &mut resolved,

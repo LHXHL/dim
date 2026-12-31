@@ -48,7 +48,7 @@ fn summarizer(request: &ModelRequest) -> bool {
         Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"))
 }
 
-fn context_too_long() -> HostError {
+pub(super) fn context_too_long() -> HostError {
     HostError::Failed {
         message: "The conversation is longer than the model accepts: This model's maximum context length is 1000000 tokens.. Compact the conversation or start a new session.".into(),
         budget: None,

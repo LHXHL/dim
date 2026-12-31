@@ -7239,7 +7239,7 @@ async fn handover_preserves_the_wire_prefix() {
                 .messages
                 .push(Arc::new(Message::text(Role::User, "temporary append")));
             let input = CompactionInput {
-                appended_messages: 1,
+                handover_prefix_len: Some(request.messages.len() - 1),
                 replacement_limit: 4000.,
                 cuts: vec![CompactionCut {
                     retain_from: "end".into(),
@@ -7267,12 +7267,18 @@ async fn handover_preserves_the_wire_prefix() {
                 .await
                 .unwrap();
             let requests = server.received_requests().await.unwrap();
-            let [before, after] = &requests[sent..] else {
+            let [before, after, chunk] = &requests[sent..] else {
                 panic!(
                     "{protocol:?} {tail:?}: {} requests, {result:?}",
                     requests.len() - sent
                 )
             };
+            let chunk: Value = chunk.body_json().unwrap();
+            let body = chunk.to_string();
+            assert!(body.contains("Merge the earlier summary with the transcript"));
+            assert!(body.contains("<transcript>") && body.contains("</transcript>"));
+            assert!(!body.contains("temporary append"));
+            assert!(chunk.get("tools").is_none() && chunk.get("toolConfig").is_none());
             let original: Value = before.body_json().unwrap();
             let mut summary: Value = after.body_json().unwrap();
             let key = match protocol {

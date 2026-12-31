@@ -736,7 +736,7 @@ impl PreparedStep {
         }
         let estimated_input_tokens = self.model.count_tokens(&request);
         CompactionInput {
-            appended_messages: 0,
+            handover_prefix_len: Some(request.messages.len()),
             replacement_limit: estimated_input_tokens,
             history: self.history.clone(),
             checkpoint,

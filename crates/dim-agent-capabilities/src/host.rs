@@ -1011,7 +1011,7 @@ impl ToolHost {
 
 #[derive(Clone)]
 pub struct CompactionInput {
-    pub appended_messages: usize,
+    pub handover_prefix_len: Option<usize>,
     pub replacement_limit: f64,
     pub history: Vec<HistoryEntry>,
     pub checkpoint: Option<CompactionCheckpoint>,

@@ -2152,3 +2152,109 @@ async fn only_request_specific_handover_failures_can_retry_as_chunks() {
         agent.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn handover_with_only_placeholders_after_a_tool_uses_chunks() {
+    let (agent, session, provider) = handover_session(|n, text| match n {
+        0 => ToolStart,
+        1 => Summary("## Current Task\nNone.\n## Next Step\nN/A".into()),
+        2 => {
+            assert!(piece(text).contains("seed"));
+            Summary(COMPLETE.into())
+        }
+        _ => panic!("unexpected retry"),
+    })
+    .await;
+    let outcome = compact(&session).await;
+    let ContextCompactionResult::Completed { diagnostics, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        diagnostics.strategy.details["route"],
+        "handover_then_chunks"
+    );
+    assert_eq!(diagnostics.model_call_count, 3);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_that_grows_the_compacted_context_uses_chunks() {
+    let (agent, session, provider) = handover_session(|n, text| match n {
+        0 => Summary(COMPLETE.replace("摘要", &"notes ".repeat(1200))),
+        1 => {
+            assert!(piece(text).contains("seed"));
+            Summary(COMPLETE.into())
+        }
+        _ => panic!("unexpected retry"),
+    })
+    .await;
+    let outcome = compact(&session).await;
+    let ContextCompactionResult::Completed { diagnostics, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        diagnostics.strategy.details["route"],
+        "handover_then_chunks"
+    );
+    assert_eq!(diagnostics.strategy.details["chunkCount"], 1);
+    assert_eq!(diagnostics.model_call_count, 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_resolution_failure_is_not_a_provider_rejection() {
+    struct Unavailable;
+    impl ResolveModelConnection for Unavailable {
+        fn resolve(
+            &self,
+            request: Arc<ModelRequest>,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ResolvedModelConnection> {
+            if request.metadata.as_ref().is_some_and(|m| m.handover) {
+                return Box::pin(async {
+                    Err(HostError::classified(
+                        HostErrorKind::InvalidRequest,
+                        "model is unavailable",
+                    ))
+                });
+            }
+            Local.resolve(request, cancel)
+        }
+    }
+
+    let driver = Arc::new(Recorder::default());
+    let (agent, session) = product_session_on(
+        ProductContextModel,
+        32_000,
+        Arc::new(MockTools),
+        driver.clone(),
+        8_000,
+        Default::default(),
+        Default::default(),
+        None,
+        Arc::new(Unavailable),
+        None,
+        None,
+    )
+    .await;
+    for text in ["seed".repeat(1500), "tail".into()] {
+        session.input(transcript_input(text), "main").await.unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let before = projected(&session, "main").await;
+    let outcome = compact(&session).await;
+    assert!(driver.requests.lock().unwrap().is_empty());
+    let ContextCompactionResult::Failed {
+        error,
+        diagnostics: Some(diagnostics),
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(error, "model is unavailable");
+    assert_eq!(diagnostics.model_call_count, 0);
+    assert_eq!(projected(&session, "main").await, before);
+    agent.close().await.unwrap();
+}

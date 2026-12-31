@@ -289,21 +289,32 @@ impl SummaryStrategy {
                 .join("\n\n")
         });
         stats.chunk_tokens = input.replan_chunk_tokens.get().copied();
-        let summary = if input.prior.is_none()
+        let handover = if input.prior.is_none()
+            && let Some(prefix_len) = input.handover_prefix_len
             && let Some(text) = self
-                .handover(&input, custom.as_deref(), stats, cancel)
+                .handover(&input, prefix_len, custom.as_deref(), stats, cancel)
                 .await?
         {
-            self.checked_summary(
-                &input,
-                text,
-                summary.as_deref(),
-                Draft::Handover,
-                stats,
-                cancel,
-            )
-            .await?
+            let rendered = self
+                .checked_summary(
+                    &input,
+                    text,
+                    summary.as_deref(),
+                    Draft::Handover,
+                    stats,
+                    cancel,
+                )
+                .await?;
+            (!rendered.trim().is_empty()).then_some(rendered)
         } else {
+            None
+        };
+        let summary = if let Some(text) = handover {
+            text
+        } else {
+            if input.prior.is_none() {
+                stats.calls = 0;
+            }
             let system = self.instruction(CHUNK_PROMPT, custom.as_deref(), target);
             stats.chunked = true;
             stats.reasoning = self.reasoning;
@@ -516,6 +527,7 @@ impl SummaryStrategy {
                             .map_or(end, |(_, next)| next);
                         continue;
                     }
+                    Ok(Reply::ImageUnavailable) => unreachable!("chunk requests contain no images"),
                     Ok(Reply::Incomplete(reason)) => return Err(HostError::failed(reason)),
                     Ok(Reply::CutOff) if minimum => {
                         return Err(HostError::failed(
@@ -572,6 +584,7 @@ impl SummaryStrategy {
     async fn handover(
         &self,
         input: &CompactionInput,
+        prefix_len: usize,
         custom: Option<&str>,
         stats: &mut Stats,
         cancel: &CancellationToken,
@@ -579,14 +592,13 @@ impl SummaryStrategy {
         let mut instruction = self.instruction(HANDOVER_PROMPT, custom, stats.target);
         for purpose in [Purpose::Handover, Purpose::TextOnly] {
             let mut request = (*input.request).clone();
-            request
-                .messages
-                .truncate(request.messages.len() - input.appended_messages);
+            request.messages.truncate(prefix_len);
             let operator = request
                 .operator_message()
                 .filter(|&i| i < request.messages.len());
             let metadata = request.metadata.get_or_insert_default();
             metadata.handover = true;
+            metadata.web_search = None;
             metadata.turn_input = Some(TurnInput::from(operator));
             metadata.extensions.remove("requestId");
             metadata.turn_id = None;
@@ -595,7 +607,8 @@ impl SummaryStrategy {
             request
                 .messages
                 .push(Arc::new(Message::text(Role::User, &instruction)));
-            if stats.budget.sent.load(Ordering::SeqCst) >= SUMMARY_RETRY_LIMIT
+            let sent = stats.budget.sent.load(Ordering::SeqCst);
+            if sent >= SUMMARY_RETRY_LIMIT
                 || input.model.count_tokens(&request) + input.model.output_tokens()
                     > input.model.context_window()
             {
@@ -609,16 +622,19 @@ impl SummaryStrategy {
                 Ok(Reply::Text(text)) if custom.is_some() || !Sections::parse(&text).is_empty() => {
                     return Ok(Some(text));
                 }
-                Ok(Reply::CutOff) => break,
+                Ok(Reply::CutOff | Reply::ImageUnavailable) => break,
                 Ok(_) if purpose == Purpose::Handover => {
                     instruction.push_str("\nReply with summary text only. Write the handover in your final answer without calling tools.");
                 }
                 Ok(_) => break,
+                Err(error) if stats.budget.sent.load(Ordering::SeqCst) == sent => {
+                    stats.calls = 0;
+                    return Err(error);
+                }
                 Err(error) if can_use_chunks(&error, purpose) => break,
                 Err(error) => return Err(error),
             }
         }
-        stats.calls = 0;
         Ok(None)
     }
 
@@ -751,13 +767,18 @@ impl SummaryStrategy {
             .await?;
         let handover = matches!(purpose, Purpose::Handover | Purpose::TextOnly);
         let request = if handover {
-            crate::model_provider::images::adapt(
+            match crate::model_provider::images::adapt(
                 &request,
                 self.files.as_deref(),
                 resolved.connection.image_destination(),
                 cancel,
             )
-            .await?
+            .await
+            {
+                Ok(request) => request,
+                Err(error @ HostError::Cancelled(_)) => return Err(error),
+                Err(_) => return Ok(Reply::ImageUnavailable),
+            }
         } else {
             request
         };
@@ -850,6 +871,7 @@ fn can_use_chunks(error: &HostError, purpose: Purpose) -> bool {
 }
 
 enum Reply {
+    ImageUnavailable,
     Text(String),
     Incomplete(&'static str),
     Tool,
@@ -1160,6 +1182,24 @@ fn render(message: &Message) -> String {
     } else {
         format!("{role}: {text}")
     }
+}
+
+pub(super) fn discard_handover(diagnostics: &mut StrategyDiagnostics) -> bool {
+    if diagnostics.record.kind != "summary"
+        || diagnostics
+            .record
+            .details
+            .get("route")
+            .and_then(|route| route.as_str())
+            != Some("handover")
+    {
+        return false;
+    }
+    diagnostics
+        .record
+        .details
+        .insert("chunkCount".into(), 0.into());
+    true
 }
 
 fn diagnostics(stats: &Stats) -> StrategyDiagnostics {

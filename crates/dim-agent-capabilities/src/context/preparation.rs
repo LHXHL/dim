@@ -432,6 +432,12 @@ pub(super) fn without_model_failure(mut error: HostError) -> HostError {
     error
 }
 
+struct SentSettings {
+    configuration: PromptReference,
+    tool_mode: ToolMode,
+    request: ModelRequest,
+}
+
 struct PreparedReference {
     request: std::sync::Weak<ModelRequest>,
     estimate: crate::context::usage::PreparedEstimate,
@@ -450,12 +456,55 @@ pub struct ContextPreparationOwner {
     host: Arc<PrepareContextHost>,
     policy: Option<ContextPolicy>,
     usage: Arc<crate::context::usage::ContextUsage>,
+    sent: Mutex<Option<SentSettings>>,
     references: Mutex<std::collections::HashMap<String, PreparedReference>>,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
     plugin_lifecycle: CancellationToken,
 }
 impl ContextPreparationOwner {
+    pub(crate) fn record_sent_settings(
+        &self,
+        configuration: Option<&PromptReference>,
+        tool_mode: ToolMode,
+        request: &ModelRequest,
+    ) {
+        *self.sent.lock().unwrap() = configuration.map(|configuration| SentSettings {
+            configuration: configuration.clone(),
+            tool_mode,
+            request: ModelRequest {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+                capability_snapshot: request.capability_snapshot.clone(),
+                messages: Vec::new(),
+                tools: request.tools.clone(),
+                system: request.system.clone(),
+                config: request.config.clone(),
+                metadata: request.metadata.clone(),
+            },
+        });
+    }
+
+    pub(crate) fn manual_summary_request(
+        &self,
+        configuration: &ContextConfiguredData,
+        tool_mode: ToolMode,
+        messages: &[Arc<Message>],
+    ) -> Option<Arc<ModelRequest>> {
+        let sent = self.sent.lock().unwrap();
+        let settings = sent.as_ref()?;
+        if settings.configuration.timeline != configuration.timeline
+            || settings.configuration.revision != configuration.revision
+            || settings.tool_mode != tool_mode
+        {
+            return None;
+        }
+        let mut request = settings.request.clone();
+        request.messages = messages.to_vec();
+        request.metadata.get_or_insert_default().turn_input = None;
+        Some(Arc::new(request))
+    }
+
     pub(crate) fn provide_projection(&self, source: &ContextPrepareData, context: StreamedContext) {
         if self.policy.is_some() {
             *self.projection.lock().unwrap() = Some(PreparedProjection {
@@ -1158,6 +1207,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 appended: Mutex::default(),
                 state: Mutex::new(PreparationState::default()),
                 usage: ctx.require_at(&self.usage)?,
+                sent: Mutex::new(None),
                 references: Mutex::new(std::collections::HashMap::new()),
                 tasks: TaskTracker::new(),
                 errors: Mutex::new(Vec::new()),
@@ -1182,6 +1232,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 owner.tasks.wait().await;
                 owner.projection.lock().unwrap().take();
                 owner.references.lock().unwrap().clear();
+                owner.sent.lock().unwrap().take();
                 *owner.appended.lock().unwrap() = AppendedUsage::default();
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
