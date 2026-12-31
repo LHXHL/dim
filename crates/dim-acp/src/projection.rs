@@ -668,6 +668,22 @@ impl Projection {
         self.compactions.clear();
     }
 
+    pub(crate) fn restart_output(
+        &mut self,
+        events: &[Event],
+        turn: Option<&dim_client::wire::TurnBoundary>,
+    ) {
+        self.texts.clear();
+        self.thoughts.clear();
+        self.turn = turn
+            .filter(|turn| {
+                events
+                    .first()
+                    .is_some_and(|event| event.sequence > turn.sequence)
+            })
+            .map(|turn| turn.turn_id.clone());
+    }
+
     pub(crate) fn active_output(&mut self, output: &dim_agent_types::ActiveOutput) {
         for (cursors, count) in [
             (&mut self.texts, output.text_characters),

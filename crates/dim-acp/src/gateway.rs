@@ -3497,8 +3497,14 @@ impl Gateway {
                             self.prepare_history(id, loading, None);
                             return Ok(());
                         }
-                        let resume = previous.is_some() && !replay;
-                        if let Some(old) = previous.filter(|_| !replay) {
+                        let previous = previous.filter(|_| !replay);
+                        let resume = previous.is_some();
+                        let gap = previous.is_some_and(|old| {
+                            prepared
+                                .child_low
+                                .is_some_and(|low| low > old.projection.through + 1)
+                        });
+                        if let Some(old) = previous {
                             let child = prepared.history.last().expect("a history window");
                             let first = child
                                 .events
@@ -3586,7 +3592,6 @@ impl Gateway {
                         if let Some(scope) = &mut session.usage_scope {
                             scope.resume(prepared.directory, &branch, prepared.through);
                         }
-                        let current_turn = prepared.turn.map(|turn| turn.turn_id);
                         let mut segments = prepared.history;
                         if resume {
                             segments.drain(..segments.len() - 1);
@@ -3594,7 +3599,13 @@ impl Gateway {
                             session.projection = old.projection;
                             session.projection.cwd = session.cwd.clone().into();
                             tools = old.chain.expect("v1 history").1;
+                            if gap {
+                                session
+                                    .projection
+                                    .restart_output(&segments[0].events, prepared.turn.as_ref());
+                            }
                         }
+                        let mut current_turn = prepared.turn.map(|turn| turn.turn_id);
                         let inherited = segments.len() > 1;
                         let mut entered = session.projection.branch.clone();
                         for segment in &mut segments {
@@ -3646,10 +3657,10 @@ impl Gateway {
                             }
                         }
                         if !resume {
-                            session.projection.turn = current_turn;
+                            session.projection.turn = current_turn.take();
                             session.projection.through = prepared.through;
-                            if let Some(output) = prepared.output {
-                                session.projection.active_output(&output);
+                            if let Some(output) = &prepared.output {
+                                session.projection.active_output(output);
                             }
                             for task in prepared.tasks {
                                 let update = session.projection.pending_exec(&task);
@@ -3796,6 +3807,13 @@ impl Gateway {
                         if resume {
                             self.catch_up(&id, segments.pop().unwrap(), prepared.child_low)
                                 .await?;
+                        }
+                        if gap && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                            session.projection.turn = current_turn;
+                            session.projection.through = prepared.through;
+                            if let Some(output) = prepared.output {
+                                session.projection.active_output(&output);
+                            }
                         }
                         self.apply_live_set(&id, loading.live);
                         self.replay_notices(loading.buffered).await?;
@@ -4429,14 +4447,9 @@ impl Gateway {
                                 Some(Err(submission_unknown(&id, &prompt.submission)));
                         }
                         session.projection.enter_branch(branch.clone());
-                        if let Some(turn) = &prepared.turn
-                            && child
-                                .events
-                                .first()
-                                .is_some_and(|event| event.sequence > turn.sequence)
-                        {
-                            session.projection.turn = Some(turn.turn_id.clone());
-                        }
+                        session
+                            .projection
+                            .restart_output(&child.events, prepared.turn.as_ref());
                         let current_turn = prepared.turn.map(|turn| turn.turn_id);
                         if let Some(prompt) = &mut session.prompt {
                             if let Some(run) = &mut prompt.goal {

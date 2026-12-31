@@ -12,6 +12,7 @@ enum Scenario {
     PendingResume,
     Applied(u64),
     PagedResume,
+    StreamResume,
     ResumeFault(bool),
     LargeInputs,
     CatchUp {
@@ -78,6 +79,7 @@ impl History {
                 Scenario::PendingResume
                     | Scenario::Applied(_)
                     | Scenario::PagedResume
+                    | Scenario::StreamResume
                     | Scenario::ResumeFault(_)
                     | Scenario::McpResume(_)
                     | Scenario::HeldResume(_)
@@ -172,7 +174,10 @@ impl History {
                     }
                 }
                 let head = match scenario {
-                    Scenario::PendingResume | Scenario::PagedResume | Scenario::ResumeFault(_)
+                    Scenario::PendingResume
+                    | Scenario::PagedResume
+                    | Scenario::StreamResume
+                    | Scenario::ResumeFault(_)
                         if attaches == 1 =>
                     {
                         10
@@ -217,6 +222,14 @@ impl History {
                             send(&mut write,json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"not a batch boundary"}})).await;
                             continue;
                         }
+                        if matches!(scenario, Scenario::StreamResume)
+                            && through == 14
+                            && args["before"] == 13
+                            && !parent_failed
+                        {
+                            parent_failed = true;
+                            continue;
+                        }
                         if let Scenario::ResumeFault(timeout) = scenario
                             && args["before"] == 13
                             && !parent_failed
@@ -253,8 +266,12 @@ impl History {
                             args["limit"] = json!(1);
                         }
                         if matches!(scenario, Scenario::Sparse)
-                            || matches!(scenario, Scenario::PagedResume | Scenario::ResumeFault(_))
-                                && args["limit"] != 64
+                            || matches!(
+                                scenario,
+                                Scenario::PagedResume
+                                    | Scenario::StreamResume
+                                    | Scenario::ResumeFault(_)
+                            ) && args["limit"] != 64
                         {
                             args["limit"] = json!(1);
                         }
@@ -291,6 +308,10 @@ impl History {
                         let data: dim_agent_types::TurnEndData =
                             serde_json::from_value(end["data"].clone()).unwrap();
                         json!({"branchId":branch,"through":through,"turn":{"turnId":data.turn_id,"sequence":20,"ended":true,"outcome":data.outcome}})
+                    }
+                    "session.turn.get" if matches!(scenario, Scenario::StreamResume) => {
+                        let count = if attaches == 1 { 0 } else { 6 };
+                        json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":10,"ended":false},"output":{"requestId":"r","textCharacters":count,"thinkingCharacters":0}})
                     }
                     "session.turn.get" if matches!(scenario, Scenario::Live) => {
                         json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":1,"ended":false}})
@@ -1884,4 +1905,62 @@ async fn resume_cannot_count_an_older_input_skipped_by_catch_up() {
     frames.extend(history.older(4).await);
     assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
     history.close().await;
+}
+
+async fn resume_stream(head: u64) {
+    let mut events: Vec<_> = (1..10).map(note).collect();
+    events.extend([
+        item(10, "start", "turn", "start", json!({"turn_id":"t"})),
+        delta(11, "r", "abc"),
+    ]);
+    events.extend((12..head).map(note));
+    events.push(delta(head, "r", "DEF"));
+    let mut history = History::load("main", events, 1, Scenario::StreamResume).await;
+    let progress = |text: &str, offset: u64| json!({"jsonrpc":"2.0","method":"session.model.progress","params":{"sessionId":"session","branchId":"main","requestId":"r","text":text,"textOffset":offset,"thinking":"","thinkingOffset":0}});
+    history.live.send(progress("abc", 0)).unwrap();
+    let first = frame(&mut history.read).await;
+    assert_eq!(update_text(&[first], "agent_message_chunk"), ["abc"]);
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"session","cwd":history.cwd,"mcpServers":[]}})).await;
+    let reply = reply_long(&mut history.read, 3).await;
+    let before = reply["result"]["_meta"]["dim/history"]["before"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(before, if head == 12 { 9 } else { 13 });
+    let suffix = history.page(4, 2, head, 1).await;
+    assert_eq!(update_text(&suffix, "agent_message_chunk"), ["DEF"]);
+    let older = history.page(5, before, head, 64).await;
+    let prefix = update_text(&older, "agent_message_chunk");
+    if head == 12 {
+        assert!(prefix.is_empty());
+    } else {
+        assert_eq!(prefix, ["abc"]);
+    }
+    history.live.send(progress("ghi", 6)).unwrap();
+    let mut frames = vec![frame(&mut history.read).await];
+    assert_eq!(update_text(&frames, "agent_message_chunk"), ["ghi"]);
+    history.live.send(delta(head + 1, "r", "ghi")).unwrap();
+    history.live.send(delta(head + 2, "marker", "end")).unwrap();
+    while !update_text(&frames, "agent_message_chunk")
+        .iter()
+        .any(|s| s == "end")
+    {
+        frames.push(frame(&mut history.read).await);
+    }
+    assert_eq!(update_text(&frames, "agent_message_chunk"), ["ghi", "end"]);
+    history.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_stream_after_a_missing_page_times_out() {
+    resume_stream(14).await;
+}
+
+#[tokio::test]
+async fn resume_stream_after_exhausting_eight_pages() {
+    resume_stream(21).await;
+}
+
+#[tokio::test]
+async fn resume_stream_keeps_offsets_with_a_connected_window() {
+    resume_stream(12).await;
 }
