@@ -127,6 +127,12 @@ impl Running {
                     query.query.filter.take().unwrap(),
                     QueryFilter::In {
                         value: QueryOperand::Field {
+                            path: "context.render".into(),
+                        },
+                        values: vec![true.into()],
+                    },
+                    QueryFilter::In {
+                        value: QueryOperand::Field {
                             path: "data.request_id".into(),
                         },
                         values: chunk.iter().map(|id| id.as_str().into()).collect(),
