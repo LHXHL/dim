@@ -562,15 +562,19 @@ async fn v2_streams_text_after_a_tool_in_the_same_response() {
     delayed_output(2, DelayedOutput::Tool).await;
 }
 
-async fn delayed_previous_turn(version: u8) {
-    use dim_agent_types::InputMode;
-    let store = crate::deletion::Store::new();
-    let (calls, mut invocations) = mpsc::unbounded_channel();
-    let gate = crate::barrier::BroadcastHold::new("step/model-output-end");
+async fn held_session(
+    version: u8,
+    store: &crate::deletion::Store,
+    model: Controlled,
+    gate: &crate::barrier::BroadcastHold,
+) -> (RunningServer, Peer, String) {
+    let mut config = store.config();
+    config.session_defaults.tools = Some(vec!["echo".into()]);
+    config.session_defaults.permission_policy.allowed_tools = vec!["echo".into()];
     let server = launch_inner_with_model(
         Arc::new(MockTools),
-        Some(Arc::new(Controlled(calls))),
-        store.config(),
+        Some(Arc::new(model)),
+        config,
         dim_app_server::collaboration::install,
         |builder| gate.install(builder),
     )
@@ -589,7 +593,20 @@ async fn delayed_previous_turn(version: u8) {
         peer.initialize().await;
         peer.ok("session/new", json!({"cwd":store.0})).await
     };
-    let id = opened["sessionId"].as_str().unwrap();
+    (
+        server,
+        peer,
+        opened["sessionId"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn delayed_previous_turn(version: u8) {
+    use dim_agent_types::InputMode;
+    let store = crate::deletion::Store::new();
+    let (calls, mut invocations) = mpsc::unbounded_channel();
+    let gate = crate::barrier::BroadcastHold::new("step/model-output-end");
+    let (server, mut peer, id) = held_session(version, &store, Controlled(calls), &gate).await;
+    let id = id.as_str();
     let session = server.agent().unwrap().get_session(id).unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
@@ -667,4 +684,148 @@ async fn v1_streams_the_next_preview_before_the_model_resumes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_streams_the_next_preview_before_the_model_resumes() {
     delayed_previous_turn(2).await;
+}
+
+async fn delayed_steering(version: u8) {
+    use dim_agent_types::InputMode;
+    let store = crate::deletion::Store::new();
+    let (calls, mut invocations) = mpsc::unbounded_channel();
+    let gate = crate::barrier::BroadcastHold::new("step/thinking");
+    let (server, mut peer, id) = held_session(version, &store, Controlled(calls), &gate).await;
+    let id = id.as_str();
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    session
+        .submit("first".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let first = invocations.recv().await.unwrap();
+    for chunk in [
+        ModelChunk::MessageStart {
+            message_id: "one".into(),
+        },
+        ModelChunk::Thinking("α".into()),
+        ModelChunk::ThinkingEnd {
+            thinking: "α".into(),
+        },
+    ] {
+        first.send(chunk).unwrap();
+    }
+    settled("first thought", gate.entered()).await;
+    send_preview(id, &first, ModelChunk::Text("β".into()), false).await;
+    let steer = if version == 2 {
+        Some(peer.send("session/prompt", prompt(id, "follow")).await)
+    } else {
+        session
+            .submit("follow".into(), InputMode::Steer, "main")
+            .await
+            .unwrap();
+        None
+    };
+    let mut dispatched = session.dispatch_watch("main").unwrap();
+    let input = settled("steer applied", async {
+        loop {
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            if let Some(id) = events.iter().find_map(|e| match &e.kind {
+                EventKind::InputApplied(d) if d.mode == Some(InputMode::Steer) => {
+                    Some(d.input_id.clone())
+                }
+                _ => None,
+            }) {
+                break id;
+            }
+            dispatched.changed().await.unwrap();
+        }
+    })
+    .await;
+    let call = ToolCall {
+        id: "call".into(),
+        name: "echo".into(),
+        input: serde_json::from_value(json!({"text":"ok"})).unwrap(),
+    };
+    for chunk in [
+        ModelChunk::TextEnd,
+        ModelChunk::ToolStart {
+            id: call.id.clone(),
+            name: call.name.clone(),
+        },
+        ModelChunk::ToolUse(call),
+        ModelChunk::MessageStop {
+            message_id: "one".into(),
+            reason: ModelStopReason::ToolUse,
+        },
+    ] {
+        first.send(chunk).unwrap();
+    }
+    drop(first);
+    let second = settled("next request", invocations.recv()).await.unwrap();
+    second
+        .send(ModelChunk::MessageStart {
+            message_id: "two".into(),
+        })
+        .unwrap();
+    send_preview(id, &second, ModelChunk::Text("γ".into()), false).await;
+    drop(gate);
+    if let Some(request) = steer {
+        assert_eq!(peer.accepted(request).await, input);
+    }
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "γ"
+    })
+    .await;
+    peer.wait_update(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed")
+        .await;
+    peer.ok("session/list", json!({})).await;
+    let streaming = peer.updates.len();
+    second
+        .send(ModelChunk::MessageStop {
+            message_id: "two".into(),
+            reason: ModelStopReason::EndTurn,
+        })
+        .unwrap();
+    drop(second);
+    session.idle("main").await.unwrap();
+    if version == 2 {
+        peer.ended(1).await;
+    }
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let stored = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Text(d) => Some(d.delta.as_str()),
+            EventKind::Thinking(d) => Some(d.delta.as_str()),
+            EventKind::ToolResult(_) => Some("result"),
+            EventKind::InputConsumed(d) if d.input_id == input => Some("follow"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let order = |updates: &[Value]| {
+        updates
+            .iter()
+            .filter_map(|u| match u["sessionUpdate"].as_str()? {
+                "agent_thought_chunk" | "agent_message_chunk" => Some(u["content"]["text"].clone()),
+                "user_message_chunk" if u["content"]["text"] == "follow" => {
+                    Some(u["content"]["text"].clone())
+                }
+                "user_message" if u["messageId"] == input => Some(u["content"][0]["text"].clone()),
+                "tool_call_update" if u["status"] == "completed" => Some(json!("result")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stored, ["α", "β", "result", "follow", "γ"]);
+    assert_eq!(order(&peer.updates[..streaming]), stored);
+    assert_eq!(order(&peer.updates), stored);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_waits_for_steering_consumed_by_the_second_request() {
+    delayed_steering(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_waits_for_steering_consumed_by_the_second_request() {
+    delayed_steering(2).await;
 }

@@ -83,6 +83,7 @@ impl Output {
         timeline: Arc<Timeline>,
         progress: Arc<StateCell<ModelProgress>>,
         scope: ModelCallData,
+        request_start_sequence: Option<u64>,
     ) -> Self {
         progress.set(ModelProgress {
             turn_id: Some(scope.turn_id.clone()),
@@ -97,7 +98,7 @@ impl Output {
             active_part: None,
             text_since: None,
             committed: false,
-            last_non_text_sequence: None,
+            last_non_text_sequence: request_start_sequence,
             retried: false,
             started: Vec::new(),
             committed_text: String::new(),
@@ -194,8 +195,7 @@ impl Output {
         });
     }
     fn forget_attempt(&mut self) {
-        self.committed = false;
-        self.last_non_text_sequence = None;
+        debug_assert!(!self.committed, "only uncommitted output can be retried");
         self.retried = true;
         self.text.clear();
         self.active_part = None;
@@ -880,7 +880,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_final_flush_is_not_replayable() {
         let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(timeline("missing").await, progress, scope());
+        let mut output = Output::new(timeline("missing").await, progress, scope(), None);
         let chunks: Vec<std::result::Result<ModelChunk, HostError>> = vec![
             Ok(ModelChunk::MessageStart {
                 message_id: "m".into(),
@@ -913,7 +913,7 @@ mod tests {
     #[tokio::test]
     async fn thinking_deltas_stream_directly_and_commit_once_at_block_end() {
         let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(timeline("main").await, progress.clone(), scope());
+        let mut output = Output::new(timeline("main").await, progress.clone(), scope(), None);
         let read = progress.clone();
         let stream: ModelStream = Box::pin(stream::unfold(0u8, move |step| {
             let read = read.clone();
@@ -985,7 +985,7 @@ mod tests {
         };
 
         let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(timeline("main").await, progress.clone(), scope());
+        let mut output = Output::new(timeline("main").await, progress.clone(), scope(), None);
         let stream: ModelStream = Box::pin(stream::iter(vec![
             Ok(ModelChunk::MessageStart {
                 message_id: "m1".into(),
@@ -1015,7 +1015,7 @@ mod tests {
         );
 
         let progress = Arc::new(StateCell::new(ModelProgress::default()));
-        let mut output = Output::new(timeline("main").await, progress, scope());
+        let mut output = Output::new(timeline("main").await, progress, scope(), None);
         let stream: ModelStream = Box::pin(stream::iter(vec![
             Ok(ModelChunk::MessageStart {
                 message_id: "m2".into(),

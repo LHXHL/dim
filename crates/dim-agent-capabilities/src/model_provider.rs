@@ -674,7 +674,12 @@ impl NativeModelProvider {
             call.request.tools.as_deref().map(Vec::as_slice),
         );
         let mut attempt = ConversationAttempt {
-            output: Output::new(self.timeline.clone(), self.progress.clone(), call.clone()),
+            output: Output::new(
+                self.timeline.clone(),
+                self.progress.clone(),
+                call.clone(),
+                self.context.request_start_sequence(&call.request_id),
+            ),
             context: self.context.clone(),
             request_id: call.request_id.clone(),
         };

@@ -78,30 +78,39 @@ async fn chunks(h: &mut Harness, c: &Controls, revision: u64) -> Vec<(bool, char
             }}))
             .unwrap();
     }
+    read_chunks(h, |u| {
+        (revision == 0 && u["sessionUpdate"] == "state_update" && u["state"] == "idle")
+            || (u["sessionUpdate"] == "session_info_update" && u["title"] == title)
+    })
+    .await
+}
+
+async fn read_chunks(h: &mut Harness, done: impl Fn(&Value) -> bool) -> Vec<(bool, char)> {
     let mut output = Vec::new();
     loop {
         let frame = h.frame().await;
         let u = &frame["params"]["update"];
-        let thinking = match u["sessionUpdate"].as_str() {
-            Some("state_update") if revision == 0 && u["state"] == "idle" => return output,
-            Some("session_info_update") if u["title"] == title => return output,
+        match u["sessionUpdate"].as_str() {
             Some("tool_call" | "tool_call_update")
                 if u["rawInput"]["text"] == "tool" && u["status"] == "pending" =>
             {
                 output.push((false, '⚒'));
-                continue;
             }
-            Some("agent_thought_chunk") => true,
-            Some("agent_message_chunk") => false,
-            _ => continue,
-        };
-        output.extend(
-            u["content"]["text"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .map(|ch| (thinking, ch)),
-        );
+            Some("agent_thought_chunk" | "agent_message_chunk") => {
+                let thinking = u["sessionUpdate"] == "agent_thought_chunk";
+                output.extend(
+                    u["content"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .chars()
+                        .map(|ch| (thinking, ch)),
+                );
+            }
+            _ => {}
+        }
+        if done(u) {
+            return output;
+        }
     }
 }
 
@@ -286,7 +295,7 @@ async fn a_new_thinking_part_does_not_release_text_ahead_of_the_previous_one() {
 #[tokio::test]
 async fn seeded_text_and_thinking_schedules_match_stored_order() {
     for v2 in [false, true] {
-        for seed in 0..32_u32 {
+        for seed in 0..40_u32 {
             let mut state = seed;
             let mut pick = |n| {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -398,10 +407,35 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
                     published = sent;
                 }
             }
+            let next_request = seed >= 32;
+            if next_request {
+                progress(
+                    &c,
+                    "γ",
+                    0,
+                    "",
+                    0,
+                    json!({"turnId":"t","requestId":"r21","textAfterSequence":21}),
+                );
+            }
             for event in &stored[sent..] {
                 c.event("main", event.clone());
             }
-            let next_turn = seed >= 24;
+            if next_request {
+                c.event("main", model_start("t", 21));
+                let mut direct = delta(22, "text", "γ");
+                direct["data"]["request_id"] = json!("r21");
+                stored.push(direct.clone());
+                actual.extend(
+                    read_chunks(&mut h, |u| {
+                        u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "γ"
+                    })
+                    .await,
+                );
+                assert_eq!(actual, stored_order(&stored), "v2={v2} seed={seed}");
+                c.event("main", direct);
+            }
+            let next_turn = (24..32).contains(&seed);
             if next_turn {
                 progress(
                     &c,
@@ -573,6 +607,14 @@ async fn steering_while_text_waits_for_thinking_releases_each_message_once() {
     let (mut h, mut c) = session(true, Some("native")).await;
     start_request(&c);
     h.state("running").await;
+    h.unkeyed(3, "follow-up").await;
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["mode"], "steer");
+    let mut msg = input(&submit, "follow", 11);
+    msg["data"]["mode"] = json!("steer");
+    msg["data"]["user"] = submit["params"]["user"].clone();
+    let mut applied = terminal("follow", 12, "applied");
+    applied["data"]["mode"] = json!("steer");
     progress(
         &c,
         "β",
@@ -583,14 +625,6 @@ async fn steering_while_text_waits_for_thinking_releases_each_message_once() {
     );
     assert!(chunks(&mut h, &c, 1).await.is_empty());
 
-    h.unkeyed(3, "follow-up").await;
-    let submit = c.call("session.submit").await;
-    assert_eq!(submit["params"]["mode"], "steer");
-    let mut msg = input(&submit, "follow", 11);
-    msg["data"]["mode"] = json!("steer");
-    msg["data"]["user"] = submit["params"]["user"].clone();
-    let mut applied = terminal("follow", 12, "applied");
-    applied["data"]["mode"] = json!("steer");
     c.event("main", msg.clone());
     c.ok(&submit, inserted(&submit, msg));
     c.event("main", applied);
