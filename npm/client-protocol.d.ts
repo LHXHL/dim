@@ -828,6 +828,21 @@ export interface AgentEvent {
   context_state?: boolean;
 }
 export type TimelinePage = Omit<HistoryPage, "events"> & { events: AgentEvent[] }
+
+export type StaticHistorySegment = { branchId: string; through: number }
+export type StaticHistoryParams = { sessionId: string; display?: boolean; limit?: number } & (
+  | { branchId?: never; through?: never; after?: never }
+  | (StaticHistorySegment & { after: number })
+)
+export type StaticHistoryPage = Pick<HistoryPage, "nextAfter" | "done"> & StaticHistorySegment & {
+  events: (AgentEvent | CompactionItem)[]
+}
+export type StaticHistoryStart = StaticHistoryPage & {
+  cwd: string
+  defaultBranchId: string
+  chain: StaticHistorySegment[]
+}
+
 /** Work a submit check did not do, for the caller to show (Hooks A.6.2). */
 export type SubmitWarning = { check: string; message: string }
 /** `warnings` is absent when no check raised one, and on protocol v1 and v2. */

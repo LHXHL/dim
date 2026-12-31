@@ -675,6 +675,14 @@ async fn restarted_member_keeps_switch(postgres: Option<PathBuf>) {
     let mut client = instruction_updates(&server, 4).await;
     assert!(!server.has_session_slot(&lead), "the parent stays unloaded");
     let before = instruction_reads(&project);
+    let page = client
+        .rpc("session.history.static", json!({"sessionId":member}))
+        .await;
+    assert_ok(&page);
+    assert_eq!(page["result"]["cwd"], json!(work));
+    assert!(!page["result"]["events"].as_array().unwrap().is_empty());
+    assert!(!server.has_session_slot(&member));
+    assert!(!server.has_session_slot(&lead));
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId": member}))
