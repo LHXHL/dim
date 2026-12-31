@@ -16,22 +16,14 @@ fn stored_photo(id: &str) -> Value {
 async fn tool_images_share_one_deadline_before_idle_without_blocking_other_sessions() {
     for outcome in ["success", "timeout", "failure"] {
         let (mut h, mut c) = open(false).await;
-        h.request(3, "session/new", json!({"cwd":"/tmp"})).await;
-        c.answer("session.create", json!({"sessionId":"other"}))
-            .await;
-        c.attach("main").await;
-        assert_eq!(h.reply(3).await["result"]["sessionId"], "other");
+        add_other(&mut h, &mut c).await;
         let id = open_command(&mut h, &c).await;
         let content = json!([stored_photo("one"), stored_photo("two"),
             {"type":"text","text":"caption"}]);
         c.event("main", result(13, content, false));
         let first = c.call("attachment.read").await;
         c.event("main", turn("turn", 14, Some("done")));
-        c.frames
-            .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
-                "sessionId":"other","branchId":"main","event":turn("other",9,None)
-            }}))
-            .unwrap();
+        other_event(&c, turn("other", 9, None));
         let other = h.frame().await;
         assert_eq!(other["params"]["sessionId"], "other", "{other}");
         assert_eq!(other["params"]["update"]["state"], "running");
@@ -325,8 +317,8 @@ async fn a_stalled_user_image_cannot_extend_a_tool_deadline() {
 }
 
 #[tokio::test]
-async fn a_tool_result_that_needs_the_whole_queue_follows_idle() {
-    for success in [true, false] {
+async fn a_tool_result_that_needs_the_whole_queue_precedes_idle() {
+    for (success, early_end) in [(false, true), (true, true), (false, false)] {
         let (mut h, mut c) = open(false).await;
         let id = open_command(&mut h, &c).await;
         let count = if success { 511 } else { 1020 };
@@ -341,8 +333,10 @@ async fn a_tool_result_that_needs_the_whole_queue_follows_idle() {
         blocks.push(stored_photo("photo"));
         c.event("main", result(11, Value::Array(blocks), false));
         let mut read = c.call("attachment.read").await;
-        c.event("main", end);
-        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        if early_end {
+            c.event("main", end.clone());
+            assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        }
         let encoded_len = 6_282_216 / 3 * 4;
         if success {
             for chunk in "A".repeat(encoded_len).as_bytes().chunks(64 * 1024) {
@@ -356,12 +350,18 @@ async fn a_tool_result_that_needs_the_whole_queue_follows_idle() {
         } else {
             c.reject(&read, "missing");
         }
-        let idle = update(&mut h, "state_update").await;
-        assert_eq!(idle["state"], "idle");
-        assert_eq!(
-            idle["stopReason"],
-            if success { "error" } else { "end_turn" }
-        );
+        let start = timeout_at(h.deadline, h.peer.fill_buf())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!start.is_empty());
+        let barrier = if early_end {
+            None
+        } else {
+            c.event("main", end);
+            h.request(3, "session/list", json!({})).await;
+            Some(c.call("session.list").await)
+        };
         let card = update(&mut h, "tool_call_update").await;
         assert_eq!(card["toolCallId"], id);
         assert_eq!(card["status"], "completed");
@@ -371,9 +371,189 @@ async fn a_tool_result_that_needs_the_whole_queue_follows_idle() {
         } else {
             assert_eq!(image["text"], MISSING_IMAGE);
         }
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(
+            idle["stopReason"],
+            if success { "error" } else { "end_turn" }
+        );
+        if let Some(list) = barrier {
+            c.ok(&list, json!([]));
+            assert_eq!(h.frame().await["id"], 3);
+        }
         assert!(drain_updates(&mut h, &mut c).await.is_empty());
         h.finish().await;
     }
+}
+
+async fn add_other(h: &mut Harness, c: &mut Controls) {
+    h.request(3, "session/new", json!({"cwd":"/tmp"})).await;
+    c.answer("session.create", json!({"sessionId":"other"}))
+        .await;
+    c.attach("main").await;
+    assert_eq!(h.reply(3).await["result"]["sessionId"], "other");
+}
+
+fn other_event(c: &Controls, event: Value) {
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
+            "sessionId":"other","branchId":"main","event":event
+        }}))
+        .unwrap();
+}
+
+async fn stall_card(h: &mut Harness, c: &mut Controls) {
+    open_command(h, c).await;
+    let mut blocks = vec![json!({"type":"text","text":"x".repeat(16 * 1024)}); 1020];
+    blocks.push(json!({"type":"text","text":"x".repeat(8975)}));
+    blocks.push(stored_photo("photo"));
+    c.event("main", result(11, Value::Array(blocks), false));
+    let read = c.call("attachment.read").await;
+    c.event("main", turn("turn", 12, Some("cancelled")));
+    assert!(drain_updates(h, c).await.is_empty());
+    c.reject(&read, "missing");
+    let start = timeout_at(h.deadline, h.peer.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!start.is_empty());
+}
+
+async fn read_cancelled_card(h: &mut Harness) {
+    let card = update(h, "tool_call_update").await;
+    assert_eq!(card["status"], "completed");
+    assert_eq!(card["content"][1021]["content"]["text"], MISSING_IMAGE);
+    let frame = h.frame().await;
+    assert_eq!(frame["params"]["sessionId"], "session");
+    let idle = &frame["params"]["update"];
+    assert_eq!(idle["sessionUpdate"], "state_update");
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_large_card_preserves_local_command_order() {
+    let (mut h, mut c) = open(false).await;
+    stall_card(&mut h, &mut c).await;
+    h.unkeyed(3, "/compact").await;
+    c.answer(
+        "session.context.compact",
+        json!({"status":"skipped","reason":"below_threshold"}),
+    )
+    .await;
+    h.request(4, "session/list", json!({})).await;
+    let list = c.call("session.list").await;
+    read_cancelled_card(&mut h).await;
+    assert!(h.answer(3).await["result"]["messageId"].is_string());
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    c.ok(&list, json!([]));
+    assert_eq!(h.frame().await["id"], 4);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_large_card_leaves_room_for_another_session() {
+    let (mut h, mut c) = open(false).await;
+    add_other(&mut h, &mut c).await;
+    stall_card(&mut h, &mut c).await;
+    c.event("main", turn("next", 13, None));
+    other_event(&c, turn("other", 9, None));
+    let mut next = result(14, json!([stored_photo("second")]), false);
+    next["data"]["turn_id"] = json!("next");
+    next["data"]["results"][0]["call_id"] = json!("b");
+    c.event("main", next);
+    let second = c.call("attachment.read").await;
+    assert_eq!(second["params"]["fileId"], "second");
+    c.event("main", turn("next", 15, Some("done")));
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    complete_image(&mut c, &second, "AQID").await;
+    read_cancelled_card(&mut h).await;
+    for id in ["session", "other"] {
+        let frame = h.frame().await;
+        assert_eq!(frame["params"]["sessionId"], id);
+        assert_eq!(frame["params"]["update"]["state"], "running");
+    }
+    assert_eq!(h.frame().await["id"], 4);
+    let card = update(&mut h, "tool_call_update").await;
+    assert_eq!(card["content"][0]["content"]["data"], "AQID");
+    assert_eq!(
+        update(&mut h, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+async fn close_with_large_card(external: bool) {
+    let (mut h, mut c) = open(false).await;
+    stall_card(&mut h, &mut c).await;
+    if external {
+        h.request(3, "session/list", json!({})).await;
+        let list = c.call("session.list").await;
+        close_externally(&c);
+        c.ok(&list, json!([]));
+    } else {
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.directory("main").await;
+        c.clients(2).await;
+        assert_eq!(c.next_method().await, "session.detach");
+    }
+    h.request(4, "session/list", json!({})).await;
+    let list = c.call("session.list").await;
+    read_cancelled_card(&mut h).await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3);
+    assert!(reply["error"].is_null(), "{reply}");
+    c.ok(&list, json!([]));
+    assert_eq!(h.frame().await["id"], 4);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_shared_session_close_preserves_the_large_card_ending() {
+    close_with_large_card(false).await;
+}
+
+#[tokio::test]
+async fn an_external_close_preserves_the_large_card_ending() {
+    close_with_large_card(true).await;
+}
+
+#[tokio::test]
+async fn a_failed_replay_after_a_large_card_keeps_live_images() {
+    let (mut h, mut c) = open(false).await;
+    stall_card(&mut h, &mut c).await;
+    let history = begin(&mut h, &mut c, 3).await;
+    let mut input = message("live", 13);
+    input["data"]["user"]["content"] =
+        json!([{"type":"text","text":"caption"},stored_photo("live")]);
+    c.event("main", input);
+    c.event("main", terminal("live", 14, "applied"));
+    h.request(4, "session/list", json!({})).await;
+    let list = c.call("session.list").await;
+    c.ok(&list, json!([]));
+    c.reject(&history, "service_reloading");
+    let image = c.call("attachment.read").await;
+    complete_image(&mut c, &image, "AQID").await;
+    read_cancelled_card(&mut h).await;
+    assert_eq!(h.frame().await["id"], 4);
+    assert_eq!(h.frame().await["error"]["code"], -32001);
+    let initial = update(&mut h, "user_message").await;
+    assert_eq!(initial["content"][0]["text"], "caption");
+    let live = update(&mut h, "user_message").await;
+    assert_eq!(live["messageId"], "live");
+    assert_eq!(live["content"][0]["text"], "caption");
+    assert_eq!(live["content"][1]["data"], "AQID");
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -391,6 +571,7 @@ async fn an_unencodable_tool_result_releases_idle() {
         update(&mut h, "state_update").await["stopReason"],
         "cancelled"
     );
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
     h.finish().await;
 }
 
@@ -485,4 +666,89 @@ async fn a_pending_tool_image_does_not_mask_a_turn_permission() {
     update(&mut h, "tool_call_update").await;
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
     h.finish().await;
+}
+
+async fn deferred_ending_behind_another_card(resume: bool) {
+    let (mut h, mut c) = open(false).await;
+    add_other(&mut h, &mut c).await;
+    other_event(&c, turn("turn", 9, None));
+    h.state("running").await;
+    other_event(&c, command_call());
+    let pending = update(&mut h, "tool_call_update").await;
+    assert_eq!(pending["status"], "pending");
+    other_event(&c, result(11, json!([stored_photo("small")]), false));
+    let small = c.call("attachment.read").await;
+    other_event(&c, turn("turn", 12, Some("cancelled")));
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+
+    stall_card(&mut h, &mut c).await;
+    if resume {
+        let mut request = replay();
+        request["sessionId"] = json!("other");
+        h.request(4, "session/resume", request).await;
+        c.answer("session.attach", json!({"sequence":12})).await;
+        c.directory("main").await;
+        let history = c.call("session.history").await;
+        c.reject(&history, "service_reloading");
+    } else {
+        other_event(&c, turn("next", 13, None));
+    }
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    complete_image(&mut c, &small, "AQID").await;
+    read_cancelled_card(&mut h).await;
+    let ending = h.frame().await;
+    assert_eq!(ending["params"]["sessionId"], "other");
+    assert_eq!(ending["params"]["update"]["state"], "idle");
+    assert_eq!(ending["params"]["update"]["stopReason"], "cancelled");
+    let frame = h.frame().await;
+    if resume {
+        assert_eq!(frame["id"], 4);
+        assert_eq!(frame["error"]["code"], -32001);
+    } else {
+        assert_eq!(frame["params"]["sessionId"], "other");
+        assert_eq!(frame["params"]["update"]["state"], "running");
+    }
+    assert_eq!(h.frame().await["id"], 5);
+    let card = update(&mut h, "tool_call_update").await;
+    assert_eq!(card["toolCallId"], pending["toolCallId"]);
+    assert_eq!(card["content"][0]["content"]["data"], "AQID");
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn another_session_can_release_its_ending_on_turn_start() {
+    deferred_ending_behind_another_card(false).await;
+}
+
+#[tokio::test]
+async fn another_session_can_release_its_ending_on_replay() {
+    deferred_ending_behind_another_card(true).await;
+}
+
+#[tokio::test]
+async fn a_large_card_still_bounds_subsequent_output() {
+    let (mut h, mut c) = open(false).await;
+    stall_card(&mut h, &mut c).await;
+    let text = "x".repeat(1024 * 1024);
+    for seq in 13..16 {
+        c.event("main", delta(seq, "text", &text));
+    }
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    c.event("main", delta(16, "text", &text));
+    let error = timeout_at(h.deadline, &mut h.finished)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    let error = error
+        .downcast_ref::<agent_client_protocol::Error>()
+        .unwrap();
+    assert_eq!(json!(error.code), -32001);
+    assert!(error.message.contains("reliable output exceeds"), "{error}");
+    h.dispose().await;
+    h.root.shutdown().await.unwrap();
+    timeout_at(h.deadline, h.server).await.unwrap().unwrap();
 }

@@ -2356,16 +2356,6 @@ impl Gateway {
                         return Ok(());
                     }
                 }
-                if frame.data.size > crate::outbox::SHARED_REPLAY_LIMIT
-                    && let Update::ToolCallUpdate(call) = &frame.data.notification.update
-                    && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
-                    && let Some((prompts::ImageRead::Tool { foreground, .. }, _)) =
-                        s.images.reads.get(call.tool_call_id.0.as_ref())
-                    && *foreground == s.images.waiting
-                    && let Some(idle) = s.stop_waiting_for_images()
-                {
-                    s.send_update(&self.cx, &self.outbox, id, idle)?;
-                }
             }
         }
         let retry = if self.outbox.replay_fits(frame.data.size) {

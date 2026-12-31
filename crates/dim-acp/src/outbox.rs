@@ -10,7 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
-pub(crate) const SHARED_REPLAY_LIMIT: usize = super::FRAME_LIMIT - REPLAY_RESERVE;
+const SHARED_REPLAY_LIMIT: usize = super::FRAME_LIMIT - REPLAY_RESERVE;
 
 #[derive(Clone)]
 pub(crate) struct ClientRequest {
@@ -80,12 +80,16 @@ fn key(value: &Value) -> String {
 }
 impl Outbox {
     fn reserve(&self, value: &Value) -> Result<(), Error> {
-        let size = serde_json::to_vec(value)
+        let frame_size = serde_json::to_vec(value)
             .map_err(|_| Error::internal_error())?
             .len()
             + 1;
+        let size = frame_size.min(SHARED_REPLAY_LIMIT);
         let mut pending = self.pending.lock().unwrap();
-        if self.failed.is_cancelled() || pending.bytes + size > super::FRAME_LIMIT {
+        if self.failed.is_cancelled()
+            || frame_size > super::FRAME_LIMIT
+            || pending.bytes + size > super::FRAME_LIMIT
+        {
             let error = overflow();
             self.fail(&error);
             self.failed.cancel();
