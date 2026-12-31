@@ -1394,30 +1394,47 @@ impl ContextPolicy {
                         cancelled,
                     )
                     .await;
-                match &mut second {
-                    StepOutcome::Skipped { .. } => (
+                let keep_first = matches!(second, StepOutcome::Skipped { .. })
+                    || (rule.recovery
+                        && !cancel.is_cancelled()
+                        && composed.tokens <= input_budget(model.as_ref())
+                        && second.needs_fallback(model.as_ref()));
+                if keep_first {
+                    let diagnostics = match second {
+                        StepOutcome::Completed {
+                            diagnostics: next, ..
+                        }
+                        | StepOutcome::Failed {
+                            diagnostics: Some(next),
+                            ..
+                        } => next.sum(&diagnostics),
+                        _ => diagnostics,
+                    };
+                    (
                         StepOutcome::Completed {
                             composed,
                             diagnostics,
                         },
                         limit_from,
-                    ),
-                    StepOutcome::Completed {
-                        diagnostics: next, ..
-                    } => {
-                        *next = diagnostics.sum(next);
-                        (second, redo_limit)
+                    )
+                } else {
+                    match &mut second {
+                        StepOutcome::Completed {
+                            diagnostics: next, ..
+                        } => {
+                            *next = diagnostics.sum(next);
+                        }
+                        StepOutcome::Failed {
+                            diagnostics: next, ..
+                        } => {
+                            *next = Some(match next {
+                                Some(next) => diagnostics.sum(next),
+                                None => diagnostics,
+                            });
+                        }
+                        StepOutcome::Cancelled { .. } | StepOutcome::Skipped { .. } => {}
                     }
-                    StepOutcome::Failed {
-                        diagnostics: next, ..
-                    } => {
-                        *next = Some(match next {
-                            Some(next) => diagnostics.sum(next),
-                            None => diagnostics,
-                        });
-                        (second, redo_limit)
-                    }
-                    StepOutcome::Cancelled { .. } => (second, redo_limit),
+                    (second, redo_limit)
                 }
             }
             other => (other, limit_from),

@@ -27,7 +27,7 @@ impl Overshoot {
             cuts: Default::default(),
             diagnostics: StrategyDiagnostics {
                 model_call_count: 1,
-                model_usage: None,
+                model_usage: Some(Usage::from_token_counts(20., 3., None, None, None)),
                 record: CompactionStrategyRecord {
                     kind: "test".into(),
                     details: JsonObject::new(),
@@ -66,11 +66,16 @@ impl CompactionStrategy for Overshoot {
             };
             self.cuts.lock().unwrap().push(cut.retain_from.clone());
             let next = self.next.fetch_add(1, Ordering::SeqCst);
+            let summary = self.summaries.get(next).copied().unwrap_or("short");
+            if summary.is_empty() {
+                return Ok(StrategyOutcome::Failed {
+                    error: HostError::failed("Empty summary"),
+                    diagnostics: self.diagnostics.clone(),
+                });
+            }
             Ok(StrategyOutcome::Completed {
                 retain_from: cut.retain_from,
-                replacement: vec![summary_message(
-                    self.summaries.get(next).copied().unwrap_or("short"),
-                )],
+                replacement: vec![summary_message(summary)],
                 diagnostics: self.diagnostics.clone(),
             })
         })
@@ -550,4 +555,52 @@ async fn the_replan_threshold_scales_with_the_compaction_budget() {
         "the overshooting first pass is re-planned once at the compaction budget's bound"
     );
     agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_fitting_first_summary_when_the_replan_fails_or_is_too_large() {
+    let first: &'static str = Box::leak("d".repeat(1_900).into_boxed_str());
+    for second in ["", Box::leak("e".repeat(7_000).into_boxed_str())] {
+        let strategy = Overshoot::new(400., vec![first, second]);
+        let driver = Arc::new(BudgetAfter {
+            calls: AtomicUsize::new(0),
+            fail_after: 6,
+        });
+        let (agent, session) = replanned_session(driver.clone(), strategy.clone()).await;
+        turns(&session, 7, 400).await;
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ContextCompaction(data) => Some(&data.outcome),
+                _ => None,
+            })
+            .collect();
+        let [
+            ContextCompactionResult::Completed {
+                strategy: name,
+                retain_from,
+                replacement,
+                diagnostics,
+                ..
+            },
+        ] = outcomes.as_slice()
+        else {
+            panic!("expected a single completed recovery, got {outcomes:?}");
+        };
+        let cuts = strategy.cuts();
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(name, "test");
+        assert_eq!(retain_from, &cuts[0]);
+        assert_eq!(replacement[0], summary_message(first));
+        assert_eq!(diagnostics.model_call_count, 2);
+        assert_eq!(
+            diagnostics.model_usage,
+            Some(Usage::from_token_counts(40., 6., None, None, None))
+        );
+        let size = diagnostics.estimated_output_tokens.unwrap();
+        assert!(size > 3_072. && size <= 6_144., "{size}");
+        assert_eq!(driver.calls.load(Ordering::SeqCst), 8);
+        agent.close().await.unwrap();
+    }
 }
