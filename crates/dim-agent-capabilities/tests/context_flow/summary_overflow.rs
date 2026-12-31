@@ -1313,6 +1313,57 @@ async fn restarted_numbering_keeps_unrelated_items_and_shortens_matching_ones() 
 }
 
 #[tokio::test]
+async fn stable_numbering_updates_rules_unless_an_old_item_moves() {
+    for port in ["Port", "端口"] {
+        let seed = format!("{port} 3000\n{}", "x".repeat(5000));
+        let (agent, session, provider) = with_summary(
+            32_000, 8_000,
+            |n, text| {
+                let port = if text.contains("端口") { "端口" } else { "Port" };
+                let (rules, path, failure) = match n {
+                    0 => (format!("[R1] {port} 3000\n- [R2] API\n- [R3] UTF-8"), "src/api.rs", "Timeout"),
+                    1 => (format!("[R1] {port} 4000\n- [R2] API"), "src/a.rs", "Timeout after 5s"),
+                    2 => ("[R1] TLS\n- [R2] API\n- [R7] UTF-8".into(), "src/a.rs", "Timeout after 5s"),
+                    _ => panic!("unexpected repair"),
+                };
+                Summary(format!("## Current Task\nship\n## Next Step\nverify\n## User Rules\n- {rules}\n## Key Paths\n- [P1] {path}\n- [P2] README.md\n## Ruled-Out Approaches\n- [F1] {failure}\n- [F2] EIO\n## Completed Work\nNone."))
+            },
+            &[&seed, "tail"], None,
+        ).await;
+        for round in 0..3 {
+            if round > 0 {
+                for text in ["filler".repeat(1000), "tail".into()] {
+                    session.input(transcript_input(text), "main").await.unwrap();
+                    session.idle("main").await.unwrap();
+                }
+            }
+            let ContextCompactionResult::Completed { replacement, .. } = compact(&session).await
+            else {
+                panic!("missing summary")
+            };
+            let MessageContent::Text(text) = &replacement[0].content else {
+                unreachable!()
+            };
+            if round > 0 {
+                assert!(
+                    text.contains(&format!("[R1] {port} 4000\n- [R2] API\n- [R3] UTF-8")),
+                    "{text}"
+                );
+                assert!(!text.contains("3000"));
+                assert_eq!(text.matches("[R").count(), 2 + round);
+                assert_eq!(text.contains("[R4] TLS"), round == 2);
+                assert_eq!(text.matches("UTF-8").count(), 1);
+                assert!(text.contains("[P1] src/api.rs\n- [P2] README.md\n- [P3] src/a.rs"));
+                assert!(text.contains("[F1] Timeout after 5s\n- [F2] EIO"));
+                assert_eq!(text.matches("[F").count(), 2);
+            }
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn summary_lists_bound_item_count_and_preserve_both_ends_of_long_entries() {
     let (agent,session,_) = with_summary(128_000, 12_000, |_,_| {
         let entries = |label| (1..=30).map(|n| format!("- {label} {n}\n")).collect::<String>();

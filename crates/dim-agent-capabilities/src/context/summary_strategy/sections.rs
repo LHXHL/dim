@@ -227,6 +227,15 @@ impl Sections {
                     .collect::<Vec<_>>();
                 let reserved: std::collections::BTreeSet<_> =
                     lines.iter().filter_map(|(id, _)| *id).collect();
+                let mut stable = false;
+                for (id, text) in &lines {
+                    if let (Some(id), Some(old)) = (id, ids.get(text)) {
+                        stable = id == old;
+                        if !stable {
+                            break;
+                        }
+                    }
+                }
                 for (id, text) in lines {
                     if text.is_empty() || empty_marker(text) {
                         continue;
@@ -244,7 +253,7 @@ impl Sections {
                     let reusable = id.filter(|id| {
                         entries
                             .get(id)
-                            .is_none_or(|(_, old)| prefix != 'P' && shortens(old, text))
+                            .is_none_or(|(_, old)| prefix != 'P' && (stable || shortens(old, text)))
                     });
                     let id = ids.get(text).copied().or(reusable).unwrap_or_else(|| {
                         next += 1;
