@@ -281,6 +281,31 @@ describe("workspace UI", () => {
     expect(submit).not.toHaveBeenCalled()
   })
 
+  it("dispatches an exact /compact on Enter and allows a focus after Tab", async () => {
+    connection.hello = makeHello(["session.context.compact"])
+    const compact = vi.spyOn(chat, "compact").mockResolvedValue({ status: "completed" })
+    const line = { status: "ready" as const, rows: [], model: undefined, running: false, stopping: false, retry: undefined,
+      queued: [], error: "", lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
+    const session: SessionView = { ...line, sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, sessionRunning: false,
+      approvals: [], questions: [], methods: ["session.context.compact"], delegationRevision: 0, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, lines: [], branches: { [ROOT_BRANCH_ID]: line } }
+    await render(createElement(Composer, { session, connected: true, branchId: ROOT_BRANCH_ID, actions: { newSession: vi.fn(), scheduled: vi.fn(), settings: vi.fn() } }))
+    const field = container.querySelector<HTMLElement>('[contenteditable="true"]')!
+    const type = (text: string) => act(async () => { field.focus(); field.querySelector("p")!.textContent = text })
+    const press = (key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key, keyCode: key === "Enter" ? 13 : 9, bubbles: true, cancelable: true })) })
+    await type("/compact")
+    await waitForDom(container, () => container.querySelector(".rw-command-palette code")?.textContent === "/compact")
+    await press("Enter")
+    expect(compact).toHaveBeenCalledWith("s-1", ROOT_BRANCH_ID, undefined)
+    await type("/compact")
+    await press("Tab")
+    expect(field.textContent).toBe("/compact ")
+    await type("/compact API changes")
+    await press("Enter")
+    expect(compact).toHaveBeenCalledTimes(2)
+    expect(compact).toHaveBeenLastCalledWith("s-1", ROOT_BRANCH_ID, "API changes")
+  })
+
   it("completes /effort with a trailing space and lets Escape disarm Home slash commands", async () => {
     connection.hello = makeHello(["provider.models.query", "session.model.update"])
     window.history.replaceState(null, "", "/chat/new?cwd=/repo")

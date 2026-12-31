@@ -231,7 +231,8 @@ export function useCommandPalette(draft: string, enabled: boolean, slash: boolea
     }
     const command = namedCommand(choice.name)!
     const space = command.argument !== undefined
-    if (complete || space) options.fill(`/${command.name}${space ? " " : ""}`)
+    const exactCompact = command.name === "compact" && draft.toLowerCase() === "/compact"
+    if (complete || (space && !exactCompact)) options.fill(`/${command.name}${space ? " " : ""}`)
     else dispatch(command, "")
   }
 
