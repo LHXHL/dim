@@ -3240,6 +3240,31 @@ enum RouteMove {
     Mismatch,
 }
 
+async fn child_idle_with_settings(session: &Session, branch: &str) -> u64 {
+    use dim_agent_capabilities::agent_loop::execution_prompt::SNAPSHOT_SOURCE;
+
+    guarded("child presence and execution settings", async {
+        loop {
+            let through = session.idle(branch).await.unwrap();
+            let events = branch_events(session, branch, ..=through).await.unwrap();
+            let settings = events
+                .iter()
+                .rev()
+                .take_while(|event| !matches!(event.kind, EventKind::PermissionChanged(_)))
+                .any(|event| {
+                    matches!(&event.kind, EventKind::InputMessage(data)
+                        if matches!(data.blocks.as_slice(), [InputBlock::Raw { key: Some(key), .. }]
+                            if key == SNAPSHOT_SOURCE))
+                });
+            if settings && events.iter().any(|event| client_presence(&event.kind)) {
+                return through;
+            }
+            session.reached(branch, through + 1).await.unwrap();
+        }
+    })
+    .await
+}
+
 async fn check_routed_attach(timing: RouteMove) {
     use dim_agent_capabilities::timeline_tree::TimelineTree;
     use dim_agent_types::{BranchSource, ROOT_BRANCH_ID};
@@ -3269,9 +3294,9 @@ async fn check_routed_attach(timing: RouteMove) {
     let id = session.id();
     session.idle(ROOT_BRANCH_ID).await.unwrap();
     let child = super::default_branch::open_line(&mut client, id, ROOT_BRANCH_ID, "child").await;
-    session.idle(&child).await.unwrap();
+    child_idle_with_settings(&session, &child).await;
     super::default_branch::set_preset(&session, &child, "read-only").await;
-    let child_before = session.idle(&child).await.unwrap();
+    let child_before = child_idle_with_settings(&session, &child).await;
     let root_before = session.idle(ROOT_BRANCH_ID).await.unwrap();
     let model = &session.config().model;
     let mut routed = Client::new_version(&server, false, 4).await;
@@ -3289,8 +3314,11 @@ async fn check_routed_attach(timing: RouteMove) {
     if matches!(timing, RouteMove::Mismatch) {
         attach["expectedConfig"] = json!({"permissionPreset":"workspace-write"});
     }
-    let req = routed.send("session.attach", attach).await;
-    guarded("route configured", hold.entered.notified()).await;
+    let mut response = Box::pin(routed.rpc("session.attach", attach));
+    tokio::select! {
+        reply = &mut response => panic!("attach finished before the route hold: {reply}"),
+        _ = guarded("route configured", hold.entered.notified()) => {}
+    }
     let configured = branch_events(&session, ROOT_BRANCH_ID, (root_before + 1)..)
         .await
         .unwrap()
@@ -3320,7 +3348,7 @@ async fn check_routed_attach(timing: RouteMove) {
         .unwrap();
     let child_head = session.idle(&child).await.unwrap();
     hold.release.notify_one();
-    let reply = routed.response(req).await;
+    let reply = response.await;
     if matches!(timing, RouteMove::Mismatch) {
         assert_eq!(
             reply["error"]["data"]["appError"], "session_config_mismatch",
