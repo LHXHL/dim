@@ -1347,14 +1347,6 @@ impl Gateway {
             )
     }
 
-    fn update_v2(&self, id: &str, update: v2::SessionUpdate) -> Result<(), Error> {
-        self.outbox.notify(
-            &self.cx,
-            "session/update",
-            encode_native(v2::UpdateSessionNotification::new(id, update))?,
-        )
-    }
-
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
         let update = self.attach_update(id, update).await?;
         self.outbox.notify(
@@ -5052,7 +5044,7 @@ impl Gateway {
                     session.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                 }
                 if let Some(update) = session.disconnected_v2(session.removal.is_some()) {
-                    self.update_v2(&id, update)?;
+                    session.send_update(&self.cx, &self.outbox, &id, update)?;
                 }
             }
             session.stopping = false;
@@ -5060,7 +5052,7 @@ impl Gateway {
                 && session.removal.is_some()
                 && let Some(update) = session.reopen_v2()
             {
-                self.update_v2(&id, update)?;
+                session.send_update(&self.cx, &self.outbox, &id, update)?;
             }
             session.removal = None;
             session.configuring = false;
@@ -5934,6 +5926,7 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2 {
             if session.config_delivery != resume::ConfigDelivery::Live
                 || session.v2.switching.is_some()
+                || session.v2.switch_pending
             {
                 return Ok(());
             }

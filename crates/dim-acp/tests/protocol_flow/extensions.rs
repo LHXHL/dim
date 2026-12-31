@@ -6165,3 +6165,102 @@ async fn v2_fork_queued_goal_control_fails_when_reconnected_attach_fails() {
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn cancelled_resume_delivers_the_held_suggestion_clear_once() {
+    let (mut h, mut c, server) = open_declared_ext().await;
+    h.unkeyed(4, "mine").await;
+    c.queued("mine", 1).await;
+    c.event("main", terminal("mine", 2, "applied"));
+    assert_eq!(h.reply(4).await["result"]["messageId"], "mine");
+    c.event("main", turn("own", 3, None));
+    c.event("main", consumed_event(4, "mine"));
+    c.event("main", model_start_event("own", 5));
+    c.event("main", turn("own", 6, Some("done")));
+    let offered = loop {
+        tokio::select! {
+            call = timeout_at(c.deadline,c.native.recv()) => {
+                let call = call.unwrap().unwrap();
+                if call["method"] == "session.suggestion.request" {
+                    assert_eq!(call["params"]["turnId"], "own");
+                    c.ok(&call, json!({"accepted":true}));
+                    c.frames.send(suggestion_notice("own","offer",Some("Continue?"))).unwrap();
+                } else {
+                    assert!(server.answer_call(&c, &call), "{call}");
+                }
+            }
+            frame = h.frame() => if frame["method"] == "_lody/session/prompt_suggestion" {
+                break frame;
+            }
+        }
+    };
+    assert_eq!(offered["params"]["result"]["text"], "Continue?");
+
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    loop {
+        let call = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match call["method"].as_str() {
+            Some("session.attach") => c.ok(&call, json!({"sequence":6})),
+            Some("session.branches") => c.ok(&call, single_branch_directory(6)),
+            Some("session.goal.get") => break,
+            _ => assert!(server.answer_call(&c, &call), "{call}"),
+        }
+    }
+    c.event(
+        "main",
+        input(
+            &json!({"params":{"submissionId":"other-client"}}),
+            "foreign",
+            7,
+        ),
+    );
+    c.event("main", terminal("foreign", 8, "applied"));
+    c.frames
+        .send(suggestion_notice("own", "cleared", None))
+        .unwrap();
+    c.event("main", turn("other", 9, None));
+    c.event("main", consumed_event(10, "foreign"));
+    c.event("main", turn("other", 11, Some("done")));
+    h.request(5, "session/list", json!({})).await;
+    let (_, before) = drive_until_reply(&mut h, &mut c, 5, &server, |c, call| {
+        if call["method"] == "session.list" {
+            c.ok(&call, json!([]));
+            return true;
+        }
+        false
+    })
+    .await;
+    h.cancel_request(3).await;
+    let (reply, during) = drive_until_reply(&mut h, &mut c, 3, &server, |_, _| false).await;
+    assert_eq!(reply["error"]["code"], -32800);
+    let (_, after) = drive_until_frame(&mut h, &mut c, &server, |f| {
+        f["params"]["update"]["sessionUpdate"] == "usage_update"
+    })
+    .await;
+    assert!(
+        after
+            .iter()
+            .any(|f| f["params"]["update"]["stopReason"] == "end_turn")
+    );
+    let clears: Vec<_> = before
+        .iter()
+        .chain(&during)
+        .chain(&after)
+        .filter(|f| f["method"] == "_lody/session/prompt_suggestion")
+        .collect();
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0]["params"]["sourceTurnId"], "own");
+    assert_eq!(
+        clears[0]["params"]["result"].get("text"),
+        Some(&Value::Null)
+    );
+    h.finish().await;
+}
