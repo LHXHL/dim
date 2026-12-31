@@ -6276,6 +6276,84 @@ mod tests {
     }
 
     #[test]
+    fn a_full_window_keeps_the_new_answer_or_warning_across_pages() {
+        for success in [false, true] {
+            let mut earlier = Projection::default();
+            let failure = serde_json::json!({
+                "kind": "output_limit", "providerCode": "model_context_window_exceeded",
+                "attempts": 1, "waitedMs": 0,
+            });
+            apply(
+                &mut earlier,
+                &[
+                    model_start(1),
+                    step(2, "text", "draft"),
+                    model_end(
+                        3,
+                        failure_data(serde_json::json!({
+                            "failure":failure,
+                            "budget":{"inputTokens":30000.0,"contextWindow":32000.0,
+                            "requestedMaxTokens":8000.0,"allowedMaxTokens":0.0,"ratio":1.0}
+                        })),
+                    ),
+                    compaction_start(4),
+                ],
+            );
+            let mut page = Projection::default();
+            let outcome = if success {
+                serde_json::json!({"status":"completed","strategy":"summary","retain_from":"old",
+                    "replacement":[{"role":"user","content":"summary"}],
+                    "diagnostics":diagnostics()})
+            } else {
+                serde_json::json!({"status":"failed","error":"offline"})
+            };
+            apply(
+                &mut page,
+                &[compaction(5, Some(4), outcome), model_start_req(6, "retry")],
+            );
+            if success {
+                let mut answer = step(7, "text", "DO NOT DEPLOY");
+                answer["data"]["request_id"] = "retry".into();
+                apply(
+                    &mut page,
+                    &[
+                        answer,
+                        model_end(
+                            8,
+                            serde_json::json!({
+                                "turn_id":"t1","request_id":"retry",
+                                "status":"completed","finish_reason":"end_turn"
+                            }),
+                        ),
+                    ],
+                );
+            } else {
+                apply(
+                    &mut page,
+                    &[model_end(
+                        7,
+                        failure_data(serde_json::json!({"request_id":"retry","failure":failure})),
+                    )],
+                );
+            }
+            page.prepend(earlier);
+            let rows = page.snapshot().rows;
+            let answer = rows
+                .iter()
+                .rev()
+                .find(|row| row.kind == RowKind::AssistantMessage)
+                .unwrap();
+            assert_eq!(answer.text, if success { "DO NOT DEPLOY" } else { "draft" });
+            let warning =
+                "The context window is full. Compact the conversation or start a new session.";
+            assert_eq!(
+                rows.iter().filter(|row| row.text.contains(warning)).count(),
+                usize::from(!success)
+            );
+        }
+    }
+
+    #[test]
     fn a_full_window_suggests_compaction_after_partial_output() {
         let mut projection = Projection::default();
         apply(
