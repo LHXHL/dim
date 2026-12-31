@@ -473,18 +473,41 @@ impl Session {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
 
-    fn prepare_card(&mut self, call: &mut v2::ToolCallUpdate) -> bool {
+    pub(super) fn finish_image(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        key: &str,
+    ) -> Result<(), Error> {
+        if self.images.reads.remove(key).is_some()
+            && self.images.waiting.remove(key)
+            && self.images.waiting.is_empty()
+            && let Some(idle) = self.deferred_idle()
+        {
+            self.send_update(cx, outbox, id, idle)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_card(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        call: &mut v2::ToolCallUpdate,
+    ) -> Result<bool, Error> {
         let shown = &self.v2.delivery.shown;
         if shown.card(&call.tool_call_id.0).is_some()
             || self.v2.tools.first(&self.projection.branch, call, shown)
         {
-            return true;
+            return Ok(true);
         }
         if prompts::tools::terminal(call) {
-            self.images.reads.remove(call.tool_call_id.0.as_ref());
             self.v2.tools.observe(call, None);
+            self.finish_image(cx, outbox, id, &call.tool_call_id.0)?;
         }
-        false
+        Ok(false)
     }
 
     pub(super) fn send_update(
@@ -495,7 +518,7 @@ impl Session {
         mut update: Update,
     ) -> Result<(), Error> {
         if let Update::ToolCallUpdate(call) = &mut update
-            && !self.prepare_card(call)
+            && !self.prepare_card(cx, outbox, id, call)?
         {
             return Ok(());
         }
@@ -1818,6 +1841,7 @@ impl Encoded {
         mut session: Option<&mut Session>,
         replayed: Option<&mut Shown>,
     ) -> Result<(), Error> {
+        let id = &self.notification.session_id.0;
         if let Some((open, ancestor)) = &mut self.open {
             let call = if let Some(s) = &mut session {
                 s.v2.tools.historical(open, *ancestor, s.turn_ids)
@@ -1839,14 +1863,13 @@ impl Encoded {
                     .shown
                     .tools
                     .contains_key(call.tool_call_id.0.as_ref())
-                && !s.prepare_card(call)
+                && !s.prepare_card(cx, outbox, id, call)?
             {
                 return Ok(());
             }
             if let Update::StateUpdate(state) = &self.notification.update
                 && let Some(list) = state.background()
             {
-                let id = &self.notification.session_id.0;
                 for record in s.v2.tools.missing_background(&s.v2.delivery.shown, list) {
                     Self::open(id, record, false)?.publish(cx, outbox, Some(s), None)?;
                 }
@@ -1865,7 +1888,7 @@ impl Encoded {
                     }) =>
                 {
                     if prompts::tools::terminal(call) {
-                        s.images.reads.remove(call.tool_call_id.0.as_ref());
+                        s.finish_image(cx, outbox, id, &call.tool_call_id.0)?;
                     }
                     s.v2.tools.observe(call, self.open.map(|(r, _)| *r));
                 }
@@ -1911,14 +1934,28 @@ impl Encoded {
 #[derive(Default)]
 pub(super) struct Images {
     pub(super) connection: CancellationToken,
+    pub(super) waiting: HashSet<String>,
     reads: HashMap<String, (prompts::ImageRead, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Images {
+    pub(super) fn wait_for_turn(&mut self, turn: &str) {
+        for (key, (read, _)) in &self.reads {
+            if matches!(read, prompts::ImageRead::Tool { foreground: Some(t), .. } if t == turn) {
+                self.waiting.insert(key.clone());
+            }
+        }
+    }
+
     pub(super) fn leave_branch(&mut self) {
-        self.reads
-            .retain(|_, (read, _)| matches!(read, prompts::ImageRead::Tool(..)));
+        self.reads.retain(|_, (read, _)| match read {
+            prompts::ImageRead::User(_) => false,
+            prompts::ImageRead::Tool { foreground, .. } => {
+                *foreground = None;
+                true
+            }
+        });
     }
 }
 
@@ -2365,13 +2402,11 @@ impl Gateway {
         let stop = CancellationToken::new();
         s.images
             .reads
-            .retain(|_, (_, read)| !read.token().is_cancelled());
-        s.images
-            .reads
             .insert(input.clone(), (read.clone(), stop.clone().drop_guard()));
         if s.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
             return;
         }
+        let connection = s.images.connection.clone();
         let serial = s.images.serial.clone();
         let rpc = self.rpc.clone();
         let publisher = self.publisher(Source::Image(stop.clone()));
@@ -2381,16 +2416,25 @@ impl Gateway {
                 biased;
                 ()=shutdown.cancelled()=>{},
                 ()=stop.cancelled()=>{},
+                ()=connection.cancelled()=>{},
                 ()=async {
-                    let _permit=serial.lock().await;
+                    let _permit = match &read {
+                        prompts::ImageRead::Tool { deadline, .. } => {
+                            tokio::time::timeout_at(*deadline, serial.lock()).await.ok()
+                        }
+                        prompts::ImageRead::User(_) => Some(serial.lock().await),
+                    };
                     if publisher.generation != rpc.generation() {
                         return;
                     }
-                    let update=read.load(&rpc,&id,input).await;
+                    let update=read.load(&rpc,&id,input.clone()).await;
                     if publisher.emit(&id,update,None).await.is_err()
                         && publisher.generation==rpc.generation()
                     {
-                        stop.cancel();
+                        let failed = Work::ImageFailed(id, input, stop.clone());
+                        let _ = publisher.incoming.send(Incoming::Work(
+                            publisher.generation, Box::new(failed)
+                        )).await;
                     }
                 }=>{},
             }
@@ -2888,8 +2932,12 @@ impl Gateway {
                 s.send_update(&self.cx, &self.outbox, &id, notice)?;
             }
             s.send_cancellation_warnings(&self.cx, &self.outbox, &id)?;
-            if reload_images {
-                for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
+            if reload_images || s.images.connection.is_cancelled() {
+                s.images.connection = CancellationToken::new();
+                for (input, (mut read, _)) in std::mem::take(&mut s.images.reads) {
+                    if let prompts::ImageRead::Tool { deadline, .. } = &mut read {
+                        *deadline = tokio::time::Instant::now() + prompts::tools::IMAGE_READ_LIMIT;
+                    }
                     self.load_image(id.clone(), input, read);
                 }
             }
@@ -3018,6 +3066,9 @@ impl Gateway {
         let turn_ids = self.declarations.fork_at_turn;
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
+                if let Some(idle) = s.stop_waiting_for_images() {
+                    s.send_update(&self.cx, &self.outbox, &id, idle)?;
+                }
                 s.config_delivery = ConfigDelivery::Held;
                 let branch = s.projection.branch.as_str();
                 (
