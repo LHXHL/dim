@@ -574,7 +574,7 @@ impl ModelDriver for WaitCycles {
 
 async fn cycles_session(
     cycles: usize,
-    planned: Option<f64>,
+    context: Context,
     renderer: HistoryRenderer,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let model = Arc::new(WaitCycles {
@@ -587,8 +587,7 @@ async fn cycles_session(
         renderer,
         Context {
             threshold: Some(3_000.),
-            replacement: planned,
-            ..Context::default()
+            ..context
         },
     ))
     .await
@@ -657,7 +656,7 @@ pub(super) async fn until(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_turns_pins_do_not_depend_on_a_snapshot() {
     let run = |renderer| async move {
-        let (agent, session) = cycles_session(6, None, renderer).await;
+        let (agent, session) = cycles_session(6, Context::default(), renderer).await;
         session
             .submit(MARKED.into(), InputMode::Queue, "main")
             .await
@@ -687,7 +686,15 @@ async fn a_running_turns_pins_do_not_depend_on_a_snapshot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
-    let (agent, session) = cycles_session(8, Some(1_300.), HistoryRenderer::default()).await;
+    let (agent, session) = cycles_session(
+        8,
+        Context {
+            replacement: Some(1_300.),
+            ..Context::default()
+        },
+        HistoryRenderer::default(),
+    )
+    .await;
     session
         .submit(MARKED.into(), InputMode::Queue, "main")
         .await
@@ -728,9 +735,8 @@ async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
     agent.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
-    let (agent, session) = cycles_session(8, Some(1_300.), HistoryRenderer::default()).await;
+async fn steer_after_large_input(context: Context) -> (Vec<Arc<AgentEvent>>, String) {
+    let (agent, session) = cycles_session(8, context, HistoryRenderer::default()).await;
     session
         .submit(
             format!("{MARKED} {}", "m".repeat(800)),
@@ -754,6 +760,51 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         .unwrap();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
+    agent.close().await.unwrap();
+    (events, steer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_oversized_tool_step_cannot_force_a_second_recovery() {
+    let (events, _) = steer_after_large_input(Context {
+        replacement: Some(1_300.),
+        ..Context::default()
+    })
+    .await;
+    let triggers = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ContextCompactionStart(start) => Some(start.trigger),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        triggers
+            .iter()
+            .filter(|t| **t == CompactionTrigger::ProviderOutputBudgetExhausted)
+            .count(),
+        1,
+        "{triggers:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::ModelOutputEnd(data)
+                if matches!(&data.outcome, ModelOutputOutcome::Failed {
+                    failure: Some(failure), budget: None, ..
+                } if failure.kind == ModelFailureKind::ContextTooLong)
+            ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
+    let (events, steer) = steer_after_large_input(Context {
+        window: 6_144.,
+        compaction: 4_032.,
+        ..Context::default()
+    })
+    .await;
     let all = replacements(&events);
     let second = all
         .iter()
@@ -780,7 +831,6 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
     assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ContextCompaction(ContextCompactionData {
         outcome: ContextCompactionResult::Completed { replacement, pinned_inputs: Some(pins), .. }, ..
     }) if replacement == second && pins == &ids)));
-    agent.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

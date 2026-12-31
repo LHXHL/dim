@@ -1,6 +1,7 @@
 mod fallback;
 mod running;
 
+use super::preparation::TurnRecovery;
 use crate::{
     context::usage::Estimate,
     history::{
@@ -766,6 +767,7 @@ impl ContextPolicy {
         usage: Option<&crate::context::usage::ContextUsage>,
         ignored: &crate::context::usage::IgnoredExtensions,
         appended: &std::sync::Mutex<AppendedUsage>,
+        turn_recovery: TurnRecovery,
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> Result<PreparedRequest, HostError> {
@@ -1038,8 +1040,16 @@ impl ContextPolicy {
                 })
             });
             let recovery = provider_budget.is_some();
+            if recovery && turn_recovery != TurnRecovery::Available {
+                return Err(recovery_failure(
+                    "The input still exceeds the context window.",
+                    &view.prepared,
+                    model.as_ref(),
+                ));
+            }
             let compact = recovery
-                || (automatic.input >= model.threshold_tokens()
+                || (turn_recovery != TurnRecovery::Restarting
+                    && automatic.input >= model.threshold_tokens()
                     && match numeric_regrowth {
                         Some(regrown) => regrown,
                         None => self.regrown(&view, model.as_ref()).await?,

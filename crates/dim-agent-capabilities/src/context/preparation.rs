@@ -353,8 +353,17 @@ impl ConfigurationPublisher {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum TurnRecovery {
+    #[default]
+    Available,
+    Restarting,
+    Spent,
+}
+
 #[derive(Default)]
 struct PreparationState {
+    recovery: TurnRecovery,
     current: Option<(String, CancellationToken)>,
     compaction: Option<u64>,
     steer: SteerMark,
@@ -502,7 +511,7 @@ impl ContextPreparationOwner {
                     ],
                 }),
                 select: QuerySelect::Fields {
-                    fields: vec!["kind".into(), "data.reason".into()],
+                    fields: vec!["kind".into(), "data.reason".into(), "data.turn_id".into()],
                 },
                 group_by: Vec::new(),
                 pick: Some(QueryPick::Last),
@@ -517,52 +526,89 @@ impl ContextPreparationOwner {
         let QueryOutput::Rows { rows } = control.result else {
             unreachable!("preparation recovery selects control fields")
         };
-        let interrupted = if let Some(row) = rows.into_iter().next() {
-            let mut values = row.values.into_iter();
-            match (values.next(), values.next()) {
-                (
-                    Some(QueryValue::Value {
-                        value: serde_json::Value::String(kind),
-                    }),
-                    Some(reason),
-                ) => {
-                    if kind == "stop/interrupt" {
-                        let QueryValue::Value {
-                            value: serde_json::Value::String(reason),
-                        } = reason
-                        else {
-                            return Err(AgentError::fault(
-                                "ContextPreparation",
-                                "an interrupt has no reason",
-                            ));
-                        };
-                        Some(reason)
-                    } else {
-                        None
-                    }
-                }
-                _ => {
-                    return Err(AgentError::fault(
-                        "ContextPreparation",
-                        "a control event has no kind",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        let steer = SteerMark::restore(&self.timeline, through).await?;
-        {
-            let mut state = self.state.lock().unwrap();
-            state.interrupted = interrupted;
-            state.steer = steer;
-        }
-
         let equal = |path: &str, value: serde_json::Value| QueryFilter::Compare {
             left: QueryOperand::Field { path: path.into() },
             comparison: QueryComparison::Eq,
             right: QueryOperand::Value { value },
         };
+        let mut interrupted = None;
+        let mut recovery = TurnRecovery::Available;
+        if let Some(row) = rows.into_iter().next() {
+            let [QueryValue::Value { value: kind }, reason, turn] =
+                <[_; 3]>::try_from(row.values).expect("control fields")
+            else {
+                return Err(AgentError::fault(
+                    "ContextPreparation",
+                    "a control event has no kind",
+                ));
+            };
+            if kind == "stop/interrupt" {
+                let QueryValue::Value {
+                    value: serde_json::Value::String(reason),
+                } = reason
+                else {
+                    return Err(AgentError::fault(
+                        "ContextPreparation",
+                        "an interrupt has no reason",
+                    ));
+                };
+                interrupted = Some(reason);
+            } else if kind == "turn/start" {
+                let QueryValue::Value { value: turn } = turn else {
+                    return Err(AgentError::fault(
+                        "ContextPreparation",
+                        "missing turn identity",
+                    ));
+                };
+                let mut used = request.clone();
+                used.query.pick = None;
+                used.query.select = QuerySelect::Exists;
+                used.page = None;
+                let forced = QueryFilter::And {
+                    conditions: vec![
+                        equal("kind", "context/compaction-start".into()),
+                        equal("data.trigger", "provider_output_budget_exhausted".into()),
+                    ],
+                };
+                let window = QueryFilter::And {
+                    conditions: vec![
+                        equal("kind", "step/model-output-end".into()),
+                        equal("data.failure.kind", "output_limit".into()),
+                        equal(
+                            "data.failure.providerCode",
+                            "model_context_window_exceeded".into(),
+                        ),
+                        QueryFilter::Present {
+                            value: QueryOperand::Field {
+                                path: "data.budget".into(),
+                            },
+                        },
+                    ],
+                };
+                used.query.filter = Some(QueryFilter::And {
+                    conditions: vec![
+                        equal("data.turn_id", turn),
+                        QueryFilter::Or {
+                            conditions: vec![forced, window],
+                        },
+                    ],
+                });
+                let QueryOutput::Exists { exists } = self.timeline.query(used).await?.result else {
+                    unreachable!("turn recovery existence")
+                };
+                if exists {
+                    recovery = TurnRecovery::Spent;
+                }
+            }
+        }
+        let steer = SteerMark::restore(&self.timeline, through).await?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.interrupted = interrupted;
+            state.recovery = recovery;
+            state.steer = steer;
+        }
+
         let correlated = |inner: &str, outer: &str| QueryFilter::Compare {
             left: QueryOperand::Field { path: inner.into() },
             comparison: QueryComparison::Eq,
@@ -746,6 +792,7 @@ impl ContextPreparationOwner {
     fn complete(
         &self,
         source: ContextPrepareData,
+        recovered: bool,
         result: std::result::Result<(Arc<ModelRequest>, Option<Arc<AppendedBasis>>), HostError>,
     ) -> RuntimeResult<()> {
         self.projection.lock().unwrap().take();
@@ -779,8 +826,9 @@ impl ContextPreparationOwner {
                         ..
                     } => ModelOutputOutcome::Failed {
                         error: message,
-                        budget: budget
-                            .filter(|_| self.policy.is_some() && source.recovery.is_none()),
+                        budget: budget.filter(|_| {
+                            self.policy.is_some() && !recovered && source.recovery.is_none()
+                        }),
                         presentation: presentation.map(|value| *value),
                         failure: model.map(|mut facts| {
                             if let Some(chain) = source.failure_chain {
@@ -850,7 +898,8 @@ impl ContextPreparationOwner {
                 (Err(HostError::Cancelled(_)), _) => "interrupted",
                 (Err(_), _) => "failure",
             };
-            let submitted = self.complete(source, result);
+            let submitted =
+                self.complete(source, state.recovery != TurnRecovery::Available, result);
             state.current = None;
             (outcome, submitted)
         };
@@ -1027,6 +1076,7 @@ impl ContextPreparationOwner {
         let Some(policy) = &self.policy else {
             return Ok((request, None));
         };
+        let recovery = self.state.lock().unwrap().recovery;
         let crate::context::policy::PreparedRequest {
             appended,
             request,
@@ -1041,6 +1091,7 @@ impl ContextPreparationOwner {
                 exact_prefix.then_some(self.usage.as_ref()),
                 &ignored,
                 &self.appended,
+                recovery,
                 cancel,
                 &cancelled,
             )
@@ -1051,7 +1102,7 @@ impl ContextPreparationOwner {
                 request: Arc::downgrade(&request),
                 estimate: crate::context::usage::PreparedEstimate::new(estimate, model.as_ref()),
                 model,
-                recovered,
+                recovered: recovered || recovery != TurnRecovery::Available,
             },
         );
         Ok((request, appended))
@@ -1227,11 +1278,31 @@ impl DynPlugin for ContextPreparationPlugin {
                                 return Ok(());
                             }
                             if let EventKind::ModelOutputEnd(data) = &event.kind {
+                                if event.parent_call_id.is_none() {
+                                    let mut state = owner.state.lock().unwrap();
+                                    if data.outcome.window_recovery().is_some() {
+                                        state.recovery = TurnRecovery::Restarting;
+                                    } else if state.recovery == TurnRecovery::Restarting
+                                        && matches!(
+                                            data.outcome,
+                                            ModelOutputOutcome::Completed { .. }
+                                        )
+                                    {
+                                        state.recovery = TurnRecovery::Spent;
+                                    }
+                                }
                                 owner.references.lock().unwrap().remove(&data.request_id);
                                 return Ok(());
                             }
-                            if matches!(event.kind, EventKind::ContextCompactionStart(_)) {
-                                owner.state.lock().unwrap().compaction = Some(event.sequence);
+                            if let EventKind::ContextCompactionStart(data) = &event.kind {
+                                let mut state = owner.state.lock().unwrap();
+                                state.compaction = Some(event.sequence);
+                                if state.recovery == TurnRecovery::Available
+                                    && data.trigger
+                                        == CompactionTrigger::ProviderOutputBudgetExhausted
+                                {
+                                    state.recovery = TurnRecovery::Spent;
+                                }
                                 return Ok(());
                             }
                             if let EventKind::ContextCompaction(data) = &event.kind {
@@ -1271,7 +1342,9 @@ impl DynPlugin for ContextPreparationPlugin {
                             }
                             if matches!(event.kind, EventKind::TurnStart(_) | EventKind::TurnEnd(_))
                             {
-                                owner.state.lock().unwrap().interrupted = None;
+                                let mut state = owner.state.lock().unwrap();
+                                state.interrupted = None;
+                                state.recovery = TurnRecovery::Available;
                                 return Ok(());
                             }
                             let EventKind::ContextPrepare(source) = &event.kind else {
@@ -1294,9 +1367,13 @@ impl DynPlugin for ContextPreparationPlugin {
                                     .then(|| REPLACED_BY_STEER.to_owned())
                             });
                             if let Some(reason) = reason {
+                                let recovered = state.recovery != TurnRecovery::Available;
                                 drop(state);
-                                return owner
-                                    .complete(source.clone(), Err(HostError::Cancelled(reason)));
+                                return owner.complete(
+                                    source.clone(),
+                                    recovered,
+                                    Err(HostError::Cancelled(reason)),
+                                );
                             }
                             state.stop_reason = None;
                             let cancel = lifecycle.child_token();
