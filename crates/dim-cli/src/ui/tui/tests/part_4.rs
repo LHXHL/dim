@@ -578,7 +578,7 @@ pub(super) fn fullscreen_file_tools_show_recorded_comparisons_not_proposed_or_cu
                     assert!(
                         drawn
                             .app
-                            .disclosure(Some(drawn.app.dropped()), 96, index)
+                            .disclosure(Some(drawn.app.dropped()), Layout::new(96), index)
                             .is_none()
                     );
                 }
@@ -636,7 +636,7 @@ pub(super) fn fullscreen_codemode_headers_match_state_children_and_available_det
             })
             .unwrap();
         assert_eq!(
-            drawn.app.disclosure(block, 96, row).is_some(),
+            drawn.app.disclosure(block, Layout::new(96), row).is_some(),
             state != "done"
         );
         assert_eq!(drawn.app.click(block, row, 96), state != "done");
@@ -680,7 +680,7 @@ pub(super) fn fullscreen_codemode_headers_match_state_children_and_available_det
             let header = rows.iter().find_map(|(block, row, line)| {
                 drawn
                     .app
-                    .disclosure(*block, 96, *row)
+                    .disclosure(*block, Layout::new(96), *row)
                     .filter(|key| key.contains("call:program-a"))
                     .map(|_| strip_escapes(line))
             });
@@ -2830,6 +2830,315 @@ pub(super) fn settling_a_thought_drops_progress_the_written_text_never_carried()
                     "{tail:?} at {cols} cols: the committed copy survives the rewrite: {transcript}"
                 );
             }
+        }
+    }
+}
+
+mod fullscreen_draw {
+    use super::*;
+    use crate::ui::render::testterm::Emu;
+    use crate::ui::terminal::{MouseEvent, MouseKind};
+    use crate::ui::theme::{Appearance, ColorMode};
+    use crate::ui::transcript::tool_group::LAYOUTS;
+
+    fn tools(count: usize, running: bool) -> Rendered {
+        resumed(tool_calls(count, running), running)
+    }
+
+    fn tool_calls(count: usize, running: bool) -> Vec<std::sync::Arc<ViewRow>> {
+        (0..count)
+            .map(|i| {
+                let mut row = (*message(false)).clone();
+                row.row_id = format!("tool-{i}");
+                row.kind = RowKind::ToolCall;
+                row.text.clear();
+                row.call_id = Some(format!("call-{i}"));
+                row.batch = Some("request".into());
+                row.tool_name = Some("exec".into());
+                row.tool_input =
+                    Some(serde_json::json!({"command": format!("echo command-{i:02}")}));
+                row.pending = running && i + 1 == count;
+                row.result_text = Some(
+                    (0..8)
+                        .map(|j| format!("result-{i:02}-{j} 界"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                std::sync::Arc::new(row)
+            })
+            .collect()
+    }
+
+    fn resumed(rows: Vec<std::sync::Arc<ViewRow>>, running: bool) -> Rendered {
+        let mut ui = Rendered::new((120, 40), true);
+        ui.app
+            .switch_session("s1".into(), crate::model::session::SwitchKind::Resumed);
+        ui.app.tool_detail = Detail::Expanded;
+        ui.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            rows,
+            focus: "main".into(),
+            running,
+            history_complete: true,
+            ..ViewSnapshot::default()
+        })));
+        ui
+    }
+
+    fn mouse(ui: &mut Rendered, kind: MouseKind, row: u16) -> MouseOutcome {
+        mouse_at(ui, kind, 8, row)
+    }
+
+    fn mouse_at(ui: &mut Rendered, kind: MouseKind, column: u16, row: u16) -> MouseOutcome {
+        ui.full
+            .as_mut()
+            .unwrap()
+            .mouse(MouseEvent { kind, column, row }, &ui.app)
+    }
+
+    fn header(ui: &Rendered, label: &str) -> u16 {
+        ui.screen_rows()
+            .iter()
+            .position(|s| s.contains(label))
+            .unwrap_or_else(|| panic!("missing {label} in {:?}", ui.screen_rows())) as u16
+    }
+
+    fn wrapped_tools() -> Vec<std::sync::Arc<ViewRow>> {
+        let mut rows = tool_calls(6, false);
+        for row in &mut rows {
+            std::sync::Arc::make_mut(row).result_text = Some("abcde ".repeat(210));
+        }
+        rows
+    }
+
+    fn answer_below_tools() -> Rendered {
+        let mut rows = wrapped_tools();
+        let mut answer = (*message(false)).clone();
+        answer.kind = RowKind::AssistantMessage;
+        answer.text = (0..73)
+            .map(|i| format!("after-{i:03}"))
+            .collect::<Vec<_>>()
+            .join("  \n");
+        rows.push(std::sync::Arc::new(answer));
+        let mut ui = resumed(rows, false);
+        ui.draw();
+        ui
+    }
+
+    #[test]
+    fn dragging_above_an_answer_copies_the_selected_lines_after_wrapped_tools() {
+        let mut ui = answer_below_tools();
+        let row = header(&ui, "after-054");
+        mouse_at(&mut ui, MouseKind::Press, 20, row);
+        for column in (0..14).rev() {
+            mouse_at(&mut ui, MouseKind::Drag, column, 0);
+            ui.draw();
+        }
+        let first = ui.emu.row(0);
+        let MouseOutcome::Copy(text) = mouse_at(&mut ui, MouseKind::Release, 0, 0) else {
+            panic!("expected a transcript selection");
+        };
+        assert!(first.contains("after-028"), "{first:?}");
+        let expected = (28..=54)
+            .map(|i| format!("after-{i:03}"))
+            .collect::<Vec<_>>();
+        assert_eq!(text.lines().map(str::trim).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn moving_the_thumb_sideways_above_wrapped_tools_keeps_the_same_top_row() {
+        let mut ui = answer_below_tools();
+        mouse_at(&mut ui, MouseKind::Press, 119, 30);
+        for row in (26..30).rev() {
+            mouse_at(&mut ui, MouseKind::Drag, 119, row);
+            ui.draw();
+        }
+        let first = ui.emu.row(0);
+        mouse_at(&mut ui, MouseKind::Drag, 118, 26);
+        ui.draw();
+        assert_eq!(ui.emu.row(0), first);
+        assert!(first.contains("after-022"), "{first:?}");
+    }
+
+    #[test]
+    fn loading_earlier_wrapped_tools_keeps_the_previous_first_message_in_view() {
+        let mut rows = older_rows(90);
+        rows.extend(wrapped_tools());
+        rows.extend(window_rows(100));
+        let mut ui = resumed(rows, false);
+        ui.draw();
+        ui.full.as_mut().unwrap().scroll_to_top();
+        ui.draw();
+        header(&ui, "ask 0");
+        assert_eq!(mouse(&mut ui, MouseKind::WheelUp, 0), MouseOutcome::Earlier);
+        ui.app.show_earlier(false);
+        let frame = ui.app.frame(ui.size);
+        let jump = ui.app.jump.take().unwrap();
+        assert!(matches!(jump, Jump::Before(_)));
+        let full = ui.full.as_mut().unwrap();
+        apply_jump(full, &ui.app, jump);
+        ui.emu
+            .feed(&full.render(&frame, ui.size, &ui.app.palette, &ui.app));
+        assert_eq!(header(&ui, "ask 0"), 32);
+    }
+
+    #[test]
+    fn one_layout_covers_the_visible_group_and_its_interactions() {
+        for running in [false, true] {
+            let mut ui = tools(6, running);
+            LAYOUTS.set(0);
+            ui.draw();
+            assert_eq!(LAYOUTS.replace(0), 1, "opening, running={running}");
+            if !running {
+                let index = ui
+                    .app
+                    .active_history()
+                    .iter()
+                    .position(|block| matches!(block, Block::ToolGroup(_)))
+                    .unwrap();
+                let id = ui.app.dropped + index;
+                ui.app.mark_rewritten(id);
+                ui.app.mark_rewritten(id);
+                ui.draw();
+                assert_eq!(LAYOUTS.replace(0), 1, "redrawing a rewritten group");
+            }
+            let y = header(&ui, "command-04");
+            for kind in [
+                MouseKind::Move,
+                MouseKind::Press,
+                MouseKind::Release,
+                MouseKind::WheelUp,
+            ] {
+                assert_ne!(mouse(&mut ui, kind, y), MouseOutcome::Ignored);
+                ui.draw();
+                let count = LAYOUTS.replace(0);
+                assert!(count <= 1, "{kind:?}, running={running}: {count}");
+            }
+            let body = header(&ui, "result-04-0");
+            mouse(&mut ui, MouseKind::Press, body);
+            ui.draw();
+            assert!(LAYOUTS.replace(0) <= 1);
+            mouse(&mut ui, MouseKind::Release, body);
+            if !running {
+                ui.app
+                    .record(Block::Assistant("after tools  \n".repeat(100)));
+                ui.full.as_mut().unwrap().follow();
+                ui.draw();
+                LAYOUTS.set(0);
+                ui.full.as_mut().unwrap().focus_older(&ui.app);
+                assert!(ui.full.as_ref().unwrap().focused_tool().is_some());
+                ui.draw();
+                assert_eq!(LAYOUTS.replace(0), 1, "returning to an evicted group");
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_after_tool_reflow_targets_the_visible_header() {
+        for running in [false, true] {
+            let mut ui = tools(7, running);
+            ui.app.palette =
+                Theme::named("monokai-dark", ColorMode::TrueColor, Appearance::Dark, None).palette;
+            ui.app.theme_context = Some(ThemeContext {
+                mode: ColorMode::TrueColor,
+                appearance: Appearance::Dark,
+                background: None,
+                active: "monokai-dark".into(),
+            });
+            let mut snapshot = ui.app.snapshot.as_ref().unwrap().clone();
+            let long = std::sync::Arc::make_mut(&mut snapshot.rows[4]);
+            long.result_text = Some("wide 界 ".repeat(27));
+            ui.app.apply(Update::Snapshot(Box::new(snapshot)));
+            for step in 0..4 {
+                if step == 2 {
+                    ui.size.0 = 44;
+                    ui.emu = Emu::new(44, 40);
+                    ui.app.request_reflow();
+                }
+                if step == 3 {
+                    let before = ui.app.palette.text.clone();
+                    ui.app.paint_theme("system");
+                    assert_ne!(before, ui.app.palette.text);
+                    if running {
+                        let mut snapshot = ui.app.snapshot.as_ref().unwrap().clone();
+                        let last = std::sync::Arc::make_mut(snapshot.rows.last_mut().unwrap());
+                        last.result_text = Some("updated output\nnew line".into());
+                        ui.app.apply(Update::Snapshot(Box::new(snapshot)));
+                    }
+                }
+                ui.full.as_mut().unwrap().follow();
+                ui.draw();
+                mouse(&mut ui, MouseKind::WheelUp, 4);
+                ui.draw();
+                if step == 3 && running {
+                    header(&ui, "updated output");
+                }
+                let y = header(&ui, "command-05");
+                mouse(&mut ui, MouseKind::Press, y);
+                let MouseOutcome::Click { block, row } = mouse(&mut ui, MouseKind::Release, y)
+                else {
+                    panic!("expected a clickable header at {y}");
+                };
+                assert!(ui.app.click(block, row, ui.size.0.into()));
+                ui.draw();
+                assert_eq!(
+                    ui.screen_rows().iter().any(|s| s.contains("result-05-0")),
+                    step % 2 == 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_open_tools_matches_every_cell_of_a_full_redraw() {
+        for running in [false, true] {
+            let mut ui = tools(7, running);
+            ui.app.run_started = None;
+            ui.draw();
+            let y = header(&ui, "command-05");
+            mouse(&mut ui, MouseKind::Move, y);
+            ui.draw();
+            let bottom = ui.screen_rows();
+            let mut reached_top = false;
+            for delta in [
+                -1i32, 1, -4, 3, -6, -10, -12, -8, -8, -10, 5, 10, 12, 9, 7, 8, 10,
+            ] {
+                let kind = if delta < 0 {
+                    MouseKind::WheelUp
+                } else {
+                    MouseKind::WheelDown
+                };
+                for _ in 0..delta.unsigned_abs() {
+                    mouse(&mut ui, kind, y);
+                }
+                let full = ui.full.as_mut().unwrap();
+                let frame = ui.app.frame(ui.size);
+                let bytes = full.render(&frame, ui.size, &ui.app.palette, &ui.app);
+                ui.emu.feed(&bytes);
+                reached_top |= full.at_top();
+                let patch = String::from_utf8_lossy(&bytes);
+                if !bytes.is_empty() {
+                    assert!(
+                        patch.contains(if delta < 0 { "\x1bM" } else { "\n" }),
+                        "{patch:?}"
+                    );
+                    assert!(patch.contains("\x1b[0m\x1b[1;"));
+                }
+                if delta.abs() == 1 {
+                    assert!((1..800).contains(&bytes.len()), "{} bytes", bytes.len());
+                }
+                full.invalidate();
+                let mut fresh = Emu::new(120, 40);
+                fresh.feed(&full.render(&frame, ui.size, &ui.app.palette, &ui.app));
+                assert_eq!(ui.emu.screen, fresh.screen);
+                assert_eq!(ui.emu.styles, fresh.styles);
+                assert_eq!(
+                    (ui.emu.cx, ui.emu.cy, ui.emu.cursor_visible),
+                    (fresh.cx, fresh.cy, fresh.cursor_visible)
+                );
+            }
+            assert!(reached_top);
+            assert_eq!(ui.screen_rows(), bottom);
         }
     }
 }

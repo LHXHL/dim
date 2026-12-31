@@ -46,6 +46,11 @@ path = "tests/external_agent_runtime.rs"
 name = "dim_oauth_flow"
 path = "tests/dim_oauth_flow.rs"
 
+[[test]]
+name = "binary_plugin_flow"
+path = "tests/binary_plugin_flow.rs"
+harness = false
+
 [dependencies]
 dim-codemode.workspace = true
 dim-agent-runtime.workspace = true

@@ -5372,25 +5372,40 @@ async fn cancel_consumed_before_the_stop(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_cancel_before_the_member_input_is_queued_stops_the_turn_it_starts() {
-    let (store, _, _) = InputHoldStore::new();
-    let (server, agent, mut client, lead, lead_session, holder, _gate) =
-        launch_held_team(store.clone()).await;
-    let stops = async |session: &Session| {
-        events(session)
-            .await
-            .iter()
-            .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
-            .count()
-    };
-    let (member, member_session) =
-        settled_member(&mut client, &agent, &lead, &lead_session, &holder).await;
+async fn apply_before_withdrawal(
+    store: &InputHoldStore,
+    member: &Session,
+    append: Release,
+) -> String {
+    let (checked, resume, _) = store.arm(HoldKind::ConsumedNow(member.id().to_owned()));
+    append.release();
+    tokio::time::timeout(FLOW_GUARD, checked)
+        .await
+        .expect("the delivery checks the member's facts")
+        .expect("the check is held");
+    let (input, _) = request_input(member, "tool:hold").await;
+    fact(member, "the queue releases the request's input", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::InputApplied(data) if data.input_id == input => Some(()),
+            _ => None,
+        })
+    })
+    .await;
+    resume.release();
+    input
+}
 
+async fn cancel_during_request_append(
+    store: &InputHoldStore,
+    client: &mut Client,
+    lead: &str,
+    holder: &str,
+    member: &str,
+) -> Release {
     let (entered, release, _) = store.arm(HoldKind::RequestInput);
     say(
-        &mut client,
-        &lead,
+        client,
+        lead,
         tool(
             json!({"action": "request", "agentId": holder, "sessionId": member,
             "prompt": "tool:hold {}"}),
@@ -5409,19 +5424,113 @@ async fn a_client_cancel_before_the_member_input_is_queued_stops_the_turn_it_sta
         .await;
     assert_ok(&cancelled);
     assert_eq!(cancelled["result"]["status"], "cancelled", "{cancelled}");
+    release
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_cancel_before_the_queue_releases_the_input_deletes_it_without_a_turn() {
+    let (store, _, _) = InputHoldStore::new();
+    let resume = CancellationToken::new();
+    let dispatch = DispatchGate::new({
+        let resume = resume.clone();
+        Arc::new(move |_, event| {
+            let resume = resume.clone();
+            Box::pin(async move {
+                if event.kind.key() == "collaborationtest/barrier" {
+                    resume.cancelled().await;
+                }
+            })
+        })
+    });
+    let (server, agent) = launch_gated_with(dispatch.clone(), ServerConfig::default(), |builder| {
+        builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let lead = leader(&mut client, allowed()).await;
+    let lead_session = agent.get_session(&lead).unwrap();
+    let holder = client.rpc("agent.list", json!({})).await["result"][0]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (member, member_session) =
+        settled_member(&mut client, &agent, &lead, &lead_session, &holder).await;
+    dispatch.leader.set(member.clone()).unwrap();
+    let resume = resume.drop_guard();
+    member_session
+        .line("main")
+        .unwrap()
+        .timeline()
+        .append(
+            EventKind::Extension(
+                dim_agent_types::ExtensionEvent::new("collaborationtest", "barrier", json!({}))
+                    .unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    let release = cancel_during_request_append(&store, &mut client, &lead, &holder, &member).await;
+    release.release();
+    let (input, at) = request_input(&member_session, "tool:hold").await;
+    fact(
+        &member_session,
+        "the delivery withdraws the request",
+        |events| {
+            events.iter().find_map(|event| match &event.kind {
+                EventKind::InputWithdraw(data) if data.input_id == input => Some(()),
+                _ => None,
+            })
+        },
+    )
+    .await;
+    drop(resume);
+    let result = fact(&lead_session, "the cancelled request settles", |events| {
+        result_of(events, &member).get(1).cloned()
+    })
+    .await;
     assert_eq!(
-        stops(&member_session).await,
+        result,
+        CollaborationOutcome::Cancelled {
+            reason: "cancelled by the client".into(),
+        }
+    );
+    let published = events(&member_session).await;
+    assert!(published.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputDeleted(data) if data.input_id == input)
+    }));
+    assert!(consumed_at(&published, &input).is_empty());
+    assert!(!published.iter().any(|event| event.sequence > at
+        && matches!(
+            &event.kind,
+            EventKind::TurnStart(_) | EventKind::InputApplied(_)
+        )));
+    assert!(stop_reasons(&member_session).await.is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_cancel_before_the_member_input_is_queued_stops_the_turn_it_starts() {
+    let (store, _, _) = InputHoldStore::new();
+    let (server, agent, mut client, lead, lead_session, holder, _gate) =
+        launch_held_team(store.clone()).await;
+    let (member, member_session) =
+        settled_member(&mut client, &agent, &lead, &lead_session, &holder).await;
+
+    let release = cancel_during_request_append(&store, &mut client, &lead, &holder, &member).await;
+    assert_eq!(
+        stop_reasons(&member_session).await.len(),
         0,
         "the cancel alone stops nothing"
     );
-    release.release();
+    apply_before_withdrawal(&store, &member_session, release).await;
 
     assert_eq!(
         stop_reason(&member_session).await,
         "cancelled by the client"
     );
     assert_eq!(
-        stops(&member_session).await,
+        stop_reasons(&member_session).await.len(),
         1,
         "the delivery stops the member once"
     );
@@ -5939,9 +6048,7 @@ async fn a_leader_interrupt_during_the_request_input_append_stops_the_turn_it_st
             stop_reasons(&member_session).await.is_empty(),
             "the leader's stop alone stops nothing"
         );
-        release.release();
-
-        let (input, _) = request_input(&member_session, "tool:hold").await;
+        let input = apply_before_withdrawal(&store, &member_session, release).await;
         turn_cancelled(&member_session, "interrupted by leader").await;
         assert_eq!(
             stop_reasons(&member_session).await,
@@ -6025,7 +6132,7 @@ async fn a_client_cancel_after_the_leader_covers_the_request_adds_no_second_stop
             .await;
         assert_ok(&cancelled);
         assert_eq!(cancelled["result"]["status"], "cancelled", "{cancelled}");
-        release.release();
+        apply_before_withdrawal(&store, &member_session, release).await;
 
         turn_cancelled(&member_session, "interrupted by leader").await;
         assert_eq!(

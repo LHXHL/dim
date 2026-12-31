@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) struct ToolHit<'a> {
+    pub group: &'a ToolGroup,
+    pub offsets: std::borrow::Cow<'a, ToolOffsets>,
+    pub start: usize,
+    pub row: usize,
+}
+
 impl App {
     pub(super) fn revealing(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| {
@@ -1808,6 +1815,9 @@ impl App {
                     {
                         *pending = false;
                     }
+                    if self.fullscreen && matches!(block, Block::ToolGroup(_)) {
+                        return (String::new(), Some((block, Placement::New)));
+                    }
                     let lines = render_block(&block, width, p, markdown, self.fullscreen);
                     if lines.is_empty() {
                         return (String::new(), None);
@@ -1948,8 +1958,8 @@ impl App {
                     } else {
                         RUNNING_MARK
                     };
-                    let rendered = render_group(&group, width, p, activity);
-                    tail_groups.push((tail.len() + 1, group));
+                    let (rendered, offsets) = lay_out_group(&group, width, p, activity);
+                    tail_groups.push((tail.len() + 1, group, offsets));
                     rendered
                 }
                 LiveItem::Row(index) => render_block(
@@ -2416,14 +2426,20 @@ impl App {
     }
 
     pub(super) fn click(&mut self, block: Option<usize>, row: usize, cols: usize) -> bool {
-        if let Some((node, open)) = self.tool_disclosure(block, row, cols) {
-            self.set_tool_open(node, !open, cols);
-            return true;
-        }
-        if let Some((_, node, _)) = self.tool_body(block, row, cols) {
-            let node = node.to_owned();
-            self.set_tool_open(node, false, cols);
-            return true;
+        if let Some(hit) = self.tool_group_at(block, row, Layout::new(cols)) {
+            let target = hit
+                .offsets
+                .disclosure_at(hit.group, hit.row)
+                .map(|(node, open)| (node, !open))
+                .or_else(|| {
+                    hit.offsets
+                        .body_disclosure_at(hit.group, hit.row)
+                        .map(|(node, _)| (node, false))
+                });
+            if let Some((node, open)) = target {
+                self.set_tool_open(node.to_owned(), open, cols);
+                return true;
+            }
         }
         let Some(id) = block else {
             let Some((source_id, start)) = self.live_thought(row) else {
@@ -2549,50 +2565,39 @@ impl App {
         )
     }
 
-    pub(super) fn tool_group_at(
-        &self,
+    pub(super) fn tool_group_at<'a>(
+        &'a self,
         block: Option<usize>,
         row: usize,
-    ) -> Option<(&ToolGroup, usize, usize)> {
-        match block {
-            Some(id) => {
-                let Block::ToolGroup(group) =
-                    self.active_history().get(id.checked_sub(self.dropped())?)?
-                else {
-                    return None;
-                };
-                Some((group, 1, row.checked_sub(1)?))
-            }
-            None if self.shows_member() => None,
-            None => {
-                self.tail_groups.iter().rev().find_map(|(start, group)| {
-                    row.checked_sub(*start).map(|row| (group, *start, row))
-                })
-            }
+        layout: Layout<'a>,
+    ) -> Option<ToolHit<'a>> {
+        if let Some(id) = block {
+            let Block::ToolGroup(group) =
+                self.active_history().get(id.checked_sub(self.dropped())?)?
+            else {
+                return None;
+            };
+            return Some(ToolHit {
+                group,
+                row: row.checked_sub(1)?,
+                start: 1,
+                offsets: layout.offsets(group, &self.palette),
+            });
         }
-    }
-
-    pub(super) fn tool_disclosure(
-        &self,
-        block: Option<usize>,
-        row: usize,
-        cols: usize,
-    ) -> Option<(String, bool)> {
-        let width = cols.saturating_sub(2 + MARGIN).max(1);
-        let (group, _, row) = self.tool_group_at(block, row)?;
-        disclosure_at(group, width, &self.palette, row).map(|(id, open)| (id.to_owned(), open))
-    }
-
-    pub(super) fn tool_body(
-        &self,
-        block: Option<usize>,
-        row: usize,
-        cols: usize,
-    ) -> Option<(&ToolGroup, &str, usize)> {
-        let width = cols.saturating_sub(2 + MARGIN).max(1);
-        let (group, start, row) = self.tool_group_at(block, row)?;
-        let (node, header) = body_disclosure_at(group, width, &self.palette, row)?;
-        Some((group, node, start + header))
+        if self.shows_member() {
+            return None;
+        }
+        self.tail_groups
+            .iter()
+            .rev()
+            .find_map(|(start, group, offsets)| {
+                Some(ToolHit {
+                    group,
+                    row: row.checked_sub(*start)?,
+                    start: *start,
+                    offsets: std::borrow::Cow::Borrowed(offsets),
+                })
+            })
     }
 
     pub(super) fn thinking_body(
@@ -2927,6 +2932,10 @@ impl App {
             return version.to_owned();
         }
         dim_agent_capabilities::build::current()
+    }
+
+    pub(super) fn rows(&self, index: usize, cols: usize) -> Vec<String> {
+        raw_rows(&self.render_source(&self.active_history()[index], cols)).collect()
     }
 
     pub(super) fn render_source(&self, source: &Block, cols: usize) -> String {

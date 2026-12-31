@@ -63,6 +63,7 @@ enum Daemon {
     V2Extensions,
     Subagents,
     Script,
+    GoalRuns(bool),
     PendingInputs,
     HoldFirstDetach,
     Missing(&'static str),
@@ -144,6 +145,7 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::GoalRuns(_)
             | Daemon::PendingInputs
             | Daemon::ResumeConfig
             | Daemon::V2Parity { .. }
@@ -166,6 +168,7 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
@@ -224,6 +227,12 @@ async fn greeted(
                     "account.providers",
                     "account.usage",
                 ]);
+            }
+            if let Daemon::GoalRuns(runs) = daemon {
+                features.push("session.goal");
+                if runs && instance != "legacy" {
+                    features.extend(["session.goal.get.run", "session.goal.pause.run"]);
+                }
             }
             if daemon == Daemon::V2Extensions {
                 features.extend([
@@ -303,6 +312,7 @@ async fn start_with(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::GoalRuns(_)
                 | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
@@ -318,11 +328,15 @@ async fn start_with(
             let mut hold_detach =
                 matches!(daemon, Daemon::HoldFirstDetach | Daemon::ToolLiveHoldDetach);
             let mut lines = read.lines();
+            let mut scoped = daemon == Daemon::GoalRuns(true);
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
+                        if scoped && frame["method"]=="session.stop" {
+                            assert!(frame["params"]["turnId"].is_string(), "{frame}");
+                        }
                         if frame["method"]=="provider.models.query" && matches!(daemon, Daemon::ResumeConfig | Daemon::Subagents) {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
@@ -346,6 +360,10 @@ async fn start_with(
                                 "session.context.compact",
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_)) {
+                            let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
+                                .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;
@@ -384,6 +402,7 @@ async fn start_with(
                     frame=responses.recv()=>{
                         let Some(frame)=frame else{return};
                         if let Some(instance)=frame.as_str(){
+                            scoped = daemon == Daemon::GoalRuns(true) && instance != "legacy";
                             drop((lines,write));
                             (read,write)=greeted(daemon,instance,&listener,deadline).await;
                             lines=read.lines();

@@ -14646,6 +14646,11 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
         result = &mut moved => panic!("the move answered before its fact committed: {result:?}"),
         _ = store.wait_holding() => {}
     }
+    assert_eq!(
+        tree.default_branch().unwrap(),
+        dim_agent_types::ROOT_BRANCH_ID,
+        "an allocated move must stay invisible until publication"
+    );
     drop(moved);
     let mut next = Box::pin(tree.set_default_branch(
         second.clone(),

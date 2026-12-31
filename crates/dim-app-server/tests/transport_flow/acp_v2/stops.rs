@@ -1609,6 +1609,7 @@ async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
     check_promoted_stop(true).await;
 }
 
+mod default_event;
 mod promotions;
 mod recovery;
 mod v1_image;

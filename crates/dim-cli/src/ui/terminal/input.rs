@@ -76,6 +76,12 @@ pub struct MouseEvent {
     pub row: u16,
 }
 
+impl MouseEvent {
+    pub fn is_wheel(self) -> bool {
+        matches!(self.kind, MouseKind::WheelUp | MouseKind::WheelDown)
+    }
+}
+
 const MAX_PENDING_ESCAPE_BYTES: usize = 64 * 1024;
 const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
 

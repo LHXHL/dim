@@ -4694,3 +4694,134 @@ async fn undelivered_delegation_held_failure_reconciles_to_active_delegation_on_
     assert_member_completes_end_turn(&mut h, &child).await;
     h.finish().await;
 }
+
+#[tokio::test]
+async fn failed_member_recheck_waits_for_the_child_and_replay_markers() {
+    for outcome in ["complete", "failed", "cancelled", "settled"] {
+        let (mut h, mut c) = open(false).await;
+        start_running_member(&mut h, &c).await;
+        c.frames
+            .send(json!({"jsonrpc":"2.0","method":"approval.request","params":
+        member_approval_request("a", "route", "turn", "a")}))
+            .unwrap();
+        c.answer(MEMBER_DETAIL, member_detail("r", "m", "route"))
+            .await;
+        let permission = h.frame().await;
+        assert_eq!(permission["method"], "session/request_permission");
+        reply_permission(&mut h, &permission, "allow_once").await;
+        let recheck = c.call(MEMBER_DETAIL).await;
+        let read = begin(&mut h, &mut c, 3).await;
+        c.reject(&recheck, "unavailable");
+        h.barrier(&mut c, 4).await;
+        let child = child_session_id("m");
+        match outcome {
+            "failed" => {
+                c.reject(&read, "failed");
+                assert!(h.answer(3).await["error"].is_object());
+            }
+            "cancelled" => {
+                send(
+                    &mut h.writer,
+                    json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":3}}),
+                )
+                .await;
+                assert!(h.answer(3).await["error"].is_object());
+            }
+            _ => {
+                if outcome == "settled" {
+                    c.frames.send(json!({"jsonrpc":"2.0","method":"approval.resolved","params":{
+                    "sessionId":"session","branchId":"main","requestId":"a","decision":"deny"
+                }})).unwrap();
+                }
+                c.ok(
+                    &read,
+                    page(
+                        10,
+                        json!([
+                            collab_request("r", 9, None),
+                            collab_delivered_ok(10, "r", "m")
+                        ]),
+                    ),
+                );
+                c.directory("main").await;
+                let frames = resume_updates(&mut h, 3).await;
+                for session in ["session", &child] {
+                    assert!(
+                        frames.iter().any(|f| f["sessionId"] == session
+                            && f["update"]["sessionUpdate"] == "replay_complete"),
+                        "{frames:?}"
+                    );
+                }
+            }
+        }
+        if outcome != "settled" {
+            let retry = h.frame().await;
+            assert_eq!(retry["method"], "session/request_permission", "{retry}");
+            assert_eq!(retry["params"]["sessionId"], child);
+            assert_eq!(retry["params"]["options"].as_array().unwrap().len(), 1);
+            assert_eq!(retry["params"]["options"][0]["optionId"], "reject_once");
+            reply_permission(&mut h, &retry, "reject_once").await;
+            assert_eq!(
+                c.call("approval.respond").await["params"]["decision"],
+                "deny"
+            );
+        }
+        h.barrier(&mut c, 5).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_member_recheck_waits_for_the_switch_that_aborted_replay() {
+    for settled in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        start_running_member(&mut h, &c).await;
+        c.frames
+            .send(json!({"jsonrpc":"2.0","method":"approval.request","params":
+                member_approval_request("a", "route", "turn", "a")}))
+            .unwrap();
+        c.answer(MEMBER_DETAIL, member_detail("r", "m", "route"))
+            .await;
+        let first = h.frame().await;
+        assert_eq!(first["method"], "session/request_permission");
+        reply_permission(&mut h, &first, "allow_once").await;
+        let recheck = c.call(MEMBER_DETAIL).await;
+        let read = begin(&mut h, &mut c, 3).await;
+        c.reject(&recheck, "unavailable");
+        h.barrier(&mut c, 4).await;
+        c.event("main", changed("other", 11));
+        c.ok(&read, page(10, json!([])));
+        c.directory("main").await;
+        assert!(h.answer(3).await["error"].is_object());
+        let turn = c.call("session.turn.get").await;
+        assert_eq!(turn["params"]["branchId"], "other");
+        h.barrier(&mut c, 5).await;
+        if settled {
+            c.frames
+                .send(
+                    json!({"jsonrpc":"2.0","method":"approval.resolved","params":{
+                        "sessionId":"session","branchId":"main","requestId":"a","decision":"deny"
+                    }}),
+                )
+                .unwrap();
+        }
+        c.ok(&turn, json!({"branchId":"other","through":8,"turn":null}));
+        c.answer("session.history", page(8, json!([]))).await;
+        c.directory("other").await;
+        reload_warning(&mut h).await;
+        if !settled {
+            let retry = h.frame().await;
+            assert_eq!(retry["method"], "session/request_permission", "{retry}");
+            assert_eq!(retry["params"]["sessionId"], child_session_id("m"));
+            assert_eq!(retry["params"]["options"].as_array().unwrap().len(), 1);
+            assert_eq!(retry["params"]["options"][0]["optionId"], "reject_once");
+            reply_permission(&mut h, &retry, "reject_once").await;
+            assert_eq!(
+                c.call("approval.respond").await["params"]["decision"],
+                "deny"
+            );
+        }
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}

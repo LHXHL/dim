@@ -1596,6 +1596,8 @@ pub struct ProviderService {
     adoptions: Mutex<HashMap<AdoptionKey, AdoptionWaiter>>,
     startup: Mutex<startup::StartupBindings>,
     #[cfg(feature = "testing")]
+    pub(crate) route_configured_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
+    #[cfg(feature = "testing")]
     before_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
     #[cfg(feature = "testing")]
     after_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
@@ -4352,6 +4354,8 @@ impl DynPlugin for ProviderPlugin {
                     adoptions: Mutex::new(HashMap::new()),
                     startup: Mutex::new(startup::StartupBindings::default()),
                     #[cfg(feature = "testing")]
+                    route_configured_hold: Mutex::new(None),
+                    #[cfg(feature = "testing")]
                     before_retain_hold: Mutex::new(None),
                     #[cfg(feature = "testing")]
                     after_retain_hold: Mutex::new(None),
@@ -4478,6 +4482,12 @@ pub mod testing {
     pub struct StartupRetainHold {
         pub entered: tokio::sync::Notify,
         pub release: tokio::sync::Notify,
+    }
+
+    pub fn hold_after_route_configuration(provider: &ProviderService) -> Arc<StartupRetainHold> {
+        let hold = Arc::new(StartupRetainHold::default());
+        *provider.route_configured_hold.lock().unwrap() = Some(hold.clone());
+        hold
     }
 
     pub fn hold_before_startup_retain(provider: &ProviderService) -> Arc<StartupRetainHold> {

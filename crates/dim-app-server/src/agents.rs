@@ -420,6 +420,13 @@ pub(crate) struct SummaryCutoff {
     pub(crate) default: String,
 }
 
+pub(crate) struct SessionPosition {
+    pub(crate) sequence: u64,
+    pub(crate) default_branch: crate::protocol::BranchCursor,
+    pub(crate) running: bool,
+    pub(crate) turn_id: Option<String>,
+}
+
 pub(crate) struct SessionUse {
     pub host: Arc<AgentHost>,
     pub session: Session,
@@ -2647,9 +2654,7 @@ impl AgentIndex {
             (None, true) => self.archived_at_in_memory(session.id()),
             _ => None,
         };
-        let default = default_line(session)?;
-        let line = self.line(session.id(), &default)?;
-        let state = line.context().state().ok();
+        let position = self.session_position(session, version)?;
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
                 session_id: session.id().to_owned(),
@@ -2659,8 +2664,8 @@ impl AgentIndex {
                     model_id: session.config().model.model_id.clone(),
                 },
                 created_at: session.created_at(),
-                running: state.as_ref().is_some_and(|state| state.running),
-                sequence: self.line(session.id(), ROOT_BRANCH_ID)?.sequence(),
+                running: position.running,
+                sequence: position.sequence,
                 attached_clients: 0,
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
                 origin,
@@ -2668,8 +2673,33 @@ impl AgentIndex {
                 archived_at,
                 title,
             },
+            default_branch: position.default_branch,
+            turn_id: position.turn_id,
+        })
+    }
+
+    pub(crate) fn session_position(
+        &self,
+        session: &Session,
+        version: u32,
+    ) -> dim_agent_runtime::Result<SessionPosition> {
+        let directory = session_tree::directory(session)?;
+        let head = |id: &str| {
+            directory
+                .lines
+                .iter()
+                .find(|line| line.info.id == id)
+                .map(|line| line.head)
+                .ok_or_else(|| AgentError::UnknownBranch(id.into()))
+        };
+        let default = directory.default;
+        let line = self.line(session.id(), &default)?;
+        let state = line.context().state().ok();
+        Ok(SessionPosition {
+            sequence: head(ROOT_BRANCH_ID)?,
+            running: state.as_ref().is_some_and(|state| state.running),
             default_branch: crate::protocol::BranchCursor {
-                sequence: line.sequence(),
+                sequence: head(&default)?,
                 branch_id: default,
             },
             turn_id: if version >= 3 {
