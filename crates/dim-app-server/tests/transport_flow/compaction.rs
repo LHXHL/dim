@@ -287,7 +287,11 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
             .filter_map(|event| event["data"]["blocks"].as_array())
             .map(Vec::len).sum::<usize>();
         assert_eq!(data["diagnostics"]["entriesReplaced"], 2 * index + 1 + blocks);
-        assert!(!events.iter().any(|event| event["id"] == data["retain_from"]));
+        assert_eq!(
+            events.iter().position(|event| event["id"] == data["retain_from"]),
+            events.iter().position(|event| event["sequence"] == data["through"]),
+            "the full cut is at the fixed request boundary",
+        );
         let request = provider
             .requests
             .lock()
