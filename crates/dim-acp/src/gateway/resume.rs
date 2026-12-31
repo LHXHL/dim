@@ -160,6 +160,8 @@ impl Pending {
                 | EventContent::InputDeleted(_)
                 | EventContent::Text(_)
                 | EventContent::Thinking(_)
+                | EventContent::ToolUseStart(_)
+                | EventContent::ToolUse(_)
                 | EventContent::ModelStart(_)
                 | EventContent::StopInterrupt
                 | EventContent::TurnEnd(_)
@@ -3288,7 +3290,10 @@ impl Gateway {
                         continue;
                     }
                     let image = s.live_image(&event);
-                    for update in s.content_v2(&event, turn.as_deref()) {
+                    let mut updates = s.content_v2(&event, turn.as_deref());
+                    updates.extend(s.advance_preview_v2(&event, turn.as_deref()));
+                    s.projection.through = event.sequence;
+                    for update in updates {
                         s.send_update(&self.cx, &self.outbox, id, update)?;
                     }
                     if let Some((input, user)) = image {

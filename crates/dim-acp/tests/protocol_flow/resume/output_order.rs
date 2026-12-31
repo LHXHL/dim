@@ -85,6 +85,12 @@ async fn chunks(h: &mut Harness, c: &Controls, revision: u64) -> Vec<(bool, char
         let thinking = match u["sessionUpdate"].as_str() {
             Some("state_update") if revision == 0 && u["state"] == "idle" => return output,
             Some("session_info_update") if u["title"] == title => return output,
+            Some("tool_call" | "tool_call_update")
+                if u["rawInput"]["text"] == "tool" && u["status"] == "pending" =>
+            {
+                output.push((false, '⚒'));
+                continue;
+            }
             Some("agent_thought_chunk") => true,
             Some("agent_message_chunk") => false,
             _ => continue,
@@ -106,14 +112,14 @@ async fn the_latest_preview_follows_received_thinking_across_offsets_and_deltas(
         start_request(&c);
         progress(&c, "a", 0, "", 0, json!({}));
         assert_eq!(chunks(&mut h, &c, 1).await, [(false, 'a')]);
-        progress(&c, "ab", 0, "思", 0, json!({}));
+        progress(&c, "ab", 0, "思", 0, json!({"textAfterSequence":12}));
         progress(
             &c,
             "abc",
             0,
             "",
             1,
-            json!({"thinkingBaseLength":2,"thinkingDelta":"🌳"}),
+            json!({"textAfterSequence":13,"thinkingBaseLength":2,"thinkingDelta":"🌳"}),
         );
         c.event("main", delta(11, "text", "a"));
         c.event("main", delta(12, "thinking", "思考"));
@@ -123,7 +129,7 @@ async fn the_latest_preview_follows_received_thinking_across_offsets_and_deltas(
             chunks(&mut h, &c, 3).await,
             [(true, '🌳'), (false, 'b'), (false, 'c')]
         );
-        progress(&c, "d", 3, "", 4, json!({}));
+        progress(&c, "d", 3, "", 4, json!({"textAfterSequence":15}));
         c.event("main", delta(14, "text", "bc"));
         c.event("main", delta(15, "thinking", "🌙"));
         assert_eq!(chunks(&mut h, &c, 4).await, [(true, '🌙'), (false, 'd')]);
@@ -145,11 +151,35 @@ async fn external_sessions_keep_streaming_before_the_final_batch() {
 }
 
 #[tokio::test]
-async fn an_interrupted_preview_cannot_escape_when_thinking_arrives() {
+async fn a_legacy_preview_with_thinking_streams_without_a_sequence() {
     for v2 in [false, true] {
         let (mut h, c) = session(v2, None).await;
         start_request(&c);
         progress(&c, "a", 0, "b", 0, json!({}));
+        assert_eq!(chunks(&mut h, &c, 1).await, [(false, 'a')]);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_preview_without_request_history_waits_for_the_branch_sequence() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        c.event("main", turn("t", 9, None));
+        progress(&c, "a", 0, "", 0, json!({"textAfterSequence":10}));
+        assert!(chunks(&mut h, &c, 1).await.is_empty());
+        c.event("main", tool_use(10));
+        assert_eq!(chunks(&mut h, &c, 2).await, [(false, '⚒'), (false, 'a')]);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_preview_cannot_escape_when_thinking_arrives() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        start_request(&c);
+        progress(&c, "a", 0, "b", 0, json!({"textAfterSequence":12}));
         c.event("main", interrupt(11));
         c.event("main", delta(12, "thinking", "b"));
         assert_eq!(chunks(&mut h, &c, 1).await, [(true, 'b')]);
@@ -160,16 +190,22 @@ async fn an_interrupted_preview_cannot_escape_when_thinking_arrives() {
     }
 }
 
+fn tool_use(seq: u64) -> Value {
+    json!({"id":seq.to_string(),"sequence":seq,"create_at":1,"type":"step","name":"tool-use",
+        "data":{"request_id":"r","turn_id":"t","call":{"id":"c","name":"echo","input":{"text":"tool"}}}})
+}
+
 fn stored_order(events: &[Value]) -> Vec<(bool, char)> {
     events
         .iter()
         .flat_map(|event| {
             let thought = event["name"] == "thinking";
-            event["data"]["delta"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .map(move |ch| (thought, ch))
+            let content = if event["name"] == "tool-use" {
+                "⚒"
+            } else {
+                event["data"]["delta"].as_str().unwrap_or_default()
+            };
+            content.chars().map(move |ch| (thought, ch))
         })
         .collect()
 }
@@ -206,7 +242,7 @@ async fn v1_reconnect_keeps_the_suffix_when_prior_text_is_outside_the_window() {
     );
     reconnect_v1(&mut c, &[delta(12, "text", "bcd")], 4, 0).await;
     assert_eq!(chunks(&mut h, &c, 2).await, [(false, 'd')]);
-    progress(&c, "e", 4, "f", 0, json!({}));
+    progress(&c, "e", 4, "f", 0, json!({"textAfterSequence":13}));
     c.event("main", delta(13, "thinking", "f"));
     assert_eq!(chunks(&mut h, &c, 3).await, [(true, 'f'), (false, 'e')]);
     h.finish().await;
@@ -217,8 +253,22 @@ async fn a_new_thinking_part_does_not_release_text_ahead_of_the_previous_one() {
     for v2 in [false, true] {
         let (mut h, c) = session(v2, None).await;
         start_request(&c);
-        progress(&c, "b", 0, "a", 0, json!({"textPartId":"answer"}));
-        progress(&c, "b", 0, "ac", 0, json!({"thinkingPartId":"next"}));
+        progress(
+            &c,
+            "b",
+            0,
+            "a",
+            0,
+            json!({"textAfterSequence":11,"textPartId":"answer"}),
+        );
+        progress(
+            &c,
+            "b",
+            0,
+            "ac",
+            0,
+            json!({"textAfterSequence":11,"thinkingPartId":"next"}),
+        );
         assert!(chunks(&mut h, &c, 1).await.is_empty());
         let stored = [
             delta(11, "thinking", "a"),
@@ -236,7 +286,7 @@ async fn a_new_thinking_part_does_not_release_text_ahead_of_the_previous_one() {
 #[tokio::test]
 async fn seeded_text_and_thinking_schedules_match_stored_order() {
     for v2 in [false, true] {
-        for seed in 0..24_u32 {
+        for seed in 0..32_u32 {
             let mut state = seed;
             let mut pick = |n| {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -245,7 +295,7 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
             let (mut h, mut c) = session(v2, None).await;
             let mut stored = start_request(&c).to_vec();
             if seed & 1 != 0 {
-                progress(&c, "discard", 0, "x", 0, json!({}));
+                progress(&c, "discard", 0, "x", 0, json!({"textAfterSequence":11}));
                 progress(
                     &c,
                     "",
@@ -264,21 +314,31 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
             let mut text = String::new();
             let mut thinking = String::new();
             let mut actual = Vec::new();
+            let mut text_after = None;
             let parts = if cancel { 3 + pick(4) } else { 8 };
+            let parts = if seed >= 24 { parts.max(4) } else { parts };
             let gap = 1 + pick(parts - 1);
             for i in 0..parts {
                 let thought = (i + seed as usize / 8) % 2 == 1;
                 let ch = char::from_u32(0x4e00 + i as u32).unwrap().to_string();
-                let name = if thought {
+                let seq = 11 + i as u64;
+                let event = if seed >= 24 && i == 2 {
+                    tool_use(seq)
+                } else if thought {
                     thinking.push_str(&ch);
-                    "thinking"
+                    delta(seq, "thinking", &ch)
                 } else {
                     text.push_str(&ch);
-                    "text"
+                    text_after = stored
+                        .iter()
+                        .rev()
+                        .find(|e| matches!(e["name"].as_str(), Some("thinking" | "tool-use")))
+                        .map(|e| e["sequence"].clone());
+                    delta(seq, "text", &ch)
                 };
-                stored.push(delta(11 + i as u64, name, &ch));
+                stored.push(event);
                 published += pick(stored.len() - published);
-                if seed >= 16 && i == 0 {
+                if (16..24).contains(&seed) && i == 0 {
                     let open = char::from_u32(0x4e01).unwrap().to_string();
                     progress(&c, "", 0, &open, 0, json!({"thinkingPartId":"open"}));
                     progress(
@@ -296,14 +356,21 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
                         .iter()
                         .filter(|e| e["name"] == "text")
                         .count();
-                    let thoughts = published - 2 - offset;
+                    let thoughts = stored[..published]
+                        .iter()
+                        .filter(|e| e["name"] == "thinking")
+                        .count();
+                    let mut extra = json!({});
+                    if let Some(seq) = &text_after {
+                        extra["textAfterSequence"] = seq.clone();
+                    }
                     progress(
                         &c,
                         &text.chars().skip(offset).collect::<String>(),
                         offset,
                         &thinking.chars().skip(thoughts).collect::<String>(),
                         thoughts,
-                        json!({}),
+                        extra,
                     );
                 }
                 let end = sent + pick(stored.len() - sent + 1);

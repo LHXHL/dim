@@ -309,10 +309,10 @@ pub struct Progress {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: Option<String>,
-    pub text_part_id: Option<String>,
     pub thinking_part_id: Option<String>,
     pub text: String,
     pub text_offset: u64,
+    pub text_after_sequence: Option<u64>,
     pub thinking: String,
     pub thinking_offset: u64,
     #[serde(default)]

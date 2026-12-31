@@ -743,9 +743,7 @@ impl Session {
         updates
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
-        let (id, delta) = self
-            .projection
-            .progress_text(progress, self.agent_id.as_deref())?;
+        let (id, delta) = self.projection.progress_text(progress)?;
         chunk(
             id,
             delta,
@@ -875,7 +873,17 @@ impl Session {
         let turn = self.projection.turn.clone();
         let mut updates = self.content_v2(event, turn.as_deref());
         updates.extend(self.activity_v2(event, images));
+        updates.extend(self.advance_preview_v2(event, turn.as_deref()));
         updates
+    }
+
+    pub(in crate::gateway) fn advance_preview_v2(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Option<Update> {
+        let (id, delta) = self.projection.advance_preview(event)?;
+        chunk(id, delta, false, turn.filter(|_| self.turn_ids))
     }
 
     pub(in crate::gateway) fn content_v2(
@@ -957,9 +965,6 @@ impl Session {
                 turn_ids.then_some(d.turn_id.as_str()),
             )),
             _ => {}
-        }
-        if let Some((id, delta)) = projection.advance_preview(&event.content) {
-            updates.extend(chunk(id, delta, false, turn.filter(|_| turn_ids)));
         }
         updates
     }

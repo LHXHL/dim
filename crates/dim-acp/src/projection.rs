@@ -49,7 +49,7 @@ struct TextPreview {
     request: String,
     start: u64,
     text: String,
-    after_thinking: u64,
+    after_sequence: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1145,10 +1145,10 @@ impl Projection {
             EventContent::TurnEnd(_) => self.turn = None,
             _ => {}
         }
-        if let Some((id, text)) = self.advance_preview(&event.content) {
+        self.through = event.sequence;
+        if let Some((id, text)) = self.advance_preview(event) {
             messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
-        self.through = event.sequence;
         messages.updates
     }
 
@@ -1206,8 +1206,8 @@ impl Projection {
         self.preview = None;
     }
 
-    pub(crate) fn advance_preview(&mut self, event: &EventContent) -> Option<(String, String)> {
-        match event {
+    pub(crate) fn advance_preview(&mut self, event: &Event) -> Option<(String, String)> {
+        match &event.content {
             EventContent::ModelStart(data) => {
                 self.tracked_request = Some(data.request_id.clone());
             }
@@ -1222,38 +1222,25 @@ impl Projection {
                 }
             }
             EventContent::StopInterrupt | EventContent::TurnEnd(_) => self.discard_preview(),
-            EventContent::Text(data) | EventContent::Thinking(data)
-                if self
-                    .preview
-                    .as_ref()
-                    .is_some_and(|p| p.request == data.request_id) =>
-            {
-                return self.ready_text();
-            }
             _ => {}
         }
-        None
+        self.ready_text(event.sequence)
     }
 
-    fn ready_text(&mut self) -> Option<(String, String)> {
+    fn ready_text(&mut self, through: u64) -> Option<(String, String)> {
         let preview = self.preview.as_ref()?;
-        let received = self
-            .thoughts
-            .get(&preview.request)
-            .map_or(0, |cursor| cursor.committed);
+        if preview.after_sequence.is_some_and(|seq| seq > through) {
+            return None;
+        }
         let text = self.texts.entry(preview.request.clone()).or_default();
-        if preview.after_thinking > received || preview.start > text.emitted {
+        if preview.start > text.emitted {
             return None;
         }
         let preview = self.preview.take()?;
         Some((preview.request, text.append(preview.start, &preview.text)))
     }
 
-    pub(crate) fn progress_text(
-        &mut self,
-        progress: Progress,
-        agent: Option<&str>,
-    ) -> Option<(String, String)> {
+    pub(crate) fn progress_text(&mut self, progress: Progress) -> Option<(String, String)> {
         if progress.text.is_empty() || progress.retry.is_some() {
             self.discard_preview();
             return None;
@@ -1262,36 +1249,18 @@ impl Projection {
         if self.closed_requests.contains(&id) {
             return None;
         }
-        let overlapping = progress.text_part_id.is_some() && progress.thinking_part_id.is_some();
-        let after_thinking = if !overlapping
-            && self.tracked_request.as_ref() == Some(&id)
-            && !agent.is_some_and(|id| id.starts_with("external:"))
-        {
-            match (progress.thinking_base_length, progress.thinking_delta) {
-                (Some(base), Some(delta)) => base.saturating_add(delta.chars().count() as u64),
-                _ => progress
-                    .thinking_offset
-                    .saturating_add(progress.thinking.chars().count() as u64),
-            }
-        } else {
-            0
-        };
         self.preview = Some(TextPreview {
             request: id,
             start: progress.text_offset,
             text: progress.text,
-            after_thinking,
+            after_sequence: progress.text_after_sequence,
         });
-        self.ready_text()
+        self.ready_text(self.through)
     }
 
-    pub(crate) fn progress(
-        &mut self,
-        progress: Progress,
-        agent: Option<&str>,
-    ) -> Vec<acp::SessionUpdate> {
+    pub(crate) fn progress(&mut self, progress: Progress) -> Vec<acp::SessionUpdate> {
         let mut messages = Messages::new(self.turn.clone());
-        if let Some((id, text)) = self.progress_text(progress, agent) {
+        if let Some((id, text)) = self.progress_text(progress) {
             messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
         messages.updates
@@ -1501,7 +1470,7 @@ mod tests {
                 .collect()
         }
         let mut projection = Projection::new("main", "", false);
-        let failed = projection.progress(progress("request", &"f".repeat(10)), None);
+        let failed = projection.progress(progress("request", &"f".repeat(10)));
         assert!(
             thoughts(&failed).is_empty(),
             "an uncommitted attempt's thought is not sent: {failed:?}"
@@ -1521,10 +1490,10 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            thoughts(&projection.progress(delta, None)).is_empty(),
+            thoughts(&projection.progress(delta)).is_empty(),
             "an uncommitted thinking delta is not sent"
         );
-        let cleared = projection.progress(progress("request", ""), None);
+        let cleared = projection.progress(progress("request", ""));
         assert!(cleared.is_empty(), "the cleared snapshot is not forwarded");
         let committed = projection.event(&event(json!({
             "id": "thinking-1",

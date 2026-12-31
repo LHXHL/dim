@@ -303,3 +303,261 @@ async fn v1_streams_text_when_open_thinking_never_ends() {
 async fn v2_streams_text_when_open_thinking_never_ends() {
     open_thinking(2, false).await;
 }
+
+struct Controlled(mpsc::UnboundedSender<mpsc::UnboundedSender<ModelChunk>>);
+
+impl ModelDriver for Controlled {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.0.send(tx).unwrap();
+        Box::pin(async move {
+            let stream = stream::unfold((rx, cancel), |(mut rx, cancel)| async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    value = rx.recv() => value.map(|chunk| (Ok(chunk), (rx, cancel))),
+                }
+            });
+            Ok(Box::pin(stream) as ModelStream)
+        })
+    }
+}
+
+async fn send_preview(
+    id: &str,
+    tx: &mpsc::UnboundedSender<ModelChunk>,
+    chunk: ModelChunk,
+    omit: bool,
+) {
+    let key = if omit {
+        "omit-text-progress"
+    } else {
+        "text-progress"
+    };
+    let (received, release) = dim_acp::lookup_gate::install(format!("{key}:{id}"));
+    tx.send(chunk).unwrap();
+    settled("text reached gateway", received).await.unwrap();
+    release.send(()).unwrap();
+}
+
+fn received_chars(peer: &Peer) -> Vec<(bool, char)> {
+    peer.updates
+        .iter()
+        .filter_map(|u| {
+            let thought = match u["sessionUpdate"].as_str()? {
+                "agent_thought_chunk" => true,
+                "agent_message_chunk" => false,
+                _ => return None,
+            };
+            Some(
+                u["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .map(move |ch| (thought, ch)),
+            )
+        })
+        .flatten()
+        .collect()
+}
+
+enum DelayedOutput {
+    Thinking { omit: bool },
+    Tool,
+}
+
+async fn delayed_output(version: u8, delayed: DelayedOutput) {
+    let store = crate::deletion::Store::new();
+    let (calls, mut invocations) = mpsc::unbounded_channel();
+    let mut config = store.config();
+    config.session_defaults.tools = Some(vec!["echo".into()]);
+    config.session_defaults.permission_policy.allowed_tools = vec!["echo".into()];
+    let (server, agent) =
+        launch_with_model(Arc::new(MockTools), Arc::new(Controlled(calls)), config).await;
+    let mut peer = Peer::connect(&server).await;
+    let opened = if version == 1 {
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+        peer.ok("session/new", json!({"cwd":store.0,"mcpServers":[]}))
+            .await
+    } else {
+        peer.initialize().await;
+        peer.ok("session/new", json!({"cwd":store.0})).await
+    };
+    let id = opened["sessionId"].as_str().unwrap();
+
+    let kind = match delayed {
+        DelayedOutput::Thinking { .. } => "step/thinking",
+        DelayedOutput::Tool => "step/tool-use",
+    };
+    let mut held = dim_app_server::storage::timeline_testing::hold_publication(id, "main", kind);
+    let request = peer
+        .send(
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"go"}]}),
+        )
+        .await;
+    if version == 2 {
+        peer.accepted(request).await;
+    }
+
+    let tx = invocations.recv().await.unwrap();
+    tx.send(ModelChunk::MessageStart {
+        message_id: "m".into(),
+    })
+    .unwrap();
+    match delayed {
+        DelayedOutput::Thinking { omit } => {
+            tx.send(ModelChunk::Thinking("α".into())).unwrap();
+            tx.send(ModelChunk::ThinkingEnd {
+                thinking: "α".into(),
+            })
+            .unwrap();
+            settled("first thought", held.arrived()).await;
+            send_preview(id, &tx, ModelChunk::Text("β".into()), false).await;
+            tx.send(ModelChunk::TextEnd).unwrap();
+            send_preview(id, &tx, ModelChunk::Thinking("γ".into()), omit).await;
+        }
+        DelayedOutput::Tool => {
+            tx.send(ModelChunk::ToolStart {
+                id: "call".into(),
+                name: "echo".into(),
+            })
+            .unwrap();
+            tx.send(ModelChunk::ToolUse(ToolCall {
+                id: "call".into(),
+                name: "echo".into(),
+                input: serde_json::from_value(json!({"text":"ok"})).unwrap(),
+            }))
+            .unwrap();
+            settled("tool use", held.arrived()).await;
+        }
+    }
+    send_preview(id, &tx, ModelChunk::Text("δ".into()), false).await;
+    peer.ok("session/list", json!({})).await;
+    let early = received_chars(&peer);
+    held.release();
+    peer.wait_update(|u| {
+        u["sessionUpdate"] == "agent_message_chunk"
+            && u["content"]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains('δ'))
+    })
+    .await;
+    let streaming = received_chars(&peer);
+    tx.send(ModelChunk::TextEnd).unwrap();
+    let reason = match delayed {
+        DelayedOutput::Thinking { .. } => {
+            tx.send(ModelChunk::ThinkingEnd {
+                thinking: "γ".into(),
+            })
+            .unwrap();
+            ModelStopReason::EndTurn
+        }
+        DelayedOutput::Tool => {
+            assert!(
+                peer.updates
+                    .iter()
+                    .any(|u| u["sessionUpdate"] == "tool_call_update"
+                        && u["rawInput"]["text"] == "ok"),
+                "{:?}",
+                peer.updates
+            );
+            ModelStopReason::ToolUse
+        }
+    };
+    tx.send(ModelChunk::MessageStop {
+        message_id: "m".into(),
+        reason,
+    })
+    .unwrap();
+    drop(tx);
+    if matches!(delayed, DelayedOutput::Tool) {
+        let next = invocations.recv().await.unwrap();
+        next.send(ModelChunk::MessageStart {
+            message_id: "next".into(),
+        })
+        .unwrap();
+        next.send(ModelChunk::Text("ε".into())).unwrap();
+        next.send(ModelChunk::MessageStop {
+            message_id: "next".into(),
+            reason: ModelStopReason::EndTurn,
+        })
+        .unwrap();
+    }
+    if version == 1 {
+        assert_eq!(
+            peer.reply(request).await["result"]["stopReason"],
+            "end_turn"
+        );
+    } else {
+        peer.ended(1).await;
+    }
+    let session = agent.get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let mut stored = Vec::new();
+    for event in events {
+        match &event.kind {
+            EventKind::Text(data) => stored.extend(data.delta.chars().map(|ch| (false, ch))),
+            EventKind::Thinking(data) => stored.extend(data.delta.chars().map(|ch| (true, ch))),
+            _ => {}
+        }
+    }
+
+    let actual = received_chars(&peer);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(early.is_empty(), "text before publication: {early:?}");
+    match delayed {
+        DelayedOutput::Thinking { .. } => {
+            assert_eq!(
+                stored,
+                [(true, 'α'), (false, 'β'), (false, 'δ'), (true, 'γ')]
+            );
+            assert_eq!(streaming, stored[..3]);
+        }
+        DelayedOutput::Tool => {
+            assert_eq!(stored, [(false, 'δ'), (false, 'ε')]);
+            assert_eq!(streaming, stored[..1]);
+        }
+    }
+    assert_eq!(actual, stored);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_waits_for_the_first_thought_while_another_is_open() {
+    delayed_output(1, DelayedOutput::Thinking { omit: false }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_waits_for_the_first_thought_without_the_intermediate_preview() {
+    delayed_output(1, DelayedOutput::Thinking { omit: true }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_waits_for_the_first_thought_while_another_is_open() {
+    delayed_output(2, DelayedOutput::Thinking { omit: false }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_waits_for_the_first_thought_without_the_intermediate_preview() {
+    delayed_output(2, DelayedOutput::Thinking { omit: true }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_streams_text_after_a_tool_in_the_same_response() {
+    delayed_output(1, DelayedOutput::Tool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_streams_text_after_a_tool_in_the_same_response() {
+    delayed_output(2, DelayedOutput::Tool).await;
+}

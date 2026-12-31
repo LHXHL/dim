@@ -87,6 +87,8 @@ pub struct ModelProgress {
     pub thinking_started_at: Option<u64>,
     pub text: String,
     pub text_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_after_sequence: Option<u64>,
     pub thinking: String,
     pub thinking_offset: u64,
     pub tools: Vec<ToolProgress>,

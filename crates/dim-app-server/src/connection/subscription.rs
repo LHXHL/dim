@@ -108,6 +108,7 @@ fn advance_thinking(prev: &mut SentProgress, progress: &ModelProgress, suffix: &
         .clone_from(&progress.text_part_id);
     prev.snapshot.text.clone_from(&progress.text);
     prev.snapshot.text_offset = progress.text_offset;
+    prev.snapshot.text_after_sequence = progress.text_after_sequence;
     prev.snapshot.tools.clone_from(&progress.tools);
     prev.snapshot.retry.clone_from(&progress.retry);
 }

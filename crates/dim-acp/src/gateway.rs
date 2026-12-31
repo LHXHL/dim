@@ -4936,6 +4936,14 @@ impl Gateway {
                 let progress: Progress = decode_native(params)?;
                 #[cfg(feature = "testing")]
                 if !progress.text.is_empty() {
+                    if crate::lookup_gate::pause(&format!(
+                        "omit-text-progress:{}",
+                        progress.session_id
+                    ))
+                    .await
+                    {
+                        return Ok(());
+                    }
                     crate::lookup_gate::pause(&format!("text-progress:{}", progress.session_id))
                         .await;
                 }
@@ -4959,9 +4967,7 @@ impl Gateway {
                         }
                         return Ok(());
                     }
-                    let updates = session
-                        .projection
-                        .progress(progress, session.agent_id.as_deref());
+                    let updates = session.projection.progress(progress);
                     for update in updates {
                         self.update(&id, update).await?;
                     }

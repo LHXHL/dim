@@ -70,6 +70,7 @@ pub(crate) struct Output {
     active_part: Option<ActivePart>,
     text_since: Option<Instant>,
     committed: bool,
+    last_non_text_sequence: Option<u64>,
     retried: bool,
     pub started: Vec<StartedCall>,
     committed_text: String,
@@ -96,6 +97,7 @@ impl Output {
             active_part: None,
             text_since: None,
             committed: false,
+            last_non_text_sequence: None,
             retried: false,
             started: Vec::new(),
             committed_text: String::new(),
@@ -127,13 +129,6 @@ impl Output {
                         }
                         Handoff::Tool(id) => progress.tools.retain(|tool| tool.call_id != id),
                     }
-                }
-                if progress.thinking_part_id.is_some()
-                    && !matches!(self.active_part, Some(ActivePart::Thinking { .. }))
-                    && progress.thinking.len() == self.handed_off(true)
-                {
-                    progress.thinking_part_id = None;
-                    progress.thinking_started_at = None;
                 }
                 change(progress);
             }
@@ -169,7 +164,10 @@ impl Output {
                         Some(ActivePart::Text { id, .. }) => Some(id.clone()),
                         _ => None,
                     };
+                    progress.thinking_part_id = None;
+                    progress.thinking_started_at = None;
                     progress.text_part_id = part_id;
+                    progress.text_after_sequence = self.last_non_text_sequence;
                     progress.text.truncate(earlier);
                     progress.text.push_str(tail);
                 }
@@ -197,6 +195,7 @@ impl Output {
     }
     fn forget_attempt(&mut self) {
         self.committed = false;
+        self.last_non_text_sequence = None;
         self.retried = true;
         self.text.clear();
         self.active_part = None;
@@ -257,6 +256,12 @@ impl Output {
                 "Committed output changed request identity",
             ));
         }
+        if matches!(
+            event.kind,
+            EventKind::Thinking(_) | EventKind::ToolUseStart(_) | EventKind::ToolUse(_)
+        ) {
+            self.last_non_text_sequence = Some(event.sequence);
+        }
         Ok(event)
     }
     fn text(&mut self, delta: String) -> Result<(), HostError> {
@@ -271,8 +276,12 @@ impl Output {
                 Some(id)
             }
         };
+        let after_sequence = self.last_non_text_sequence;
         self.show(|progress| {
+            progress.text_after_sequence = after_sequence;
             progress.text_part_id = part_id;
+            progress.thinking_part_id = None;
+            progress.thinking_started_at = None;
             progress.text.push_str(&delta);
         });
         self.text.push_str(&delta);
@@ -400,6 +409,8 @@ impl Output {
         });
         self.show(|progress| {
             progress.text_part_id = None;
+            progress.thinking_part_id = None;
+            progress.thinking_started_at = None;
             progress.tools.push(ToolProgress {
                 call_id,
                 name,
