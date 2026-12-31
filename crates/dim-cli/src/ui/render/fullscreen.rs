@@ -24,13 +24,33 @@ const SCROLLBAR_TRACK: &str = "│";
 const SCROLLBAR_THUMB: &str = "┃";
 const PICK_HINTS: [&str; 2] = ["e edit · b branch · f fork", "e edit"];
 
+#[derive(Clone)]
+pub struct ToolOffsets {
+    pub starts: Vec<usize>,
+    pub height: usize,
+}
+
+pub struct BlockRows {
+    pub rows: Vec<String>,
+    pub tools: Option<ToolOffsets>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Layout<'a> {
+    pub cols: usize,
+    pub tools: Option<&'a ToolOffsets>,
+}
+
 pub trait Document {
     fn overlay_item(&self, _row: usize) -> Option<(std::ops::Range<usize>, String)> {
         None
     }
     fn dropped(&self) -> usize;
     fn len(&self) -> usize;
-    fn rows(&self, index: usize, cols: usize) -> Vec<String>;
+    fn layout(&self, index: usize, cols: usize) -> BlockRows;
+    fn is_tool_group(&self, _index: usize) -> bool {
+        false
+    }
     fn estimate(&self, index: usize, cols: usize) -> usize;
     fn message(&self, index: usize) -> Option<&str>;
     fn copy_message(&self, index: usize) -> Option<(&str, bool)>;
@@ -39,15 +59,20 @@ pub trait Document {
         None
     }
     fn cards(&self, index: usize) -> Vec<String>;
-    fn card_rows(&self, index: usize, cols: usize, card: &str) -> Option<(usize, usize)>;
-    fn card_at(&self, index: usize, cols: usize, row: usize) -> Option<String>;
-    fn disclosure(&self, _block: Option<usize>, _cols: usize, _row: usize) -> Option<String> {
+    fn card_rows(&self, index: usize, layout: Layout<'_>, card: &str) -> Option<(usize, usize)>;
+    fn card_at(&self, index: usize, layout: Layout<'_>, row: usize) -> Option<String>;
+    fn disclosure(
+        &self,
+        _block: Option<usize>,
+        _layout: Layout<'_>,
+        _row: usize,
+    ) -> Option<String> {
         None
     }
     fn collapsible_body(
         &self,
         _block: Option<usize>,
-        _cols: usize,
+        _layout: Layout<'_>,
         _row: usize,
     ) -> Option<(String, usize)> {
         None
@@ -58,7 +83,7 @@ pub trait Document {
     fn panel_thought(&self, _key: &str, _body: bool) -> bool {
         false
     }
-    fn tool_rows(&self, _index: usize, _cols: usize) -> Vec<usize> {
+    fn tool_rows(&self, _index: usize, _layout: Layout<'_>) -> Vec<usize> {
         Vec::new()
     }
     fn rewritten(&self, since: u64) -> (u64, Option<Vec<usize>>);
@@ -204,7 +229,7 @@ pub struct FullScreen {
     heights: Vec<usize>,
     measured: Vec<bool>,
     starts: Vec<usize>,
-    cache: HashMap<usize, Vec<String>>,
+    cache: HashMap<usize, BlockRows>,
     tail: Vec<String>,
     activity_chips: Vec<(usize, std::ops::Range<usize>, ActivityChip)>,
     thought_rows: HashMap<usize, PanelThought>,
@@ -227,7 +252,7 @@ pub struct FullScreen {
     focus_card: Option<String>,
     focus_tool: Option<(usize, String)>,
     painted_view: Option<(usize, usize, String, String)>,
-    painted_live_view: Option<(usize, usize)>,
+    scroll_region: Option<(usize, usize)>,
     painted: Vec<Option<PaintedRow>>,
     cursor_visible: Option<bool>,
     cursor_at: Option<(u16, u16)>,
@@ -267,7 +292,7 @@ impl FullScreen {
             focus_card: None,
             focus_tool: None,
             painted_view: None,
-            painted_live_view: None,
+            scroll_region: None,
             painted: Vec::new(),
             cursor_visible: None,
             cursor_at: None,
@@ -319,7 +344,7 @@ impl FullScreen {
 
     pub fn invalidate(&mut self) {
         self.painted_view = None;
-        self.painted_live_view = None;
+        self.scroll_region = None;
         self.painted.clear();
         self.cursor_at = None;
         self.cursor_visible = None;
@@ -404,11 +429,12 @@ impl FullScreen {
     }
 
     pub fn focus_older(&mut self, doc: &dyn Document) {
+        self.sync(doc);
         let from = match self.focus {
             Some(id) => {
                 let index = id.saturating_sub(doc.dropped()).min(doc.len());
                 let stops = if index < doc.len() {
-                    stops(doc, index, self.layout_cols)
+                    self.stops(doc, index)
                 } else {
                     Vec::new()
                 };
@@ -424,7 +450,7 @@ impl FullScreen {
             None => doc.len(),
         };
         for index in (0..from.min(doc.len())).rev() {
-            if let Some(stop) = stops(doc, index, self.layout_cols).pop() {
+            if let Some(stop) = self.stops(doc, index).pop() {
                 self.focus = Some(doc.dropped() + index);
                 self.set_focus_stop(stop, doc);
                 self.reveal_focus(doc);
@@ -434,10 +460,11 @@ impl FullScreen {
     }
 
     pub fn focus_newer(&mut self, doc: &dyn Document) {
+        self.sync(doc);
         let Some(id) = self.focus else { return };
         let index = id.saturating_sub(doc.dropped());
         if index < doc.len() {
-            let stops = stops(doc, index, self.layout_cols);
+            let stops = self.stops(doc, index);
             if let Some(at) = stops.iter().position(|stop| *stop == self.focus_stop())
                 && at + 1 < stops.len()
             {
@@ -447,7 +474,7 @@ impl FullScreen {
             }
         }
         for index in index + 1..doc.len() {
-            if let Some(stop) = stops(doc, index, self.layout_cols).into_iter().next() {
+            if let Some(stop) = self.stops(doc, index).into_iter().next() {
                 self.focus = Some(doc.dropped() + index);
                 self.set_focus_stop(stop, doc);
                 self.reveal_focus(doc);
@@ -500,7 +527,8 @@ impl FullScreen {
         let click = self.pending.take()?;
         match click.spot {
             MouseOutcome::Click { block, row } => {
-                if let Some((_, header)) = doc.collapsible_body(block, self.layout_cols, row) {
+                if let Some((_, header)) = doc.collapsible_body(block, self.layout_for(block), row)
+                {
                     self.hold_header(block, header);
                 } else {
                     self.hold();
@@ -515,6 +543,33 @@ impl FullScreen {
         self.focus = None;
         self.focus_card = None;
         self.focus_tool = None;
+    }
+
+    fn stops(&mut self, doc: &dyn Document, index: usize) -> Vec<FocusStop> {
+        let id = self.base + index;
+        if !self.cache.contains_key(&id) && doc.is_tool_group(index) {
+            self.measure(doc, index);
+            self.restart();
+        }
+        let layout = self.layout_for(Some(id));
+        if doc.message(index).is_some() {
+            vec![FocusStop::Message]
+        } else {
+            let mut stops: Vec<_> = doc.cards(index).into_iter().map(FocusStop::Card).collect();
+            let tools = doc.tool_rows(index, layout);
+            if tools.is_empty() {
+                return stops;
+            }
+            stops.extend(tools.into_iter().map(FocusStop::Tool));
+            stops.sort_by_key(|stop| match stop {
+                FocusStop::Card(card) => doc
+                    .card_rows(index, layout, card)
+                    .map_or(0, |(start, _)| start),
+                FocusStop::Tool(row) => *row,
+                FocusStop::Message => 0,
+            });
+            stops
+        }
     }
 
     fn focus_stop(&self) -> FocusStop {
@@ -533,7 +588,7 @@ impl FullScreen {
             FocusStop::Card(card) => self.focus_card = Some(card),
             FocusStop::Tool(row) => {
                 self.focus_tool = doc
-                    .disclosure(self.focus, self.layout_cols, row)
+                    .disclosure(self.focus, self.layout_for(self.focus), row)
                     .map(|key| (row, key));
             }
         }
@@ -544,6 +599,7 @@ impl FullScreen {
     }
 
     pub fn pick_block(&mut self, id: usize, doc: &dyn Document) {
+        self.sync(doc);
         let Some(index) = id.checked_sub(doc.dropped()).filter(|i| *i < doc.len()) else {
             return;
         };
@@ -622,11 +678,10 @@ impl FullScreen {
         let index = block
             .checked_sub(doc.dropped())
             .filter(|index| *index < doc.len())?;
-        doc.card_at(index, self.layout_cols, row)
+        doc.card_at(index, self.layout_for(Some(block)), row)
     }
 
     fn reveal_focus(&mut self, doc: &dyn Document) {
-        self.sync(doc);
         let Some(index) = self.focus.and_then(|id| id.checked_sub(self.base)) else {
             return;
         };
@@ -653,11 +708,18 @@ impl FullScreen {
         }
     }
 
+    fn layout_for(&self, block: Option<usize>) -> Layout<'_> {
+        Layout {
+            cols: self.layout_cols,
+            tools: block.and_then(|id| self.cache.get(&id)?.tools.as_ref()),
+        }
+    }
+
     fn disclosure_at(&self, index: usize, doc: &dyn Document) -> Option<Disclosure> {
         let MouseOutcome::Click { block, row } = self.spot(index) else {
             return None;
         };
-        doc.disclosure(block, self.layout_cols, row)
+        doc.disclosure(block, self.layout_for(block), row)
             .map(|key| Disclosure { block, key })
     }
 
@@ -692,7 +754,7 @@ impl FullScreen {
         let Some(thumb) = Thumb::new(self.view_rows, content) else {
             return false;
         };
-        if column + 1 != self.size.0 as usize || row >= self.view_rows {
+        if self.size.0 <= 1 || column + 1 != self.size.0 as usize || row >= self.view_rows {
             return false;
         }
         let start = thumb.start(self.top(), self.view_rows, content);
@@ -961,7 +1023,7 @@ impl FullScreen {
                 let pressing = target.is_some();
                 let body = match &spot {
                     MouseOutcome::Click { block, row } if link.is_none() && target.is_none() => doc
-                        .collapsible_body(*block, self.layout_cols, *row)
+                        .collapsible_body(*block, self.layout_for(*block), *row)
                         .map(|(key, _)| key),
                     MouseOutcome::Thought { key, body: true } if link.is_none() => {
                         Some(key.clone())
@@ -1262,7 +1324,10 @@ impl FullScreen {
         }) {
             self.cancel_click();
         }
-        self.load(doc);
+        let blocks = self.load(doc);
+        self.cache.retain(|id, _| {
+            blocks.contains(&id.wrapping_sub(self.base)) || Some(*id) == self.focus
+        });
         let top = self.top();
         if self.pinned.is_none() {
             self.floor = top + self.view_rows.min(self.content_rows());
@@ -1320,10 +1385,12 @@ impl FullScreen {
                 .and_then(|id| id.checked_sub(self.base))
                 .filter(|index| *index < doc.len())
                 .and_then(|index| {
-                    doc.tool_rows(index, self.layout_cols)
+                    doc.tool_rows(index, self.layout_for(self.focus))
                         .into_iter()
                         .find(|row| {
-                            doc.disclosure(self.focus, self.layout_cols, *row).as_ref() == Some(key)
+                            doc.disclosure(self.focus, self.layout_for(self.focus), *row)
+                                .as_ref()
+                                == Some(key)
                         })
                 });
             match next {
@@ -1352,7 +1419,7 @@ impl FullScreen {
             0
         };
         self.painted_view = view;
-        let bar = if first < self.view_rows {
+        let bar = if cols > 1 && first < self.view_rows {
             scrollbar(
                 self.view_rows,
                 self.content_rows(),
@@ -1408,7 +1475,9 @@ impl FullScreen {
                             Some(range) => highlight(row, range, width),
                             None => {
                                 let row = clip(row, width).0;
-                                let target = self.disclosure_at(index, doc);
+                                let target = (self.hovered.is_some() || self.clicked.is_some())
+                                    .then(|| self.disclosure_at(index, doc))
+                                    .flatten();
                                 let focused = self.focused_tool().is_some_and(|(block, row)| {
                                     self.spot(index) == MouseOutcome::Click { block, row }
                                 });
@@ -1492,14 +1561,22 @@ impl FullScreen {
         {
             cursor = Some(((x + column as usize) as u16, (y + row as usize) as u16));
         }
-        let live_bar = bar.as_deref().filter(|_| split != 0 && !dim);
-        let view = (live_bar.is_some() && self.pinned.is_none()).then_some((top, self.view_rows));
-        let shift = match (self.painted_live_view, view) {
-            (Some((old, h)), Some((new, height))) if h == height => new.saturating_sub(old),
+        let view = (cols > 1 && !dim && self.content_rows() > self.view_rows)
+            .then_some((top, self.view_rows));
+        let shift = match (self.scroll_region, view) {
+            (Some((old, h)), Some((new, height))) if h == height && first == 0 => {
+                new as isize - old as isize
+            }
             _ => 0,
         };
-        self.painted_live_view = view;
-        self.paint(first, screen, cursor, live_bar, shift)
+        self.scroll_region = view;
+        self.paint(
+            first,
+            screen,
+            cursor,
+            bar.as_deref().filter(|_| !dim),
+            shift,
+        )
     }
 
     fn paint(
@@ -1507,8 +1584,8 @@ impl FullScreen {
         first: usize,
         screen: Vec<PaintedRow>,
         cursor: Option<(u16, u16)>,
-        live_bar: Option<&[String]>,
-        shift: usize,
+        bar: Option<&[String]>,
+        shift: isize,
     ) -> Vec<u8> {
         let mut out = Vec::new();
         if self.painted.len() != first + screen.len() {
@@ -1530,20 +1607,32 @@ impl FullScreen {
             self.cursor_visible = Some(false);
         }
         let height = self.view_rows;
-        if shift > 0 && shift < height {
-            let matches = |offset| {
-                screen
+        let count = shift.unsigned_abs();
+        if count > 0 && count < height {
+            let matches = |new: usize, old: usize| {
+                screen[new..height]
                     .iter()
-                    .zip(&self.painted[offset..height])
+                    .zip(&self.painted[old..height])
                     .filter(|(new, old)| old.as_ref() == Some(*new))
                     .count()
             };
-            if matches(shift) > matches(0) {
-                let _ = write!(out, "\x1b[1;{height}r\x1b[{height};1H");
-                out.extend(std::iter::repeat_n(b'\n', shift));
+            let (new, old) = if shift > 0 { (0, count) } else { (count, 0) };
+            if matches(new, old) > matches(0, 0) {
+                let _ = write!(out, "\x1b[0m\x1b[1;{height}r");
+                if shift > 0 {
+                    let _ = write!(out, "\x1b[{height};1H");
+                    out.extend(std::iter::repeat_n(b'\n', count));
+                    self.painted[..height].rotate_left(count);
+                    self.painted[height - count..height].fill_with(|| None);
+                } else {
+                    out.extend_from_slice(b"\x1b[1;1H");
+                    for _ in 0..count {
+                        out.extend_from_slice(b"\x1bM");
+                    }
+                    self.painted[..height].rotate_right(count);
+                    self.painted[..count].fill_with(|| None);
+                }
                 out.extend_from_slice(b"\x1b[r");
-                self.painted[..height].rotate_left(shift);
-                self.painted[height - shift..height].fill_with(|| None);
                 self.cursor_at = None;
             }
         }
@@ -1556,7 +1645,16 @@ impl FullScreen {
                 (PaintedRow::Plain(new), Some(PaintedRow::Plain(old)))
                     if let Some((col, text, blanks)) =
                         plain_row_patch(old, new).or_else(|| {
-                            let (col, added) = padded_append(old, new, live_bar?.get(i)?)?;
+                            let bar = bar?;
+                            let cell = bar.get(i)?;
+                            if shift != 0
+                                && self.size.0 > 1
+                                && let Some(previous) = old.strip_prefix(new.strip_suffix(cell)?)
+                                && bar.iter().any(|part| part == previous)
+                            {
+                                return Some((self.size.0 - 1, cell.as_str(), 0));
+                            }
+                            let (col, added) = padded_append(old, new, cell)?;
                             Some((col, added, 0))
                         }) =>
                 {
@@ -1614,39 +1712,6 @@ impl FullScreen {
 
     fn sync(&mut self, doc: &dyn Document) {
         let dropped = doc.dropped();
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|click| match &click.spot {
-                MouseOutcome::Click { block, row } => {
-                    block.is_some_and(|block| block < dropped || block - dropped >= doc.len())
-                        || doc
-                            .collapsible_body(*block, self.layout_cols, *row)
-                            .as_ref()
-                            .map(|(key, _)| key)
-                            != Some(&click.key)
-                }
-                MouseOutcome::Thought { .. } => !doc.panel_thought(&click.key, true),
-                _ => true,
-            })
-            || self.press.as_ref().is_some_and(|press| {
-                if let MouseOutcome::Thought { key, body } = &press.spot {
-                    return !doc.panel_thought(key, *body);
-                }
-                let Some(key) = &press.body else {
-                    return false;
-                };
-                let MouseOutcome::Click { block, row } = press.spot else {
-                    return true;
-                };
-                doc.collapsible_body(block, self.layout_cols, row)
-                    .as_ref()
-                    .map(|(key, _)| key)
-                    != Some(key)
-            })
-        {
-            self.cancel_click();
-        }
         let gone = dropped.saturating_sub(self.base).min(self.heights.len());
         let mut changed = false;
         if gone > 0 {
@@ -1671,29 +1736,68 @@ impl FullScreen {
         if self.heights.len() > doc.len() {
             self.heights.truncate(doc.len());
             self.measured.truncate(doc.len());
+            self.cache.retain(|id, _| *id < dropped + doc.len());
             changed = true;
         }
+        let known = self.heights.len();
         let (rewrites, ids) = doc.rewritten(self.rewrites);
+        let mut rewritten = Vec::new();
         if rewrites != self.rewrites {
             self.rewrites = rewrites;
-            let ids = ids.unwrap_or_else(|| (dropped..dropped + self.heights.len()).collect());
-            for id in ids {
-                if let Some(index) = id.checked_sub(dropped).filter(|i| *i < self.heights.len()) {
-                    self.heights[index] = doc.estimate(index, self.layout_cols);
-                    self.measured[index] = false;
-                    self.cache.remove(&id);
-                    changed = true;
-                }
-            }
+            rewritten = ids.unwrap_or_else(|| (dropped..dropped + known).collect());
+            rewritten.sort_unstable();
+            rewritten.dedup();
         }
-        while self.heights.len() < doc.len() {
-            let index = self.heights.len();
-            self.heights.push(doc.estimate(index, self.layout_cols));
-            self.measured.push(false);
+        self.heights.resize(doc.len(), 0);
+        self.measured.resize(doc.len(), false);
+        let updates = rewritten
+            .into_iter()
+            .filter_map(|id| id.checked_sub(dropped).filter(|i| *i < known));
+        for index in updates.chain(known..doc.len()) {
+            if doc.is_tool_group(index) {
+                self.measure(doc, index);
+            } else {
+                self.cache.remove(&(dropped + index));
+                self.heights[index] = doc.estimate(index, self.layout_cols);
+                self.measured[index] = false;
+            }
             changed = true;
         }
         if changed {
             self.restart();
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|click| match &click.spot {
+                MouseOutcome::Click { block, row } => {
+                    block.is_some_and(|block| block < dropped || block - dropped >= doc.len())
+                        || doc
+                            .collapsible_body(*block, self.layout_for(*block), *row)
+                            .as_ref()
+                            .map(|(key, _)| key)
+                            != Some(&click.key)
+                }
+                MouseOutcome::Thought { .. } => !doc.panel_thought(&click.key, true),
+                _ => true,
+            })
+            || self.press.as_ref().is_some_and(|press| {
+                if let MouseOutcome::Thought { key, body } = &press.spot {
+                    return !doc.panel_thought(key, *body);
+                }
+                let Some(key) = &press.body else {
+                    return false;
+                };
+                let MouseOutcome::Click { block, row } = press.spot else {
+                    return true;
+                };
+                doc.collapsible_body(block, self.layout_for(block), row)
+                    .as_ref()
+                    .map(|(key, _)| key)
+                    != Some(key)
+            })
+        {
+            self.cancel_click();
         }
     }
 
@@ -1708,42 +1812,43 @@ impl FullScreen {
         }
     }
 
-    fn layout(&self, doc: &dyn Document, index: usize, width: usize) -> Vec<String> {
-        doc.rows(index, self.layout_cols)
-            .iter()
-            .flat_map(|row| wrap_row(row, width))
-            .collect()
+    fn layout(&self, doc: &dyn Document, index: usize) -> BlockRows {
+        let width = content_width(self.layout_cols);
+        let BlockRows { rows, tools } = doc.layout(index, self.layout_cols);
+        BlockRows {
+            rows: rows.iter().flat_map(|row| wrap_row(row, width)).collect(),
+            tools,
+        }
     }
 
-    fn load(&mut self, doc: &dyn Document) {
+    fn measure(&mut self, doc: &dyn Document, index: usize) {
+        let block = self.layout(doc, index);
+        self.heights[index] = block.rows.len();
+        self.measured[index] = true;
+        self.cache.insert(self.base + index, block);
+    }
+
+    fn load(&mut self, doc: &dyn Document) -> std::ops::Range<usize> {
         let view = self.view_rows.max(1);
-        let width = content_width(self.layout_cols);
-        let blocks = loop {
+        let focused = self
+            .focus
+            .filter(|_| self.focus_tool.is_some() || self.focus_card.is_some())
+            .and_then(|id| id.checked_sub(self.base))
+            .filter(|i| *i < doc.len());
+        loop {
             let top = self.top();
             let blocks = self.blocks_between(top.saturating_sub(view), top + 2 * view);
             let mut changed = false;
-            for index in blocks.clone() {
-                if !self.measured[index] {
-                    let rows = self.layout(doc, index, width);
-                    self.heights[index] = rows.len();
-                    self.measured[index] = true;
-                    self.cache.insert(self.base + index, rows);
-                    changed = true;
+            for index in blocks.clone().chain(focused) {
+                if !self.cache.contains_key(&(self.base + index)) {
+                    changed |= !self.measured[index];
+                    self.measure(doc, index);
                 }
             }
             if !changed {
                 break blocks;
             }
             self.restart();
-        };
-        self.cache
-            .retain(|id, _| blocks.contains(&id.wrapping_sub(self.base)));
-        for index in blocks {
-            let id = self.base + index;
-            if !self.cache.contains_key(&id) {
-                let rows = self.layout(doc, index, width);
-                self.cache.insert(id, rows);
-            }
         }
     }
 
@@ -1797,6 +1902,7 @@ impl FullScreen {
         let block = self.starts.partition_point(|&s| s <= index) - 1;
         self.cache
             .get(&(self.base + block))?
+            .rows
             .get(index - self.starts[block])
             .map(String::as_str)
     }
@@ -1830,7 +1936,7 @@ impl FullScreen {
         let card = self.focus_card.as_deref()?;
         let index = self.focus?.checked_sub(self.base)?;
         let start = *self.starts.get(index)?;
-        let (first, last) = doc.card_rows(index, self.layout_cols, card)?;
+        let (first, last) = doc.card_rows(index, self.layout_for(self.focus), card)?;
         Some((start + first, start + last))
     }
 
@@ -1853,7 +1959,6 @@ impl FullScreen {
 
     fn selected_text(&self, selection: &Selection, doc: &dyn Document) -> String {
         let ((r0, _), (r1, _)) = selection.ordered();
-        let width = content_width(self.layout_cols);
         let mut rendered: HashMap<usize, Vec<String>> = HashMap::new();
         let mut lines = Vec::new();
         for index in r0..=r1 {
@@ -1876,7 +1981,7 @@ impl FullScreen {
                     let block = self.starts.partition_point(|&s| s <= index) - 1;
                     rendered
                         .entry(block)
-                        .or_insert_with(|| self.layout(doc, block, width))
+                        .or_insert_with(|| self.layout(doc, block).rows)
                         .get(index - self.starts[block])
                         .cloned()
                         .unwrap_or_default()
@@ -2152,27 +2257,6 @@ fn header_feedback(row: &str, style: Paint<'_>) -> String {
     paint(&text, style)
 }
 
-fn stops(doc: &dyn Document, index: usize, cols: usize) -> Vec<FocusStop> {
-    if doc.message(index).is_some() {
-        vec![FocusStop::Message]
-    } else {
-        let mut stops: Vec<_> = doc.cards(index).into_iter().map(FocusStop::Card).collect();
-        let tools = doc.tool_rows(index, cols);
-        if tools.is_empty() {
-            return stops;
-        }
-        stops.extend(tools.into_iter().map(FocusStop::Tool));
-        stops.sort_by_key(|stop| match stop {
-            FocusStop::Card(card) => doc
-                .card_rows(index, cols, card)
-                .map_or(0, |(start, _)| start),
-            FocusStop::Tool(row) => *row,
-            FocusStop::Message => 0,
-        });
-        stops
-    }
-}
-
 fn faint(row: &str) -> String {
     let mut out = String::from("\x1b[2m");
     let mut rest = row;
@@ -2441,11 +2525,14 @@ mod tests {
         fn len(&self) -> usize {
             self.blocks.len()
         }
-        fn rows(&self, index: usize, _cols: usize) -> Vec<String> {
+        fn layout(&self, index: usize, _cols: usize) -> BlockRows {
             self.laid.set(self.laid.get() + 1);
-            std::iter::once(String::new())
-                .chain(self.blocks[index].1.iter().cloned())
-                .collect()
+            BlockRows {
+                rows: std::iter::once(String::new())
+                    .chain(self.blocks[index].1.iter().cloned())
+                    .collect(),
+                tools: None,
+            }
         }
         fn estimate(&self, _index: usize, _cols: usize) -> usize {
             2
@@ -2460,22 +2547,32 @@ mod tests {
                 .map(|(_, card, _, _)| card.clone())
                 .collect()
         }
-        fn card_rows(&self, index: usize, _cols: usize, card: &str) -> Option<(usize, usize)> {
+        fn card_rows(
+            &self,
+            index: usize,
+            _layout: Layout<'_>,
+            card: &str,
+        ) -> Option<(usize, usize)> {
             self.cards
                 .iter()
                 .find(|(block, id, _, _)| *block == index && id == card)
                 .map(|(_, _, start, end)| (*start, *end))
         }
-        fn card_at(&self, _index: usize, _cols: usize, _row: usize) -> Option<String> {
+        fn card_at(&self, _index: usize, _layout: Layout<'_>, _row: usize) -> Option<String> {
             None
         }
-        fn disclosure(&self, block: Option<usize>, _cols: usize, row: usize) -> Option<String> {
+        fn disclosure(
+            &self,
+            block: Option<usize>,
+            _layout: Layout<'_>,
+            row: usize,
+        ) -> Option<String> {
             self.headers.get(&(block, row)).cloned()
         }
         fn collapsible_body(
             &self,
             block: Option<usize>,
-            _cols: usize,
+            _layout: Layout<'_>,
             row: usize,
         ) -> Option<(String, usize)> {
             let key = self.bodies.get(&(block, row))?.clone();
@@ -2495,7 +2592,7 @@ mod tests {
                 .get(key)
                 .is_some_and(|expanded| !body || *expanded)
         }
-        fn tool_rows(&self, index: usize, _cols: usize) -> Vec<usize> {
+        fn tool_rows(&self, index: usize, _layout: Layout<'_>) -> Vec<usize> {
             let mut rows: Vec<_> = self
                 .headers
                 .keys()
@@ -2542,6 +2639,64 @@ mod tests {
     }
 
     const DOCK: [&str; 2] = ["> x", "status"];
+
+    #[test]
+    fn fullscreen_draw_keeps_transcript_text_when_scrolling_one_column() {
+        let size = (1, 8);
+        let mut screen = FullScreen::new(size, false);
+        let mut emu = Emu::new(1, 8);
+        let mut doc = Doc::new();
+        doc.blocks
+            .push((false, ('A'..='T').map(|c| c.to_string()).collect()));
+        let f = frame(&[], &[">", "s"]);
+        let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
+        emu.feed(&screen.render(&f, size, &palette, &doc));
+        screen.scroll(-1);
+        emu.feed(&screen.render(&f, size, &palette, &doc));
+        assert_eq!(&emu.rows_text()[..6], ["N", "O", "P", "Q", "R", "S"]);
+    }
+
+    #[test]
+    fn fullscreen_draw_scrolls_wrapped_selection_inside_the_transcript() {
+        let (mut screen, mut emu) = setup();
+        let mut doc = Doc::new();
+        let rows: Vec<_> = (0..10)
+            .map(|i| format!("\x1b[44mline {i} 界\x1b[0m {} end {i}", "wrap ".repeat(5)))
+            .collect();
+        doc.blocks.push((false, rows));
+        let f = frame(&[], &DOCK);
+        draw(&mut screen, &mut emu, &f, &doc);
+        for (kind, row) in [
+            (MouseKind::Press, 2),
+            (MouseKind::Drag, 4),
+            (MouseKind::Release, 4),
+        ] {
+            screen.mouse(
+                MouseEvent {
+                    kind,
+                    column: 4,
+                    row,
+                },
+                &doc,
+            );
+        }
+        assert!(screen.selecting());
+        draw(&mut screen, &mut emu, &f, &doc);
+        for delta in [-1, -2, 2, 1] {
+            screen.scroll(delta);
+            let bytes = draw(&mut screen, &mut emu, &f, &doc);
+            assert!(String::from_utf8_lossy(&bytes).contains("\x1b[1;6r"));
+            screen.invalidate();
+            let mut fresh = setup().1;
+            draw(&mut screen, &mut fresh, &f, &doc);
+            assert_eq!(emu.screen, fresh.screen);
+            assert_eq!(emu.styles, fresh.styles);
+            assert_eq!(
+                (emu.cx, emu.cy, emu.cursor_visible),
+                (fresh.cx, fresh.cy, fresh.cursor_visible)
+            );
+        }
+    }
 
     #[test]
     fn following_streamed_rows_keeps_the_dock_and_does_not_resend_retained_text() {

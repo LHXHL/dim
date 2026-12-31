@@ -7,7 +7,8 @@ use crate::model::view::{
     MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ToolReviewBadge, ViewRow,
 };
 use crate::ui::i18n::{t, tf};
-use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_width};
+use crate::ui::render::fullscreen::ToolOffsets;
+use crate::ui::text::{DONE_MARK, FAILED_MARK, SHELL_MARK, display_width};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
@@ -2296,66 +2297,6 @@ pub fn render_group(group: &ToolGroup, width: usize, p: &Palette, spinner: &str)
     lay_out_group(group, width, p, spinner).0
 }
 
-pub fn disclosure_at<'a>(
-    group: &'a ToolGroup,
-    width: usize,
-    p: &Palette,
-    row: usize,
-) -> Option<(&'a str, bool)> {
-    let (_, starts) = lay_out_group(group, width, p, RUNNING_MARK);
-    let at = starts.binary_search(&row).ok()?;
-    group.lines()[at]
-        .disclosure
-        .as_ref()
-        .map(|(id, open)| (id.as_str(), *open))
-}
-
-pub fn disclosure_rows(group: &ToolGroup, width: usize, p: &Palette) -> Vec<usize> {
-    let (_, starts) = lay_out_group(group, width, p, RUNNING_MARK);
-    starts
-        .into_iter()
-        .zip(group.lines())
-        .filter_map(|(start, line)| line.disclosure.as_ref().map(|_| start))
-        .collect()
-}
-
-pub fn body_disclosure_at<'a>(
-    group: &'a ToolGroup,
-    width: usize,
-    p: &Palette,
-    row: usize,
-) -> Option<(&'a str, usize)> {
-    let (rows, starts) = lay_out_group(group, width, p, RUNNING_MARK);
-    if row >= rows.len() {
-        return None;
-    }
-    let line = starts
-        .partition_point(|start| *start <= row)
-        .checked_sub(1)?;
-    let node = group.lines()[line].body_of.as_deref()?;
-    let header = group
-        .lines()
-        .iter()
-        .position(|line| line.disclosure.as_ref().is_some_and(|(id, _)| id == node))?;
-    Some((node, starts[header]))
-}
-
-pub fn action_at<'a>(
-    group: &'a ToolGroup,
-    width: usize,
-    p: &Palette,
-    row: usize,
-) -> Option<&'a str> {
-    let (rows, starts) = lay_out_group(group, width, p, RUNNING_MARK);
-    if row >= rows.len() {
-        return None;
-    }
-    let line = starts
-        .partition_point(|start| *start <= row)
-        .checked_sub(1)?;
-    group.lines()[line].action.as_deref()
-}
-
 pub fn card_actions(group: &ToolGroup) -> Vec<&str> {
     let mut actions: Vec<&str> = Vec::new();
     for action in group
@@ -2370,30 +2311,81 @@ pub fn card_actions(group: &ToolGroup) -> Vec<&str> {
     actions
 }
 
-pub fn card_rows(
-    group: &ToolGroup,
-    width: usize,
-    p: &Palette,
-    action: &str,
-) -> Option<(usize, usize)> {
-    let (rows, starts) = lay_out_group(group, width, p, RUNNING_MARK);
-    let lines = group.lines();
-    let first = lines
-        .iter()
-        .position(|line| line.action.as_deref() == Some(action))?;
-    let end = lines[first + 1..]
-        .iter()
-        .position(|line| line.mark.is_some() && line.indent <= lines[first].indent)
-        .map_or(rows.len(), |offset| starts[first + 1 + offset]);
-    Some((starts[first], end))
+impl ToolOffsets {
+    pub fn disclosure_at<'a>(&self, group: &'a ToolGroup, row: usize) -> Option<(&'a str, bool)> {
+        let at = self.starts.binary_search(&row).ok()?;
+        group
+            .lines()
+            .get(at)?
+            .disclosure
+            .as_ref()
+            .map(|(id, open)| (id.as_str(), *open))
+    }
+
+    pub fn disclosure_rows(&self, group: &ToolGroup) -> Vec<usize> {
+        self.starts
+            .iter()
+            .zip(group.lines())
+            .filter_map(|(&start, line)| line.disclosure.as_ref().map(|_| start))
+            .collect()
+    }
+
+    fn line_at<'a>(&self, group: &'a ToolGroup, row: usize) -> Option<&'a Line> {
+        if row >= self.height {
+            return None;
+        }
+        let line = self
+            .starts
+            .partition_point(|start| *start <= row)
+            .checked_sub(1)?;
+        group.lines().get(line)
+    }
+
+    pub fn body_disclosure_at<'a>(
+        &self,
+        group: &'a ToolGroup,
+        row: usize,
+    ) -> Option<(&'a str, usize)> {
+        let node = self.line_at(group, row)?.body_of.as_deref()?;
+        let header = group
+            .lines()
+            .iter()
+            .position(|line| line.disclosure.as_ref().is_some_and(|(id, _)| id == node))?;
+        Some((node, *self.starts.get(header)?))
+    }
+
+    pub fn action_at<'a>(&self, group: &'a ToolGroup, row: usize) -> Option<&'a str> {
+        self.line_at(group, row)?.action.as_deref()
+    }
+
+    pub fn card_rows(&self, group: &ToolGroup, action: &str) -> Option<(usize, usize)> {
+        let lines = group.lines();
+        let first = lines
+            .iter()
+            .position(|line| line.action.as_deref() == Some(action))?;
+        let end = lines[first + 1..]
+            .iter()
+            .position(|line| line.mark.is_some() && line.indent <= lines[first].indent)
+            .map_or(Some(self.height), |offset| {
+                self.starts.get(first + 1 + offset).copied()
+            })?;
+        Some((*self.starts.get(first)?, end))
+    }
 }
 
-fn lay_out_group(
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn lay_out_group(
     group: &ToolGroup,
     width: usize,
     p: &Palette,
     spinner: &str,
-) -> (Vec<String>, Vec<usize>) {
+) -> (Vec<String>, ToolOffsets) {
+    #[cfg(test)]
+    LAYOUTS.set(LAYOUTS.get() + 1);
     let lines = group.lines();
     let mut rows = Vec::new();
     let mut starts = Vec::with_capacity(lines.len());
@@ -2446,7 +2438,8 @@ fn lay_out_group(
             rows.push(format!("{prefix}{}", paint_cells(cells, p)));
         }
     }
-    (rows, starts)
+    let height = rows.len();
+    (rows, ToolOffsets { starts, height })
 }
 
 fn mark_text(mark: Mark, spinner: &str, p: &Palette) -> String {
