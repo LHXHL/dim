@@ -193,7 +193,7 @@ fn update_uses_the_installed_package_and_prefix_without_a_daemon() {
     let prefix = home.0.join("node prefix");
     let executable = prefix.join("lib/node_modules/dimcode-alpha/bin/dimcode");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_dimcode"), &executable).unwrap();
+    install_dimcode(&executable);
     let executable = fs::canonicalize(executable).unwrap();
     let prefix = fs::canonicalize(prefix).unwrap();
     fs::create_dir(prefix.join("bin")).unwrap();
