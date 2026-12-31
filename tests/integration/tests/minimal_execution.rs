@@ -1861,10 +1861,14 @@ async fn execute_declares_the_command_it_ran_in_the_digest() {
     harness
         .model
         .push(&[("execute", json!({"command": command}))]);
-    session
-        .submit("x".repeat(8_000), InputMode::Queue, "main")
-        .await
-        .unwrap();
+    let mut input = InputMessageData::text("x".repeat(8_000), Some(InputMode::Queue));
+    input
+        .blocks
+        .push(dim_agent_capabilities::context::block::raw(
+            "previous build output\n".repeat(200),
+            None,
+        ));
+    session.input(input, "main").await.unwrap();
     session.idle("main").await.unwrap();
     let events = until(&session, "the command", |events| tool_results(events) == 1).await;
     let result = &results(&events)[0];
