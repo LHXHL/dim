@@ -347,7 +347,6 @@ impl Pass<'_> {
             retain_from,
             strategy_messages,
             input_budget(self.rule.model),
-            self.rule.excerpt_cap(),
         ))
     }
 }
@@ -359,7 +358,6 @@ impl Retention<'_> {
         retain_from: String,
         strategy_messages: Vec<Message>,
         limit: f64,
-        excerpt_cap: f64,
     ) -> Composed {
         let strategy = strategy_messages.len();
         let Retained {
@@ -367,7 +365,7 @@ impl Retention<'_> {
             ids,
             digest,
             fits,
-        } = self.retained(kept, strategy_messages, limit, excerpt_cap);
+        } = self.retained(kept, strategy_messages, limit);
         let parts = ReplacementParts {
             strategy: strategy as u64,
             digest: (replacement.len() - strategy - ids.len() - 1) as u64,
@@ -1243,11 +1241,7 @@ impl ContextPolicy {
         let first_input = input(
             view.history.clone(),
             view.checkpoint.clone().map(|mut checkpoint| {
-                if let Some((ids, _, offset)) = view
-                    .reused_compaction
-                    .as_ref()
-                    .or_else(|| view.context.compaction())
-                    .and_then(saved_pins)
+                if let Some((ids, _, offset)) = view.compaction().and_then(saved_pins)
                     && checkpoint.replacement.len() == offset + ids.len() + 1
                 {
                     checkpoint.replacement = checkpoint.replacement[..offset + ids.len()].into();
@@ -1356,6 +1350,12 @@ impl ContextPolicy {
                 )
                 .await;
         }
+        let allow_fallback = rule.recovery
+            && !matches!(
+                view.compaction().map(|data| &data.outcome),
+                Some(ContextCompactionResult::Completed { diagnostics, .. })
+                    if diagnostics.strategy.details.contains_key("tokenEstimateUnavailable")
+            );
         let first = self
             .pass(
                 &Pass {
@@ -1403,7 +1403,7 @@ impl ContextPolicy {
                     )
                     .await;
                 let keep_first = matches!(second, StepOutcome::Skipped { .. })
-                    || (rule.recovery
+                    || (allow_fallback
                         && !cancel.is_cancelled()
                         && composed.tokens <= input_budget(model.as_ref())
                         && second.needs_fallback(model.as_ref()));
@@ -1451,7 +1451,7 @@ impl ContextPolicy {
             ContextCompactionResult::Cancelled {
                 reason: cancelled(),
             }
-        } else if rule.recovery
+        } else if allow_fallback
             && !cancel.is_cancelled()
             && result.needs_fallback(model.as_ref())
             && let Some(composed) = rule.fallback(&cuts)
@@ -1699,6 +1699,12 @@ impl ContextPolicy {
 }
 
 impl View {
+    fn compaction(&self) -> Option<&ContextCompactionData> {
+        self.reused_compaction
+            .as_ref()
+            .or_else(|| self.context.compaction())
+    }
+
     fn compacted(
         &self,
         model: &dyn ContextModel,
@@ -1893,9 +1899,7 @@ pub(crate) fn saved_pins(data: &ContextCompactionData) -> Option<(&[String], &[M
 }
 
 fn prior_pins(view: &View) -> impl Iterator<Item = (&str, &Message)> {
-    view.reused_compaction
-        .as_ref()
-        .or_else(|| view.context.compaction())
+    view.compaction()
         .and_then(saved_pins)
         .into_iter()
         .flat_map(|(ids, messages, _)| ids.iter().map(String::as_str).zip(messages))
@@ -2090,9 +2094,7 @@ impl<'a> Retention<'a> {
         };
         let same_turn = step.turn_id.is_some()
             && view
-                .reused_compaction
-                .as_ref()
-                .or_else(|| view.context.compaction())
+                .compaction()
                 .is_some_and(|data| data.turn_id == step.turn_id);
         let mut pins = Vec::new();
         for (id, message) in prior_pins(view) {
@@ -2163,7 +2165,8 @@ impl<'a> Retention<'a> {
     }
 
     fn excerpt(&self, pin: &Pin, share: f64) -> Message {
-        if self.cost(&pin.message) <= share {
+        let full = self.cost(&pin.message);
+        if full <= share {
             return pin.message.clone();
         }
         let text = message_text(&pin.message);
@@ -2178,13 +2181,9 @@ impl<'a> Retention<'a> {
         } else {
             &text
         };
-        self.shortened(&pin.message, text, &handle, share)
-    }
-
-    fn shortened(&self, message: &Message, text: &str, handle: &str, share: f64) -> Message {
         let build = |keep| {
             Message::text(
-                message.role,
+                pin.message.role,
                 format!("{}\n{handle}", truncate_middle(text, keep)),
             )
         };
@@ -2198,8 +2197,8 @@ impl<'a> Retention<'a> {
             .unwrap_or_default();
         let shortest = build(low);
         let minimum = self.cost(&shortest);
-        if minimum >= self.cost(message) {
-            return message.clone();
+        if minimum >= full {
+            return pin.message.clone();
         }
         if minimum >= share {
             return shortest;
@@ -2216,16 +2215,7 @@ impl<'a> Retention<'a> {
         build(low)
     }
 
-    fn excerpt_cap(&self) -> f64 {
-        let share = if self.recovery {
-            RECOVERY_EXCERPT_SHARE
-        } else {
-            RETAINED_SHARE
-        };
-        (share * self.budget).min(32_000.)
-    }
-
-    fn retained(&self, kept: usize, mut messages: Vec<Message>, limit: f64, cap: f64) -> Retained {
+    fn retained(&self, kept: usize, mut messages: Vec<Message>, limit: f64) -> Retained {
         messages.push(Message::text(Role::User, HANDOFF));
         let mut ids = Vec::new();
         let frame = self
@@ -2238,6 +2228,12 @@ impl<'a> Retention<'a> {
                 &self.view.history[kept - 1].baseline,
             )
             .1;
+        let share = if self.recovery {
+            RECOVERY_EXCERPT_SHARE
+        } else {
+            RETAINED_SHARE
+        };
+        let cap = (share * self.budget).min(32_000.);
         let available = limit - frame;
         let source_cost = |pin: &Pin| pin.source.as_ref().map_or(0., |source| self.cost(source));
         let latest = self
@@ -2328,11 +2324,7 @@ impl<'a> Retention<'a> {
     }
 
     fn digest(&self, kept: usize, space: f64) -> (Option<DigestEntries>, Option<Message>) {
-        let previous = self
-            .view
-            .reused_compaction
-            .as_ref()
-            .or_else(|| self.view.context.compaction());
+        let previous = self.view.compaction();
         let prior = match previous.map(|data| &data.outcome) {
             Some(ContextCompactionResult::Completed { digest_entries, .. }) => {
                 digest_entries.as_ref()
@@ -2433,7 +2425,6 @@ impl<'a> Retention<'a> {
             kept,
             Vec::new(),
             input_budget(self.model) - replacement_size,
-            self.excerpt_cap(),
         );
         self.view
             .compacted(
@@ -2606,15 +2597,18 @@ fn resident_overflow(
     model: &dyn ContextModel,
 ) -> Option<String> {
     let resident = parts.iter().map(|(_, tokens)| tokens).sum();
-    let mark = insufficient_space(parts, resident, input_budget(model))?;
-    Some(format!(
+    insufficient_space(parts, resident, input_budget(model)).map(overflow_message)
+}
+
+fn overflow_message(mark: InsufficientSpace) -> String {
+    format!(
         "Context recovery could not fit the request; too large: {}",
         mark.parts
             .iter()
             .map(|part| format!("{} {:.0} tokens", part.part.name(), part.tokens))
             .collect::<Vec<_>>()
             .join(", ")
-    ))
+    )
 }
 
 fn recovery_overflow(

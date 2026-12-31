@@ -62,81 +62,26 @@ impl Retention<'_> {
             .history
             .last()
             .map_or(&[][..], |entry| &entry.baseline);
-        resident_overflow(
-            resident_parts(self.view, self.model, baseline, &[], None),
-            self.model,
-        )
-    }
-
-    fn imported_tail(&self) -> Option<Vec<Message>> {
-        let Some(checkpoint) = &self.view.checkpoint else {
-            return Some(vec![]);
-        };
-        let data = self
-            .view
-            .reused_compaction
-            .as_ref()
-            .or_else(|| self.view.context.compaction())?;
-        let ContextCompactionResult::Completed {
-            diagnostics,
-            strategy,
-            ..
-        } = &data.outcome
-        else {
+        let fixed = project(
+            &self.view.request,
+            self.view.prefix_len,
+            &[],
+            None,
+            (&[], 0),
+            baseline,
+            &[],
+        );
+        let total = self.model.count_tokens(&fixed);
+        let budget = input_budget(self.model);
+        if total <= budget {
             return None;
-        };
-        let messages = if diagnostics
-            .strategy
-            .details
-            .get("tokenEstimateUnavailable")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
-            checkpoint.replacement.get(1..)?
-        } else if strategy == "fallback"
-            && let Some(parts) = checkpoint.replacement_parts
-            && parts.strategy > 1
-        {
-            checkpoint.replacement.get(1..parts.strategy as usize)?
-        } else {
-            return Some(vec![]);
-        };
-        let mut remaining = self.excerpt_cap() / 2.;
-        let mut tail = Vec::new();
-        let handle = format!("[event {}]", checkpoint.retain_from);
-        let mut need_reply = !self
-            .pins
-            .iter()
-            .any(|pin| pin.message.role == Role::Assistant);
-        let mut has_user = false;
-        for message in messages.iter().rev() {
-            if message.role != Role::User && !(message.role == Role::Assistant && need_reply) {
-                continue;
-            }
-            let text = message_text(message);
-            if text.is_empty() {
-                continue;
-            }
-            let share = if message.role == Role::Assistant && !has_user {
-                remaining / 2.
-            } else {
-                remaining
-            };
-            let mut excerpt = Message::text(message.role, &text);
-            if self.cost(&excerpt) > share {
-                excerpt = self.shortened(&excerpt, &text, &handle, share);
-            }
-            let cost = self.cost(&excerpt);
-            if cost > share {
-                break;
-            }
-            remaining -= cost;
-            has_user |= message.role == Role::User;
-            need_reply &= message.role != Role::Assistant;
-            tail.push(excerpt);
         }
-        tail.reverse();
-        has_user.then_some(tail)
+        insufficient_space(
+            resident_parts(self.view, self.model, baseline, &[], None),
+            total,
+            budget,
+        )
+        .map(overflow_message)
     }
 
     pub(super) fn fallback(&self, cuts: &[CompactionCut]) -> Option<Composed> {
@@ -153,31 +98,20 @@ impl Retention<'_> {
             .as_deref()
             .map(crate::history::summary_message)
             .unwrap_or_else(|| note.clone());
-        let imported = self.imported_tail()?;
-        let imported_tokens: f64 = imported.iter().map(|m| self.cost(m)).sum();
-        let size = self.cost(&message) + imported_tokens;
-        let mut messages = vec![message];
-        messages.extend(imported);
-        let limit = self.limit(&self.view.history, cuts, size);
+        let limit = self.limit(&self.view.history, cuts, self.cost(&message));
         let original = self.model.count_tokens(&self.view.prepared);
         let ceiling = input_budget(self.model).min(original.next_down());
-        let attempt = |cut: &CompactionCut, messages| {
-            let composed = self.compose(
-                cut.entry,
-                cut.retain_from.clone(),
-                messages,
-                ceiling,
-                self.excerpt_cap() - imported_tokens,
-            );
+        let attempt = |cut: &CompactionCut, message: Message| {
+            let composed = self.compose(cut.entry, cut.retain_from.clone(), vec![message], ceiling);
             (composed.latest_fits && composed.tokens <= ceiling).then_some(composed)
         };
         if let Some(index) = limit
             && index + 1 < cuts.len()
-            && let Some(composed) = attempt(&cuts[index], messages.clone())
+            && let Some(composed) = attempt(&cuts[index], message.clone())
         {
             return Some(composed);
         }
-        if let Some(composed) = attempt(last, messages) {
+        if let Some(composed) = attempt(last, message) {
             return Some(composed);
         }
         let previous = previous?;
@@ -185,14 +119,12 @@ impl Retention<'_> {
         while bytes > 0 {
             if let Some(composed) = attempt(
                 last,
-                vec![crate::history::summary_message(&truncate_middle(
-                    &previous, bytes,
-                ))],
+                crate::history::summary_message(&truncate_middle(&previous, bytes)),
             ) {
                 return Some(composed);
             }
             bytes /= 2;
         }
-        attempt(last, vec![note])
+        attempt(last, note)
     }
 }

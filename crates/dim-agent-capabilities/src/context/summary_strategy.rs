@@ -499,10 +499,21 @@ impl SummaryStrategy {
                     }
                     Ok(None) => {}
                     Err(HostError::Failed {
-                        model: Some(model),
+                        kind,
+                        model,
                         message,
                         ..
-                    }) if model.kind == ModelFailureKind::ContextTooLong => {
+                    }) if matches!(
+                        kind,
+                        HostErrorKind::RequestTooLarge
+                            | HostErrorKind::Http {
+                                status: Some(413),
+                                ..
+                            }
+                    ) || model
+                        .as_ref()
+                        .is_some_and(|facts| facts.kind == ModelFailureKind::ContextTooLong) =>
+                    {
                         if sent < stats.calls + SUMMARY_RETRY_LIMIT {
                             stats.calls -= 1;
                         }

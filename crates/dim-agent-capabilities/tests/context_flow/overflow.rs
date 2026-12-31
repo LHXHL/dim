@@ -1611,35 +1611,40 @@ async fn forced_fallback_keeps_previous_rules_recent_messages_and_replays_exactl
 
 #[tokio::test]
 async fn forced_fallback_never_calls_a_provider_when_standing_rules_alone_exceed_budget() {
-    let driver = Arc::new(FailingSummary::default());
-    let (agent, session) = session_with(
-        driver.clone(),
-        Strategy::Product,
-        Arc::new(BigSystem(80_000)),
-        32_000,
-        16_000,
-        SessionTools::All,
-    )
-    .await;
-    let mut fed = Fed::new(session);
-    let turn = fed.feed("hello".into()).await;
-    assert_eq!(turn.ended, Some("failed"));
-    assert!(
-        turn.error.as_deref().unwrap().contains("systemPrompt"),
-        "{turn:?}"
-    );
-    assert_eq!(turn.compactions, 1);
-    assert_eq!(turn.completed_compactions, 0);
-    assert_eq!(turn.budgets, [Some(false)]);
-    let [failure] = turn.failures.as_slice() else {
-        panic!("expected one terminal failure: {turn:?}");
-    };
-    assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
-    assert_eq!((failure.attempts, failure.waited_ms), (0, 0));
-    assert!(failure.reason.as_deref().unwrap().contains("systemPrompt"));
-    assert_eq!(driver.summaries.load(Ordering::SeqCst), 0);
-    assert!(driver.sent.lock().unwrap().is_empty());
-    agent.close().await.unwrap();
+    for (system_bytes, output, tools) in [
+        (80_000, 16_000, SessionTools::All),
+        (96_001, 8_000, SessionTools::None),
+    ] {
+        let driver = Arc::new(FailingSummary::default());
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Product,
+            Arc::new(BigSystem(system_bytes)),
+            32_000,
+            output,
+            tools,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        let turn = fed.feed("hello".into()).await;
+        assert_eq!(turn.ended, Some("failed"));
+        assert!(
+            turn.error.as_deref().unwrap().contains("systemPrompt"),
+            "{turn:?}"
+        );
+        assert_eq!(turn.compactions, 1);
+        assert_eq!(turn.completed_compactions, 0);
+        assert_eq!(turn.budgets, [Some(false)]);
+        let [failure] = turn.failures.as_slice() else {
+            panic!("expected one terminal failure: {turn:?}");
+        };
+        assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
+        assert_eq!((failure.attempts, failure.waited_ms), (0, 0));
+        assert!(failure.reason.as_deref().unwrap().contains("systemPrompt"));
+        assert_eq!(driver.summaries.load(Ordering::SeqCst), 0);
+        assert!(driver.sent.lock().unwrap().is_empty());
+        agent.close().await.unwrap();
+    }
 }
 
 #[derive(Default)]
@@ -1756,7 +1761,7 @@ async fn fallback_shrinks_excerpts_before_any_previous_summary() {
 }
 
 #[tokio::test]
-async fn fallback_preserves_imported_user_messages_and_the_latest_visible_reply() {
+async fn a_failed_summary_leaves_the_imported_conversation_intact() {
     let driver = Arc::new(FailingSummary::default());
     driver.summaries.store(1, Ordering::SeqCst);
     let (agent, session) = session_with(
@@ -1773,70 +1778,21 @@ async fn fallback_preserves_imported_user_messages_and_the_latest_visible_reply(
         "import",
         vec![
             Message::text(Role::User, "Imported history"),
-            Message::text(Role::User, "old".repeat(35_000)),
             Message::text(Role::User, "only staging"),
-            Message::text(Role::User, "do not delete files"),
             Message::text(Role::Assistant, "import finished"),
         ],
     );
+    let mut expected = manual_compaction::projected(&session, "main").await;
+    let input = step(26_000);
+    expected.push(Message::text(Role::User, &input));
     let mut fed = Fed::new(session);
-    let turn = fed.feed("continue".into()).await;
-    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
-    {
-        let sent = driver.sent.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        let text = serde_json::to_string(&sent[0].messages).unwrap();
-        for marker in [
-            "only staging",
-            "do not delete files",
-            "import finished",
-            "continue",
-        ] {
-            assert_eq!(text.matches(marker).count(), 1, "{marker}");
-        }
-    }
-    let next = fed.feed(step(26_000)).await;
-    assert_eq!(next.ended, Some("completed"), "{next:?}");
-    assert_eq!(next.completed_compactions, 1);
-    let sent = driver.sent.lock().unwrap().last().unwrap().clone();
-    let measure = dim_agent_capabilities::context::model::window_facts(32_000, 8_000., &sent);
-    let excerpts = &sent.messages[1..sent.messages.len() - 1];
-    let mut request = ModelRequest::new("", "", vec![]);
-    let frame = measure.count_tokens(&request);
-    request.messages = excerpts.to_vec();
-    assert!(measure.count_tokens(&request) - frame <= 2_400.);
-    let text = serde_json::to_string(&sent.messages).unwrap();
-    for marker in ["only staging", "do not delete files", "resume here"] {
-        assert_eq!(text.matches(marker).count(), 1, "{marker}");
-    }
-    agent.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn fallback_leaves_an_import_without_identifiable_requests_intact() {
-    let driver = Arc::new(FailingSummary::default());
-    let (agent, session) = session_with(
-        driver.clone(),
-        Strategy::Product,
-        Arc::new(IdentityContext),
-        32_000,
-        8_000,
-        SessionTools::None,
-    )
-    .await;
-    let reply = Message::text(Role::Assistant, "report".repeat(18_000));
-    seed_checkpoint(
-        &session,
-        "import",
-        vec![Message::text(Role::User, "Imported history"), reply.clone()],
-    );
-    let mut fed = Fed::new(session);
-    let turn = fed.feed("continue".into()).await;
+    let turn = fed.feed(input).await;
     assert_eq!(turn.ended, Some("failed"), "{turn:?}");
     assert_eq!(turn.result, Some("failed"));
+    assert_eq!(driver.summaries.load(Ordering::SeqCst), 2);
     assert!(driver.sent.lock().unwrap().is_empty());
     let projected = manual_compaction::projected(&fed.session, "main").await;
-    assert!(projected.contains(&reply));
+    assert_eq!(projected, expected);
     agent.close().await.unwrap();
 }
 
@@ -1973,5 +1929,147 @@ async fn a_connection_failure_before_the_second_pass_discards_the_first_draft() 
     let projected = manual_compaction::projected(&fed.session, "main").await;
     let text = serde_json::to_string(&projected).unwrap();
     assert!(text.contains(&original) && text.contains(&latest));
+    agent.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct BodyLimit {
+    reject_all_summaries: bool,
+    summaries: std::sync::Mutex<Vec<String>>,
+    conversations: std::sync::Mutex<Vec<String>>,
+}
+
+impl ModelDriver for BodyLimit {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            let body = serde_json::to_string(&request).unwrap();
+            if !summarizer(&request) {
+                assert!(body.len() <= 70_000);
+                self.conversations.lock().unwrap().push(body);
+                return Ok(stream("done", usage(1.)));
+            }
+            let oversized = body.len() > 70_000;
+            let has_rule = body.contains("only staging");
+            self.summaries.lock().unwrap().push(body);
+            if self.reject_all_summaries || oversized {
+                let status = self.reject_all_summaries.then_some(413);
+                return Err(HostError::Failed {
+                    message: "body rejected".into(),
+                    kind: if status.is_some() {
+                        HostErrorKind::Http { status, code: None }
+                    } else {
+                        HostErrorKind::RequestTooLarge
+                    },
+                    budget: None,
+                    model: Some(Box::new(ModelFailureFacts {
+                        kind: ModelFailureKind::InvalidRequest,
+                        status,
+                        http_rejection: status.is_some(),
+                        ..ModelFailureFacts::unknown(None)
+                    })),
+                    presentation: None,
+                });
+            }
+            let summary = if has_rule {
+                super::product_summary::COMPLETE.replace("摘要", "only staging")
+            } else {
+                super::product_summary::COMPLETE.into()
+            };
+            Ok(stream(&summary, usage(1.)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_local_body_limit_splits_the_summary_before_resuming_the_conversation() {
+    let driver = Arc::new(BodyLimit::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(BigSystem(5_000)),
+        128_000,
+        4_096,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let input = format!("{}only staging{}", "a".repeat(247_000), "b".repeat(247_000));
+    let turn = fed.feed(input).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    {
+        let calls = driver.summaries.lock().unwrap();
+        assert!(
+            (490_000..500_000).contains(&calls[0].len()),
+            "{}",
+            calls[0].len()
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|b| b.len() <= 70_000 && b.contains("only staging"))
+        );
+        assert!(calls.iter().filter(|b| b.len() > 70_000).count() <= 8);
+        let sent = driver.conversations.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("only staging") && !sent[0].contains("no summary"));
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_http_413_responses_exhaust_smaller_chunks_before_fallback() {
+    let driver = Arc::new(BodyLimit {
+        reject_all_summaries: true,
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(BigSystem(5_000)),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed("x".repeat(94_000)).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let (name, diagnostics) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome:
+                    ContextCompactionResult::Completed {
+                        strategy,
+                        diagnostics,
+                        ..
+                    },
+                ..
+            }) => Some((strategy, diagnostics)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(name, "fallback");
+    let error = diagnostics.strategy.details["summaryError"]
+        .as_str()
+        .unwrap();
+    assert!(error.contains("minimum chunk size"), "{error}");
+    {
+        let calls = driver.summaries.lock().unwrap();
+        assert_eq!(calls.len() as u64, diagnostics.model_call_count);
+        assert!((2..=8).contains(&calls.len()));
+        assert!(calls.windows(2).all(|pair| pair[1].len() < pair[0].len()));
+        let sent = driver.conversations.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("no summary"));
+    }
     agent.close().await.unwrap();
 }
