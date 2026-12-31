@@ -14,6 +14,8 @@ pub(super) enum ConfigDelivery {
     Changed,
 }
 
+pub(super) type Request = (v2::ResumeSessionRequest, Option<String>);
+
 pub(super) struct Pending {
     pub(super) token: u64,
     reply: Responder,
@@ -21,6 +23,7 @@ pub(super) struct Pending {
     stop: CancellationToken,
     pub(super) held: Held,
     replay: bool,
+    changing_prompt: bool,
 }
 
 enum Phase {
@@ -802,7 +805,7 @@ fn matches_current_state(last: &v2::StateUpdate, current: &v2::StateUpdate) -> b
     }
 }
 
-fn default_changed(method: &str, params: &Value) -> bool {
+pub(super) fn default_changed(method: &str, params: &Value) -> bool {
     let event = notice_event(method, params);
     params["branchId"] == ROOT_BRANCH_ID && event["type"] == "branch" && event["name"] == "default"
 }
@@ -1318,6 +1321,34 @@ async fn branch_config(
     step(Config::read(rpc, id, branch, model)).await
 }
 
+async fn configure(
+    rpc: &Rpc,
+    id: &str,
+    branch: &str,
+    attached: &Attached,
+    options: Vec<v2::InitialSessionConfigOption>,
+) -> Result<Config, Error> {
+    let mut config = branch_config(rpc, id, branch, Some(attached)).await?;
+    for option in options {
+        if let Some(value) = option.value.as_id() {
+            match step(
+                config
+                    .clone()
+                    .set(rpc, id, branch, &option.config_id.0, &value.0, true),
+            )
+            .await
+            {
+                Ok(updated) => config = updated.config,
+                Err(error)
+                    if error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                        && error.data.is_none() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(config)
+}
+
 async fn refresh_config(
     rpc: &Rpc,
     id: &str,
@@ -1427,6 +1458,7 @@ async fn prepare(
     id: &str,
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
+    prompt: Option<String>,
     active: Option<ActiveResume>,
     mut receipts: prompts::State,
     goals: bool,
@@ -1437,12 +1469,14 @@ async fn prepare(
     let attached = match step(attach_session(rpc, id, Some(cwd.clone()), None)).await {
         Ok(attached) => attached,
         Err(error)
-            if error.data.as_ref().is_some_and(|data| {
-                matches!(
-                    data["nativeAppError"].as_str(),
-                    Some("provider_route_unavailable" | "provider_route_disabled")
-                )
-            }) && rpc.supports("session.model.update.requireExpiredRoute")
+            if prompt.is_none()
+                && error.data.as_ref().is_some_and(|data| {
+                    matches!(
+                        data["nativeAppError"].as_str(),
+                        Some("provider_route_unavailable" | "provider_route_disabled")
+                    )
+                })
+                && rpc.supports("session.model.update.requireExpiredRoute")
                 && rpc.supports("session.model.get") =>
         {
             let Some(model) = args
@@ -1465,6 +1499,14 @@ async fn prepare(
         }
         Err(error) => return Err(error),
     };
+    let change = step(system_prompt::Change::prepare(
+        rpc,
+        id,
+        &attached,
+        prompt,
+        reads.generation,
+    ))
+    .await?;
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
     let active_match = active.filter(|entry| entry.branch == branch);
@@ -1493,7 +1535,7 @@ async fn prepare(
             .await?;
     }
     let configuring = !args.config_options.is_empty();
-    if live && !configuring {
+    if live && !configuring && change.is_none() {
         if active_tool_live {
             read_open_live(rpc, id, Some(branch), Some(&tree), active_questions, reads).await?;
         }
@@ -1508,23 +1550,9 @@ async fn prepare(
             goal,
         }));
     }
-    let mut config = branch_config(rpc, id, branch, Some(&attached)).await?;
-    for option in args.config_options {
-        if let Some(value) = option.value.as_id() {
-            match step(
-                config
-                    .clone()
-                    .set(rpc, id, branch, &option.config_id.0, &value.0, true),
-            )
-            .await
-            {
-                Ok(updated) => config = updated.config,
-                Err(error)
-                    if error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS
-                        && error.data.is_none() => {}
-                Err(error) => return Err(error),
-            }
-        }
+    let mut config = configure(rpc, id, branch, &attached, args.config_options).await?;
+    if let Some(change) = change {
+        change.apply(rpc, None).await?;
     }
     if live {
         let cut = refresh_config(rpc, id, branch, &mut config, None).await?;
@@ -3008,7 +3036,7 @@ impl Gateway {
 
     pub(super) fn resume_v2(
         &mut self,
-        mut args: v2::ResumeSessionRequest,
+        (mut args, prompt): Request,
         reply: Responder,
     ) -> Result<(), Error> {
         let id = args.session_id.to_string();
@@ -3017,7 +3045,6 @@ impl Gateway {
             return reply.respond_with_error(error);
         }
         if !matches!(args.replay_from, None | Some(v2::ReplayFrom::Start(_)))
-            || args.system_prompt.is_some()
             || !args.config_options.is_empty() && !self.options_supported()
             || args.config_options.iter().any(|item| {
                 !ids.insert(&item.config_id)
@@ -3027,6 +3054,7 @@ impl Gateway {
         {
             return reply.respond_with_error(Error::invalid_params());
         }
+        let changing_prompt = prompt.is_some();
         if let Some(close) = self.closing.get_mut(&id) {
             if close.method == "session.delete" {
                 return reply.respond_with_error(self.missing(id));
@@ -3035,11 +3063,12 @@ impl Gateway {
                 return reply.respond_with_error(Error::invalid_request());
             }
             let deadline = self.close_deadline(&id);
-            self.closing.get_mut(&id).unwrap().queued = Some((args, reply, deadline));
+            self.closing.get_mut(&id).unwrap().queued = Some(((args, prompt), reply, deadline));
             return Ok(());
         }
         if let Some(pending) = self.resumes.get(&id) {
             return reply.respond_with_error(match pending.phase {
+                Phase::Preparing(_) if changing_prompt || pending.changing_prompt => busy(),
                 Phase::Preparing(_) => Error::invalid_request(),
                 Phase::Cleaning(_) => busy(),
             });
@@ -3053,6 +3082,7 @@ impl Gateway {
         }
         let servers = match crate::mcp::v2_servers(
             std::mem::take(&mut args.mcp_servers),
+            changing_prompt,
             self.rpc.supports("mcp.temporary.stdio"),
         ) {
             Ok(servers) => servers,
@@ -3075,6 +3105,7 @@ impl Gateway {
                 stop: stop.clone(),
                 held: Held::default(),
                 replay: args.replay_from.is_some(),
+                changing_prompt,
             },
         );
         let rpc = self.rpc.clone();
@@ -3115,7 +3146,7 @@ impl Gateway {
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
                     let ready = prepare(
-                        &rpc, &id, args, replay, active, receipts, goals, turn_ids, &reads,
+                        &rpc, &id, args, replay, prompt, active, receipts, goals, turn_ids, &reads,
                     ).await?;
                     step(staged.ensure(&id)).await?;
                     Ok(ready)
@@ -3759,7 +3790,7 @@ impl Gateway {
         self.drive_prompts_v2(id)
     }
 
-    pub(super) fn fork_v2(&mut self, raw: Value, reply: Responder) -> Result<(), Error> {
+    pub(super) fn fork_v2(&mut self, rpc: Rpc, raw: Value, reply: Responder) -> Result<(), Error> {
         if raw.get("cursorId").is_some_and(|value| !value.is_null()) {
             return reply.respond_with_error(Error::invalid_params());
         }
@@ -3768,7 +3799,11 @@ impl Gateway {
             Err(error) => return reply.respond_with_error(error),
         };
         if self.is_child_session(args.session_id.0.as_ref()) {
-            return reply.respond_with_error(Error::invalid_params());
+            return reply.respond_with_error(if args.system_prompt.is_some() {
+                Error::new(-32602, system_prompt::CHILD)
+            } else {
+                Error::invalid_params()
+            });
         }
         let fork_turn =
             match crate::lody::fork_turn_v2(args.meta.as_ref(), self.declarations.fork_at_turn) {
@@ -3779,8 +3814,11 @@ impl Gateway {
         if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
             return reply.respond_with_error(error);
         }
-        if args.system_prompt.is_some()
-            || !args.config_options.is_empty() && !self.options_supported()
+        let prompt = match system_prompt::v2(&rpc, args.system_prompt) {
+            Ok(prompt) => prompt,
+            Err(error) => return reply.respond_with_error(error),
+        };
+        if !args.config_options.is_empty() && !self.options_supported()
             || args.config_options.iter().any(|item| {
                 !ids.insert(&item.config_id)
                     || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
@@ -3791,7 +3829,8 @@ impl Gateway {
         }
         let servers = match crate::mcp::v2_servers(
             args.mcp_servers,
-            self.rpc.supports("mcp.temporary.stdio"),
+            prompt.is_some(),
+            rpc.supports("mcp.temporary.stdio"),
         ) {
             Ok(servers) => servers,
             Err(error) => return reply.respond_with_error(error),
@@ -3811,15 +3850,14 @@ impl Gateway {
             }
         }
         self.creating += 1;
-        let rpc = self.rpc.clone();
         let admission = self.provider_route_admission.clone();
         let mcp = self.mcp.clone();
         let turn_ids = self.declarations.fork_at_turn;
         let source = args.session_id.to_string();
-        let viewed = self.fork_branch(&source);
+        let viewed = self.fork_branch(&rpc, &source);
         let path = args.cwd.into_inner();
         let options = args.config_options;
-        self.spawn(async move {
+        self.spawn_generation(rpc.generation(), async move {
             let mut created_id = None;
             let result = async {
                 let cwd = canonical(&path).await?;
@@ -3839,14 +3877,23 @@ impl Gateway {
                 };
                 let listed: Vec<SessionInfo> = rpc.typed(method, args).await?;
                 let Some(found) = listed.into_iter().find(|s| s.session_id == source) else {
+                    #[cfg(feature = "testing")]
+                    crate::lookup_gate::pause(&format!("fork:{source}")).await;
                     return Err(v2::Error::session_not_found(source).into());
                 };
                 if found.cwd != cwd {
                     return Err(Error::invalid_params());
                 }
-                let (created, _route_admission) =
-                    fork::create(&rpc, found, viewed, fork_turn.as_deref(), None, admission)
-                        .await?;
+                let (created, _route_admission) = fork::create(
+                    &rpc,
+                    found,
+                    viewed,
+                    fork_turn.as_deref(),
+                    None,
+                    admission,
+                    prompt,
+                )
+                .await?;
                 let id = created.session_id;
                 created_id = Some(id.clone());
                 let attached = attach_session(&rpc, &id, None, None).await?;
@@ -3857,28 +3904,7 @@ impl Gateway {
                         None
                     };
                     let branch = default_branch(tree.as_ref(), &attached).to_owned();
-                    let mut config = branch_config(&rpc, &id, &branch, Some(&attached)).await?;
-                    for option in options {
-                        if let Some(value) = option.value.as_id() {
-                            match step(config.clone().set(
-                                &rpc,
-                                &id,
-                                &branch,
-                                &option.config_id.0,
-                                &value.0,
-                                true,
-                            ))
-                            .await
-                            {
-                                Ok(updated) => config = updated.config,
-                                Err(error)
-                                    if error.code
-                                        == agent_client_protocol::ErrorCode::INVALID_PARAMS
-                                        && error.data.is_none() => {}
-                                Err(error) => return Err(error),
-                            }
-                        }
-                    }
+                    let mut config = configure(&rpc, &id, &branch, &attached, options).await?;
                     let cut =
                         if rpc.supports("session.model.get") || rpc.supports("session.branches") {
                             refresh_config(&rpc, &id, &branch, &mut config, None).await?

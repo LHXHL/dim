@@ -2,7 +2,7 @@ use crate::{
     RunningServer,
     agents::session_tree::{default_line, ended_head},
     agents::{AgentIndex, LaunchStart, validate_launch_id},
-    connection::{ConnectionHub, RpcService},
+    connection::{Connection, ConnectionHub, RpcService},
     protocol::{
         ModelPreferenceUpdate, PROTOCOL_VERSION, SessionExport, SessionExportResult, SessionImport,
         SessionImportResult, SessionOrigin, agent_unknown, session_cwd,
@@ -39,7 +39,7 @@ pub async fn export_session(
     params: SessionExport,
 ) -> std::result::Result<SessionExportResult, RpcError> {
     let rpc = server_rpc(server)?;
-    rpc_export(&rpc, params).await
+    rpc_export(&rpc, None, params).await
 }
 
 pub async fn import_session(
@@ -60,6 +60,7 @@ fn server_rpc(server: &RunningServer) -> Result<Arc<RpcService>, RpcError> {
 
 pub(crate) async fn rpc_export(
     rpc: &RpcService,
+    connection: Option<&Connection>,
     params: SessionExport,
 ) -> Result<SessionExportResult, RpcError> {
     if params.session_id.is_empty() {
@@ -67,6 +68,14 @@ pub(crate) async fn rpc_export(
     }
     if params.branch_id.as_deref().is_some_and(str::is_empty) {
         return Err(RpcError::invalid("branchId must not be empty"));
+    }
+    let version = rpc
+        .index
+        .resolved_version_of(&params.session_id)
+        .await?
+        .ok_or_else(RpcError::closed)?;
+    if let Some(connection) = connection {
+        connection.authorize_recorded_version(rpc, &params.session_id, Some(version))?;
     }
     if let Some(reason) = rpc.index.unavailable_session(&params.session_id) {
         return Err(RpcError::from(AgentError::Storage(reason)));

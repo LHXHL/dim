@@ -8,6 +8,8 @@ mod output_order;
 mod questions;
 #[path = "resume/subagents.rs"]
 mod subagents;
+#[path = "resume/system_prompt.rs"]
+mod system_prompt;
 
 fn replay() -> Value {
     json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}})

@@ -1128,6 +1128,8 @@ pub struct Fork {
     pub at: u64,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_config: Option<dim_agent_types::SessionConfigExpectation>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub append_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

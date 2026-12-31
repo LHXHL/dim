@@ -678,6 +678,7 @@ mod fork_branch_tests {
                 &[("main".into(), 0), ("child".into(), 2)],
                 &ForkFacts::default(),
                 &config,
+                false,
             )
             .await
             .unwrap();
@@ -834,7 +835,7 @@ mod fork_branch_tests {
         let config = serde_json::to_string(&SessionConfig::default()).unwrap();
         fixture
             .store
-            .fork_branch_session("source", "fork", &segments, &facts, &config)
+            .fork_branch_session("source", "fork", &segments, &facts, &config, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1148,7 +1149,7 @@ mod fork_branch_tests {
         let config = serde_json::to_string(&SessionConfig::default()).unwrap();
         fixture
             .store
-            .fork_branch_session("source", "fork", &segments, &facts, &config)
+            .fork_branch_session("source", "fork", &segments, &facts, &config, false)
             .await
             .unwrap();
 
@@ -1290,7 +1291,7 @@ mod fork_branch_tests {
             .unwrap();
         let late = fixture
             .store
-            .fork_branch_session("source", "late_failure", &segments, &facts, &config)
+            .fork_branch_session("source", "late_failure", &segments, &facts, &config, false)
             .await
             .unwrap_err();
         assert!(
@@ -1318,7 +1319,7 @@ mod fork_branch_tests {
             .unwrap();
         fixture
             .store
-            .fork_branch_session("source", "late_failure", &segments, &facts, &config)
+            .fork_branch_session("source", "late_failure", &segments, &facts, &config, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1339,6 +1340,7 @@ mod fork_branch_tests {
                 &[("child".to_owned(), 4)],
                 &ForkFacts::default(),
                 &config,
+                false,
             )
             .await;
         assert!(failed.is_err(), "a chain without its root is refused");
@@ -1500,7 +1502,7 @@ mod fork_branch_tests {
         let config = serde_json::to_string(&SessionConfig::default()).unwrap();
         fixture
             .store
-            .fork_branch_session("source", "fork", &segments, &facts, &config)
+            .fork_branch_session("source", "fork", &segments, &facts, &config, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1670,6 +1672,7 @@ mod fork_branch_tests {
                 &[("main".into(), 2), ("child".into(), 1)],
                 &ForkFacts::default(),
                 &config,
+                false,
             )
             .await
             .unwrap();

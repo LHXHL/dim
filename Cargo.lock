@@ -1146,6 +1146,7 @@ dependencies = [
  "dim-agent-types",
  "dim-client",
  "futures-util",
+ "http",
  "rutis",
  "serde",
  "serde_json",

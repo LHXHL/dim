@@ -16,7 +16,23 @@ mod peer;
 pub(super) use peer::Peer;
 
 impl Peer {
-    async fn error(&mut self, method: &str, params: Value, code: i32) -> Value {
+    pub(super) async fn reject_setup(
+        &mut self,
+        method: &str,
+        params: Value,
+        wrong_attachment: bool,
+    ) {
+        self.updates.clear();
+        let code = if wrong_attachment { -32001 } else { -32602 };
+        let data = self.error(method, params, code).await;
+        if wrong_attachment {
+            assert_eq!(data["nativeAppError"], "session_invalid_input");
+        }
+        assert!(data.get("sessionId").is_none(), "{data}");
+        assert!(self.updates.is_empty(), "{:?}", self.updates);
+    }
+
+    pub(super) async fn error(&mut self, method: &str, params: Value, code: i32) -> Value {
         let id = self.send(method, params).await;
         let frame = self.reply(id).await;
         assert_eq!(frame["error"]["code"], code, "{method}: {frame}");
@@ -137,14 +153,14 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut peer = Peer::connect(&server).await;
     let init = peer.initialize().await;
     let capabilities = &init["capabilities"]["session"];
-    for feature in ["title", "delete", "options", "fork"] {
+    for feature in ["title", "delete", "options", "fork", "systemPrompt"] {
         assert_eq!(capabilities[feature], json!({}), "{init}");
     }
     assert_eq!(
         capabilities["prompt"],
         json!({"image":{},"embeddedContext":{}})
     );
-    for absent in ["resume", "systemPrompt", "additionalDirectories"] {
+    for absent in ["resume", "additionalDirectories"] {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
