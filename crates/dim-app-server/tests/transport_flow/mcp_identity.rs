@@ -1152,6 +1152,18 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
             .await,
     );
 
+    let directory = client
+        .rpc("session.branches", json!({"sessionId":id}))
+        .await;
+    assert_ok(&directory);
+    let ended = directory["result"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["branchId"] == child)
+        .unwrap();
+    let cursor = json!({"sessionId":id,"branchId":child,"after":0,"through":ended["head"]});
+
     drop(client);
     drop(session);
     drop(agent);
@@ -1165,6 +1177,9 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
     )
     .await;
     let mut client = Client::new_version(&server, false, 3).await;
+    let stored = client.rpc("session.history.static", cursor).await;
+    assert_ok(&stored);
+    assert!(agent.get_session(&id).is_none());
     assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
     let child_history = client
         .rpc(
@@ -1174,6 +1189,10 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
         .await;
     assert_ok(&child_history);
     let child_events = child_history["result"]["events"].as_array().unwrap();
+    assert_eq!(
+        stored["result"]["events"],
+        child_history["result"]["events"]
+    );
     let child_use = tool_uses(child_events)[0].clone();
     assert_eq!(
         child_use["data"]["call"]["mcp"],

@@ -309,7 +309,11 @@ impl RpcService {
                                 .session_method(&rpc, method, params, site, progress)
                                 .await
                             {
-                                Ok((accepted, usage)) => {
+                                Ok(SessionAnswer::Stored(value)) => {
+                                    let reply = Outbound::result(id, Ok(Reply::Contributed(value)));
+                                    let _ = this.sender.send(reply, false);
+                                }
+                                Ok(SessionAnswer::Accepted(accepted, usage)) => {
                                     this.answer(id, guard, accepted, sink).await;
                                     drop(usage);
                                 }
@@ -450,6 +454,7 @@ impl RpcService {
             Call::Attach(_)
             | Call::SessionMethods(_)
             | Call::History(_)
+            | Call::HistoryStatic(_)
             | Call::HistoryDisplay(..)
             | Call::HistoryDetail(_)
             | Call::Export(_) => error.for_failed_read(),
@@ -918,6 +923,10 @@ impl RpcService {
             }
             Call::Submit(params) => connection.submit(self, params).await,
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
+            Call::HistoryStatic(params) => {
+                let read = connection.static_history(self, params);
+                connection.static_read(self, read).await
+            }
             Call::History(params) => {
                 connection
                     .history(

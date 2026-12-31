@@ -4,13 +4,14 @@ use crate::connection::tree_protocol as wire;
 use crate::mcp::identity::ToolIdentities;
 use dim_agent_capabilities::agent_loop::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
-    input_replacements,
+    history_replacements, input_replacements,
 };
 use dim_agent_capabilities::file_storage::images::RequestImageBudget;
 use dim_agent_capabilities::host::{InputFileError, SessionFiles, cancelled_on};
 use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::{
-    TimelineTree, lock_default, read::submission as session_submission,
+    TimelineTree, lock_default,
+    read::{HistorySource, submission as session_submission},
 };
 use dim_agent_runtime::{
     AgentError, BranchOptions, Line, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
@@ -760,9 +761,81 @@ impl Connection {
         }))
     }
 
-    fn history_read<'a>(&self, tree: &'a TimelineTree, line: Option<&'a Line>) -> HistoryRead<'a> {
+    pub(super) async fn static_history(
+        &self,
+        rpc: &RpcService,
+        params: StaticHistory,
+    ) -> Result<Reply, RpcError> {
+        let limit = params.limit.unwrap_or(HISTORY_PAGE_LIMIT);
+        let id = &params.session_id;
+        rpc.authorize_stored_version(self, id).await?;
+        let held = rpc.index.read_session(id).await?;
+        let (path, branch_id, after, through) =
+            match (params.branch_id, params.after, params.through) {
+                (None, None, None) => {
+                    let path = held.history_path().await?;
+                    let first = &path.chain[0];
+                    let (branch, through) = (first.branch_id.clone(), first.through);
+                    (Some(path), branch, 0, through)
+                }
+                (Some(branch), Some(after), Some(through))
+                    if !branch.is_empty() && after <= through =>
+                {
+                    (None, branch, after, through)
+                }
+                _ => {
+                    return Err(RpcError::invalid(
+                        "Expected branchId, after and through together with after <= through",
+                    ));
+                }
+            };
+        let tree;
+        let stored;
+        let (source, head) = if let Some(session) = &held.session {
+            tree = session.session_service::<TimelineTree>()?;
+            (
+                HistorySource::Live(&tree),
+                tree.line(branch_id.clone())?.head,
+            )
+        } else {
+            let store = rpc.index.session_store().ok_or_else(RpcError::closed)?;
+            stored = dim_agent_capabilities::timeline_tree::read::stored_history(
+                rpc.ctx.clone(),
+                TimelineKey {
+                    session_id: id.clone(),
+                    branch_id: branch_id.clone(),
+                },
+                store.timeline_store(),
+            )
+            .await?;
+            (HistorySource::Stored(&stored), stored.sequence())
+        };
+        if through > head {
+            return Err(RpcError::invalid(
+                "History endpoint exceeds published position",
+            ));
+        }
+        let projection = if params.display {
+            HistoryProjection::Display
+        } else {
+            HistoryProjection::Native
+        };
+        let read = self.history_read(source, None);
+        let page = forward_page(&read, &branch_id, after, limit, through, projection).await?;
+        Ok(Reply::HistoryStatic {
+            path,
+            branch_id,
+            page,
+        })
+    }
+
+    fn history_read<'a>(
+        &self,
+        source: HistorySource<'a>,
+        line: Option<&'a Line>,
+    ) -> HistoryRead<'a> {
         HistoryRead {
-            tree,
+            source,
             line,
             version: self.protocol_version(),
             mcp_identity: self.mcp_identity(),
@@ -909,7 +982,7 @@ impl Connection {
                 None => Some(self.line(&session, branch)?),
             },
         };
-        let read = self.history_read(&tree, open.as_ref());
+        let read = self.history_read(HistorySource::Live(&tree), open.as_ref());
         if window {
             let turn = if params.latest_turn {
                 turn_window(&tree, branch, through).await?
@@ -934,7 +1007,7 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
-                    let ended = self.history_read(&tree, None);
+                    let ended = self.history_read(HistorySource::Live(&tree), None);
                     if transcript {
                         display_transcript(&ended, branch, before, limit, through, entries).await
                     } else if tail {
@@ -966,7 +1039,7 @@ impl Connection {
                     .is_some_and(|data| data.app_error == "branch_ended") =>
             {
                 forward_page(
-                    &self.history_read(&tree, None),
+                    &self.history_read(HistorySource::Live(&tree), None),
                     branch,
                     after,
                     limit,
@@ -1114,7 +1187,7 @@ impl Connection {
         let tree = session
             .session_service::<TimelineTree>()
             .map_err(keys_error)?;
-        let read = self.history_read(&tree, line.as_ref());
+        let read = self.history_read(HistorySource::Live(&tree), line.as_ref());
         let entries = match scan_keys(&read, branch, through).await {
             Err(error)
                 if line.is_some()
@@ -1123,7 +1196,12 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
             {
-                scan_keys(&self.history_read(&tree, None), branch, through).await?
+                scan_keys(
+                    &self.history_read(HistorySource::Live(&tree), None),
+                    branch,
+                    through,
+                )
+                .await?
             }
             other => other?,
         };
@@ -1697,7 +1775,7 @@ async fn turn_window(
 }
 
 struct HistoryRead<'a> {
-    tree: &'a TimelineTree,
+    source: HistorySource<'a>,
     line: Option<&'a Line>,
     version: u32,
     mcp_identity: bool,
@@ -1714,14 +1792,14 @@ impl HistoryRead<'_> {
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self.line {
             Some(line) => line.query(query).await,
-            None => self.tree.read(branch.to_owned(), query).await,
+            None => self.source.read(branch, query).await,
         }
     }
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self.line {
             Some(line) => line.batch_end(sequence).await,
-            None => self.tree.batch_end(branch.to_owned(), sequence).await,
+            None => self.source.batch_end(branch, sequence).await,
         }
     }
 }
@@ -2564,7 +2642,7 @@ async fn history_items(
         let sequence = event.sequence;
         let replacement = if read.version >= 3 && matches!(event.kind, EventKind::InputDeleted(_)) {
             if !links.contains_key(&sequence) {
-                links = input_replacements(read.tree, branch, sequence)
+                links = history_replacements(read.source, branch, sequence)
                     .await
                     .map_err(history_error)?;
             }

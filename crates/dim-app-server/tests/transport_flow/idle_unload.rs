@@ -756,8 +756,25 @@ async fn a_refused_unload_leaves_a_streaming_response_intact() {
     passes(&sessions, &agent).await;
     passes(&sessions, &agent).await;
     assert!(!session.is_unloading());
+    let first = client
+        .rpc("session.history.static", json!({"sessionId":id,"limit":1}))
+        .await;
+    assert_ok(&first);
+    let cut = first["result"]["through"].as_u64().unwrap();
+    assert_eq!(cut, session.sequence("main").unwrap());
+    let next = first["result"]["nextAfter"].as_u64().unwrap();
+    assert!(next < cut);
     release.notify_one();
     let through = sessions.idle(&at(&id)).await;
+    assert!(through > cut);
+    let page = json!({"sessionId":id,"branchId":"main","after":next,"through":cut});
+    let actual = client.rpc("session.history.static", page.clone()).await;
+    let expected = client.rpc("session.history", page).await;
+    assert_ok(&actual);
+    assert_ok(&expected);
+    assert_eq!(actual["result"]["events"], expected["result"]["events"]);
+    assert_eq!(actual["result"]["nextAfter"], cut);
+    assert_eq!(actual["result"]["done"], true);
     let events = branch_events(&session, "main", ..=through).await.unwrap();
     let turn: Vec<_> = events
         .iter()
