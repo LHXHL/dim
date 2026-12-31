@@ -18,7 +18,19 @@ impl Drop for DefaultPublication {
     }
 }
 
+pub(super) struct StoredTree<'a> {
+    pub(super) store: &'a dyn TimelineStore,
+    pub(super) session_id: &'a str,
+}
+
 impl TimelineTree {
+    fn stored(&self) -> StoredTree<'_> {
+        StoredTree {
+            store: self.store.as_ref(),
+            session_id: &self.session_id,
+        }
+    }
+
     pub(super) fn create_failed(
         info: &TimelineInfo,
         error: &AgentError,
@@ -200,7 +212,7 @@ impl TimelineTree {
         let reply = self
             .store
             .query(
-                &self.stored_scope(ROOT_BRANCH_ID, 1, head),
+                &self.stored().scope(ROOT_BRANCH_ID, 1, head),
                 &QuerySpec {
                     filter: Some(QueryFilter::In {
                         value: QueryOperand::Field {
@@ -261,6 +273,9 @@ impl TimelineTree {
             end_event: Some(end_event),
         })
     }
+}
+
+impl StoredTree<'_> {
     pub(super) async fn child_terminal(
         &self,
         parent: &str,
@@ -270,7 +285,7 @@ impl TimelineTree {
         let reply = self
             .store
             .query(
-                &self.stored_scope(parent, 1, head),
+                &self.scope(parent, 1, head),
                 &QuerySpec {
                     filter: Some(QueryFilter::And {
                         conditions: vec![
@@ -326,7 +341,7 @@ impl TimelineTree {
         }))
     }
 
-    pub(super) fn stored_scope(
+    pub(super) fn scope(
         &self,
         branch: &str,
         from: u64,
@@ -334,7 +349,7 @@ impl TimelineTree {
     ) -> dim_agent_runtime::TimelineReadScope {
         dim_agent_runtime::TimelineReadScope {
             key: TimelineKey {
-                session_id: self.session_id.clone(),
+                session_id: self.session_id.to_owned(),
                 branch_id: branch.into(),
             },
             through,
@@ -347,6 +362,9 @@ impl TimelineTree {
             }],
         }
     }
+}
+
+impl TimelineTree {
     pub(super) fn stored_descendants(
         id: &str,
         stored: &BTreeMap<String, StoredBranch>,
@@ -380,7 +398,8 @@ impl TimelineTree {
                 .clone()
                 .expect("a stored descendant has a parent");
             let ended = matches!(
-                self.child_terminal(&parent, &id, stored[&parent].sequence)
+                self.stored()
+                    .child_terminal(&parent, &id, stored[&parent].sequence)
                     .await?,
                 Some(ChildTerminal::Ended(_))
             );
@@ -479,8 +498,11 @@ impl TimelineTree {
             }
         }
     }
+}
+
+impl StoredTree<'_> {
     pub(super) async fn created(&self, branch: &str, head: u64) -> Result<bool> {
-        let scope = self.stored_scope(branch, 1, head);
+        let scope = self.scope(branch, 1, head);
         let reply = self
             .store
             .query(
@@ -556,6 +578,9 @@ impl TimelineTree {
         };
         Ok(exists)
     }
+}
+
+impl TimelineTree {
     pub(super) fn new(
         factory: Arc<TimelineFactory>,
         store: Arc<dyn TimelineStore>,
@@ -888,7 +913,7 @@ impl TimelineTree {
             .checked_sub(after)
             .and_then(NonZeroU64::new)
             .expect("a page keeps one fact");
-        let scope = self.stored_scope(id, after + 1, end);
+        let scope = self.stored().scope(id, after + 1, end);
         let reply = self
             .store
             .query(
@@ -939,7 +964,7 @@ impl TimelineTree {
                 "future timeline sequence {through}"
             )));
         }
-        let mut scope = self.stored_scope(id, 1, through);
+        let mut scope = self.stored().scope(id, 1, through);
         if query.scope == TimelineQueryScope::Chain {
             let state = self.state.lock().unwrap();
             let mut info = &state.ended.get(id).expect("the line ended").info;
@@ -949,7 +974,7 @@ impl TimelineTree {
                     .branch_point
                     .expect("a child records its inherited cut");
                 if cut > 0 {
-                    ancestors.extend(self.stored_scope(parent, 1, cut).segments);
+                    ancestors.extend(self.stored().scope(parent, 1, cut).segments);
                 }
                 info = state
                     .nodes
@@ -1005,7 +1030,7 @@ impl TimelineTree {
         if through <= from {
             return Ok(false);
         }
-        let scope = self.stored_scope(id, from + 1, through);
+        let scope = self.stored().scope(id, from + 1, through);
         let reply = self
             .store
             .query(
@@ -1063,7 +1088,7 @@ impl TimelineTree {
             if self.info(&line).is_none() || (skip_root && line == ROOT_BRANCH_ID) {
                 continue;
             }
-            let scope = self.stored_scope(&line, 1, through);
+            let scope = self.stored().scope(&line, 1, through);
             let reply = self
                 .store
                 .query(
@@ -1144,6 +1169,9 @@ impl TimelineTree {
             .get(id)
             .map(|node| node.turn_end.subscribe())
     }
+}
+
+impl StoredTree<'_> {
     pub(super) async fn lifecycle(
         &self,
         branch: &str,
@@ -1152,7 +1180,7 @@ impl TimelineTree {
         let result = self
             .store
             .query(
-                &self.stored_scope(branch, 1, head),
+                &self.scope(branch, 1, head),
                 &QuerySpec {
                     filter: Some(QueryFilter::In {
                         value: QueryOperand::Field {
@@ -1195,12 +1223,15 @@ impl TimelineTree {
         }
         Ok((opening, ending))
     }
+}
+
+impl TimelineTree {
     pub(super) async fn own_end(
         &self,
         branch: &str,
         head: u64,
     ) -> Result<Option<(u64, BranchEndData)>> {
-        let scope = self.stored_scope(branch, 1, head);
+        let scope = self.stored().scope(branch, 1, head);
         let reply = self
             .store
             .query(
@@ -1243,13 +1274,16 @@ impl TimelineTree {
             )
         }))
     }
+}
+
+impl StoredTree<'_> {
     pub(super) async fn creation_source(
         &self,
         parent: &str,
         child: &str,
         anchor: u64,
     ) -> Result<Option<BranchSource>> {
-        let scope = self.stored_scope(parent, anchor, anchor);
+        let scope = self.scope(parent, anchor, anchor);
         let reply = self
             .store
             .query(
@@ -1295,11 +1329,14 @@ impl TimelineTree {
                 .expect("branch source follows its event contract")
         }))
     }
+}
+
+impl TimelineTree {
     pub(super) async fn recorded_title(&self, parent: &str, at: u64) -> Result<String> {
         let reply = self
             .store
             .query(
-                &self.stored_scope(parent, at, at),
+                &self.stored().scope(parent, at, at),
                 &QuerySpec {
                     filter: None,
                     select: QuerySelect::Fields {
@@ -2070,7 +2107,7 @@ impl TimelineTree {
                     .await?;
                 (reply.result, reply.next)
             } else {
-                let scope = self.stored_scope(line, 1, child_head);
+                let scope = self.stored().scope(line, 1, child_head);
                 let reply = self.store.query(&scope, &spec, Some(&page)).await?;
                 (reply.result, reply.next)
             };
@@ -2539,7 +2576,7 @@ impl TimelineTree {
         child: &str,
         anchor: u64,
     ) -> Result<Option<RecordedCreation>> {
-        let scope = self.stored_scope(parent, anchor, anchor);
+        let scope = self.stored().scope(parent, anchor, anchor);
         creation_at(self.store.as_ref(), scope, child).await
     }
 
@@ -2888,10 +2925,13 @@ impl TimelineTree {
             reporter.report();
         }
     }
+}
+
+impl StoredTree<'_> {
     pub(super) async fn recorded_default(
         &self,
         branches: &[StoredBranch],
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, Option<String>)>> {
         let root = branches
             .iter()
             .find(|branch| branch.info.id == ROOT_BRANCH_ID)
@@ -2899,7 +2939,7 @@ impl TimelineTree {
         let reply = self
             .store
             .query(
-                &self.stored_scope(ROOT_BRANCH_ID, 1, root.sequence),
+                &self.scope(ROOT_BRANCH_ID, 1, root.sequence),
                 &QuerySpec {
                     filter: Some(QueryFilter::In {
                         value: QueryOperand::Field {
@@ -2939,14 +2979,15 @@ impl TimelineTree {
         let branch = branch
             .as_str()
             .ok_or_else(|| AgentError::Storage("branch/default names no line".into()))?;
-        if branch != ROOT_BRANCH_ID {
-            self.state.lock().unwrap().default_from = match from {
-                QueryValue::Value { value } => value.as_str().map(str::to_owned),
-                _ => None,
-            };
-        }
-        Ok(Some(branch.to_owned()))
+        let from = match from {
+            QueryValue::Value { value } => value.as_str().map(str::to_owned),
+            _ => None,
+        };
+        Ok(Some((branch.to_owned(), from)))
     }
+}
+
+impl TimelineTree {
     pub(super) fn default_from(&self) -> Option<String> {
         let state = self.state.lock().unwrap();
         if let Some((sequence, change)) = &state.publishing_default
@@ -2960,6 +3001,9 @@ impl TimelineTree {
     pub(super) fn recorded_default_from(&self) -> Option<String> {
         self.state.lock().unwrap().default_from.clone()
     }
+}
+
+impl StoredTree<'_> {
     pub(super) async fn restorable_default(
         &self,
         branches: &[StoredBranch],
@@ -2980,6 +3024,9 @@ impl TimelineTree {
             Some(BranchSource::Tool { .. } | BranchSource::User { .. })
         ))
     }
+}
+
+impl TimelineTree {
     pub(super) fn selectable_now(&self, id: &str) -> bool {
         let state = self.state.lock().unwrap();
         state.nodes.get(id).is_some_and(|node| {
@@ -3039,6 +3086,44 @@ impl TimelineTree {
     }
 }
 
+pub(super) struct StoredPaths(BTreeMap<String, (String, Option<u64>)>);
+
+impl StoredPaths {
+    pub(super) fn new(branches: &[StoredBranch]) -> Self {
+        Self(
+            branches
+                .iter()
+                .filter_map(|branch| {
+                    let info = &branch.info;
+                    Some((info.id.clone(), (info.parent.clone()?, info.branch_point)))
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn ancestors<'a>(&'a self, mut id: &'a str) -> Result<Vec<(String, u64)>> {
+        let mut chain = Vec::new();
+        while let Some((parent, cut)) = self.0.get(id) {
+            if chain.len() == self.0.len() {
+                return Err(AgentError::Storage(
+                    "branch directory contains a cycle".into(),
+                ));
+            }
+            let at =
+                cut.ok_or_else(|| AgentError::Storage(format!("line {id} has no branch point")))?;
+            chain.push((parent.clone(), at));
+            id = parent;
+        }
+        if id != ROOT_BRANCH_ID {
+            return Err(AgentError::Storage(
+                "branch directory parent is missing".into(),
+            ));
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+}
+
 impl TimelineLifecycle for TimelineTree {
     fn begin_close(&self) {
         let mut state = self.state.lock().unwrap();
@@ -3095,19 +3180,29 @@ impl TimelineLifecycle for TimelineTree {
                 return Ok(());
             }
             let restored = if branches.len() > 1 {
-                let restored = self.recorded_default(&branches).await?;
+                let restored =
+                    self.stored()
+                        .recorded_default(&branches)
+                        .await?
+                        .map(|(branch, from)| {
+                            if branch != ROOT_BRANCH_ID {
+                                self.state.lock().unwrap().default_from = from;
+                            }
+                            branch
+                        });
                 self.step_finished().await;
                 restored
             } else {
                 None
             };
             if let Some(default) = &restored {
-                let restorable = self.restorable_default(&branches, default).await?;
+                let restorable = self.stored().restorable_default(&branches, default).await?;
                 self.step_finished().await;
                 if restorable {
                     self.state.lock().unwrap().default = default.clone();
                 }
             }
+            let paths = StoredPaths::new(&branches);
             let mut remaining: BTreeMap<_, _> = branches
                 .into_iter()
                 .map(|branch| (branch.info.id.clone(), branch))
@@ -3170,7 +3265,7 @@ impl TimelineLifecycle for TimelineTree {
                 };
                 let terminal = if let Some(parent) = &next.parent {
                     let head = self.head(parent).unwrap_or(0);
-                    let terminal = self.child_terminal(parent, &next.id, head).await?;
+                    let terminal = self.stored().child_terminal(parent, &next.id, head).await?;
                     self.step_finished().await;
                     terminal
                 } else {
@@ -3199,7 +3294,7 @@ impl TimelineLifecycle for TimelineTree {
                         && !matches!(terminal, Some(ChildTerminal::CreateFailed))
                     {
                         let (opening, end_event) =
-                            self.lifecycle(&next.id, stored.sequence).await?;
+                            self.stored().lifecycle(&next.id, stored.sequence).await?;
                         self.step_finished().await;
                         if opening.is_some() {
                             self.ensure_title(&mut next).await?;
@@ -3226,7 +3321,7 @@ impl TimelineLifecycle for TimelineTree {
                     continue;
                 }
                 let own_end = if next.parent.is_some() {
-                    let ended = self.lifecycle(&next.id, stored.sequence).await?;
+                    let ended = self.stored().lifecycle(&next.id, stored.sequence).await?;
                     self.step_finished().await;
                     if ended.1.is_some() {
                         let own_end = self.own_end(&next.id, stored.sequence).await?;
@@ -3284,7 +3379,7 @@ impl TimelineLifecycle for TimelineTree {
                     continue;
                 }
                 if next.parent.is_some() {
-                    let created = self.created(&next.id, stored.sequence).await?;
+                    let created = self.stored().created(&next.id, stored.sequence).await?;
                     self.step_finished().await;
                     if !created {
                         let forked = match forked {
@@ -3327,17 +3422,7 @@ impl TimelineLifecycle for TimelineTree {
                 }
                 self.ensure_title(&mut next).await?;
                 next.source = creation?.map(|recorded| recorded.source);
-                let ancestors = match &next.parent {
-                    Some(parent) => {
-                        let parent_context = self.owned_context(parent).expect("restored parent");
-                        let timeline = parent_context.timeline();
-                        let cut = next.branch_point.expect("validated child cut");
-                        let mut ancestors = timeline.ancestors();
-                        ancestors.push((parent.clone(), cut));
-                        ancestors
-                    }
-                    None => vec![],
-                };
+                let ancestors = paths.ancestors(&next.id)?;
                 let ready = {
                     let mut state = self.state.lock().unwrap();
                     let ready = self.reserve(&mut state, next.clone(), IdleNotice::Steer, None)?;

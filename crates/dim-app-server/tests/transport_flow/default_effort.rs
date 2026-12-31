@@ -192,7 +192,7 @@ fn model_with_off(
         "capabilities":capabilities,"metadata":{"reasoning":declaration}})
 }
 
-fn model(model_id: &str, default: Option<&str>, options: &[&str]) -> Value {
+pub(super) fn model(model_id: &str, default: Option<&str>, options: &[&str]) -> Value {
     model_with_off(
         model_id,
         None,
@@ -203,7 +203,7 @@ fn model(model_id: &str, default: Option<&str>, options: &[&str]) -> Value {
     )
 }
 
-async fn create_provider(
+pub(super) async fn create_provider(
     client: &mut Client,
     provider: &str,
     driver: &str,
