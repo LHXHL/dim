@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     interaction::Approval,
-    projection::{compaction_id, tool_id},
+    projection::{compaction_id, compaction_meta, tool_id},
 };
 use dim_agent_types::{
     ApprovalDecision, ApprovalSource, CompactionTrigger, ContentBlock, ContextCompactionResult,
@@ -166,7 +166,7 @@ fn compaction_update(
     start: u64,
     status: v2::CompactionStatus,
     error: Option<String>,
-    missing: &[String],
+    details: Option<(&str, Value)>,
     turn: Option<&str>,
 ) -> Option<Update> {
     let id = compaction_id(branch, start);
@@ -181,9 +181,9 @@ fn compaction_update(
         update = update.error(error);
     }
     let mut meta = turn.map(crate::lody::turn_meta_v2).unwrap_or_default();
-    if !missing.is_empty() {
+    if let Some((key, value)) = details {
         meta.entry(crate::protocol::LODY.to_owned())
-            .or_insert_with(|| json!({}))["missingSections"] = json!(missing);
+            .or_insert_with(|| json!({}))[key] = value;
     }
     if !meta.is_empty() {
         update = update.meta(meta);
@@ -983,7 +983,7 @@ impl Session {
                         event.sequence,
                         v2::CompactionStatus::InProgress,
                         None,
-                        &[],
+                        None,
                         self.turn_ids.then_some(data.turn_id.as_deref()).flatten(),
                     ));
                 }
@@ -1009,11 +1009,13 @@ impl Session {
                     start,
                     status,
                     error,
-                    &match &d.outcome {
-                        ContextCompactionResult::Completed { diagnostics, .. } => {
-                            diagnostics.strategy.missing_sections()
-                        }
-                        _ => Vec::new(),
+                    match &d.outcome {
+                        ContextCompactionResult::Completed {
+                            strategy,
+                            diagnostics,
+                            ..
+                        } => compaction_meta(strategy, &diagnostics.strategy.missing_sections()),
+                        _ => None,
                     },
                     self.turn_ids.then_some(d.turn_id.as_deref()).flatten(),
                 ));
@@ -1038,7 +1040,7 @@ impl Session {
                     start,
                     v2::CompactionStatus::Completed,
                     None,
-                    &d.missing_sections,
+                    compaction_meta(&d.strategy, &d.missing_sections),
                     turn,
                 ));
                 settled = self
