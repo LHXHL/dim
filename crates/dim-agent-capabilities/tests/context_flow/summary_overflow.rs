@@ -1073,6 +1073,26 @@ async fn output_cutoffs_bound_each_retry_even_when_the_learned_limit_changes() {
 }
 
 #[tokio::test]
+async fn an_empty_draft_cannot_be_replaced_by_a_repair() {
+    let (agent, session, provider) = with_summary(
+        32_000,
+        8_000,
+        |_, _| Summary("## Current Task\n\n## Next Step\n".into()),
+        &[&"seed".repeat(1500), "tail"],
+        None,
+    )
+    .await;
+    let before = projected(&session, "main").await;
+    assert!(matches!(
+        compact(&session).await,
+        ContextCompactionResult::Failed { .. }
+    ));
+    assert_eq!(projected(&session, "main").await, before);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_missing_sections_are_repaired_once_after_the_last_chunk() {
     for failure in ["failed", "truncated", ""] {
         let respond: fn(usize, &str) -> Reply = if failure == "truncated" {
@@ -1165,7 +1185,7 @@ async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn(
                     0 => Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] {obsolete}\n## Key Paths\n- src/a.rs\n## Ruled-Out Approaches\n- {failed}\n## Completed Work\n{done}")),
                     1 => {
                         assert!(text.contains("[R1]") && text.contains("[P1]") && text.contains("[F1]"));
-                        Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] [DROPPED] replaced\n## Completed Work\n{done}"))
+                        Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] [DROPPED] replaced\n- {obsolete}\n## Completed Work\n{done}"))
                     }
                     2 => Summary(head),
                     3 => Reject(InvalidRequest),

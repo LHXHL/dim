@@ -54,6 +54,10 @@ impl Sections {
         body.is_empty() || (index < 2 && empty_marker(body))
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.extra.trim().is_empty() && self.bodies.iter().all(|body| body.trim().is_empty())
+    }
+
     pub(super) fn missing(&self) -> Vec<&'static str> {
         TITLES
             .into_iter()
@@ -119,7 +123,11 @@ impl Sections {
         }
         if self.absent(3) {
             for path in paths.into_iter().rev() {
-                self.bodies[3].push_str(&format!("- {path}\n"));
+                if path.starts_with('[') {
+                    self.bodies[3].push_str(&format!("- `{path}`\n"));
+                } else {
+                    self.bodies[3].push_str(&format!("- {path}\n"));
+                }
             }
             if self.absent(3) {
                 self.bodies[3] = "None.".into();
@@ -220,9 +228,7 @@ impl Sections {
                             .next()
                             .is_some_and(|word| word.eq_ignore_ascii_case("[DROPPED]"))
                     {
-                        if let Some((_, old)) = entries.remove(&id) {
-                            ids.remove(old);
-                        }
+                        entries.remove(&id);
                         dropped.insert(id);
                         continue;
                     }
