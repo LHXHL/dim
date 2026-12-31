@@ -10,6 +10,7 @@ enum Scenario {
     SlowMcp,
     SlowQuestions,
     PendingResume,
+    Applied(u64),
     PagedResume,
     ResumeFault(bool),
     LargeInputs,
@@ -75,6 +76,7 @@ impl History {
             } else if matches!(
                 scenario,
                 Scenario::PendingResume
+                    | Scenario::Applied(_)
                     | Scenario::PagedResume
                     | Scenario::ResumeFault(_)
                     | Scenario::McpResume(_)
@@ -176,7 +178,8 @@ impl History {
                         10
                     }
                     Scenario::SlowMcp | Scenario::LargeInputs if attaches == 1 => 4,
-                    Scenario::Recover(first)
+                    Scenario::Applied(first)
+                    | Scenario::Recover(first)
                     | Scenario::HeldResume(first)
                     | Scenario::CatchUp { first, .. }
                         if attaches == 1 =>
@@ -304,6 +307,13 @@ impl History {
                         } else {
                             json!({"data":"","eof":true})
                         }
+                    }
+                    "session.input.pending"
+                        if matches!(scenario, Scenario::Applied(_)) && attaches == 1 =>
+                    {
+                        let inputs: Vec<_> = items.iter().filter(|e|e["sequence"].as_u64().unwrap() <= through && e["name"]=="message").map(|e|
+                            json!({"inputId":e["id"],"sequence":e["sequence"],"mode":"append","applied":true,"user":e["data"]["user"]})).collect();
+                        json!({"branchId":branch,"through":through,"inputs":inputs,"next":null})
                     }
                     "session.input.pending"
                         if attaches == 2 && matches!(scenario, Scenario::PendingResume) =>
@@ -1798,4 +1808,80 @@ async fn resume_keeps_the_last_page_on_timeout_and_propagates_read_errors() {
         }
         history.close().await;
     }
+}
+
+fn applied_notes(count: u64) -> Vec<Value> {
+    let mut events = Vec::new();
+    for n in 1..=count {
+        let sequence = 2 * n - 1;
+        let mut message = note(sequence);
+        message["data"]["user"]["content"][0]["text"] = message["id"].clone();
+        let applied = item(
+            sequence + 1,
+            &format!("applied-{n}"),
+            "input",
+            "applied",
+            json!({"input_id":message["id"]}),
+        );
+        events.extend([message, applied]);
+    }
+    events
+}
+
+#[tokio::test]
+async fn resume_consumes_applied_inputs_across_both_windows_once() {
+    let mut events = applied_notes(34);
+    events.push(queued(69, "start"));
+    events.push(item(70, "turn", "turn", "start", json!({"turn_id":"t"})));
+    let mut expected: Vec<_> = (1..=68).step_by(2).map(|n| format!("note-{n}")).collect();
+    expected.push("start".into());
+    events.extend(expected.iter().zip(71..).map(|(id, n)| consumed(n, id)));
+    let mut history = History::load("main", events, 33, Scenario::Applied(34)).await;
+    assert_eq!(history.cursor["before"], 2);
+    let mut frames = std::mem::take(&mut history.loaded);
+    frames.extend(history.reopen(3, "session/resume").await);
+    assert_eq!(history.cursor["before"], 2);
+    frames.extend(history.older(4).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), expected);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn load_keeps_off_page_applied_messages_for_live_consumption() {
+    for branch in ["main", "child"] {
+        let mut history = History::load(branch, applied_notes(2), 2, Scenario::Applied(4)).await;
+        assert_eq!(history.cursor["before"], 3);
+        let mut frames = std::mem::take(&mut history.loaded);
+        history.live.send(consumed(5, "note-1")).unwrap();
+        history.live.send(delta(6, "r", "end")).unwrap();
+        while update_text(&frames, "agent_message_chunk").is_empty() {
+            frames.push(frame(&mut history.read).await);
+        }
+        assert_eq!(update_text(&frames, "user_message_chunk"), ["note-1"]);
+        history.close().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_cannot_count_an_older_input_skipped_by_catch_up() {
+    let mut history = History::load(
+        "main",
+        vec![
+            note(1),
+            queued(2, "A"),
+            note(3),
+            note(4),
+            note(5),
+            note(6),
+            consumed(7, "A"),
+        ],
+        2,
+        Scenario::Recover(4),
+    )
+    .await;
+    let mut frames = history.reopen(3, "session/resume").await;
+    assert_eq!(history.cursor["before"], 8);
+    frames.extend(history.older(4).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    history.close().await;
 }

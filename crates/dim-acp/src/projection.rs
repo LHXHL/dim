@@ -680,9 +680,13 @@ impl Projection {
     }
 
     pub(crate) fn pending_input(&mut self, input: dim_agent_types::PendingInput) {
-        if !input.applied
-            && let Some(user) = input.user
-        {
+        if !input.applied {
+            self.unconsumed_input(input);
+        }
+    }
+
+    pub(crate) fn unconsumed_input(&mut self, input: dim_agent_types::PendingInput) {
+        if let Some(user) = input.user {
             self.inputs.insert(input.input_id, user);
         }
     }

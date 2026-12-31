@@ -3500,7 +3500,10 @@ impl Gateway {
                         let resume = previous.is_some() && !replay;
                         if let Some(old) = previous.filter(|_| !replay) {
                             let child = prepared.history.last().expect("a history window");
-                            let mut missing = missing_inputs(&child.events, old.projection.through);
+                            let first = child
+                                .events
+                                .partition_point(|e| e.sequence <= old.projection.through);
+                            let mut missing = missing_inputs(&child.events[first..], 0);
                             missing.retain(|id| {
                                 !old.projection.inputs.contains_key(id)
                                     && !old.projection.silent_inputs.contains(id)
@@ -3657,7 +3660,11 @@ impl Gateway {
                             }
                         }
                         for input in prepared.inputs {
-                            session.projection.pending_input(input);
+                            if self.protocol == ProtocolVersion::V1 {
+                                session.projection.unconsumed_input(input);
+                            } else {
+                                session.projection.pending_input(input);
+                            }
                         }
                         for request in prepared.delegations {
                             let snapshot = session.subagents.pending(&id, &branch, &request);
@@ -4475,7 +4482,7 @@ impl Gateway {
                                 session.projection.active_output(&output);
                             }
                             for input in prepared.inputs {
-                                session.projection.pending_input(input);
+                                session.projection.unconsumed_input(input);
                             }
                             for task in prepared.tasks {
                                 let update = session.projection.pending_exec(&task);
