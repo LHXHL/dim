@@ -358,7 +358,7 @@ impl CompactionStrategy for SummaryStrategy {
                 Ok(outcome) => Ok(outcome),
                 Err(HostError::Cancelled(reason)) => Err(HostError::Cancelled(reason)),
                 Err(error) => Ok(StrategyOutcome::Failed {
-                    error: error.to_string(),
+                    error,
                     diagnostics: diagnostics(&stats),
                 }),
             }

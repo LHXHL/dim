@@ -548,12 +548,12 @@ async fn a_long_summary_cannot_force_the_remaining_history_into_minimum_pieces()
 }
 
 #[tokio::test]
-async fn recovery_stops_when_the_earlier_summary_fills_the_window() {
+async fn recovery_falls_back_when_the_earlier_summary_fills_the_window() {
     recovery_pressure::<63_100>().await;
 }
 
 #[tokio::test]
-async fn recovery_stops_even_when_a_few_hundred_more_bytes_fit() {
+async fn recovery_falls_back_when_only_a_few_hundred_more_bytes_fit() {
     recovery_pressure::<62_880>().await;
 }
 
@@ -573,17 +573,29 @@ async fn recovery_pressure<const BYTES: usize>() {
     )
     .await;
     let facts = compaction_outcomes(&session).await;
-    let ContextCompactionResult::Failed {
-        error,
-        diagnostics: Some(d),
+    let ContextCompactionResult::Completed {
+        strategy,
+        diagnostics: d,
+        ..
     } = &facts.last().unwrap().outcome
     else {
-        panic!("expected recovery to stop")
+        panic!("expected one fallback without a further summary request")
     };
-    assert_eq!(
-        projected(&session, "main").await,
-        [Message::text(Role::User, input)]
-    );
+    assert_eq!(strategy, "fallback");
+    let error = d.strategy.details["summaryError"].as_str().unwrap();
+    let messages = projected(&session, "main").await;
+    assert!(serde_json::to_string(&messages).unwrap().contains("Recall"));
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::InputMessage(data) if data.blocks == transcript_input(&input).blocks
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        })
+    )));
     assert_eq!(provider.requests.lock().unwrap().len(), 2, "{error}");
     assert_eq!(d.model_call_count, 2);
     assert!(
@@ -1819,5 +1831,47 @@ async fn repair_never_turns_a_successful_primary_summary_into_a_failure() {
                 agent.close().await.unwrap();
             }
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_fallback_does_not_retry_the_conversation_on_provider_failures() {
+    for kind in [
+        ModelFailureKind::Network,
+        ModelFailureKind::QuotaExhausted,
+        ModelFailureKind::AuthRejected,
+        ModelFailureKind::NotFound,
+        ServerError,
+    ] {
+        let (agent, session, provider) = seeded(
+            32_000,
+            16_000,
+            move |_, _| Reject(kind),
+            &[&"x".repeat(70_000)],
+        )
+        .await;
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+            EventKind::TurnEnd(TurnEndData {outcome: TurnOutcome::Failed {error}, ..})
+            if error.contains("fixture context length exceeded"))),
+            "{kind:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::ModelCall(_)))
+        );
+        let requests = provider.requests.lock().unwrap().len();
+        assert_eq!(
+            requests,
+            if matches!(kind, ModelFailureKind::Network | ServerError) {
+                8
+            } else {
+                1
+            },
+            "{kind:?}"
+        );
+        agent.close().await.unwrap();
     }
 }

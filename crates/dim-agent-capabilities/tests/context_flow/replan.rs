@@ -186,7 +186,27 @@ async fn rejected_candidates_keep_their_size_and_report_the_failed_condition() {
             strategy.clone(),
         )
         .await;
-        turns(&session, 2, chars).await;
+        let line = session.line_of("main").unwrap();
+        let timeline = line.timeline();
+        for _ in 0..2 {
+            let input = timeline
+                .append(
+                    EventKind::InputMessage(InputMessageData::text(
+                        "x".repeat(chars),
+                        Some(InputMode::Append),
+                    ))
+                    .into(),
+                )
+                .unwrap();
+            timeline
+                .append(
+                    EventKind::InputConsumed(InputConsumedData {
+                        input_id: input.id.clone(),
+                    })
+                    .into(),
+                )
+                .unwrap();
+        }
         let calls_before = strategy.cuts().len();
         let events = chain_events(&session, "main", ..).await.unwrap();
         let before = dim_agent_capabilities::history::HistoryRenderer::default()

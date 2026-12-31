@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     context::model::ProductContextModel,
     context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
@@ -373,6 +374,9 @@ async fn session_with(
         _ => Arc::new(ProductContextModel),
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(TimelineStoreBinding::new(Arc::new(
+        MemoryTimelineStore::default(),
+    )));
     builder
         .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
@@ -947,7 +951,7 @@ async fn summary_overflow_on_an_oversized_message_recovers_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistent_summary_overflow_fails_one_recovery_and_preserves_the_history() {
+async fn persistent_summary_overflow_allows_one_smaller_resend_and_preserves_the_original_facts() {
     let driver = Honest::new(10_000.);
     let (agent, session) = session_with(
         driver.clone(),
@@ -975,14 +979,21 @@ async fn persistent_summary_overflow_fails_one_recovery_and_preserves_the_histor
         Some(CompactionTrigger::ProviderOutputBudgetExhausted),
         "{turn:?}"
     );
-    assert_eq!(turn.result, Some("failed"), "{turn:?}");
+    assert_eq!(turn.result, Some("completed"), "{turn:?}");
     assert_eq!(turn.ended, Some("failed"), "{turn:?}");
-    assert_eq!(turn.completed_compactions, 0, "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
     assert_eq!(turn.compactions, 1);
     assert_eq!(turn.budgets, [Some(true), Some(false)]);
     {
         let calls = driver.calls.lock().unwrap();
-        let rejected = &calls[1..];
+        assert_eq!(calls.len(), 11);
+        let retry = calls.last().unwrap();
+        assert!(
+            !retry.summarizer
+                && retry.tokens < calls[1].tokens
+                && 2. * retry.tokens > driver.window
+        );
+        let rejected = &calls[1..10];
         assert_eq!(rejected.len(), 9, "{rejected:?}");
         assert!(!rejected[0].summarizer && rejected[1..].iter().all(|call| call.summarizer));
         assert!(rejected.iter().all(|call| 2. * call.tokens > driver.window));
@@ -993,29 +1004,73 @@ async fn persistent_summary_overflow_fails_one_recovery_and_preserves_the_histor
         );
     }
     assert_eq!(
-        manual_compaction::projected(&fed.session, "main").await,
+        {
+            let events = chain_events(&fed.session, "main", ..).await.unwrap();
+            let summary_error = events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    EventKind::ContextCompaction(ContextCompactionData {
+                        outcome: ContextCompactionResult::Completed { diagnostics, .. },
+                        ..
+                    }) => diagnostics.strategy.details.get("summaryError")?.as_str(),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                summary_error.contains("request budget exhausted"),
+                "{summary_error}"
+            );
+            assert!(
+                summary_error.contains("transcript entry"),
+                "{summary_error}"
+            );
+            let start = events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    EventKind::ContextCompactionStart(data) => Some(data.through),
+                    _ => None,
+                })
+                .unwrap();
+            let context = HistoryRenderer::default()
+                .replay_context(fed.session.line_of("main").unwrap().timeline(), start)
+                .await
+                .unwrap();
+            dim_agent_capabilities::history::context_messages(
+                &context,
+                &project_context_history(&context).unwrap(),
+            )
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect::<Vec<_>>()
+        },
         expected
     );
     let failure = turn.failures.get(1).expect("safe summary failure");
     assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
-    assert_eq!(failure.attempts, 1);
+    assert_eq!(failure.attempts, 2);
     let reason = failure.reason.as_deref().unwrap();
     assert!(reason.contains("Largest estimated parts"));
-    assert!(!reason.contains("maximum context length"));
+    assert!(reason.contains("messages"));
     let error = turn.error.as_deref().unwrap();
     assert!(error.contains("longer than the model accepts"), "{error}");
     assert!(error.contains("Largest estimated parts"), "{error}");
-    assert!(error.contains("request budget exhausted"), "{error}");
-    assert!(error.contains("transcript entry"), "{error}");
+    let projected = manual_compaction::projected(&fed.session, "main").await;
+    assert!(
+        serde_json::to_string(&projected)
+            .unwrap()
+            .contains("Recall")
+    );
     let next = fed.feed("still here".into()).await.clone();
-    assert_eq!(next.ended, Some("failed"), "{next:?}");
+    assert_eq!(next.ended, Some("completed"), "{next:?}");
+    assert_eq!(next.budgets, [Some(true)]);
+    assert_eq!(next.compactions, 1);
     assert_eq!(
         fed.turns
             .iter()
             .filter(|turn| turn.completed_compactions > 0)
             .count(),
-        0,
-        "the history stays unchanged"
+        2,
+        "each turn gets one smaller resend"
     );
     printed(&fed.turns);
     agent.close().await.unwrap();
@@ -1396,7 +1451,7 @@ impl ModelDriver for LongSummary {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_cannot_commit_without_the_latest_request() {
+async fn recovery_replaces_an_oversized_summary_to_keep_the_latest_request() {
     let (agent, session) = session_with(
         Arc::new(LongSummary),
         Strategy::Product,
@@ -1408,15 +1463,176 @@ async fn recovery_cannot_commit_without_the_latest_request() {
     .await;
     let mut fed = Fed::new(session);
     let turn = fed.feed("u".repeat(7_200)).await;
-    assert_eq!(turn.result, Some("failed"), "{turn:?}");
-    assert_eq!(turn.completed_compactions, 0);
+    assert_eq!(turn.result, Some("completed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    assert_eq!(turn.ended, Some("completed"));
+    let messages = manual_compaction::projected(&fed.session, "main").await;
+    let text = serde_json::to_string(&messages).unwrap();
+    assert!(
+        text.contains("Recall") && text.contains("uu") && text.contains("[input "),
+        "{text}"
+    );
+    agent.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct FailingSummary {
+    summaries: AtomicUsize,
+    sent: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
+}
+
+impl ModelDriver for FailingSummary {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            if summarizer(&request) {
+                if self.summaries.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let text = super::product_summary::COMPLETE
+                        .replace(
+                            "User Rules\nNone.",
+                            "User Rules\n- [R1] Preserve the format",
+                        )
+                        .replace("Approaches\nNone.", "Approaches\n- [F1] Copying failed");
+                    return Ok(stream(&text, usage(1.)));
+                }
+                return Ok(stream("  ", usage(1.)));
+            }
+            let tokens = serialized(&request);
+            self.sent.lock().unwrap().push(request);
+            if tokens > 8_000. {
+                return Err(context_too_long());
+            }
+            Ok(stream("resume here", usage(tokens)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn forced_fallback_keeps_previous_rules_recent_messages_and_replays_exactly() {
+    let driver = Arc::new(FailingSummary::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(12_000)).await.completed_compactions, 1);
+    for (size, rejected) in [(12_000, true), (26_000, false)] {
+        let before = driver.sent.lock().unwrap().len();
+        let turn = fed
+            .feed(format!("keep-{size} {} end-{size}", step(size)))
+            .await;
+        assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+        assert_eq!(turn.compactions, 1);
+        assert_eq!(turn.completed_compactions, 1);
+        let sent = driver.sent.lock().unwrap();
+        assert_eq!(sent.len() - before, 1 + usize::from(rejected));
+        let text = serde_json::to_string(&sent.last().unwrap().messages).unwrap();
+        for marker in [
+            "[R1] Preserve the format",
+            "[F1] Copying failed",
+            "resume here",
+            &format!("keep-{size}"),
+            &format!("end-{size}"),
+        ] {
+            assert_eq!(text.matches(marker).count(), 1, "{marker}");
+        }
+    }
+    let session = fed.session;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.kind,
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Completed { strategy, diagnostics, .. }, ..
+                }) if strategy == "fallback" && diagnostics.strategy.kind == "fallback"
+                    && diagnostics.model_call_count > 0
+            ))
+            .count(),
+        2
+    );
+    let through = session.sequence("main").unwrap();
+    let messages = manual_compaction::projected(&session, "main").await;
+    let context = HistoryRenderer::default()
+        .replay_context(session.line_of("main").unwrap().timeline(), through)
+        .await
+        .unwrap();
+    let replay = dim_agent_capabilities::history::context_messages(
+        &context,
+        &project_context_history(&context).unwrap(),
+    );
+    assert_eq!(
+        serde_json::to_vec(&replay).unwrap(),
+        serde_json::to_vec(&messages).unwrap()
+    );
+    let child = session
+        .branch(
+            "main".into(),
+            through,
+            BranchOptions {
+                prompt: "continue".into(),
+                source: BranchSource::Host {
+                    operation_id: "fork-fallback".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    session.idle(&child).await.unwrap();
+    assert!(
+        manual_compaction::projected(&session, &child)
+            .await
+            .starts_with(&messages)
+    );
+    let id = session.id().to_owned();
+    session.close().await.unwrap();
+    let restored = agent.restore_session(id, Default::default()).await.unwrap();
+    assert_eq!(
+        manual_compaction::projected(&restored, "main").await,
+        messages
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn forced_fallback_never_calls_a_provider_when_standing_rules_alone_exceed_budget() {
+    let driver = Arc::new(FailingSummary::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(BigSystem(80_000)),
+        32_000,
+        16_000,
+        SessionTools::All,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed("hello".into()).await;
     assert_eq!(turn.ended, Some("failed"));
     assert!(
-        turn.error
-            .as_ref()
-            .unwrap()
-            .contains("too large: systemPrompt"),
+        turn.error.as_deref().unwrap().contains("systemPrompt"),
         "{turn:?}"
     );
+    assert_eq!(turn.compactions, 1);
+    assert_eq!(turn.completed_compactions, 0);
+    assert_eq!(turn.budgets, [Some(false)]);
+    let [failure] = turn.failures.as_slice() else {
+        panic!("expected one terminal failure: {turn:?}");
+    };
+    assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
+    assert_eq!((failure.attempts, failure.waited_ms), (0, 0));
+    assert!(failure.reason.as_deref().unwrap().contains("systemPrompt"));
+    assert_eq!(driver.summaries.load(Ordering::SeqCst), 0);
+    assert!(driver.sent.lock().unwrap().is_empty());
     agent.close().await.unwrap();
 }
