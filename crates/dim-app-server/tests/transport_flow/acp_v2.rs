@@ -251,6 +251,38 @@ async fn assert_inactive(peer: &mut Peer, id: &str, model: &str) {
     );
 }
 
+async fn wait_for_execution_settings(server: &RunningServer, id: &str) {
+    use dim_agent_capabilities::agent_loop::execution_prompt::SNAPSHOT_SOURCE;
+    use dim_agent_types::InputBlock;
+
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let mut dispatched = session.dispatch_watch("main").unwrap();
+    let marker = format!("<dim-state source=\"{SNAPSHOT_SOURCE}\">");
+    settled("the new execution settings are applied", async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let snapshot = events
+                .iter()
+                .rev()
+                .take_while(|event| !matches!(event.kind, EventKind::PermissionChanged(_)))
+                .find(|event| {
+                    matches!(&event.kind, EventKind::InputMessage(data)
+                        if data.blocks.iter().any(|block| matches!(block,
+                            InputBlock::Raw { text, .. } if text.starts_with(&marker))))
+                });
+            if snapshot.is_some_and(|snapshot| {
+                events.iter().any(|event| {
+                    matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == snapshot.id)
+                })
+            }) {
+                return;
+            }
+            dispatched.changed().await.unwrap();
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_configuration_title_listing_close_and_delete() {
     let home = temp_dir("dim-acp-v2-session-");
@@ -368,6 +400,7 @@ async fn session_configuration_title_listing_close_and_delete() {
     assert!(resumed["availableCommands"].is_array());
     assert_eq!(reader.updates.len(), 1, "{:?}", reader.updates);
     assert_eq!(reader.updates[0]["state"], "idle");
+    wait_for_execution_settings(&server, id).await;
     reader.finish().await;
     peer.wait_update(|u| u["sessionUpdate"] == "config_option_update")
         .await;
@@ -376,6 +409,7 @@ async fn session_configuration_title_listing_close_and_delete() {
         json!({"sessionId":id,"configId":"mode","type":"id","value":"workspace-write"}),
     )
     .await;
+    wait_for_execution_settings(&server, id).await;
     peer.error(
         "session/set_config_option",
         json!({"sessionId":id,"configId":"mode","type":"boolean","value":true}),
@@ -440,6 +474,7 @@ async fn session_configuration_title_listing_close_and_delete() {
     peer.wait_update(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "First")
         .await;
     peer.updates.clear();
+    wait_for_execution_settings(&server, id).await;
     let uses = server.uses(id);
     let before = native.rpc("session.summaries", json!({})).await;
     let loaded = other.ok("session/options", args.clone()).await;
@@ -512,12 +547,24 @@ async fn session_configuration_title_listing_close_and_delete() {
         peer.ok("session/list", json!({})).await["sessions"][0]["sessionId"],
         id
     );
-    for method in [
-        "session/close",
-        "session/delete",
-        "session/delete",
-        "session/close",
-    ] {
+    assert_eq!(peer.ok("session/close", session.clone()).await, json!({}));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let request = peer.send("session/delete", session.clone()).await;
+            let reply = peer.reply(request).await;
+            if reply.get("error").is_none() {
+                assert_eq!(reply["result"], json!({}), "{reply}");
+                break;
+            }
+            assert_eq!(
+                reply["error"]["data"]["nativeAppError"], "session_active",
+                "session/delete: {reply}"
+            );
+        }
+    })
+    .await
+    .expect("session/delete did not succeed within 10 seconds after close");
+    for method in ["session/delete", "session/close"] {
         assert_eq!(peer.ok(method, session.clone()).await, json!({}));
     }
     peer.error("session/options", args, -32002).await;

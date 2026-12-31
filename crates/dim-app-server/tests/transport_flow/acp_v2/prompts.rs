@@ -503,11 +503,29 @@ async fn restart_distinguishes_applied_and_withdrawn_keys_on_an_ended_branch() {
     call.send(Ok(())).unwrap();
     session.idle(child).await.unwrap();
     f.peer.ended(1).await;
+    let after_turn = f.peer.updates.len();
     assert_ok(
         &native
             .rpc("session.branch_set_default", target("main"))
             .await,
     );
+    let reload_notice = |u: &Value| {
+        u["sessionUpdate"] == "notice"
+            && u["severity"] == "warning"
+            && u["title"]
+                == "The conversation changed elsewhere. Reload this session from the start to continue."
+    };
+    f.peer.wait_update(reload_notice).await;
+    let (notice, earlier) = f.peer.updates[after_turn..]
+        .split_last()
+        .expect("switching back to main must send a reload notice");
+    assert!(reload_notice(notice), "unexpected reload notice {notice}");
+    for update in earlier {
+        assert_eq!(
+            update["sessionUpdate"], "usage_update",
+            "unexpected update before the reload notice {update}"
+        );
+    }
     assert_ok(&native.rpc("session.branch_end", target(child)).await);
     drop((native, session));
     f = f.cold_restart().await;
