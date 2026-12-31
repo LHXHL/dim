@@ -1141,7 +1141,7 @@ async fn only_missing_sections_are_repaired_once_after_the_last_chunk() {
                 _ => panic!("extra repair"),
             }
         };
-        const DRAFT: &str = "## Completed Work\nready\n~~~\n## Next Step\nfake\n~~~\n## User Rules\nNone.\n## 1) current task:\nship";
+        const DRAFT: &str = "## Completed Work\nready\n~~~\n  ## Next Step\nfake\n~~~\n## User Rules\nNone.\n## 1) current task:\nship";
         let (agent, session, provider) =
             seeded(32_000, 8_000, respond, &[&"seed".repeat(1500), "tail"]).await;
         let ContextCompactionResult::Completed {
@@ -1203,7 +1203,7 @@ async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn(
                     0 => Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] {obsolete}\n## Key Paths\n- src/a.rs\n## Ruled-Out Approaches\n- {failed}\n## Completed Work\n{done}")),
                     1 => {
                         assert!(text.contains("[R3]") && text.contains("[P1]") && text.contains("[F1]"));
-                        Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] [DROPPED] {obsolete}\n## Completed Work\n{done}"))
+                        Summary(format!("{head}\n## User Rules\n- {rule}\n## Completed Work\n{done}\n## Withdrawn\nR2"))
                     }
                     2 => Summary(head),
                     3 => Reject(InvalidRequest),
@@ -1246,7 +1246,7 @@ async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn(
                 assert_eq!(text.matches(expected).count(), 1, "{text}");
             }
             assert_eq!(text.contains(obsolete), round == 0);
-            assert!(!text.contains("DROPPED"));
+            assert!(!text.contains("## Withdrawn"));
             assert_eq!(text.matches("<dim-summary>").count(), 1);
         }
         assert_eq!(provider.requests.lock().unwrap().len(), 4);
@@ -1492,14 +1492,14 @@ async fn repeated_numbers_in_a_draft_do_not_replace_new_rules() {
     ));
     let text = compact_more(&session).await;
     assert!(
-        text.contains("[R1] Keep API\n- [R2] Run tests\n- [R3] Never push"),
+        text.contains("[R1] Keep API\n- [R2] Run tests\n  ## User Rules\n- [R3] Never push"),
         "{text}"
     );
     agent.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_withdrawal_uses_the_original_text_before_a_moved_number() {
+async fn moving_an_old_number_suspends_withdrawals_for_that_list() {
     let (agent, session, _) = seeded(
         32_000,
         8_000,
@@ -1507,9 +1507,15 @@ async fn a_withdrawal_uses_the_original_text_before_a_moved_number() {
             let rules = if n == 0 {
                 "- [R1] staging\n- [R2] local"
             } else {
-                "- [R1] local\n- [R2] [DROPPED] staging"
+                "- [R1] local"
             };
-            Summary(COMPLETE.replace("## User Rules\nNone.", &format!("## User Rules\n{rules}")))
+            let draft =
+                COMPLETE.replace("## User Rules\nNone.", &format!("## User Rules\n{rules}"));
+            Summary(if n == 0 {
+                draft
+            } else {
+                format!("{draft}\n## Withdrawn\nR1")
+            })
         },
         &[&"seed".repeat(1500), "tail"],
     )
@@ -1521,9 +1527,45 @@ async fn a_withdrawal_uses_the_original_text_before_a_moved_number() {
     let text = compact_more(&session).await;
     assert_eq!(text.matches("local").count(), 1, "{text}");
     assert!(
-        !text.contains("staging") && !text.contains("[DROPPED]"),
+        text.contains("- [R2] local\n- [R3] staging") && !text.contains("## Withdrawn"),
         "{text}"
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn repair_cannot_undo_or_extend_primary_withdrawals() {
+    let (agent, session, provider) = seeded(
+        32_000,
+        8_000,
+        |n, _| match n {
+            0 => Summary(
+                COMPLETE
+                    .replace("## User Rules\nNone.", "## User Rules\n- [R1] Use staging\n- [R2] Never deploy")
+                    .replace("## Ruled-Out Approaches\nNone.", "## Ruled-Out Approaches\n- [F1] Retry"),
+            ),
+            1 => Summary("## Current Task\nship\n## Next Step\ntest\n## User Rules\n- [R2] Never deploy\n## Key Paths\nNone.\n## Withdrawn\nR1 F1".into()),
+            2 => Summary("## Ruled-Out Approaches\n- [F1] Retry\n## Completed Work\ndone\n## Withdrawn\nR2".into()),
+            _ => panic!("unexpected repair"),
+        },
+        &[&"seed".repeat(1500), "tail"],
+    )
+    .await;
+    assert!(matches!(
+        compact(&session).await,
+        ContextCompactionResult::Completed { .. }
+    ));
+    let text = compact_more(&session).await;
+    assert!(
+        text.contains("- [R2] Never deploy") && text.contains("## Completed Work\ndone"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Use staging") && !text.contains("Withdrawn"),
+        "{text}"
+    );
+    assert!(text.contains("## Ruled-Out Approaches\nNone."), "{text}");
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
     agent.close().await.unwrap();
 }
 
@@ -1556,19 +1598,22 @@ async fn list_code_and_nested_items_survive_three_compactions() {
     for _ in 0..2 {
         let text = compact_more(&session).await;
         assert!(
-            text.contains("[R1] Keep config\n~~~toml\n## Next Step\nmode = 1"),
+            text.contains("[R1] Keep config\n  ~~~toml\n  ## Next Step\n  mode = 1"),
             "{text}"
         );
         assert!(
-            text.contains("    - Never publish\n    [private]\n    target = local"),
+            text.contains("      - Never publish\n      [private]\n      target = local"),
             "{text}"
         );
-        assert!(text.contains("[F1]\n~~~\nbuild --release\n~~~"), "{text}");
+        assert!(
+            text.contains("[F1] ~~~\n  build --release\n  ~~~"),
+            "{text}"
+        );
         assert_eq!(text.matches("limit = 2").count(), 18);
         assert_eq!(text.matches("[R").count(), 1);
         let path = format!("src/{}file.rs", "z".repeat(600));
         assert!(
-            text.contains(&format!("[P2] {path}\n- [P1]\n    - {path}")),
+            text.contains(&format!("[P2] {path}\n- [P1] - {path}")),
             "{text}"
         );
         assert_eq!(text.matches("[P").count(), 2);
