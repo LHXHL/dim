@@ -14,6 +14,9 @@ pub const WAIT_BUDGET: Duration = Duration::from_secs(300);
 const SPENT_FAILURE_CHAIN: &str = "the failure chain's retry budget is spent";
 
 pub trait RetryObserver {
+    fn preparation_error(&self, error: HostError) -> HostError {
+        error
+    }
     fn waiting(&mut self, _retry: Option<RetryWaiting<'_>>) {}
     fn retrying(&mut self) {}
     fn reduced_history_pixels(&mut self) {}
@@ -76,7 +79,9 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 .as_ref()
                 .and_then(|owner| owner.authorize_attempt(&request, attempt.clone()))
             {
-                authorization.await?;
+                authorization
+                    .await
+                    .map_err(|error| state.preparation_error(error))?;
                 check_cancel(cancel)?;
             }
             let result = match host
@@ -136,7 +141,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                         .finish_rejected(cancel.clone())
                         .await;
                     if let Err(error) = settled {
-                        break Err(error);
+                        break Err(state.preparation_error(error));
                     }
                     break result;
                 }
@@ -177,7 +182,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     .await
                 {
                     Ok(recovered) => recovered,
-                    Err(error) => break Err(error),
+                    Err(error) => break Err(state.preparation_error(error)),
                 };
                 *connection = recovered.connection;
                 *recovery = Some(recovered.recovery);

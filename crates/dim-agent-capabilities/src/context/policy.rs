@@ -342,7 +342,13 @@ impl Pass<'_> {
             return Err("Compaction cut lies inside the retained tail.");
         }
         let kept = self.offset + cut.entry;
-        Ok(self.rule.compose(kept, retain_from, strategy_messages))
+        Ok(self.rule.compose(
+            kept,
+            retain_from,
+            strategy_messages,
+            input_budget(self.rule.model),
+            self.rule.excerpt_cap(),
+        ))
     }
 }
 
@@ -352,6 +358,8 @@ impl Retention<'_> {
         kept: usize,
         retain_from: String,
         strategy_messages: Vec<Message>,
+        limit: f64,
+        excerpt_cap: f64,
     ) -> Composed {
         let strategy = strategy_messages.len();
         let Retained {
@@ -359,7 +367,7 @@ impl Retention<'_> {
             ids,
             digest,
             fits,
-        } = self.retained(kept, strategy_messages, 0.);
+        } = self.retained(kept, strategy_messages, limit, excerpt_cap);
         let parts = ReplacementParts {
             strategy: strategy as u64,
             digest: (replacement.len() - strategy - ids.len() - 1) as u64,
@@ -2155,8 +2163,7 @@ impl<'a> Retention<'a> {
     }
 
     fn excerpt(&self, pin: &Pin, share: f64) -> Message {
-        let full = self.cost(&pin.message);
-        if full <= share {
+        if self.cost(&pin.message) <= share {
             return pin.message.clone();
         }
         let text = message_text(&pin.message);
@@ -2171,9 +2178,13 @@ impl<'a> Retention<'a> {
         } else {
             &text
         };
+        self.shortened(&pin.message, text, &handle, share)
+    }
+
+    fn shortened(&self, message: &Message, text: &str, handle: &str, share: f64) -> Message {
         let build = |keep| {
             Message::text(
-                pin.message.role,
+                message.role,
                 format!("{}\n{handle}", truncate_middle(text, keep)),
             )
         };
@@ -2187,8 +2198,8 @@ impl<'a> Retention<'a> {
             .unwrap_or_default();
         let shortest = build(low);
         let minimum = self.cost(&shortest);
-        if minimum >= full {
-            return pin.message.clone();
+        if minimum >= self.cost(message) {
+            return message.clone();
         }
         if minimum >= share {
             return shortest;
@@ -2205,7 +2216,16 @@ impl<'a> Retention<'a> {
         build(low)
     }
 
-    fn retained(&self, kept: usize, mut messages: Vec<Message>, reserved: f64) -> Retained {
+    fn excerpt_cap(&self) -> f64 {
+        let share = if self.recovery {
+            RECOVERY_EXCERPT_SHARE
+        } else {
+            RETAINED_SHARE
+        };
+        (share * self.budget).min(32_000.)
+    }
+
+    fn retained(&self, kept: usize, mut messages: Vec<Message>, limit: f64, cap: f64) -> Retained {
         messages.push(Message::text(Role::User, HANDOFF));
         let mut ids = Vec::new();
         let frame = self
@@ -2218,13 +2238,7 @@ impl<'a> Retention<'a> {
                 &self.view.history[kept - 1].baseline,
             )
             .1;
-        let share = if self.recovery {
-            RECOVERY_EXCERPT_SHARE
-        } else {
-            RETAINED_SHARE
-        };
-        let cap = (share * self.budget).min(32_000.);
-        let available = input_budget(self.model) - frame - reserved;
+        let available = limit - frame;
         let source_cost = |pin: &Pin| pin.source.as_ref().map_or(0., |source| self.cost(source));
         let latest = self
             .pins
@@ -2415,7 +2429,12 @@ impl<'a> Retention<'a> {
     }
 
     fn planned(&self, kept: usize, replacement_size: f64) -> f64 {
-        let retained = self.retained(kept, Vec::new(), replacement_size);
+        let retained = self.retained(
+            kept,
+            Vec::new(),
+            input_budget(self.model) - replacement_size,
+            self.excerpt_cap(),
+        );
         self.view
             .compacted(
                 self.model,

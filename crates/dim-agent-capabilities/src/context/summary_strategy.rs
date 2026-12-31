@@ -3,7 +3,7 @@ mod sections;
 use crate::{
     history::{summary_message, truncate_middle},
     host::*,
-    model_provider::invoke_with_recovery,
+    model_provider::{RetryObserver, invoke_with_recovery},
     prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{Names, SessionScope};
@@ -618,7 +618,8 @@ impl SummaryStrategy {
             .resolver
             .0
             .resolve(request.clone(), cancel.clone())
-            .await?;
+            .await
+            .map_err(|error| stats.preparation_error(error))?;
         let request = stats.apply_reasoning(request, &resolved.connection);
         let reserved_for_rejection = u64::from(!repair && stats.chunk_tokens.is_some());
         stats.budget.limit.store(
@@ -655,7 +656,16 @@ impl SummaryStrategy {
     }
 }
 
-impl crate::model_provider::RetryObserver for Stats {}
+impl RetryObserver for Stats {
+    fn preparation_error(&self, error: HostError) -> HostError {
+        match error {
+            HostError::Failed { message, .. } => {
+                HostError::classified(HostErrorKind::NoAvailableModel, message)
+            }
+            cancelled => cancelled,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Stats {

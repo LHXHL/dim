@@ -357,6 +357,7 @@ impl CompactionStrategy for Skipping {
 
 enum Strategy {
     Product,
+    Connection(Arc<dyn ResolveModelConnection>),
     Skipped,
     Counting(Arc<CountResolutions>),
 }
@@ -382,8 +383,12 @@ async fn session_with(
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(prepare)))
         .session_value(Arc::new(ContextModelHost(Some(resolver))));
+    let connection: Arc<dyn ResolveModelConnection> = match &strategy {
+        Strategy::Connection(connection) => connection.clone(),
+        _ => Arc::new(Local),
+    };
     match strategy {
-        Strategy::Product | Strategy::Counting(_) => {
+        Strategy::Product | Strategy::Connection(_) | Strategy::Counting(_) => {
             builder.require_feature(Feature::new("ProductSummaryStrategy").session(
                 "ProductSummaryStrategy",
                 move |names| {
@@ -426,7 +431,7 @@ async fn session_with(
     );
     let agent = MinimalHost::start_with(&builder, |root, _| {
         root.provide(ModelHost(driver))?;
-        root.provide(ProviderConnectionResolver(Arc::new(Local)))?;
+        root.provide(ProviderConnectionResolver(connection))?;
         Ok(())
     })
     .await
@@ -1634,5 +1639,339 @@ async fn forced_fallback_never_calls_a_provider_when_standing_rules_alone_exceed
     assert!(failure.reason.as_deref().unwrap().contains("systemPrompt"));
     assert_eq!(driver.summaries.load(Ordering::SeqCst), 0);
     assert!(driver.sent.lock().unwrap().is_empty());
+    agent.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct ShrinkRequest {
+    summary: String,
+    sent: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
+}
+
+impl ModelDriver for ShrinkRequest {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            if summarizer(&request) {
+                return Ok(stream(&self.summary, usage(1.)));
+            }
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(request);
+            if sent.len() == 1 {
+                return Ok(stream("previous reply", usage(1.)));
+            }
+            if sent.len() == 2 {
+                return Err(context_too_long());
+            }
+            Ok(stream("done", usage(1.)))
+        })
+    }
+}
+
+fn seed_checkpoint(session: &Session, summary: &str, imported: Vec<Message>) {
+    let line = session.line_of("main").unwrap();
+    let timeline = line.timeline();
+    let mut event =
+        checkpoint_projection::completed("cut", summary, session.sequence("main").unwrap(), vec![]);
+    if !imported.is_empty()
+        && let EventKind::ContextCompaction(ContextCompactionData {
+            outcome:
+                ContextCompactionResult::Completed {
+                    replacement,
+                    diagnostics,
+                    ..
+                },
+            ..
+        }) = &mut event
+    {
+        *replacement = imported;
+        diagnostics
+            .strategy
+            .details
+            .insert("source".into(), "fixture".into());
+        diagnostics
+            .strategy
+            .details
+            .insert("tokenEstimateUnavailable".into(), true.into());
+    }
+    timeline
+        .append(EventDraft::from(event).with_id("cut"))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fallback_shrinks_excerpts_before_any_previous_summary() {
+    for prior in [false, true] {
+        let driver = Arc::new(ShrinkRequest::default());
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Product,
+            Arc::new(BigSystem(55_000)),
+            32_000,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        let summary = format!(
+            "{}only staging, import failed{}",
+            "a".repeat(2_300),
+            "b".repeat(2_300)
+        );
+        if prior {
+            seed_checkpoint(&session, &summary, vec![]);
+        }
+        let mut fed = Fed::new(session);
+        assert_eq!(fed.feed("go".into()).await.ended, Some("completed"));
+        let turn = fed.feed(format!("head{}tail", "x".repeat(3_992))).await;
+        assert_eq!(turn.ended, Some("completed"), "prior={prior}: {turn:?}");
+        {
+            let sent = driver.sent.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            let sent = &sent[1..];
+            let measure =
+                dim_agent_capabilities::context::model::window_facts(32_000, 8_000., &sent[0]);
+            assert!(measure.count_tokens(&sent[1]) < measure.count_tokens(&sent[0]));
+            let text = serde_json::to_string(&sent[1].messages).unwrap();
+            let markers: [&str; 5] = [
+                &format!("head{}", "x".repeat(1_496)),
+                &format!("{}tail", "x".repeat(1_496)),
+                "[input ",
+                "previous reply",
+                if prior { &summary } else { "no summary" },
+            ];
+            for marker in markers {
+                assert!(
+                    text.contains(marker),
+                    "missing {} with prior={prior}",
+                    &marker[..marker.len().min(20)]
+                );
+            }
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fallback_preserves_imported_user_messages_and_the_latest_visible_reply() {
+    let driver = Arc::new(FailingSummary::default());
+    driver.summaries.store(1, Ordering::SeqCst);
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    seed_checkpoint(
+        &session,
+        "import",
+        vec![
+            Message::text(Role::User, "Imported history"),
+            Message::text(Role::User, "old".repeat(35_000)),
+            Message::text(Role::User, "only staging"),
+            Message::text(Role::User, "do not delete files"),
+            Message::text(Role::Assistant, "import finished"),
+        ],
+    );
+    let mut fed = Fed::new(session);
+    let turn = fed.feed("continue".into()).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    {
+        let sent = driver.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let text = serde_json::to_string(&sent[0].messages).unwrap();
+        for marker in [
+            "only staging",
+            "do not delete files",
+            "import finished",
+            "continue",
+        ] {
+            assert_eq!(text.matches(marker).count(), 1, "{marker}");
+        }
+    }
+    let next = fed.feed(step(26_000)).await;
+    assert_eq!(next.ended, Some("completed"), "{next:?}");
+    assert_eq!(next.completed_compactions, 1);
+    let sent = driver.sent.lock().unwrap().last().unwrap().clone();
+    let measure = dim_agent_capabilities::context::model::window_facts(32_000, 8_000., &sent);
+    let excerpts = &sent.messages[1..sent.messages.len() - 1];
+    let mut request = ModelRequest::new("", "", vec![]);
+    let frame = measure.count_tokens(&request);
+    request.messages = excerpts.to_vec();
+    assert!(measure.count_tokens(&request) - frame <= 2_400.);
+    let text = serde_json::to_string(&sent.messages).unwrap();
+    for marker in ["only staging", "do not delete files", "resume here"] {
+        assert_eq!(text.matches(marker).count(), 1, "{marker}");
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fallback_leaves_an_import_without_identifiable_requests_intact() {
+    let driver = Arc::new(FailingSummary::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let reply = Message::text(Role::Assistant, "report".repeat(18_000));
+    seed_checkpoint(
+        &session,
+        "import",
+        vec![Message::text(Role::User, "Imported history"), reply.clone()],
+    );
+    let mut fed = Fed::new(session);
+    let turn = fed.feed("continue".into()).await;
+    assert_eq!(turn.ended, Some("failed"), "{turn:?}");
+    assert_eq!(turn.result, Some("failed"));
+    assert!(driver.sent.lock().unwrap().is_empty());
+    let projected = manual_compaction::projected(&fed.session, "main").await;
+    assert!(projected.contains(&reply));
+    agent.close().await.unwrap();
+}
+
+struct RejectSetup {
+    error: &'static str,
+    fail_at: usize,
+    resolutions: AtomicUsize,
+    rejected: std::sync::Mutex<Option<Arc<ModelRequest>>>,
+    credential: bool,
+}
+
+impl ResolveModelConnection for RejectSetup {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ResolvedModelConnection> {
+        Box::pin(async move {
+            let mut resolved = Local.resolve(request.clone(), cancel).await?;
+            if self.resolutions.fetch_add(1, Ordering::SeqCst) == self.fail_at {
+                *self.rejected.lock().unwrap() = Some(request);
+                if !self.credential {
+                    return Err(HostError::failed(self.error));
+                }
+                resolved.recovery = Some(Arc::new(RejectCredential));
+            }
+            Ok(resolved)
+        })
+    }
+}
+
+struct RejectCredential;
+
+impl RecoverModelConnection for RejectCredential {
+    fn authorize_attempt<'a>(
+        &'a self,
+        _: &'a ModelRequest,
+        _: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        Some(Box::pin(async {
+            Err(HostError::failed("credential read failed"))
+        }))
+    }
+    fn rejection(&self, _: &HostError, _: CredentialRecoveryPhase) -> CredentialRejection {
+        unreachable!()
+    }
+    fn recover(&self, _: CancellationToken) -> HostFuture<'_, RecoveredModelConnection> {
+        unreachable!()
+    }
+    fn finish_rejected(&self, _: CancellationToken) -> HostFuture<'_, ()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn fallback_never_replaces_history_after_a_connection_or_credential_error() {
+    for (error, credential, fail_at) in [
+        ("Model is unavailable", false, 0),
+        ("database read failed", false, 0),
+        ("credential read failed", true, 0),
+        ("database read failed", false, 1),
+    ] {
+        let driver = Honest::new(0.);
+        let resolver = Arc::new(RejectSetup {
+            error,
+            fail_at,
+            credential,
+            resolutions: AtomicUsize::new(0),
+            rejected: Default::default(),
+        });
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Connection(resolver.clone()),
+            Arc::new(IdentityContext),
+            32_000,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        let original = step(26_000);
+        let turn = fed.feed(original.clone()).await;
+        assert_eq!(turn.ended, Some("failed"), "{error}, {fail_at}: {turn:?}");
+        assert_eq!(turn.completed_compactions, 0, "{error}, {fail_at}");
+        assert_eq!(turn.compactions, 1, "{error} at {fail_at}: {turn:?}");
+        assert!(turn.error.as_deref().unwrap().contains(error), "{turn:?}");
+        assert!(driver.conversation().is_empty());
+        assert_eq!(driver.calls.lock().unwrap().len(), fail_at);
+        assert_eq!(resolver.resolutions.load(Ordering::SeqCst), fail_at + 1);
+        let projected = manual_compaction::projected(&fed.session, "main").await;
+        assert!(
+            serde_json::to_string(&projected)
+                .unwrap()
+                .contains(&original)
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_connection_failure_before_the_second_pass_discards_the_first_draft() {
+    let driver = Arc::new(ShrinkRequest {
+        summary: super::product_summary::COMPLETE.replace("摘要", &"S".repeat(21_000)),
+        ..Default::default()
+    });
+    let resolver = Arc::new(RejectSetup {
+        error: "connection configuration missing",
+        fail_at: 1,
+        credential: false,
+        resolutions: AtomicUsize::new(0),
+        rejected: Default::default(),
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Connection(resolver.clone()),
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let original = step(13_000);
+    assert_eq!(fed.feed(original.clone()).await.ended, Some("completed"));
+    let latest = format!("latest request {}", step(3_000));
+    let turn = fed.feed(latest.clone()).await;
+    assert_eq!(turn.ended, Some("failed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 0);
+    assert!(turn.error.as_deref().unwrap().contains(resolver.error));
+    let rejected = serde_json::to_string(&*resolver.rejected.lock().unwrap()).unwrap();
+    assert!(rejected.contains("latest request") && rejected.contains("SSSS"));
+    assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 2);
+    assert_eq!(driver.sent.lock().unwrap().len(), 2);
+    let projected = manual_compaction::projected(&fed.session, "main").await;
+    let text = serde_json::to_string(&projected).unwrap();
+    assert!(text.contains(&original) && text.contains(&latest));
     agent.close().await.unwrap();
 }
