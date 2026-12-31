@@ -3805,8 +3805,7 @@ impl Gateway {
                             }
                         }
                         if resume {
-                            self.catch_up(&id, segments.pop().unwrap(), prepared.child_low)
-                                .await?;
+                            self.catch_up(&id, segments.pop().unwrap()).await?;
                         }
                         if gap && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.projection.turn = current_turn;
@@ -4481,7 +4480,7 @@ impl Gateway {
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                             }
                         }
-                        self.catch_up(&id, child, prepared.child_low).await?;
+                        self.catch_up(&id, child).await?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
@@ -5427,12 +5426,7 @@ impl Gateway {
         }
     }
 
-    async fn catch_up(
-        &mut self,
-        id: &str,
-        child: SegmentHistory,
-        low: Option<u64>,
-    ) -> Result<(), Error> {
+    async fn catch_up(&mut self, id: &str, child: SegmentHistory) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
             unreachable!()
         };
@@ -5440,11 +5434,8 @@ impl Gateway {
         let recovering = s.recovery.is_some();
         s.projection.inputs.extend(child.inputs);
         for event in child.events {
-            if !recovering && event.sequence <= through {
-                continue;
-            }
-            if event.sequence <= through || low.is_some_and(|low| event.sequence < low) {
-                if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            if event.sequence <= through {
+                if recovering && let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
                     s.projection.event(&event);
                 }
             } else if recovering {
@@ -5474,7 +5465,14 @@ impl Gateway {
         let chain = &s.chain.as_ref().expect("v1 history").0.chain;
         let offset = chain.offset(chain.current());
         let catch_up = resume || s.recovery.is_some();
-        for update in s.projection.event(event) {
+        let updates = s.projection.event(event);
+        if catch_up
+            && s.before
+                .is_some_and(|before| offset + event.sequence < before)
+        {
+            return Ok(());
+        }
+        for update in updates {
             let sink = if catch_up {
                 Delivery::CatchUp
             } else {

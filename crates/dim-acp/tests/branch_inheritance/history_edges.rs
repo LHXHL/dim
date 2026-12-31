@@ -13,6 +13,7 @@ enum Scenario {
     Applied(u64),
     PagedResume,
     StreamResume,
+    GoalImage,
     ResumeFault(bool),
     LargeInputs,
     CatchUp {
@@ -63,6 +64,7 @@ impl History {
         } else {
             json!([])
         };
+        let goal = matches!(scenario, Scenario::GoalImage);
         let slow = matches!(scenario, Scenario::SlowQuestions);
         let server = tokio::spawn(async move {
             let _home = home;
@@ -71,6 +73,13 @@ impl History {
             let mut read = BufReader::new(read);
             let hello = frame(&mut read).await;
             let mut features = DISPLAY_FEATURES.to_vec();
+            if goal {
+                features.extend([
+                    "session.goal",
+                    "session.goal.get.run",
+                    "session.goal.pause.run",
+                ]);
+            }
             if matches!(scenario, Scenario::CatchUp { .. }) {
                 features.push("session.turn.get.inputId");
                 features.push("mcp.temporary.capabilities");
@@ -182,6 +191,7 @@ impl History {
                     {
                         10
                     }
+                    Scenario::GoalImage if attaches == 1 => 8,
                     Scenario::SlowMcp | Scenario::LargeInputs if attaches == 1 => 4,
                     Scenario::Applied(first)
                     | Scenario::Recover(first)
@@ -317,6 +327,28 @@ impl History {
                         json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":1,"ended":false}})
                     }
                     "session.model.get" => json!({"branchId":branch,"through":through}),
+                    "session.methods" if goal => {
+                        let methods = [
+                            "session.goal.get",
+                            "session.goal.set",
+                            "session.goal.pause",
+                            "session.goal.resume",
+                            "session.goal.clear",
+                        ]
+                        .map(|name| json!({"name":name,"mutating":name!="session.goal.get"}));
+                        json!({"methods":methods})
+                    }
+                    "session.goal.set" => json!({"sequence":9}),
+                    "session.goal.get" if args["run"] == 9 && !recovered => {
+                        json!({"branchId":branch,"through":10,"goal":{"objective":"Test","status":{"kind":"active"},"evaluator":false},"run":{"status":"active"}})
+                    }
+                    "session.goal.get" if args["run"] == 9 => {
+                        json!({"branchId":branch,"through":head,"goal":null,"run":{"status":"stopped","turnId":"t"}})
+                    }
+                    "session.goal.get" => json!({"branchId":branch,"through":head,"goal":null}),
+                    "session.turn.get" if args["turnId"] == "t" => {
+                        json!({"branchId":branch,"through":head,"turn":{"turnId":"t","sequence":10,"ended":true,"outcome":{"status":"failed","error":"fixture rate limit"}}})
+                    }
                     "session.methods" => {
                         serve_methods(&mut write, &request).await;
                         continue;
@@ -368,7 +400,12 @@ impl History {
         let (stream, stop) = start_gateway(endpoint).await;
         let (reader, mut write) = tokio::io::split(stream);
         let mut read = BufReader::new(reader);
-        send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await;
+        let capabilities = if goal {
+            json!({"_meta":{"lody":{"subagentEvents":{"version":1}}}})
+        } else {
+            json!({})
+        };
+        send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":capabilities}})).await;
         assert!(reply_long(&mut read, 1).await["error"].is_null());
         send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":method,"params":{"sessionId":"session","cwd":cwd,"mcpServers":servers}})).await;
         let mut loaded = Vec::new();
@@ -1963,4 +2000,68 @@ async fn resume_stream_after_exhausting_eight_pages() {
 #[tokio::test]
 async fn resume_stream_keeps_offsets_with_a_connected_window() {
     resume_stream(12).await;
+}
+
+#[tokio::test]
+async fn deferred_image_keeps_the_previous_goal_failure_and_permission_change() {
+    let mut events: Vec<_> = (1..=17).map(note).collect();
+    events[1] = queued(2, "A");
+    events[1]["data"]["user"]["content"][0] =
+        json!({"type":"image","source":{"type":"file","fileId":"img","mediaType":"image/png"}});
+    events[9] = item(10, "start", "turn", "start", json!({"turn_id":"t"}));
+    events.extend([
+        delta(18,"r","earlier"),
+        item(19,"mode","permission","changed",json!({"policy":{"preset":"read-only"}})),
+        item(20,"limited","step","model-output-end",json!({
+            "turn_id":"t","request_id":"r","status":"failed","error":"fixture rate limit",
+            "failure":{"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}
+        })),
+        item(21,"end","turn","end",json!({"turn_id":"t","status":"failed","error":"fixture rate limit"})),
+        item(22,"next","turn","start",json!({"turn_id":"other"})),
+        consumed(23,"A")
+    ]);
+    let mut history = History::load("main", events, 16, Scenario::GoalImage).await;
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[],"_meta":{"lody":{"goalControl":{"version":1,"action":"set","objective":"Test"}}}}})).await;
+    loop {
+        let msg = frame(&mut history.read).await;
+        assert!(msg["error"].is_null(), "{msg}");
+        if msg["params"]["update"]["_meta"]["lody"]["goal"]["status"] == "active" {
+            break;
+        }
+    }
+    let mut frames = history.reconnect().await;
+    assert_eq!(history.cursor["before"], 24);
+    while !frames.iter().any(|msg| msg["id"] == 3) {
+        frames.push(frame(&mut history.read).await);
+    }
+    let reply = frames.iter().find(|msg| msg["id"] == 3).unwrap();
+    assert_eq!(
+        reply["error"]["data"],
+        json!({"code":"turn_failed","errorKind":"rate_limit"}),
+        "{reply}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|msg| msg["params"]["update"]["currentModeId"] == "read-only"),
+        "{frames:?}"
+    );
+    assert!(update_text(&frames, "agent_message_chunk").is_empty());
+    assert!(
+        frames
+            .iter()
+            .all(|msg| msg["params"]["update"]["sessionUpdate"] != "user_message_chunk")
+    );
+    let older = history.older(4).await;
+    assert_eq!(update_text(&older, "agent_message_chunk"), ["earlier"]);
+    assert_eq!(
+        older
+            .iter()
+            .filter(|msg| msg["params"]["update"]["content"]["data"] == "YWJj")
+            .count(),
+        1
+    );
+    frames.extend(older);
+    assert_eq!(frames.iter().filter(|msg| msg["id"] == 3).count(), 1);
+    history.close().await;
 }
