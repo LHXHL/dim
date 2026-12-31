@@ -9650,3 +9650,6 @@ async fn failed_replay_keeps_the_compaction_error_for_a_cancelled_retry() {
     assert_eq!(h.frame().await["id"], 5);
     h.finish().await;
 }
+
+#[path = "resume/steering.rs"]
+mod steering;

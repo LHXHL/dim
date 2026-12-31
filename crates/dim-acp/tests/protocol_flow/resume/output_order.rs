@@ -567,3 +567,52 @@ async fn the_current_turn_still_discards_its_own_preview() {
         }
     }
 }
+
+#[tokio::test]
+async fn steering_while_text_waits_for_thinking_releases_each_message_once() {
+    let (mut h, mut c) = session(true, Some("native")).await;
+    start_request(&c);
+    h.state("running").await;
+    progress(
+        &c,
+        "β",
+        0,
+        "α",
+        0,
+        json!({"turnId":"t","textAfterSequence":13}),
+    );
+    assert!(chunks(&mut h, &c, 1).await.is_empty());
+
+    h.unkeyed(3, "follow-up").await;
+    let submit = c.call("session.submit").await;
+    assert_eq!(submit["params"]["mode"], "steer");
+    let mut msg = input(&submit, "follow", 11);
+    msg["data"]["mode"] = json!("steer");
+    msg["data"]["user"] = submit["params"]["user"].clone();
+    let mut applied = terminal("follow", 12, "applied");
+    applied["data"]["mode"] = json!("steer");
+    c.event("main", msg.clone());
+    c.ok(&submit, inserted(&submit, msg));
+    c.event("main", applied);
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3, "{reply}");
+    assert_eq!(reply["result"]["messageId"], "follow");
+
+    c.event("main", delta(13, "thinking", "α"));
+    for (kind, text) in [("agent_thought_chunk", "α"), ("agent_message_chunk", "β")] {
+        let frame = h.frame().await;
+        let u = &frame["params"]["update"];
+        assert_eq!(u["sessionUpdate"], kind, "{frame}");
+        assert_eq!(u["content"]["text"], text);
+    }
+    c.event("main", delta(14, "text", "β"));
+    c.event("main", turn("t", 15, Some("done")));
+    let frame = h.frame().await;
+    let note = &frame["params"]["update"];
+    assert_eq!(note["sessionUpdate"], "user_message", "{frame}");
+    assert_eq!(note["messageId"], "follow");
+    assert_eq!(note["content"][0]["text"], "follow-up");
+    let frame = h.frame().await;
+    assert_eq!(frame["params"]["update"]["state"], "idle", "{frame}");
+    h.finish().await;
+}

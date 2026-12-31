@@ -147,6 +147,7 @@ pub(super) async fn submit(
     sid: &str,
     branch: &str,
     user: UserInput,
+    mode: InputMode,
     sent: &OnceLock<bool>,
 ) -> Result<Delivery, Error> {
     #[derive(Serialize)]
@@ -156,7 +157,7 @@ pub(super) async fn submit(
         lookup: Lookup<'a>,
         branch_id: &'a str,
         user: UserInput,
-        mode: dim_agent_types::InputMode,
+        mode: InputMode,
         require_default: bool,
     }
     let args = encode_native(Submit {
@@ -167,7 +168,7 @@ pub(super) async fn submit(
         },
         branch_id: branch,
         user,
-        mode: dim_agent_types::InputMode::Queue,
+        mode,
         require_default: true,
     })?;
     if sent.set(true).is_err() {
