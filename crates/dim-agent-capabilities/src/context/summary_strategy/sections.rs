@@ -35,18 +35,18 @@ impl Sections {
     pub(super) fn parse(text: &str) -> Self {
         let mut sections = Self::default();
         let mut body = &mut sections.extra;
-        let mut fence = None;
+        let mut layout = Layout::default();
+        let mut prefix = None;
         for line in text.lines() {
-            if !in_code(&mut fence, line)
-                && let Some(index) = heading(line.trim_start())
-            {
+            if let Line::Heading(index) = layout.scan(line, prefix) {
                 body = &mut sections.bodies[index];
+                prefix = LISTS.iter().find(|l| l.0 == index).map(|l| l.1);
             } else {
                 body.push_str(line);
                 body.push('\n');
             }
         }
-        if let Some((marker, width)) = fence {
+        if let Some((marker, width)) = layout.fence {
             body.push_str(&char::from(marker).to_string().repeat(width));
         }
         sections
@@ -142,11 +142,17 @@ fn empty_marker(body: &str) -> bool {
     })
 }
 
-fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if line.len() - trimmed.len() >= 4 {
-        return true;
-    }
+fn column(line: &str, suffix: &str) -> usize {
+    line[..line.len() - suffix.len()].chars().fold(0, |col, c| {
+        if c == '\t' {
+            col + 4 - col % 4
+        } else {
+            col + 1
+        }
+    })
+}
+
+fn in_fence(fence: &mut Option<(u8, usize)>, trimmed: &str) -> bool {
     let marker = trimmed.as_bytes().first().copied();
     let width = trimmed.bytes().take_while(|&b| Some(b) == marker).count();
     if let Some((kind, size)) = *fence {
@@ -179,44 +185,85 @@ struct Item {
     dropped: bool,
 }
 
+#[derive(Default)]
+struct Layout {
+    fence: Option<(u8, usize)>,
+    item: Option<(usize, usize)>,
+}
+
+enum Line<'a> {
+    Heading(usize),
+    Start { id: Option<u64>, text: &'a str },
+    Code,
+    Continuation,
+}
+
+impl Layout {
+    fn scan<'a>(&mut self, line: &'a str, prefix: Option<char>) -> Line<'a> {
+        let left = line.trim_start();
+        let indent = column(line, left);
+        if indent >= 4 || in_fence(&mut self.fence, left) {
+            return Line::Code;
+        }
+        if self.item.is_none_or(|(_, body)| indent < body)
+            && let Some(index) = heading(left)
+        {
+            self.item = None;
+            return Line::Heading(index);
+        }
+        if self.item.is_some_and(|(start, _)| indent > start) {
+            return Line::Continuation;
+        }
+        let number = left.trim_start_matches(|c: char| c.is_ascii_digit());
+        let bullet = if number.len() < left.len() {
+            number.strip_prefix(['.', ')'])
+        } else {
+            left.strip_prefix(['-', '*', '+'])
+        }
+        .filter(|tail| tail.starts_with(char::is_whitespace));
+        let mut text = bullet.unwrap_or(left).trim_start();
+        let mut body = column(line, text);
+        if let Some(tail) = bullet {
+            let marker_end = column(line, tail);
+            if body > marker_end + 4 {
+                body = marker_end + 1;
+                text = tail;
+            }
+        }
+        let mut id = None;
+        if let Some(prefix) = prefix
+            && let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']'))
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            && let Some(digits) = label.strip_prefix([prefix, prefix.to_ascii_lowercase()])
+            && let Ok(n @ 1..) = digits.parse::<u32>()
+        {
+            id = Some(u64::from(n));
+            text = rest.trim_start();
+            if bullet.is_none() {
+                body = column(line, text);
+            }
+        } else if bullet.is_none() {
+            if prefix.is_some() && !left.is_empty() && !empty_marker(left.trim_end()) {
+                self.item.get_or_insert((indent, indent + 1));
+            }
+            return Line::Continuation;
+        }
+        self.item = Some((indent, body));
+        Line::Start { id, text }
+    }
+}
+
 fn items(body: &str, prefix: char) -> Vec<Item> {
     let mut result = Vec::<Item>::new();
-    let mut start_indent = 0;
-    let mut fence = None;
+    let mut layout = Layout::default();
     for line in body.lines() {
-        let mut text = line;
-        let mut id = None;
-        let mut start = false;
-        let left = line.trim_start();
-        let indent = line.len() - left.len();
-        if !in_code(&mut fence, line) {
-            let number = left.trim_start_matches(|c: char| c.is_ascii_digit());
-            let bullet = if number.len() < left.len() {
-                number.strip_prefix(['.', ')'])
-            } else {
-                left.strip_prefix(['-', '*', '+'])
-            }
-            .filter(|tail| tail.starts_with(char::is_whitespace));
-            let content = bullet.unwrap_or(left).trim_start();
-            if let Some((label, rest)) = content.strip_prefix('[').and_then(|s| s.split_once(']'))
-                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-                && let Some(digits) = label.strip_prefix([prefix, prefix.to_ascii_lowercase()])
-                && let Ok(n @ 1..) = digits.parse::<u32>()
-            {
-                id = Some(u64::from(n));
-                text = rest.trim_start();
-                start = true;
-            } else if bullet.is_some() && (result.is_empty() || indent <= start_indent) {
-                text = content;
-                start = true;
-            }
-        }
-        if result.is_empty() && line.trim().is_empty() {
-            continue;
-        }
-        if start || result.is_empty() {
-            start_indent = indent;
-            let dropped = start && withdrawal(text);
+        let kind = layout.scan(line, Some(prefix));
+        let (id, mut text, dropped) = match kind {
+            Line::Start { id, text } => (id, text, withdrawal(text)),
+            _ if result.is_empty() && line.trim().is_empty() => continue,
+            _ => (None, line, false),
+        };
+        if result.is_empty() || matches!(kind, Line::Start { .. }) {
             if dropped {
                 text = text["[DROPPED]".len()..].trim_start();
             }
@@ -300,7 +347,7 @@ impl Sections {
                 let text = &item.text;
                 let sep = if text.starts_with(char::is_whitespace)
                     || withdrawal(text)
-                    || in_code(&mut None, text.lines().next().unwrap())
+                    || in_fence(&mut None, text.lines().next().unwrap())
                 {
                     "\n"
                 } else {

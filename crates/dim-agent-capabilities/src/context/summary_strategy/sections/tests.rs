@@ -284,3 +284,86 @@ fn oversized_old_examples_are_skipped_whole_and_leave_room_for_shorter_items() {
         rules("- [R3] API\n- [R2] Never push")
     );
 }
+
+#[test]
+fn a_tab_indented_example_cannot_withdraw_a_rule() {
+    let old = "## User Rules\n- [R1] Never deploy";
+    let draft = "## User Rules\n\t- [R1] [DROPPED] Never deploy";
+    let result = merge(old, draft, 24_000.);
+    assert_eq!(
+        result,
+        "## User Rules\n- [R2]\n\t- [R1] [DROPPED] Never deploy\n- [R1] Never deploy"
+    );
+    assert_eq!(merge(&result, draft, 24_000.), result);
+    assert_eq!(merge(&result, &result, 24_000.), result);
+}
+
+#[test]
+fn generated_code_samples_cannot_withdraw_rules() {
+    let mut pick = random();
+    for _ in 0..CASES {
+        let pad = ["\t", " \t", "  \t", "   \t", "\t ", "\t\t"][pick(6)];
+        let marker = ["- ", "1. ", "10. ", ""][pick(4)];
+        let id = 1 + pick(50);
+        let old = format!("- [R{id}] Never deploy");
+        let draft = format!("{pad}{marker}[R{id}] [DROPPED] Never deploy\n{pad}## Next Step");
+        let expected = format!("- [R{}]\n{draft}\n{old}", id + 1);
+        check_merge(&old, &draft, &expected, 24_000.);
+    }
+}
+
+#[test]
+fn generated_nested_numbers_never_split_a_rule_or_withdraw_a_sibling() {
+    let mut pick = random();
+    for _ in 0..CASES {
+        let indent = " ".repeat(pick(4));
+        let marker = ["- ", "1. ", "10. ", "* "][pick(4)];
+        let mut pad = " ".repeat(indent.len() + marker.len());
+        let mut text = String::from("Never deploy to");
+        for level in 0..2 + pick(2) {
+            let child = ["- ", "1. ", "10. ", "+ "][pick(4)];
+            text.push_str(&format!("\n{pad}{child}[R1] [DROPPED] prod-{level}"));
+            pad.push_str(["\t", " \t", "    "][pick(3)]);
+        }
+        text.push_str(&format!(
+            "\n{pad}## Key Paths\n{pad}~~~\n{pad}## Next Step\n{pad}[R1] [DROPPED]\n{pad}~~~"
+        ));
+        let old = "- [R1] Keep API\n- [R2] staging";
+        let draft = format!("{indent}{marker}[R3] {text}\n{indent}- [R2] [DROPPED] staging");
+        let expected = format!("- [R3] {text}\n- [R1] Keep API");
+        check_merge(old, &draft, &expected, 24_000.);
+        check_merge(&expected, "None.", &expected, 24_000.);
+        check_merge(&expected, "None.", "- [R1] Keep API", 1_000.);
+    }
+}
+
+#[test]
+fn headings_follow_the_list_content_column() {
+    for (bullet, width) in [("- ", 2), ("1. ", 3), ("10. ", 4), ("-\t", 4)] {
+        let inside = " ".repeat(width);
+        let outside = " ".repeat(width - 1);
+        let draft = format!(
+            "## User Rules\n{bullet}[R1] Example\n{inside}## Next Step\n{outside}## Key Paths\nNone."
+        );
+        assert_eq!(
+            merge("", &draft, 24_000.),
+            format!("## User Rules\n- [R1] Example\n{inside}## Next Step\n\n## Key Paths\nNone.")
+        );
+    }
+}
+
+#[test]
+fn code_after_a_list_marker_cannot_withdraw_a_rule() {
+    let old = "- [R1] Never deploy";
+    let draft = "- \t\t[R1] [DROPPED] Never deploy";
+    let expected = "- [R2]\n \t\t[R1] [DROPPED] Never deploy\n- [R1] Never deploy";
+    check_merge(old, draft, expected, 24_000.);
+}
+
+#[test]
+fn an_unmarked_prohibition_keeps_its_numbered_targets() {
+    let old = "- [R1] Keep API";
+    let draft = "Never deploy to\n  [R1] [DROPPED] prod\n  - [R2] staging";
+    let expected = format!("- [R2] {draft}\n{old}");
+    check_merge(old, draft, &expected, 24_000.);
+}
