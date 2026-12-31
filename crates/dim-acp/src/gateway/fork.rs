@@ -11,6 +11,8 @@ struct Fork<'a> {
     expected_config: Option<SessionConfigExpectation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     append_system_prompt: Option<String>,
+    #[serde(skip_serializing_if = "<[PathBuf]>::is_empty")]
+    additional_directories: &'a [PathBuf],
 }
 
 async fn cut(rpc: &Rpc, query: TurnQuery<'_>) -> Result<Option<u64>, Error> {
@@ -52,7 +54,7 @@ pub(super) async fn create(
     turn_id: Option<&str>,
     expected_config: Option<SessionConfigExpectation>,
     admission: Arc<RwLock<()>>,
-    append_system_prompt: Option<String>,
+    (append_system_prompt, additional_directories): (Option<String>, &[PathBuf]),
 ) -> Result<(Created, OwnedRwLockReadGuard<()>), Error> {
     if append_system_prompt.is_some() {
         system_prompt::target(
@@ -121,7 +123,7 @@ pub(super) async fn create(
         found.ok_or_else(Error::invalid_params)?
     };
     #[cfg(feature = "testing")]
-    if append_system_prompt.is_some() {
+    if append_system_prompt.is_some() || !additional_directories.is_empty() {
         crate::lookup_gate::pause(&format!("cut:{session_id}")).await;
     }
     let params = encode_native(Fork {
@@ -130,6 +132,7 @@ pub(super) async fn create(
         at,
         expected_config,
         append_system_prompt,
+        additional_directories,
     })?;
     let guard = admission.read_owned().await;
     let created = rpc.typed("session.fork", params).await?;

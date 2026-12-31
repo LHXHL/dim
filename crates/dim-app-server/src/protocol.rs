@@ -807,6 +807,8 @@ pub enum CreateEnvSpec {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Create {
     #[serde(default)]
+    pub additional_directories: Vec<std::path::PathBuf>,
+    #[serde(default)]
     pub cwd: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub envs: Option<Vec<CreateEnvSpec>>,
@@ -1121,6 +1123,8 @@ pub struct SessionUnarchive {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fork {
+    #[serde(default)]
+    pub additional_directories: Vec<std::path::PathBuf>,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,

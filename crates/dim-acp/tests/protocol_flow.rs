@@ -67,6 +67,7 @@ enum Daemon {
     V2Extensions,
     Subagents,
     Script,
+    Directories,
     SystemPrompt(&'static str),
     GoalRuns(bool),
     PendingInputs,
@@ -135,6 +136,11 @@ async fn greeted(
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
+    if instance == "slow-hello" {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        tokio::time::resume();
+    }
     let mut features = FEATURES.to_vec();
     if matches!(daemon, Daemon::Script | Daemon::SystemPrompt(""))
         && instance != "without-static-history"
@@ -156,6 +162,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::Login { .. }
+            | Daemon::Directories
             | Daemon::SystemPrompt(_)
             | Daemon::GoalRuns(_)
             | Daemon::PendingInputs
@@ -180,6 +187,7 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::Directories
         | Daemon::SystemPrompt(_)
         | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
@@ -206,6 +214,17 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if daemon == Daemon::Directories {
+                if instance != "without-directories" {
+                    features.push("session.additionalDirectories");
+                }
+                features.extend([
+                    "session.fork",
+                    "session.fork.appendSystemPrompt",
+                    "session.host_config.get",
+                    "session.host_config.update",
+                ]);
+            }
             if let Daemon::SystemPrompt(missing) = daemon {
                 features.extend([
                     "session.host_config.get",
@@ -383,6 +402,7 @@ async fn start_at(
             daemon,
             Daemon::Script
                 | Daemon::Login { .. }
+                | Daemon::Directories
                 | Daemon::SystemPrompt(_)
                 | Daemon::GoalRuns(_)
                 | Daemon::PendingInputs

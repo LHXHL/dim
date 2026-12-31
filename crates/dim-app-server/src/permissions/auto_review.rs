@@ -1440,6 +1440,15 @@ async fn build_snapshot(
         }
     }
 
+    let mut additional = String::new();
+    if let Some(grants) = grants
+        && env == "local"
+    {
+        let roots = grants.additional_directories().await;
+        if !roots.is_empty() {
+            additional = format!("additional_directories: {roots:?}\n");
+        }
+    }
     let grants_summary = match grants {
         Some(grants) => match grants
             .read(
@@ -1498,7 +1507,7 @@ sandbox_enabled: {}\n\
 network_enabled: {}\n\
 strict_isolation: {}\n\
 sandbox_boundary: {sandbox_boundary}\n\
-effective_grants: {grants_summary}\n\
+{additional}effective_grants: {grants_summary}\n\
 recent_approvals:\n\
 {history_block}\n\
 </policy_and_approval_history>\n\n\

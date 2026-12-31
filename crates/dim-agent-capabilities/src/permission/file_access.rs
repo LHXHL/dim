@@ -196,7 +196,13 @@ impl ReadFileAccessFacts for Facts {
                     .await?;
             let path = PathBuf::from(&resolved.path);
             let mut facts = FileFacts {
-                workspace: resolved.workspace,
+                workspace: resolved.workspace
+                    || self
+                        .grants
+                        .additional_directories()
+                        .await
+                        .iter()
+                        .any(|root| crate::host_platform::path_starts_with(&path, root)),
                 system: info
                     .platform_roots
                     .iter()

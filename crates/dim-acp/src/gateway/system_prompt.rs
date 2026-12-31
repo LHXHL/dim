@@ -137,15 +137,7 @@ impl<'a> Change<'a> {
         while let Some(change) = pending {
             let id = change.session_id;
             if let Some(reads) = reads {
-                let (ack, received) = tokio::sync::oneshot::channel();
-                let work = Work::CheckPrompt(id.to_owned(), reads.token, ack);
-                let message = Incoming::Work(reads.generation, Box::new(work));
-                reads
-                    .incoming
-                    .send(message)
-                    .await
-                    .map_err(|_| rpc::unavailable())?;
-                received.await.map_err(|_| rpc::unavailable())??;
+                reads.check_setup(id, true).await?
             }
             let Err(error) = change.write(rpc).await else {
                 break;

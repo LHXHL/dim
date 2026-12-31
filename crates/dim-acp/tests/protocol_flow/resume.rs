@@ -2,6 +2,8 @@ use super::*;
 #[path = "resume/static_history.rs"]
 mod static_history;
 
+#[path = "resume/directories.rs"]
+mod directories;
 #[path = "resume/display.rs"]
 mod display;
 #[path = "resume/output_order.rs"]
@@ -9721,3 +9723,184 @@ async fn failed_replay_keeps_the_compaction_error_for_a_cancelled_retry() {
 
 #[path = "resume/steering.rs"]
 mod steering;
+
+#[tokio::test]
+async fn additional_directories_are_committed_once_after_admission_and_never_replayed() {
+    let set = "session.additional_directories.set";
+    for v2 in [false, true] {
+        for cancel_before_write in [true, false] {
+            let (mut h, mut c) = start_with(Daemon::Directories, v2, 65536, String::new()).await;
+            let init = if v2 {
+                json!({"protocolVersion":2,"info":{"name":"test","version":"1"}})
+            } else {
+                json!({"protocolVersion":1,"clientCapabilities":{}})
+            };
+            assert!(h.initialize(1, init).await["result"].is_object());
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = json!({"sessionId":"session","cwd":"/tmp","mcpServers":[],
+                "additionalDirectories":[dir.path()]});
+            h.request(2, "session/resume", args.clone()).await;
+            let attach = c.call("session.attach").await;
+            args["additionalDirectories"] = json!([]);
+            h.request(3, "session/resume", args).await;
+            let busy = h.frame().await;
+            assert_eq!(busy["id"], 3, "{busy}");
+            assert_eq!(busy["error"]["code"], -32001, "{busy}");
+            c.ok(&attach, json!({"sequence":8}));
+            if cancel_before_write {
+                let (pending, answer) = if v2 {
+                    (
+                        c.call("session.branches").await,
+                        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":8,"state":"open"}]}),
+                    )
+                } else {
+                    c.directory("main").await;
+                    c.answer("session.history", page(8, json!([]))).await;
+                    (
+                        c.call("session.turn.get").await,
+                        json!({"branchId":"main","through":8,"turn":null}),
+                    )
+                };
+                h.cancel_request(2).await;
+                assert_eq!(h.frame().await["error"]["code"], -32800);
+                c.ok(&pending, answer);
+                assert_eq!(c.next_method().await, "session.detach");
+                assert!(c.native.try_recv().is_err());
+                h.finish().await;
+                continue;
+            }
+            c.directory("main").await;
+            let idle = json!({"branchId":"main","through":8,"turn":null});
+            if !v2 {
+                c.answer("session.history", page(8, json!([]))).await;
+                c.answer("session.turn.get", idle.clone()).await;
+            }
+            let write = c.call(set).await;
+            assert_eq!(
+                write["params"],
+                json!({"sessionId":"session","directories":[dir.path()]})
+            );
+            c.ok(&write, json!({}));
+            if v2 {
+                c.answer("session.turn.get", idle.clone()).await;
+                c.answer("session.history", page(8, json!([]))).await;
+                c.directory("main").await;
+            }
+            assert!(h.reply(2).await["result"].is_object());
+            let changed = tempfile::tempdir().unwrap();
+            let replacement = json!({"sessionId":"session","cwd":"/tmp","mcpServers":[],
+                "additionalDirectories":[changed.path()],
+                "systemPrompt":{"mode":"append","content":[{"type":"text","text":"Updated"}]}});
+            h.request(
+                4,
+                if v2 { "session/resume" } else { "session/load" },
+                replacement,
+            )
+            .await;
+            c.answer("session.attach", json!({"sequence":8})).await;
+            if !v2 {
+                c.directory("main").await;
+            }
+            c.answer(
+                "session.host_config.get",
+                json!({"version":0,"appendSystemPrompt":"old"}),
+            )
+            .await;
+            if v2 {
+                c.directory("main").await;
+            } else {
+                c.answer("session.history", page(8, json!([]))).await;
+                c.answer("session.turn.get", idle).await;
+            }
+            let write = c.call(set).await;
+            assert_eq!(
+                write["params"],
+                json!({"sessionId":"session","directories":[changed.path()]})
+            );
+            c.ok(&write, json!({}));
+            let later = c.call("session.host_config.update").await;
+            c.reject(&later, "host_config_failed");
+            let failure = h.reply(4).await;
+            assert_eq!(
+                failure["error"]["data"]["nativeAppError"], "host_config_failed",
+                "{failure}"
+            );
+            for instance in ["fixture", "replacement"] {
+                c.frames.send(json!(instance)).unwrap();
+                assert_eq!(c.next_method().await, "reconnected");
+                c.answer("session.attach", json!({"sequence":8})).await;
+                c.directory("main").await;
+                c.answer("session.history", page(8, json!([]))).await;
+                if !v2 {
+                    c.answer(
+                        "session.turn.get",
+                        json!({"branchId":"main","through":8,"turn":null}),
+                    )
+                    .await;
+                }
+                loop {
+                    h.request(5, "session/list", json!({})).await;
+                    tokio::select! {
+                        result = h.reply(5) => {
+                            assert_eq!(result["error"]["data"]["code"], "daemon_unavailable", "{result}");
+                        }
+                        call = c.call("session.list") => {
+                            c.ok(&call, json!([]));
+                            assert!(h.reply(5).await["result"].is_object());
+                            break;
+                        }
+                    }
+                }
+            }
+            h.finish().await;
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn additional_directories_never_cross_connections_after_fork_admission() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = start_with(Daemon::Directories, v2, 65536, String::new()).await;
+        let init = if v2 {
+            json!({"protocolVersion":2,"info":{"name":"test","version":"1"}})
+        } else {
+            json!({"protocolVersion":1,"clientCapabilities":{}})
+        };
+        assert!(h.initialize(1, init).await["result"].is_object());
+        let cwd = h._home.path().canonicalize().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (paused, release) = dim_acp::lookup_gate::install("cut:dirs-source".into());
+        h.request(
+            2,
+            "session/fork",
+            json!({"sessionId":"dirs-source","cwd":cwd,
+          "mcpServers":[],"additionalDirectories":[dir.path()]}),
+        )
+        .await;
+        c.answer(
+            "session.list",
+            json!([{"sessionId":"dirs-source","cwd":cwd}]),
+        )
+        .await;
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":8,"turn":null}),
+        )
+        .await;
+        timeout_at(c.deadline, paused).await.unwrap().unwrap();
+        c.frames.send(json!("replacement")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        release.send(()).unwrap();
+        let frame = tokio::select! {
+            reply = h.reply(2)=>reply,
+            call = c.call("session.fork")=>panic!("fork forwarded after disconnect: {call}"),
+        };
+        assert_eq!(
+            frame["error"]["data"]["code"], "daemon_unavailable",
+            "{frame}"
+        );
+        h.finish().await;
+        assert!(c.native.try_recv().is_err());
+    }
+}

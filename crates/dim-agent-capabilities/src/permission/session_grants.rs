@@ -46,6 +46,9 @@ impl From<HostError> for SessionGrantsError {
 
 pub trait ReadSessionGrants: Send + Sync + 'static {
     fn grants(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<SessionGrant>>;
+    fn additional_directories(&self) -> rutis::host::BoxFuture<'_, Vec<PathBuf>> {
+        Box::pin(async { Vec::new() })
+    }
     fn revision(&self) -> u64 {
         0
     }
@@ -104,6 +107,10 @@ impl dim_agent_runtime::PublicService for SessionGrants {}
 
 #[rutis::service(name = "sessionGrants")]
 impl SessionGrants {
+    pub async fn additional_directories(&self) -> Vec<PathBuf> {
+        self.0.additional_directories().await
+    }
+
     pub async fn read(
         &self,
         _request: Empty,

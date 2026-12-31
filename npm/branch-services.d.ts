@@ -2030,6 +2030,7 @@ export type SessionGrantsSnapshot = {
 export type SessionGrantsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
 
 export interface SessionGrants {
+  additionalDirectories(): Promise<string[]>
   /** @throws {SessionGrantsErrorThrown} */
   read(request: Empty, cancelled: () => Promise<void>): Promise<SessionGrantsSnapshot>
 }

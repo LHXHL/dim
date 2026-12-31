@@ -34,6 +34,8 @@ mod isolation;
 pub(crate) mod output;
 pub(crate) mod path;
 mod sandbox_policy;
+pub(crate) use sandbox_policy::path_starts_with;
+pub use sandbox_policy::{SensitiveDenylist, protected_workspace_paths};
 mod task;
 mod temp_scope;
 #[cfg(any(test, feature = "testing"))]
