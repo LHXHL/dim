@@ -327,13 +327,18 @@ async fn failed_recovery_result_preserves_storage_error_when_branch_is_already_c
         .unwrap();
     drop(connection);
 
+    let mut failed_write = dim_app_server::storage::timeline_testing::hold_publication(
+        &id,
+        "main",
+        "prompt-state/recovered",
+    );
     let mut held_wait =
         dim_agent_capabilities::prompt::testing::hold_read_after_check(&id, "await-written:main");
     let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
     let mut updated = entry;
     updated.version = "2".into();
     updated.body = "updated while closing".into();
-    let configure = tokio::spawn({
+    let mut configure = tokio::spawn({
         let prompt = prompt.clone();
         async move {
             prompt
@@ -349,11 +354,18 @@ async fn failed_recovery_result_preserves_storage_error_when_branch_is_already_c
         }
     });
 
+    tokio::select! {
+        result = &mut configure => {
+            panic!("adoption finished before the checkpoint write failed: {result:?}")
+        }
+        () = settled("the checkpoint write fails", failed_write.arrived()) => {}
+    }
     settled(
         "adoption reaches the checkpoint publication wait",
         held_wait.arrived(),
     )
     .await;
+    failed_write.release();
     settled(
         "fault-driven branch close begins before the publication wait resolves",
         held_close.arrived(),
