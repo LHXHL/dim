@@ -81,6 +81,7 @@ async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<Agen
 }
 
 struct Recorder {
+    summary: &'static str,
     prefix: Arc<str>,
     requests: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
     calls: std::sync::Mutex<VecDeque<Vec<(String, Value)>>>,
@@ -88,6 +89,7 @@ struct Recorder {
 impl Default for Recorder {
     fn default() -> Self {
         Self {
+            summary: COMPLETE,
             prefix: "You summarize a coding session".into(),
             requests: Default::default(),
             calls: Default::default(),
@@ -105,11 +107,7 @@ impl ModelDriver for Recorder {
             Some(SystemPrompt::Text(text)) if text.starts_with(self.prefix.as_ref()));
         if summarizer {
             self.requests.lock().unwrap().push(request);
-            let summary = if self.prefix.starts_with("CUSTOM-SUMMARY") {
-                "摘要"
-            } else {
-                COMPLETE
-            };
+            let summary = self.summary;
             return Box::pin(async move {
                 Ok(Box::pin(futures_util::stream::iter(vec![
                     Ok(ModelChunk::MessageStart {
@@ -789,6 +787,7 @@ async fn a_host_override_supplies_the_summary_prompt() {
     let prompt = "CUSTOM-SUMMARY: summarize the transcript.";
     let recorder = Arc::new(Recorder {
         prefix: prompt.into(),
+        summary: "摘要",
         ..Default::default()
     });
     let setting = Arc::new(std::sync::Mutex::new(None));
@@ -1672,7 +1671,10 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_previous_digest_never_reaches_the_summarizer() {
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Arc::new(Recorder {
+        summary: "## Current Task\n摘要\n## Next Step\n继续\n## User Rules\nNone.\n## Completed Work\nNone.",
+        ..Default::default()
+    });
     let (agent, session) = product_session_on(
         40_960,
         Arc::new(Declares),
@@ -1760,6 +1762,10 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
     assert!(
         later.contains("摘要"),
         "the previous summary part is carried"
+    );
+    assert!(
+        later.contains("[P1] /work/a.rs"),
+        "the path is recovered from the file effect"
     );
     assert!(
         !later.contains("<dim-digest>"),
@@ -2976,6 +2982,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
     let driver = Arc::new(DenseImageProvider {
         inner: Recorder {
             prefix: prompt.clone(),
+            summary: "摘要",
             calls: std::sync::Mutex::new(VecDeque::from([
                 Vec::new(),
                 vec![("read_diagram".into(), serde_json::json!({}))],

@@ -1141,3 +1141,104 @@ async fn only_missing_sections_are_repaired_once_after_the_last_chunk() {
         agent.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn() {
+    for (rule, obsolete, failed) in [
+        ("Keep <api> & names", "Use staging", "Retry hit a timeout"),
+        ("保留 <api> 和名称", "用预发布环境", "重试超时"),
+    ] {
+        let seed = format!(
+            "{rule}\n{obsolete}\nsrc/a.rs\n{failed}\n{}",
+            "x".repeat(5000)
+        );
+        let (agent, session, provider) = with_summary(
+            32_000, 8_000,
+            |n, text| {
+                let (task, next, rule, obsolete, failed, done) = if text.contains("保留") {
+                    ("发布", "验证", "保留 <api> 和名称", "用预发布环境", "重试超时", "构建")
+                } else {
+                    ("ship", "verify", "Keep <api> & names", "Use staging", "Retry hit a timeout", "build")
+                };
+                let head = format!("## Current Task\n{task}\n## Next Step\n{next}");
+                match n {
+                    0 => Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] {obsolete}\n## Key Paths\n- src/a.rs\n## Ruled-Out Approaches\n- {failed}\n## Completed Work\n{done}")),
+                    1 => {
+                        assert!(text.contains("[R1]") && text.contains("[P1]") && text.contains("[F1]"));
+                        Summary(format!("{head}\n## User Rules\n- {rule}\n- [R2] [DROPPED] replaced\n## Completed Work\n{done}"))
+                    }
+                    2 => Summary(head),
+                    3 => Reject(InvalidRequest),
+                    _ => panic!("extra repair"),
+                }
+            },
+            &[&seed, "tail"], None,
+        ).await;
+        for round in 0..3 {
+            if round > 0 {
+                for text in ["filler".repeat(1000), "tail".into()] {
+                    session.input(transcript_input(text), "main").await.unwrap();
+                    session.idle("main").await.unwrap();
+                }
+            }
+            let ContextCompactionResult::Completed {
+                replacement,
+                diagnostics,
+                ..
+            } = compact(&session).await
+            else {
+                panic!("missing summary")
+            };
+            assert_eq!(diagnostics.model_call_count, if round == 2 { 2 } else { 1 });
+            let messages = projected(&session, "main").await;
+            assert_eq!(messages[0], replacement[0]);
+            let MessageContent::Text(text) = &messages[0].content else {
+                unreachable!()
+            };
+            for expected in [
+                rule.replace("<api> &", "&lt;api&gt; &amp;")
+                    .replace("<api>", "&lt;api&gt;")
+                    .as_str(),
+                "src/a.rs",
+                failed,
+                "[R1]",
+                "[P1]",
+                "[F1]",
+            ] {
+                assert_eq!(text.matches(expected).count(), 1, "{text}");
+            }
+            assert_eq!(text.contains(obsolete), round == 0);
+            assert!(!text.contains("DROPPED"));
+            assert_eq!(text.matches("<dim-summary>").count(), 1);
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 4);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn summary_lists_bound_item_count_and_preserve_both_ends_of_long_entries() {
+    let (agent,session,_) = with_summary(128_000, 12_000, |_,_| {
+        let entries = |label| (1..=30).map(|n| format!("- {label} {n}\n")).collect::<String>();
+        Summary(format!("## Current Task\nship\n## Next Step\nverify\n## User Rules\n{}- start{}end\n## Key Paths\n{}## Ruled-Out Approaches\n{}## Completed Work\ntested", entries("rule"), "读".repeat(500), entries("path"), entries("failure")))
+    }, &[&"seed".repeat(2000), "tail"], None).await;
+    let ContextCompactionResult::Completed {
+        replacement,
+        diagnostics,
+        ..
+    } = compact(&session).await
+    else {
+        panic!("missing summary")
+    };
+    let MessageContent::Text(text) = &replacement[0].content else {
+        unreachable!()
+    };
+    assert_eq!(diagnostics.model_call_count, 1);
+    for (prefix, count) in [("[R", 16), ("[P", 24), ("[F", 12)] {
+        assert_eq!(text.matches(prefix).count(), count, "{text}");
+    }
+    assert!(!text.contains("[R1]") && text.contains("[R30]"));
+    let line = text.lines().find(|line| line.contains("start")).unwrap();
+    assert!(line.ends_with("end") && line.contains('…') && line.len() <= 508);
+    agent.close().await.unwrap();
+}
