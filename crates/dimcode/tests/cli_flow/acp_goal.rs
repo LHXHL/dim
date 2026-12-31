@@ -2002,7 +2002,7 @@ fn recovery_reports_the_original_turn_before_the_replacement_continues() {
     recovery_gap(true);
 }
 
-fn fail(request: oneshot::Sender<String>, message: &str) {
+pub(super) fn fail(request: oneshot::Sender<String>, message: &str) {
     request
         .send(json!({"error":{"type":"invalid_request_error","message":message}}).to_string())
         .unwrap();
@@ -3191,13 +3191,16 @@ fn steered_goal_not_held_before_replacement_keeps_the_question_open() {
     race_withdrawal(true);
 }
 
-fn cancel_after_steer(reconnect: bool) {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let (mut a, id, question) = waiting_question(&home, &model);
-    let mut c = observer(&home, &model, &id);
-    let proxy = Home::new();
-    let listener = listen(&proxy);
+pub(super) fn disconnect_proxy(
+    home: &Home,
+    proxy: &Home,
+    reconnect: bool,
+) -> (
+    Receiver<UnixStream>,
+    mpsc::SyncSender<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = listen(proxy);
     let endpoint = home.0.join("rust/daemon.sock");
     let (tx, rx) = mpsc::sync_channel(1);
     let (go, ready) = mpsc::sync_channel(0);
@@ -3211,6 +3214,16 @@ fn cancel_after_steer(reconnect: bool) {
             bridge(stream, &endpoint);
         }
     });
+    (rx, go, daemon)
+}
+
+fn cancel_after_steer(reconnect: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, question) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = disconnect_proxy(&home, &proxy, reconnect);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     wait_status(&mut b, 0, "active");

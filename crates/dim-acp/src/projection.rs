@@ -62,7 +62,7 @@ impl TextCursor {
 pub(crate) struct Projection {
     pub(crate) through: u64,
     pub(crate) branch: String,
-    cwd: PathBuf,
+    pub(crate) cwd: PathBuf,
     compaction_updates: bool,
     pub(crate) turn: Option<String>,
     pub(crate) silent_inputs: HashSet<String>,
@@ -260,6 +260,7 @@ pub(crate) fn notification(session: &str, update: acp::SessionUpdate) -> Value {
 
 #[derive(Default)]
 struct ToolFields {
+    placeholder: bool,
     content: Option<Vec<acp::ToolCallContent>>,
     raw_output: Option<Value>,
     lody: Option<Value>,
@@ -601,6 +602,8 @@ pub(crate) fn approval_presentation(
 }
 
 struct Call {
+    placeholder: bool,
+    mcp: Option<McpToolIdentity>,
     name: String,
     input: Value,
 }
@@ -665,6 +668,22 @@ impl Projection {
         self.compactions.clear();
     }
 
+    pub(crate) fn restart_output(
+        &mut self,
+        events: &[Event],
+        turn: Option<&dim_client::wire::TurnBoundary>,
+    ) {
+        self.texts.clear();
+        self.thoughts.clear();
+        self.turn = turn
+            .filter(|turn| {
+                events
+                    .first()
+                    .is_some_and(|event| event.sequence > turn.sequence)
+            })
+            .map(|turn| turn.turn_id.clone());
+    }
+
     pub(crate) fn active_output(&mut self, output: &dim_agent_types::ActiveOutput) {
         for (cursors, count) in [
             (&mut self.texts, output.text_characters),
@@ -684,6 +703,32 @@ impl Projection {
         }
     }
 
+    pub(crate) fn remember_input(&mut self, id: String, user: Option<UserInput>) {
+        if let Some(user) = user {
+            self.inputs.insert(id, user);
+        } else {
+            self.silent_inputs.insert(id);
+        }
+    }
+
+    pub(crate) fn track_input(&mut self, event: &Event) -> Option<UserInput> {
+        match &event.content {
+            EventContent::Input(data) => self.remember_input(event.id.clone(), data.user.clone()),
+            EventContent::InputConsumed(data) => {
+                let user = self.inputs.remove(&data.input_id);
+                if !self.silent_inputs.remove(&data.input_id) {
+                    return user;
+                }
+            }
+            EventContent::InputDeleted(data) => {
+                self.inputs.remove(&data.input_id);
+                self.silent_inputs.remove(&data.input_id);
+            }
+            _ => {}
+        }
+        None
+    }
+
     pub(crate) fn pending_exec(
         &mut self,
         task: &dim_agent_types::PendingExec,
@@ -699,6 +744,19 @@ impl Projection {
             &mut messages,
         );
         messages.updates.pop().expect("task update")
+    }
+
+    pub(crate) fn tool_header(&self, id: &acp::ToolCallId) -> Option<(acp::ToolCall, bool)> {
+        let call = self.calls.get(&*id.0)?;
+        let view = presentation(&self.cwd, &call.name, &call.input, call.mcp.as_ref());
+        Some((
+            acp::ToolCall::new(id.clone(), view.title)
+                .name(call.name.clone())
+                .kind(view.kind)
+                .locations(view.locations)
+                .raw_input(call.input.clone()),
+            call.placeholder,
+        ))
     }
 
     fn tool(
@@ -717,6 +775,8 @@ impl Projection {
             .insert(
                 id.clone(),
                 Call {
+                    placeholder: fields.placeholder,
+                    mcp: tool.mcp.cloned(),
                     name: tool.name.to_owned(),
                     input: input.clone(),
                 },
@@ -815,17 +875,11 @@ impl Projection {
             _ => self.turn.clone(),
         };
         let mut messages = Messages::new(turn);
+        let user = self.track_input(event);
         match &event.content {
             EventContent::TurnStart(data) => self.turn = Some(data.turn_id.clone()),
-            EventContent::Input(data) => {
-                if let Some(user) = &data.user {
-                    self.inputs.insert(event.id.clone(), user.clone());
-                }
-            }
             EventContent::InputConsumed(data) => {
-                let user = self.inputs.remove(&data.input_id);
-                let silent = self.silent_inputs.remove(&data.input_id);
-                if !silent && let Some(user) = user {
+                if let Some(user) = user {
                     for (index, content) in user.content.into_iter().enumerate() {
                         match content {
                             ContentBlock::Text { text } => match loaded_skill(index, &text) {
@@ -854,10 +908,6 @@ impl Projection {
                         }
                     }
                 }
-            }
-            EventContent::InputDeleted(data) => {
-                self.inputs.remove(&data.input_id);
-                self.silent_inputs.remove(&data.input_id);
             }
             EventContent::Text(data) => messages.chunk(
                 acp::SessionUpdate::AgentMessageChunk,
@@ -912,7 +962,10 @@ impl Projection {
                             ToolIdentity::new(&call.call_id, None),
                             Value::Null,
                             acp::ToolCallStatus::Pending,
-                            ToolFields::default(),
+                            ToolFields {
+                                placeholder: true,
+                                ..ToolFields::default()
+                            },
                             &mut messages,
                         );
                     }
