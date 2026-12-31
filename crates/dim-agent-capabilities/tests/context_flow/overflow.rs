@@ -1386,7 +1386,7 @@ impl ModelDriver for LongSummary {
     ) -> HostFuture<'_, ModelStream> {
         Box::pin(async move {
             let reply = if summarizer(&request) {
-                "s".repeat(3_300)
+                super::product_summary::COMPLETE.replace("摘要", &"s".repeat(3_300))
             } else {
                 "ok".into()
             };

@@ -9,7 +9,7 @@ pub(super) const TITLES: [&str; 6] = [
     "Completed Work",
 ];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Sections {
     bodies: [String; TITLES.len()],
     extra: String,
@@ -35,15 +35,36 @@ impl Sections {
         let mut sections = Self::default();
         let mut body = &mut sections.extra;
         let mut fence = None;
+        let mut list = None;
         for line in text.lines() {
             let trimmed = line.trim_start();
-            if !in_code(&mut fence, line)
-                && let Some(index) = heading(trimmed)
-            {
+            let fenced = fence.is_some();
+            let code = in_code(&mut fence, line);
+            if !code && let Some(index) = heading(trimmed) {
                 body = &mut sections.bodies[index];
+                list = LISTS.iter().find(|(i, ..)| *i == index);
                 continue;
             }
-            body.push_str(line);
+            if let Some(&(_, prefix, ..)) = list {
+                if fenced != fence.is_some() || trimmed.is_empty() {
+                    continue;
+                }
+                let bullet = BULLETS.iter().any(|p| trimmed.starts_with(p))
+                    || item(trimmed, prefix).0.is_some();
+                if code && (fenced || !bullet) {
+                    if !body.is_empty() {
+                        body.pop();
+                        body.push_str(" | ");
+                    } else if bullet || empty_marker(trimmed.trim_end()) {
+                        body.push_str(&format!("`{}`", trimmed.trim_end()));
+                        body.push('\n');
+                        continue;
+                    }
+                }
+                body.push_str(trimmed.trim_end());
+            } else {
+                body.push_str(line);
+            }
             body.push('\n');
         }
         sections
@@ -75,8 +96,10 @@ impl Sections {
     }
 
     pub(super) fn fill_known(&mut self, input: &CompactionInput, cut: usize) {
+        if !self.absent(3) {
+            return;
+        }
         let mut paths = Vec::new();
-        let mut failed = false;
         let mut record = |path: &'_ str| {
             if paths.len() < 24
                 && !path.is_empty()
@@ -88,16 +111,10 @@ impl Sections {
             }
         };
         for (entry, effect) in input.tool_effects.iter().rev() {
-            if *entry > cut {
-                continue;
-            }
-            match effect {
-                ToolEffect::FileWritten { path } => record(path),
-                ToolEffect::CommandRun {
-                    exit_code, signal, ..
-                } => {
-                    failed |= signal.is_some() || exit_code.is_some_and(|code| code != 0);
-                }
+            if *entry <= cut
+                && let ToolEffect::FileWritten { path } = effect
+            {
+                record(path);
             }
         }
         for entry in input.history[..cut].iter().rev() {
@@ -105,36 +122,20 @@ impl Sections {
                 continue;
             };
             for part in parts.iter().rev() {
-                match part {
-                    MessagePart::ToolUse { name, input, .. }
-                        if matches!(name.as_str(), "read" | "write" | "edit") =>
-                    {
-                        if let Some(path) = input.get("path").and_then(serde_json::Value::as_str) {
-                            record(path);
-                        }
-                    }
-                    MessagePart::ToolResult {
-                        is_error: Some(true),
-                        ..
-                    } => failed = true,
-                    _ => {}
+                if let MessagePart::ToolUse { name, input, .. } = part
+                    && matches!(name.as_str(), "read" | "write" | "edit")
+                    && let Some(path) = input.get("path").and_then(serde_json::Value::as_str)
+                {
+                    record(path);
                 }
             }
         }
-        if self.absent(3) {
-            for path in paths.into_iter().rev() {
-                if path.starts_with('[') {
-                    self.bodies[3].push_str(&format!("- `{path}`\n"));
-                } else {
-                    self.bodies[3].push_str(&format!("- {path}\n"));
-                }
+        for path in paths.into_iter().rev() {
+            if path.starts_with('[') {
+                self.bodies[3].push_str(&format!("- `{path}`\n"));
+            } else {
+                self.bodies[3].push_str(&format!("- {path}\n"));
             }
-            if self.absent(3) {
-                self.bodies[3] = "None.".into();
-            }
-        }
-        if self.absent(4) && !failed {
-            self.bodies[4] = "None.".into();
         }
     }
 
@@ -180,9 +181,11 @@ fn in_code(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
 const LISTS: [(usize, char, usize, f64); 3] =
     [(2, 'R', 16, 0.40), (3, 'P', 24, 0.25), (4, 'F', 12, 0.35)];
 
+const BULLETS: [&str; 3] = ["- ", "* ", "+ "];
+
 fn item(line: &str, prefix: char) -> (Option<u32>, &str) {
     let line = line.trim();
-    let line = ["- ", "* ", "+ "]
+    let line = BULLETS
         .iter()
         .find_map(|p| line.strip_prefix(p))
         .unwrap_or(line)
@@ -197,13 +200,16 @@ fn item(line: &str, prefix: char) -> (Option<u32>, &str) {
     }
 }
 
-fn shortens(previous: &str, text: &str) -> bool {
-    let common = previous
-        .bytes()
-        .zip(text.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    text.len() < previous.len() && previous.ends_with(&text[text.floor_char_boundary(common)..])
+fn clipped(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_owned();
+    }
+    let half = (cap - 3) / 2;
+    format!(
+        "{}…{}",
+        &text[..text.floor_char_boundary(half)],
+        &text[text.ceil_char_boundary(text.len() - half)..]
+    )
 }
 
 impl Sections {
@@ -211,22 +217,43 @@ impl Sections {
         let allowance = (budget * 0.03).min(4096.) * 4.;
         for (index, prefix, limit, share) in LISTS {
             let body = &mut self.bodies[index];
-            let mut entries = std::collections::BTreeMap::<u32, (bool, &str)>::new();
-            let mut dropped = std::collections::BTreeSet::new();
+            let mut entries = std::collections::BTreeMap::<u32, (bool, String)>::new();
+            let mut dropped = false;
             let mut ids = std::collections::HashMap::new();
             let mut next = 0;
             for (current, source) in [
                 (false, previous.bodies[index].as_str()),
                 (true, body.as_str()),
             ] {
-                let mut fence = None;
-                let lines = source
+                let mut lines = source
                     .lines()
-                    .filter(|line| !in_code(&mut fence, line))
                     .map(|line| item(line, prefix))
+                    .filter(|(_, text)| !text.is_empty() && !empty_marker(text))
                     .collect::<Vec<_>>();
                 let reserved: std::collections::BTreeSet<_> =
                     lines.iter().filter_map(|(id, _)| *id).collect();
+                lines.retain(|(id, text)| {
+                    let (marker, reason) =
+                        text.split_once(char::is_whitespace).unwrap_or((text, ""));
+                    if let Some(id) = id
+                        && marker.eq_ignore_ascii_case("[DROPPED]")
+                    {
+                        let id = ids
+                            .get(&clipped(reason.trim(), 500))
+                            .copied()
+                            .unwrap_or(*id);
+                        if let Some((_, old)) = entries.remove(&id) {
+                            ids.remove(&old);
+                        }
+                        dropped = true;
+                        return false;
+                    }
+                    true
+                });
+                let lines: Vec<_> = lines
+                    .into_iter()
+                    .map(|(id, text)| (id, clipped(text, 500)))
+                    .collect();
                 let mut stable = false;
                 for (id, text) in &lines {
                     if let (Some(id), Some(old)) = (id, ids.get(text)) {
@@ -237,37 +264,22 @@ impl Sections {
                     }
                 }
                 for (id, text) in lines {
-                    if text.is_empty() || empty_marker(text) {
-                        continue;
-                    }
-                    if let Some(id) = id
-                        && text
-                            .split_whitespace()
-                            .next()
-                            .is_some_and(|word| word.eq_ignore_ascii_case("[DROPPED]"))
-                    {
-                        entries.remove(&id);
-                        dropped.insert(id);
-                        continue;
-                    }
                     let reusable = id.filter(|id| {
                         entries
                             .get(id)
-                            .is_none_or(|(_, old)| prefix != 'P' && (stable || shortens(old, text)))
+                            .is_none_or(|(written, _)| !written && prefix != 'P' && stable)
                     });
-                    let id = ids.get(text).copied().or(reusable).unwrap_or_else(|| {
+                    let id = ids.get(&text).copied().or(reusable).unwrap_or_else(|| {
                         next += 1;
                         while reserved.contains(&next) || entries.contains_key(&next) {
                             next += 1;
                         }
                         next
                     });
-                    if !dropped.contains(&id) {
-                        if let Some((_, old)) = entries.insert(id, (current, text)) {
-                            ids.remove(old);
-                        }
-                        ids.insert(text, id);
+                    if let Some((_, old)) = entries.insert(id, (current, text.clone())) {
+                        ids.remove(&old);
                     }
+                    ids.insert(text, id);
                 }
                 next = next.max(reserved.last().copied().unwrap_or_default());
             }
@@ -281,16 +293,7 @@ impl Sections {
                 if cap < text.len().min(48) {
                     continue;
                 }
-                let line = if text.len() > cap {
-                    let half = (cap - 3) / 2;
-                    format!(
-                        "{label}{}…{}",
-                        &text[..text.floor_char_boundary(half)],
-                        &text[text.ceil_char_boundary(text.len() - half)..]
-                    )
-                } else {
-                    format!("{label}{text}")
-                };
+                let line = format!("{label}{}", clipped(&text, cap));
                 room -= line.len() + 1;
                 kept.push((id, line));
                 if kept.len() == limit {
@@ -304,7 +307,7 @@ impl Sections {
                     .map(|(_, line)| line)
                     .collect::<Vec<_>>()
                     .join("\n");
-            } else if !dropped.is_empty() || !body.trim().is_empty() {
+            } else if dropped || !body.trim().is_empty() {
                 *body = "None.".into();
             }
         }

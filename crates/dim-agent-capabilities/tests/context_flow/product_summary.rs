@@ -2978,11 +2978,8 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
     const IMAGE_WINDOW: u64 = 10_000;
     const IMAGE_OUTPUT: u64 = 200;
     let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
-    let prompt: Arc<str> = "CUSTOM-SUMMARY: return a short image caption.".into();
     let driver = Arc::new(DenseImageProvider {
         inner: Recorder {
-            prefix: prompt.clone(),
-            summary: "摘要",
             calls: std::sync::Mutex::new(VecDeque::from([
                 Vec::new(),
                 vec![("read_diagram".into(), serde_json::json!({}))],
@@ -2997,10 +2994,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
         Arc::new(DiagramImageTool(gif.into())),
         driver.clone(),
         IMAGE_OUTPUT,
-        ProductSummaryStrategyConfig {
-            system_prompt: Some(prompt),
-            ..Default::default()
-        },
+        ProductSummaryStrategyConfig::default(),
         SessionConfig {
             tools: Some(vec!["read_diagram".into()]),
             permission_policy: PermissionPolicy {

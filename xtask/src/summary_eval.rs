@@ -729,6 +729,7 @@ impl PreparedStep {
     fn input(&self, checkpoint: Option<CompactionCheckpoint>) -> CompactionInput {
         let retain_from = format!("m{}", self.retain_from);
         CompactionInput {
+            replacement_limit: self.model.count_tokens(&self.request),
             history: self.history.clone(),
             checkpoint,
             request: self.request.clone(),

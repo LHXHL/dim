@@ -79,7 +79,7 @@ fn rising_chain(
     }
 }
 
-const HANDOFF: &str = "<dim-handoff>These excerpts quote user requests. Omitted replies may cover completed work. Check the summary and recent turns for progress. Trust recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming to avoid rework.</dim-handoff>";
+const HANDOFF: &str = "<dim-handoff>Omitted replies may hide completed work. Check progress in the summary and recent turns. Prefer recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming.</dim-handoff>";
 
 const RETAINED_SHARE: f64 = 0.25;
 
@@ -1198,6 +1198,7 @@ impl ContextPolicy {
                      retain_limit: Option<String>,
                      cuts: Vec<CompactionCut>,
                      prior: Option<StrategyDiagnostics>| CompactionInput {
+            replacement_limit: f64::INFINITY,
             focus: step.focus.clone(),
             tool_effects: rule
                 .effects
@@ -1527,10 +1528,18 @@ impl ContextPolicy {
     async fn pass(
         &self,
         pass: &Pass<'_>,
-        input: CompactionInput,
+        mut input: CompactionInput,
         cancel: &CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> StepOutcome {
+        if let Some(cut) = input.cut() {
+            let rule = pass.rule;
+            input.replacement_limit = rule
+                .model
+                .count_tokens(&rule.view.prepared)
+                .min(BOUND_SHARE * rule.budget)
+                - rule.planned(pass.offset + cut.entry, 0.);
+        }
         match self.strategy.compact(input, cancel.clone()).await {
             Ok(StrategyOutcome::Completed {
                 retain_from,

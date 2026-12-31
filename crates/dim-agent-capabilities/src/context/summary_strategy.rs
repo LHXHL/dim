@@ -551,7 +551,9 @@ impl SummaryStrategy {
         stats.missing = sections.missing();
         if stats.missing.is_empty()
             || stats.repair
-            || stats.carried + stats.budget.sent.load(Ordering::SeqCst)
+            || stats.carried
+                + stats.budget.sent.load(Ordering::SeqCst)
+                + u64::from(input.prior.is_none() && stats.chunk_tokens.is_some())
                 >= stats.calls + SUMMARY_RETRY_LIMIT
         {
             return Ok(());
@@ -578,8 +580,19 @@ impl SummaryStrategy {
             Ok(Some(reply)) => {
                 let mut additions = Sections::parse(&reply);
                 additions.carry(&Sections::default(), budget);
-                sections.fill(additions);
-                stats.missing = sections.missing();
+                let mut candidate = sections.clone();
+                candidate.fill(additions);
+                let tokens = input.model.count_tokens(&ModelRequest::new(
+                    &input.request.provider_id,
+                    &input.request.model_id,
+                    vec![summary_message(&candidate.render())],
+                ));
+                if tokens < input.replacement_limit
+                    && tokens <= self.replacement_size(input.model.as_ref(), budget)
+                {
+                    *sections = candidate;
+                    stats.missing = sections.missing();
+                }
             }
             Err(error @ HostError::Cancelled(_)) => return Err(error),
             Ok(None) | Err(_) => {}

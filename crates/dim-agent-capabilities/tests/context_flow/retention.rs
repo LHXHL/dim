@@ -638,7 +638,7 @@ async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
         Context {
             window: 8_192.,
             output: 2_048.,
-            summary: Some(Box::leak("s".repeat(5_500).into_boxed_str())),
+            summary: Some(Box::leak("s".repeat(5_553).into_boxed_str())),
             ..Context::default()
         },
     ))
