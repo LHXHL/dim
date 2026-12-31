@@ -1500,10 +1500,11 @@ async fn a_max_unused_setting_throttles_after_one_unused_offer() {
     respond(&mut client, &id, &turn, "dismiss").await;
     suggestion_notice(&mut client, "cleared").await;
 
-    configure(&mut client, json!({"enabled":false,"maxUnused":1})).await;
-    let seen = prompt_suggestion::testing::settings_applied_count(&id);
-    configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
-    prompt_suggestion::testing::settings_applied_after(&id, seen, true, 80).await;
+    for enabled in [false, true] {
+        let seen = prompt_suggestion::testing::settings_applied_count(&id);
+        configure(&mut client, json!({"enabled":enabled,"maxUnused":1})).await;
+        prompt_suggestion::testing::settings_applied_after(&id, seen, enabled, 80).await;
+    }
     assert_eq!(
         suggest(&mut client, &id, &turn).await,
         json!({"accepted": true})
@@ -1864,10 +1865,11 @@ async fn an_accept_and_a_turn_on_reset_the_unused_count() {
     let requests = fixture.model.suggestions().len();
     assert_eq!(requests, 26, "one model call per accepted request");
 
-    let seen = prompt_suggestion::testing::settings_applied_count(&id);
-    configure(&mut client, json!({"enabled":false})).await;
-    configure(&mut client, json!({"enabled":true})).await;
-    prompt_suggestion::testing::settings_applied_after(&id, seen, true, 80).await;
+    for enabled in [false, true] {
+        let seen = prompt_suggestion::testing::settings_applied_count(&id);
+        configure(&mut client, json!({"enabled":enabled})).await;
+        prompt_suggestion::testing::settings_applied_after(&id, seen, enabled, 80).await;
+    }
     assert_eq!(
         suggest(&mut client, &id, &turn).await,
         json!({"accepted": true})
