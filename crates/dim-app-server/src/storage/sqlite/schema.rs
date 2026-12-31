@@ -1,6 +1,6 @@
 use super::*;
 
-pub const FORMAT: u32 = 76;
+pub const FORMAT: u32 = 75;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 pub(in crate::storage) const FORMAT_MEMBER_INDEX: u32 = 64;
 pub(in crate::storage) const FORMAT_WORKSPACE_GRANTS: u32 = 67;
@@ -84,7 +84,7 @@ pub(in crate::storage) const PROVIDER_V51: &[(&str, &str)] = &[
 pub(in crate::storage) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 76))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 75))",
     ),
     (
         "settings_documents",

@@ -13323,8 +13323,8 @@ async fn sqlite_upgrades_v70_to_v71_and_refuses_future_format() {
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_v73_through_v75_and_refuses_future_format() {
-    for from in [73, 74, 75] {
+async fn sqlite_upgrades_v73_and_v74_and_refuses_future_format() {
+    for from in [73, 74] {
         check_approval_upgrade(from).await;
     }
 }
@@ -13370,8 +13370,8 @@ async fn check_approval_upgrade(from: u32) {
         })
         .unwrap();
     assert!(
-        version >= 76,
-        "the v{from} upgrade must write at least v76: {version}"
+        version >= 75,
+        "the v{from} upgrade must write at least v75: {version}"
     );
     assert_eq!(version, STORE_FORMAT);
     let session_exists: i64 = Connection::open(&db_path)

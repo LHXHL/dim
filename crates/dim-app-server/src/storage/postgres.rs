@@ -28,7 +28,7 @@ pub(crate) use timeline::{
     append_batch, fork_branch_timeline, fork_timeline, insert_root, save_snapshot,
 };
 
-pub const FORMAT: i32 = 16;
+pub const FORMAT: i32 = 15;
 
 const ADD_SESSION_ARCHIVE: &str = "ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS archived_at_ms BIGINT CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0);";
 
