@@ -993,9 +993,7 @@ impl Composer {
         {
             return None;
         }
-        if (command.argument.is_some() && !command.argument_optional)
-            || matches!(command.name, "goal" | "loop")
-        {
+        if command.argument.is_some() || command.name == "goal" {
             return None;
         }
         Some(command)
@@ -3200,14 +3198,6 @@ mod tests {
             Outcome::Command {
                 name: "resume".into(),
                 args: "abc123".into()
-            }
-        );
-        typed(&mut c, "/compact focus on verification");
-        assert_eq!(
-            c.handle_key(key(KeyCode::Enter)),
-            Outcome::Command {
-                name: "compact".into(),
-                args: "focus on verification".into()
             }
         );
         typed(&mut c, "/etc/hosts is odd");
