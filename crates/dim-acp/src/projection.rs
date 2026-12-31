@@ -20,31 +20,13 @@ const CREATED_DIFF: &str = "--- /dev/null\n";
 struct TextCursor {
     committed: u64,
     emitted: u64,
-    pending: Option<(u64, String)>,
 }
 
 impl TextCursor {
     fn committed(&mut self, text: &str) -> String {
         let start = self.committed;
         self.committed += text.chars().count() as u64;
-        let mut output = self.append(start, text);
-        if let Some((start, text)) = self.pending.take() {
-            if start <= self.emitted {
-                output.push_str(&self.append(start, &text));
-            } else {
-                self.pending = Some((start, text));
-            }
-        }
-        output
-    }
-
-    fn progress(&mut self, start: u64, text: String) -> String {
-        if start > self.emitted {
-            self.pending = Some((start, text));
-            String::new()
-        } else {
-            self.append(start, &text)
-        }
+        self.append(start, text)
     }
 
     fn append(&mut self, start: u64, text: &str) -> String {
@@ -58,8 +40,23 @@ impl TextCursor {
     }
 }
 
+pub(crate) struct StreamedText {
+    request: String,
+    cursor: TextCursor,
+}
+
+struct TextPreview {
+    turn: Option<String>,
+    request: String,
+    start: u64,
+    text: String,
+    after_sequence: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Projection {
+    tracked_request: Option<String>,
+    preview: Option<TextPreview>,
     pub(crate) through: u64,
     pub(crate) branch: String,
     pub(crate) cwd: PathBuf,
@@ -663,6 +660,8 @@ impl Projection {
     }
 
     pub(crate) fn enter_branch(&mut self, branch: impl Into<String>) {
+        self.discard_preview();
+        self.tracked_request = None;
         self.branch = branch.into();
         self.turn = None;
         self.compactions.clear();
@@ -673,6 +672,8 @@ impl Projection {
         events: &[Event],
         turn: Option<&dim_client::wire::TurnBoundary>,
     ) {
+        self.discard_preview();
+        self.tracked_request = None;
         self.texts.clear();
         self.thoughts.clear();
         self.turn = turn
@@ -685,13 +686,14 @@ impl Projection {
     }
 
     pub(crate) fn active_output(&mut self, output: &dim_agent_types::ActiveOutput) {
+        self.tracked_request = Some(output.request_id.clone());
         for (cursors, count) in [
             (&mut self.texts, output.text_characters),
             (&mut self.thoughts, output.thinking_characters),
         ] {
             let cursor = cursors.entry(output.request_id.clone()).or_default();
             cursor.committed = count;
-            cursor.emitted = count;
+            cursor.emitted = cursor.emitted.max(count);
         }
     }
 
@@ -1142,12 +1144,12 @@ impl Projection {
                 }
             }
             EventContent::TurnEnd(_) => self.turn = None,
-            EventContent::ModelEnd(data) => {
-                self.close_output(data.request_id.clone());
-            }
             _ => {}
         }
         self.through = event.sequence;
+        if let Some((id, text)) = self.advance_preview(event, messages.turn.as_deref()) {
+            messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
+        }
         messages.updates
     }
 
@@ -1159,6 +1161,18 @@ impl Projection {
         };
         cursors.entry(id.to_owned()).or_default().committed(delta)
     }
+
+    pub(crate) fn take_streamed_text(&mut self) -> Option<StreamedText> {
+        let request = self.tracked_request.take()?;
+        let cursor = self.texts.remove(&request)?;
+        (cursor.emitted > cursor.committed && !self.output_closed(&request))
+            .then_some(StreamedText { request, cursor })
+    }
+
+    pub(crate) fn restore_streamed_text(&mut self, text: StreamedText) {
+        self.texts.insert(text.request, text.cursor);
+    }
+
     pub(crate) fn replayed_text(&mut self, id: &str, thought: bool, characters: u64) {
         let cursors = if thought {
             &mut self.thoughts
@@ -1189,21 +1203,78 @@ impl Projection {
     pub(crate) fn output_closed(&self, id: &str) -> bool {
         self.closed_requests.contains(id)
     }
-    pub(crate) fn close_output(&mut self, id: String) {
-        self.closed_requests.insert(id);
+    pub(crate) fn discard_preview(&mut self) {
+        self.preview = None;
     }
+
+    fn discard_turn_preview(&mut self, turn: Option<&str>) {
+        self.preview
+            .take_if(|p| p.turn.is_none() || p.turn.as_deref() == turn);
+    }
+
+    pub(crate) fn advance_preview(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Option<(String, String)> {
+        match &event.content {
+            EventContent::ModelStart(data) => {
+                self.tracked_request = Some(data.request_id.clone());
+            }
+            EventContent::ModelEnd(data) => {
+                self.closed_requests.insert(data.request_id.clone());
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.request == data.request_id)
+                {
+                    self.discard_preview();
+                }
+            }
+            EventContent::StopInterrupt => self.discard_turn_preview(turn),
+            EventContent::TurnEnd(data) => self.discard_turn_preview(Some(&data.turn_id)),
+            _ => {}
+        }
+        self.ready_text(event.sequence)
+    }
+
+    fn ready_text(&mut self, through: u64) -> Option<(String, String)> {
+        let preview = self.preview.as_ref()?;
+        if preview.after_sequence.is_some_and(|seq| seq > through) {
+            return None;
+        }
+        let text = self.texts.entry(preview.request.clone()).or_default();
+        if preview.start > text.emitted {
+            return None;
+        }
+        let preview = self.preview.take()?;
+        Some((preview.request, text.append(preview.start, &preview.text)))
+    }
+
     pub(crate) fn progress_text(&mut self, progress: Progress) -> Option<(String, String)> {
+        if progress.text.is_empty() || progress.retry.is_some() {
+            self.preview.take_if(|p| {
+                progress
+                    .request_id
+                    .as_ref()
+                    .is_none_or(|id| *id == p.request)
+            });
+            return None;
+        }
         let id = progress.request_id?;
         if self.closed_requests.contains(&id) {
             return None;
         }
-        let text = self
-            .texts
-            .entry(id.clone())
-            .or_default()
-            .progress(progress.text_offset, progress.text);
-        Some((id, text))
+        self.preview = Some(TextPreview {
+            turn: progress.turn_id,
+            request: id,
+            start: progress.text_offset,
+            text: progress.text,
+            after_sequence: progress.text_after_sequence,
+        });
+        self.ready_text(self.through)
     }
+
     pub(crate) fn progress(&mut self, progress: Progress) -> Vec<acp::SessionUpdate> {
         let mut messages = Messages::new(self.turn.clone());
         if let Some((id, text)) = self.progress_text(progress) {

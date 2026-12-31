@@ -572,6 +572,7 @@ export type ModelProgress = {
   text: string
   /** Unicode scalar values of the request's `step/text` deltas before `text`. */
   textOffset: number
+  textAfterSequence?: number
   thinking: string
   /** Unicode scalar values of the request's `step/thinking` deltas before `thinking`. */
   thinkingOffset: number
@@ -598,6 +599,7 @@ export type WireModelProgress = {
   thinkingStartedAt?: number
   text: string
   textOffset: number
+  textAfterSequence?: number
   thinking: string
   thinkingOffset: number
   thinkingDelta?: string

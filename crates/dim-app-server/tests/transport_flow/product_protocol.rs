@@ -3040,6 +3040,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         thinking_started_at: Some(1_700_000_000_500),
         text: text.into(),
         text_offset: 3,
+        text_after_sequence: Some(7),
         thinking: "weighing".into(),
         thinking_offset: 5,
         tools: vec![ToolProgress {
@@ -3073,7 +3074,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
     let expected_snapshot = json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
         "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
         "thinkingStartedAt":1_700_000_000_500u64,
-        "text":"x".repeat(updates),"textOffset":3,"thinking":"weighing","thinkingOffset":5,
+        "text":"x".repeat(updates),"textOffset":3,"textAfterSequence":7,"thinking":"weighing","thinkingOffset":5,
         "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]});
     if notices == 1 {
         assert_eq!(last["params"], expected_snapshot);
@@ -3083,7 +3084,7 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
             json!({"sessionId":sid,"branchId":"main","turnId":"turn-1","requestId":"request-1",
                 "textPartId":"text-part-1","thinkingPartId":"thinking-part-1",
                 "thinkingStartedAt":1_700_000_000_500u64,
-                "text":"x".repeat(updates),"textOffset":3,"thinking":"","thinkingOffset":5,
+                "text":"x".repeat(updates),"textOffset":3,"textAfterSequence":7,"thinking":"","thinkingOffset":5,
                 "thinkingDelta":"","thinkingBaseLength":13,
                 "tools":[{"callId":"call-1","name":"echo","arguments":"{\"text\":\"he"}]})
         );
@@ -3095,6 +3096,17 @@ async fn model_progress_reaches_v3_subscribers_without_persisting() {
         other.notice("session.model.progress").await["params"],
         expected_snapshot
     );
+
+    let mut next = progress(&"x".repeat(updates));
+    next.text_after_sequence = Some(8);
+    set_progress_for_test(&cell, next);
+    for subscriber in [&mut client, &mut other] {
+        let notice = subscriber.notice("session.model.progress").await;
+        let params = &notice["params"];
+        assert_eq!(params["thinkingDelta"], "");
+        assert_eq!(params["thinkingBaseLength"], 13);
+        assert_eq!(params["textAfterSequence"], 8);
+    }
 
     set_progress_for_test(
         &cell,

@@ -909,7 +909,17 @@ impl Session {
         let turn = self.projection.turn.clone();
         let mut updates = self.content_v2(event, turn.as_deref());
         updates.extend(self.activity_v2(event, images));
+        updates.extend(self.advance_preview_v2(event, turn.as_deref()));
         updates
+    }
+
+    pub(in crate::gateway) fn advance_preview_v2(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Option<Update> {
+        let (id, delta) = self.projection.advance_preview(event, turn)?;
+        chunk(id, delta, false, turn.filter(|_| self.turn_ids))
     }
 
     fn released_message(&mut self, input: &str, turn: Option<&str>) -> Option<Update> {
@@ -1000,7 +1010,6 @@ impl Session {
                 true,
                 turn_ids.then_some(d.turn_id.as_str()),
             )),
-            EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             _ => {}
         }
         updates
