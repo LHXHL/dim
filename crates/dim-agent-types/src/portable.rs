@@ -1388,6 +1388,13 @@ pub fn validate_portable_archive(
                         reason: "approval/request approval_id must not be empty".into(),
                     });
                 }
+                if matches!(&data.source, crate::ApprovalSource::Turn { turn_id } if turn_id.trim().is_empty())
+                {
+                    return Err(PortableArchiveError::InvalidEvent {
+                        index,
+                        reason: "approval/request turn_id must not be empty".into(),
+                    });
+                }
                 if approvals.contains_key(&data.approval_id) {
                     return Err(PortableArchiveError::InvalidEvent {
                         index,
@@ -2229,7 +2236,7 @@ mod tests {
                         parent_call_id: None,
                         kind: EventKind::ApprovalRequest(crate::ApprovalRequestData {
                             approval_id: "ap-1".into(),
-                            source: crate::BranchSource::User {
+                            source: crate::ApprovalSource::User {
                                 operation_id: "op-1".into(),
                             },
                             call: crate::ApprovalCallData {
@@ -2261,6 +2268,27 @@ mod tests {
         ))
         .unwrap();
         validate_portable_archive(&make_archive(crate::ApprovalDecision::Allow, None)).unwrap();
+
+        let mut archive = make_archive(crate::ApprovalDecision::Allow, None);
+        for turn_id in ["t1", " ", ""] {
+            let EventKind::ApprovalRequest(request) = &mut archive.events[0].kind else {
+                unreachable!()
+            };
+            request.source = crate::ApprovalSource::Turn {
+                turn_id: turn_id.into(),
+            };
+            let decoded =
+                PortableSessionArchive::from_json_str(&archive.to_json_string().unwrap()).unwrap();
+            assert_eq!(archive, decoded);
+            if turn_id == "t1" {
+                validate_portable_archive(&decoded).unwrap();
+            } else {
+                assert!(matches!(
+                    validate_portable_archive(&decoded),
+                    Err(PortableArchiveError::InvalidEvent { index: 0, .. })
+                ));
+            }
+        }
 
         assert!(matches!(
             validate_portable_archive(&make_archive(
@@ -2295,7 +2323,7 @@ mod tests {
             parent_call_id: None,
             kind: EventKind::ApprovalRequest(crate::ApprovalRequestData {
                 approval_id: approval_id.into(),
-                source: crate::BranchSource::User {
+                source: crate::ApprovalSource::User {
                     operation_id: format!("op-{approval_id}"),
                 },
                 call: crate::ApprovalCallData {

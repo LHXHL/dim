@@ -1,3 +1,5 @@
+#[path = "fixtures/approval_sources.rs"]
+mod approval_sources;
 #[path = "fixtures/mcp_host.rs"]
 mod mcp_host;
 

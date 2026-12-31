@@ -126,6 +126,7 @@ impl BoundAccess {
             | "session.history.latestTurn"
             | "session.input.acrossBranches"
             | "session.submit.authorization.binding"
+            | dim_agent_types::APPROVAL_TURN_FEATURE
             | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
             "session.create.launchId"
             | "session.submit.authorization"

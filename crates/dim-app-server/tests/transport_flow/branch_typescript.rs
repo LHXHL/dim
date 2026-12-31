@@ -766,7 +766,7 @@ export default definePlugin({{
         name: "echo".into(),
         input: Default::default(),
     };
-    let source = dim_agent_types::BranchSource::Host {
+    let source = dim_agent_types::ApprovalSource::Host {
         operation_id: "ts-bridge".into(),
     };
     assert_eq!(

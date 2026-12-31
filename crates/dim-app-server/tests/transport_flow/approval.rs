@@ -534,7 +534,7 @@ async fn decisions_are_consumed_in_order_on_both_transports_and_survive_disconne
         assert_eq!(data.approval_id, request_id.as_str().unwrap());
         assert!(matches!(
             &data.source,
-            dim_agent_types::BranchSource::Tool { request_id, .. }
+            dim_agent_types::ApprovalSource::Tool { request_id, .. }
                 if data.approval_id != *request_id
         ));
         assert_eq!(data.reason, "Reviewed approval reason");
@@ -1051,7 +1051,7 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
                             name: "exec".into(),
                             input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
                         },
-                        dim_agent_types::BranchSource::Tool {
+                        dim_agent_types::ApprovalSource::Tool {
                             turn_id: "turn".into(),
                             request_id: "request".into(),
                             call_id: "call".into(),
@@ -1658,7 +1658,7 @@ async fn caller_cancelled_denial_never_publishes_rejected_reason_on_both_transpo
                             name: "confirm".into(),
                             input: Default::default(),
                         },
-                        dim_agent_types::BranchSource::Tool {
+                        dim_agent_types::ApprovalSource::Tool {
                             turn_id: "turn-caller-cancel".into(),
                             request_id: "req-caller-cancel".into(),
                             call_id: "call-caller-cancel".into(),
@@ -3418,7 +3418,7 @@ async fn host_prompt_survives_tool_host_reload() {
                         name: "confirm".into(),
                         input: Default::default(),
                     },
-                    source: dim_agent_types::BranchSource::Host {
+                    source: dim_agent_types::ApprovalSource::Host {
                         operation_id: "host-prompt-reload".into(),
                     },
                     reason: "Confirm host operation".into(),

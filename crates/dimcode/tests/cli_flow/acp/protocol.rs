@@ -63,11 +63,13 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
             json!({"protocolVersion":2,"info":{"name":"test","version":"1"},"capabilities":{}}),
             lody_0_125_1(),
         ];
-        let cases = requests
-            .into_iter()
-            .zip(versions.map(Some))
-            .chain((args == "acp --protocol auto").then(|| (lody_0_125_1(), None)));
-        for (request, version) in cases {
+        let cases = requests.into_iter().zip(versions.map(Ok)).chain(
+            ["session.stop.submissionId", "session.approval.turn"]
+                .into_iter()
+                .filter(|_| args == "acp --protocol auto")
+                .map(|missing| (lody_0_125_1(), Err(missing))),
+        );
+        for (request, expected) in cases {
             let home = Home::new();
             let daemon =
                 home.daemon(move |wire| {
@@ -76,6 +78,7 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
                         "session.mcp.identity",
                         "session.approval.tool",
                         "session.approval.grant",
+                        "session.approval.turn",
                         "session.usage.source",
                         "session.tool.live",
                     ];
@@ -86,10 +89,9 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
                         "session.history.latestTurn",
                     ]);
                     if args == "acp --protocol auto" {
-                        if version.is_some() {
-                            features.push("session.stop.submissionId");
-                        }
                         features.extend([
+                            "session.stop.submissionId",
+                            "session.approval.turn",
                             "session.turn.get",
                             "session.input.acrossBranches",
                             "session.stop.turnId",
@@ -97,6 +99,9 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
                             "session.submit.requireDefault",
                             "session.branches",
                         ]);
+                        if let Err(missing) = expected {
+                            features.retain(|feature| *feature != missing);
+                        }
                     }
                     assert_eq!(hello["params"]["features"], json!(offered), "{args}");
                     wire.reply(&hello, json!({
@@ -108,20 +113,23 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
             let mut peer = Peer::spawn(home.command().args(args.split_whitespace()));
             peer.send(1, "initialize", request);
             let reply = peer.response(1);
-            if let Some(version) = version {
-                let result = &reply["result"];
-                assert_eq!(result["protocolVersion"], version, "{args}: {reply}");
-                assert_eq!(result["agentInfo"].is_object(), version == 1);
-                assert_eq!(result["agentCapabilities"].is_object(), version == 1);
-                assert_eq!(result["info"].is_object(), version == 2);
-                assert_eq!(result["capabilities"].is_object(), version == 2);
-            } else {
-                let error = &reply["error"];
-                assert_eq!(error["code"], -32001, "{reply}");
-                assert_eq!(error["data"]["code"], "daemon_unavailable");
-                let message = error["message"].as_str().unwrap();
-                assert!(message.contains("session.stop.submissionId"), "{reply}");
-                assert!(reply.get("result").is_none());
+            match expected {
+                Ok(version) => {
+                    let result = &reply["result"];
+                    assert_eq!(result["protocolVersion"], version, "{args}: {reply}");
+                    assert_eq!(result["agentInfo"].is_object(), version == 1);
+                    assert_eq!(result["agentCapabilities"].is_object(), version == 1);
+                    assert_eq!(result["info"].is_object(), version == 2);
+                    assert_eq!(result["capabilities"].is_object(), version == 2);
+                }
+                Err(missing) => {
+                    let error = &reply["error"];
+                    assert_eq!(error["code"], -32001, "{reply}");
+                    assert_eq!(error["data"]["code"], "daemon_unavailable");
+                    let message = error["message"].as_str().unwrap();
+                    assert!(message.contains(missing), "{reply}");
+                    assert!(reply.get("result").is_none());
+                }
             }
             peer.close();
             daemon.join().unwrap();

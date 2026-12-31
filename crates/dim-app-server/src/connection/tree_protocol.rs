@@ -1,7 +1,7 @@
 use dim_agent_capabilities::host::session_broadcast::SessionNotice;
 use dim_agent_capabilities::model_provider::ModelProgress;
 use dim_agent_runtime::{BranchDirectoryEntry, BranchDirectoryState, TimelineInfo};
-use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
+use dim_agent_types::{AgentEvent, ApprovalDecision, ApprovalSource, EventKind, ModelFailureKind};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -695,7 +695,7 @@ pub struct ApprovalRequest {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: String,
-    pub source: BranchSource,
+    pub source: ApprovalSource,
     pub call: ApprovalCallView,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]

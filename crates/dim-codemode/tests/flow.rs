@@ -1050,7 +1050,7 @@ async fn a_child_approval_names_the_child_call() {
             let events = branch_events(&session, "main", ..).await.unwrap();
             if let Some((id, child)) = events.iter().find_map(|event| match &event.kind {
                 EventKind::ApprovalRequest(data) => match &data.source {
-                    BranchSource::Tool { call_id, .. }
+                    ApprovalSource::Tool { call_id, .. }
                         if event.parent_call_id.as_deref() == Some(call_id) =>
                     {
                         Some((data.approval_id.clone(), call_id.clone()))

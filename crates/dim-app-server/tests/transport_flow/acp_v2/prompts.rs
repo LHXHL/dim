@@ -2295,22 +2295,6 @@ impl Peer {
         self.wait_update(|u| u["state"] == "requires_action").await;
         requests.try_into().unwrap()
     }
-
-    async fn answer_interaction(&mut self, request: &Value, result: Value) {
-        let frame = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-
-    fn states(&self) -> Vec<&str> {
-        self.updates
-            .iter()
-            .filter_map(|u| u["state"].as_str())
-            .collect()
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

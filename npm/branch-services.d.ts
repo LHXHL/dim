@@ -1895,15 +1895,16 @@ export type Decision =
 
 export type DecisionError = { cancelled: { reason: string } } | "closed"
 
-export type BranchSource =
+export type ApprovalSource =
   | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
+  | { kind: "turn"; turn_id: string }
   | { kind: "host"; operation_id: string }
   | { kind: "user"; operation_id: string }
 
 export type AdmitDecisionRequest = {
   call: ApprovalCallData
   risk?: string | null
-  source: BranchSource
+  source: ApprovalSource
 }
 
 export type DecisionReply = {
@@ -1912,7 +1913,7 @@ export type DecisionReply = {
 }
 
 export type AdviceRequest = {
-  source: BranchSource
+  source: ApprovalSource
   call: ApprovalCallData
   risk?: string | null
   decision: Decision
@@ -1940,7 +1941,7 @@ export interface Permission {
 
 export type ApprovalRequestData = {
   approval_id: string
-  source: BranchSource
+  source: ApprovalSource
   call: ApprovalCallData
   reason: string
   env?: string | null
@@ -1974,7 +1975,7 @@ export type DecideError =
 
 export type AdmitRequest = {
   call: ApprovalCallData
-  source: BranchSource
+  source: ApprovalSource
   risk?: string | null
   env?: string | null
 }
@@ -1983,7 +1984,7 @@ export type AdmitError = { denied: { reason: string } } | { cancelled: { reason:
 
 export type PromptRequest = {
   call: ApprovalCallData
-  source: BranchSource
+  source: ApprovalSource
   reason: string
   risk?: string | null
   env?: string | null
@@ -2356,6 +2357,11 @@ export interface SkillsBranch {
   /** @throws {SkillsFaceErrorThrown} */
   list(): Promise<SkillSummary[]>
 }
+
+export type BranchSource =
+  | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
+  | { kind: "host"; operation_id: string }
+  | { kind: "user"; operation_id: string }
 
 export type TimelineInfo = {
   id: string

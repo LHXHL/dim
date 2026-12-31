@@ -4,7 +4,7 @@ use crate::{
     projection::{compaction_id, tool_id},
 };
 use dim_agent_types::{
-    ApprovalDecision, BranchSource, CompactionTrigger, ContentBlock, ContextCompactionResult,
+    ApprovalDecision, ApprovalSource, CompactionTrigger, ContentBlock, ContextCompactionResult,
     TOOL_LIVE_FEATURE, ToolLiveBatch, ToolLivePhase, ToolLiveSnapshot, markup,
 };
 use v2::{SessionUpdate as Update, StopReason as Reason};
@@ -346,11 +346,19 @@ impl Session {
         if !self.v2.commands.is_empty() || !self.v2.activity.compacting.is_empty() {
             return self.waiting_v2(false);
         }
-        let permissions: HashSet<_> = interactions
+        let mut permissions = HashSet::new();
+        let mut turn_permission = false;
+        for approval in interactions
             .values()
             .filter(|request| request.session == id)
-            .filter_map(|request| self.permission_call(request.approval.as_ref()?))
-            .collect();
+            .filter_map(|request| request.approval.as_ref())
+        {
+            if let Some(call) = self.permission_call(approval) {
+                permissions.insert(call);
+            } else if approval.turn_permission(branch, turn) {
+                turn_permission = true;
+            }
+        }
         if let Some(batch) = self.matching_live_batch() {
             if batch
                 .calls
@@ -368,7 +376,7 @@ impl Session {
                 call.branch_id == *branch
                     && (!live_questions || self.v2.live.is_waiting(call, None))
             });
-        let waiting = question || !permissions.is_empty();
+        let waiting = question || turn_permission || !permissions.is_empty();
         if waiting || resumed {
             self.waiting_v2(waiting)
         } else {
@@ -397,6 +405,16 @@ impl Session {
         decision: Option<ApprovalDecision>,
         interactions: &HashMap<String, Interaction>,
     ) -> Option<Update> {
+        if approval.turn_permission(&self.projection.branch, self.projection.turn.as_deref()?) {
+            if self.v2.switching.is_some() || self.config_delivery != resume::ConfigDelivery::Live {
+                return None;
+            }
+            return self.interaction_update(
+                &approval.session_id,
+                interactions,
+                InteractionChange::Resumed,
+            );
+        }
         let id = self.permission_call(approval)?;
         let denied = matches!(decision, Some(ApprovalDecision::Deny));
         if denied {
@@ -405,7 +423,7 @@ impl Session {
         let managed = self.matching_live_batch().is_some_and(|batch| {
             matches!(
                 approval.source.as_ref(),
-                Some(BranchSource::Tool {
+                Some(ApprovalSource::Tool {
                     request_id,
                     call_id,
                     ..

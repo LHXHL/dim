@@ -12,8 +12,8 @@ use dim_agent_capabilities::permission::approval::ApprovalToolMetas;
 use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{
-    APPROVAL_GRANT_FEATURE, APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind,
-    ROOT_BRANCH_ID,
+    APPROVAL_GRANT_FEATURE, APPROVAL_TOOL_FEATURE, APPROVAL_TURN_FEATURE, AgentEvent,
+    ApprovalSource, EventKind, ROOT_BRANCH_ID,
 };
 use futures_util::{StreamExt, future::BoxFuture as Pending, stream::FuturesUnordered};
 use rutis::Disposer;
@@ -603,39 +603,10 @@ impl Forward {
                             && names_identity(&event.kind))
                         .then(|| mcp_identity::live(&self.session, branch_id))
                         .flatten();
-                        let approval = (version >= 3
-                            && (connection.offers(APPROVAL_TOOL_FEATURE)
-                                || connection.offers(APPROVAL_GRANT_FEATURE)))
-                        .then(|| match &event.kind {
-                            EventKind::ApprovalRequest(data) => self
-                                .session
-                                .line(branch_id)
-                                .ok()
-                                .and_then(|owner| owner.get::<ApprovalToolMetas>())
-                                .and_then(|metas| metas.get(&data.approval_id).cloned()),
-                            _ => None,
-                        })
-                        .flatten();
-                        let approval_tool = (version >= 3
-                            && connection.offers(APPROVAL_TOOL_FEATURE))
-                        .then(|| {
-                            approval
-                                .as_ref()
-                                .map(|identity| identity.for_reader(&connection.id))
-                        })
-                        .flatten();
-                        let approval_grant = (version >= 3
-                            && connection.offers(APPROVAL_GRANT_FEATURE))
-                        .then(|| {
-                            approval
-                                .as_ref()
-                                .and_then(|identity| identity.grant.clone())
-                        })
-                        .flatten();
                         project(
-                            version,
+                            &connection,
                             self.display,
-                            &self.session_id,
+                            &self.session,
                             branch_id,
                             event.clone(),
                             Projection {
@@ -655,8 +626,6 @@ impl Forward {
                                     }
                                     _ => None,
                                 },
-                                approval_tool,
-                                approval_grant,
                             },
                         )
                     };
@@ -722,13 +691,11 @@ struct Projection {
     thread_ref: bool,
     replace: bool,
     replaced_by: Option<String>,
-    approval_tool: Option<ApprovalToolMeta>,
-    approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 }
 fn project(
-    version: u32,
+    connection: &Connection,
     display: bool,
-    session_id: &str,
+    session: &Session,
     branch_id: &str,
     event: Arc<AgentEvent>,
     projection: Projection,
@@ -741,9 +708,9 @@ fn project(
         thread_ref,
         replace,
         replaced_by,
-        approval_tool,
-        approval_grant,
     } = projection;
+    let version = connection.protocol_version();
+    let session_id = session.id();
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
             session_id: session_id.to_owned(),
@@ -753,13 +720,11 @@ fn project(
     }
     match &event.kind {
         EventKind::ApprovalRequest(data) => Some(approval_request(
-            version,
-            session_id,
+            connection,
+            session,
             branch_id.to_owned(),
             data.clone(),
             identities.as_ref(),
-            approval_tool,
-            approval_grant,
         )),
         EventKind::ApprovalCancelled(data) if version == 1 => {
             Some(Notification::ApprovalCancelled(ApprovalCancelled {
@@ -811,14 +776,14 @@ fn project(
 }
 
 fn approval_request(
-    version: u32,
-    session_id: &str,
+    connection: &Connection,
+    session: &Session,
     branch_id: String,
     request: dim_agent_types::ApprovalRequestData,
     identities: Option<&Arc<ToolIdentities>>,
-    approval_tool: Option<ApprovalToolMeta>,
-    approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 ) -> Notification {
+    let version = connection.protocol_version();
+    let session_id = session.id();
     if version == 1 {
         Notification::ApprovalRequest(ApprovalRequest {
             session_id: session_id.to_owned(),
@@ -835,11 +800,34 @@ fn approval_request(
         } else {
             None
         };
+        let tool = version >= 3 && connection.offers(APPROVAL_TOOL_FEATURE);
+        let grant = version >= 3 && connection.offers(APPROVAL_GRANT_FEATURE);
+        let identity = if tool || grant {
+            session
+                .line(&branch_id)
+                .ok()
+                .and_then(|owner| owner.get::<ApprovalToolMetas>())
+                .and_then(|metas| metas.get(&request.approval_id).cloned())
+        } else {
+            None
+        };
+        let source = match request.source {
+            ApprovalSource::Turn { turn_id }
+                if version < 3 || !connection.offers(APPROVAL_TURN_FEATURE) =>
+            {
+                ApprovalSource::Tool {
+                    turn_id,
+                    request_id: request.approval_id.clone(),
+                    call_id: request.approval_id.clone(),
+                }
+            }
+            source => source,
+        };
         Notification::TreeApprovalRequest(wire::ApprovalRequest {
             session_id: session_id.to_owned(),
             branch_id,
             request_id: request.approval_id,
-            source: request.source,
+            source,
             call: dim_agent_types::ApprovalCallView {
                 name: request.call.name,
                 input: request.call.input,
@@ -847,8 +835,11 @@ fn approval_request(
             },
             reason: request.reason,
             env: request.env,
-            tool: approval_tool,
-            grant: approval_grant,
+            tool: identity
+                .as_ref()
+                .filter(|_| tool)
+                .map(|meta| meta.for_reader(&connection.id)),
+            grant: identity.filter(|_| grant).and_then(|meta| meta.grant),
         })
     }
 }
@@ -1187,38 +1178,12 @@ impl Connection {
             let identities = (version >= 3 && self.mcp_identity())
                 .then(|| mcp_identity::live(&session, &branch_id))
                 .flatten();
-            let approval = (version >= 3
-                && (self.offers(APPROVAL_TOOL_FEATURE) || self.offers(APPROVAL_GRANT_FEATURE)))
-            .then(|| {
-                session
-                    .line(&branch_id)
-                    .ok()
-                    .and_then(|owner| owner.get::<ApprovalToolMetas>())
-                    .and_then(|metas| metas.get(&request.approval_id).cloned())
-            })
-            .flatten();
-            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
-                .then(|| {
-                    approval
-                        .as_ref()
-                        .map(|identity| identity.for_reader(&self.id))
-                })
-                .flatten();
-            let approval_grant = (version >= 3 && self.offers(APPROVAL_GRANT_FEATURE))
-                .then(|| {
-                    approval
-                        .as_ref()
-                        .and_then(|identity| identity.grant.clone())
-                })
-                .flatten();
             pending_notices.push(approval_request(
-                version,
-                &session_id,
+                self,
+                &session,
                 branch_id,
                 request,
                 identities.as_ref(),
-                approval_tool,
-                approval_grant,
             ));
         }
         #[cfg(feature = "testing")]

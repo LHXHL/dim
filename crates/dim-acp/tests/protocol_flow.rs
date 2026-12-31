@@ -34,6 +34,7 @@ const FEATURES: &[&str] = &[
     "session.stop",
     "session.stop.turnId",
     "session.stop.submissionId",
+    dim_agent_types::APPROVAL_TURN_FEATURE,
     "provider.routes.list",
     "provider.routes.set",
     "provider.routes.disable",

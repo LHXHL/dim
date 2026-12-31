@@ -1,3 +1,4 @@
+use crate::approval_sources;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 #[path = "storage_flow/recall.rs"]
 mod recall;
@@ -13351,9 +13352,15 @@ async fn sqlite_upgrades_v70_to_v71_and_refuses_future_format() {
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_v73_to_v74_and_refuses_future_format() {
+async fn sqlite_upgrades_v73_and_v74_and_refuses_future_format() {
+    for from in [73, 74] {
+        check_approval_upgrade(from).await;
+    }
+}
+
+async fn check_approval_upgrade(from: u32) {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v73-v74-")
+        .prefix("dim-approval-format-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("native.sqlite");
@@ -13363,16 +13370,24 @@ async fn sqlite_upgrades_v73_to_v74_and_refuses_future_format() {
         .create_session("s1", &SessionConfig::default())
         .await
         .unwrap();
+    let main = key("s1", "main");
+    append(
+        &store,
+        main.clone(),
+        vec![record(1, approval_sources::legacy())],
+    )
+    .await
+    .unwrap();
     store.close().await.unwrap();
     first.close().await.unwrap();
 
     {
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 73));
-             INSERT INTO agent_store_format VALUES (73);",
-        )
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {from}));
+             INSERT INTO agent_store_format VALUES ({from});"
+        ))
         .unwrap();
     }
 
@@ -13384,8 +13399,8 @@ async fn sqlite_upgrades_v73_to_v74_and_refuses_future_format() {
         })
         .unwrap();
     assert!(
-        version >= 74,
-        "the v73 upgrade must write at least v74: {version}"
+        version >= 75,
+        "the v{from} upgrade must write at least v75: {version}"
     );
     assert_eq!(version, STORE_FORMAT);
     let session_exists: i64 = Connection::open(&db_path)
@@ -13397,7 +13412,26 @@ async fn sqlite_upgrades_v73_to_v74_and_refuses_future_format() {
         )
         .unwrap();
     assert_eq!(session_exists, 1);
+    let store = SqliteTimelineStore::new(upgraded.clone());
+    append(
+        &store,
+        main.clone(),
+        vec![record(2, approval_sources::turn())],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
     upgraded.close().await.unwrap();
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(reopened.clone());
+    let rows = dim_agent_runtime::testing::store_records(store.as_ref(), &main, 1..=2)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event.kind, approval_sources::legacy());
+    assert_eq!(rows[1].event.kind, approval_sources::turn());
+    store.close().await.unwrap();
+    reopened.close().await.unwrap();
 
     let future = STORE_FORMAT + 1;
     {
@@ -13415,5 +13449,18 @@ async fn sqlite_upgrades_v73_to_v74_and_refuses_future_format() {
     assert!(
         refused.to_string().contains("unsupported SQLite schema"),
         "{refused}"
+    );
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT version FROM agent_store_format", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        future
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM agent_sessions", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
     );
 }

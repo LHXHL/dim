@@ -1287,7 +1287,7 @@ async fn admit(
         .admit_pinned(
             AdmitRequest::new(
                 approval_call.clone(),
-                BranchSource::Tool {
+                ApprovalSource::Tool {
                     turn_id: context.turn_id.clone(),
                     request_id: context.request_id.clone(),
                     call_id: call.id.clone(),
