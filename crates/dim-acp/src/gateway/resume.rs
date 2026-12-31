@@ -822,7 +822,7 @@ impl Session {
         self.merge_questions(questions);
     }
 
-    fn merge_questions(&mut self, pages: Vec<PendingQuestions>) {
+    pub(super) fn merge_questions(&mut self, pages: Vec<PendingQuestions>) {
         for page in pages {
             let branch = page.branch_id;
             for batch in page.batches {
@@ -901,7 +901,7 @@ impl<'a> Read<'a> {
         }
     }
 
-    async fn questions(
+    pub(super) async fn questions(
         &mut self,
         rpc: &Rpc,
         pages: &mut Vec<PendingQuestions>,
@@ -917,7 +917,7 @@ impl<'a> Read<'a> {
         }
     }
 
-    async fn delegations(
+    pub(super) async fn delegations(
         &mut self,
         rpc: &Rpc,
     ) -> Result<Vec<dim_agent_types::PendingDelegation>, Error> {

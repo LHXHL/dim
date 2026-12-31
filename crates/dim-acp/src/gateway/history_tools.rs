@@ -41,6 +41,7 @@ pub(super) type ShownTools = HashMap<acp::ToolCallId, Card>;
 pub(super) enum Delivery<'a> {
     Load(&'a mut ShownTools),
     Page,
+    CatchUp,
     Live,
 }
 
@@ -62,7 +63,7 @@ impl Gateway {
                 };
                 (
                     &mut s.chain.as_mut().expect("v1 history").1,
-                    live.then_some(&s.projection),
+                    (!matches!(delivery, Delivery::Page)).then_some(&s.projection),
                 )
             }
         };

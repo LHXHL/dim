@@ -288,7 +288,7 @@ pub(crate) struct Prepared {
     title: Option<String>,
     title_revision: u64,
     title_source: Option<String>,
-    questions: HashMap<String, (u64, Vec<dim_agent_types::PendingQuestionBatch>)>,
+    questions: Vec<PendingQuestions>,
     question_live: Vec<dim_agent_types::ToolLiveSnapshot>,
     tasks: Vec<dim_agent_types::PendingExec>,
     delegations: Vec<dim_agent_types::PendingDelegation>,
@@ -1507,29 +1507,47 @@ impl Gateway {
     ) {
         self.next_preparation += 1;
         let preparation = self.next_preparation;
-        let rpc = self.rpc.clone();
-        let capabilities = self.history_capabilities();
-        let v2 = self.protocol == ProtocolVersion::V2;
-        let expected_cwd = (!matches!(waiter.kind, Preparation::New)).then(|| cwd.clone());
-        let mcp = self.mcp.clone();
         let previous = match self.sessions.remove(&id) {
             Some(Slot::Ready(session)) => Some(session),
             None => None,
             Some(Slot::Loading(_)) => unreachable!("preparations are coalesced at admission"),
         };
-        self.sessions.insert(
-            id.clone(),
-            Slot::Loading(Loading {
+        self.prepare_history(
+            id,
+            Loading {
                 preparation,
                 mcp_added,
                 cwd,
-                expected_config: expected_config.clone(),
+                expected_config,
                 waiters: vec![waiter],
                 buffered: Vec::new(),
                 live: prompts::Live::default(),
                 previous,
-            }),
+            },
+            route_admission,
         );
+    }
+
+    fn prepare_history(
+        &mut self,
+        id: String,
+        loading: Loading,
+        route_admission: Option<OwnedRwLockReadGuard<()>>,
+    ) {
+        let rpc = self.rpc.clone();
+        let capabilities = self.history_capabilities();
+        let v2 = self.protocol == ProtocolVersion::V2;
+        let preparation = loading.preparation;
+        let kind = loading.waiters[0].kind;
+        let expected_cwd = (!matches!(kind, Preparation::New)).then(|| loading.cwd.clone());
+        let expected_config = loading.expected_config.clone();
+        let resume = loading
+            .previous
+            .as_ref()
+            .filter(|_| !v2 && matches!(kind, Preparation::Resume))
+            .map(|s| s.projection.branch.clone());
+        let mcp = self.mcp.clone();
+        self.sessions.insert(id.clone(), Slot::Loading(loading));
         let reads = self.live_reads(preparation);
         self.spawn_generation(reads.generation, async move {
             let result = async {
@@ -1546,7 +1564,7 @@ impl Gateway {
                     &id,
                     attached,
                     directory,
-                    false,
+                    resume.map_or(Opening::Load, Opening::Resume),
                     capabilities,
                     v2.then_some(&reads),
                 )
@@ -2860,16 +2878,9 @@ impl Gateway {
         });
         let cwd = session.cwd.clone();
         let compaction_updates = self.compaction_updates;
-        let display =
-            rpc.supports("session.history.display") && rpc.supports("session.history.detail");
         let cancellation = reply.cancellation();
         self.spawn(async move {
-            let context = PageContext {
-                rpc: &rpc,
-                session: &args.session_id,
-                mode,
-                display,
-            };
+            let context = PageContext::new(&rpc, &args.session_id);
             let result = tokio::select! {
                 _ = cancellation.cancelled() => Err(Error::request_cancelled()),
                 page = read_chain_page(
@@ -3327,16 +3338,8 @@ impl Gateway {
                 let Some(Slot::Loading(mut loading)) = self.sessions.remove(&id) else {
                     return Ok(());
                 };
-                let same_branch = self.protocol == ProtocolVersion::V1
-                    && loading.previous.as_ref().is_some_and(|old| {
-                        result
-                            .as_ref()
-                            .is_ok_and(|new| old.projection.branch == new.branch)
-                    });
                 let result = if loading.waiters.iter().all(|waiter| {
-                    let subscribed = same_branch && matches!(waiter.kind, Preparation::Resume);
-                    !subscribed
-                        && !matches!(waiter.kind, Preparation::New)
+                    !matches!(waiter.kind, Preparation::New)
                         && waiter.reply.cancellation().is_cancelled()
                 }) {
                     Err(Error::request_cancelled())
@@ -3344,11 +3347,34 @@ impl Gateway {
                     result
                 };
                 match result {
-                    Ok(prepared) => {
-                        let replay = loading.waiters.iter().any(|waiter| {
-                            matches!(waiter.kind, Preparation::Load)
-                                && !waiter.reply.cancellation().is_cancelled()
+                    Ok(mut prepared) => {
+                        let load = loading.waiters.iter().position(|w| {
+                            matches!(w.kind, Preparation::Load)
+                                && !w.reply.cancellation().is_cancelled()
                         });
+                        let replay = load.is_some();
+                        let previous = loading.previous.as_deref().filter(|old| {
+                            self.protocol == ProtocolVersion::V1
+                                && old.projection.branch == prepared.branch
+                        });
+                        if let Some(index) = load
+                            && previous.is_some()
+                            && matches!(loading.waiters[0].kind, Preparation::Resume)
+                        {
+                            loading.waiters.swap(0, index);
+                            self.prepare_history(id, loading, None);
+                            return Ok(());
+                        }
+                        let resume = previous.is_some() && !replay;
+                        if let Some(old) = previous.filter(|_| !replay) {
+                            let child = prepared.history.last().expect("a history window");
+                            let mut missing = missing_inputs(&child.events, old.projection.through);
+                            missing.retain(|id| {
+                                !old.projection.inputs.contains_key(id)
+                                    && !old.projection.silent_inputs.contains(id)
+                            });
+                            prepared.child_low = child.gap(&missing).or(prepared.child_low);
+                        }
                         let provider_moved = loading.previous.as_ref().is_some_and(|previous| {
                             let model = previous.config.model.as_ref();
                             provider_changed(
@@ -3365,14 +3391,7 @@ impl Gateway {
                             before,
                             through: chain_through,
                         });
-                        let (mut tools, resume_after) = match &mut loading.previous {
-                            Some(old) if !replay && same_branch => (
-                                old.chain.take().expect("v1 history").1,
-                                Some(old.projection.through),
-                            ),
-                            _ => (ShownTools::default(), None),
-                        };
-                        let mut resumed = Vec::new();
+                        let mut tools = ShownTools::default();
                         if let Some(previous) = &mut loading.previous
                             && let Some(turn) = previous.suggestion.clear()
                         {
@@ -3433,10 +3452,17 @@ impl Gateway {
                             scope.resume(prepared.directory, &branch, prepared.through);
                         }
                         let current_turn = prepared.turn.map(|turn| turn.turn_id);
-                        let segments = prepared.history;
+                        let mut segments = prepared.history;
+                        if resume {
+                            segments.drain(..segments.len() - 1);
+                            let old = loading.previous.take().unwrap();
+                            session.projection = old.projection;
+                            session.projection.cwd = session.cwd.clone().into();
+                            tools = old.chain.expect("v1 history").1;
+                        }
                         let inherited = segments.len() > 1;
                         let mut entered = session.projection.branch.clone();
-                        for segment in segments {
+                        for segment in &mut segments {
                             if segment.branch != entered {
                                 session.projection.enter_branch(segment.branch.clone());
                                 if inherited {
@@ -3444,66 +3470,61 @@ impl Gateway {
                                 }
                                 entered = segment.branch.clone();
                             }
-                            for (id, user) in segment.inputs {
-                                session.projection.inputs.insert(id, user);
-                            }
-                            for (index, event) in segment.events.into_iter().enumerate() {
+                            session.projection.inputs.extend(segment.inputs.drain());
+                            for (index, event) in segment.events.iter().enumerate() {
                                 if index % 32 == 0 {
                                     tokio::task::yield_now().await;
                                 }
-                                if segment.branch == branch {
-                                    fold_questions(&mut session.questions, &branch, &event);
-                                    if self.protocol == ProtocolVersion::V2 {
-                                        session.v2.track_tools(
-                                            &branch,
-                                            current_turn.as_deref(),
-                                            &event.id,
-                                            &event.content,
-                                        );
-                                    }
+                                if segment.branch == branch && self.protocol == ProtocolVersion::V2
+                                {
+                                    session.v2.track_tools(
+                                        &branch,
+                                        current_turn.as_deref(),
+                                        &event.id,
+                                        &event.content,
+                                    );
                                 }
-                                let updates = session.projection.event(&event);
                                 let snapshots =
-                                    session.subagents.event(&id, &segment.branch, &event);
+                                    session.subagents.event(&id, &segment.branch, event);
                                 if self.declarations.subagents {
                                     for snapshot in snapshots {
                                         self.replay_notify("_lody/subagents/event", snapshot)
                                             .await?;
                                     }
                                 }
-                                if segment.branch == branch
-                                    && resume_after.is_some_and(|through| event.sequence > through)
-                                {
-                                    for update in updates {
-                                        resumed
-                                            .push((ToolSource::of(&event, segment.offset), update));
-                                    }
-                                } else if replay
+                                if resume {
+                                    continue;
+                                }
+                                let updates = session.projection.event(event);
+                                if replay
                                     && loading
                                         .waiters
                                         .iter()
                                         .any(|waiter| !waiter.reply.cancellation().is_cancelled())
                                 {
                                     for update in updates {
-                                        let source = ToolSource::of(&event, segment.offset);
+                                        let source = ToolSource::of(event, segment.offset);
                                         let sink = Delivery::Load(&mut tools);
                                         self.send_step(&id, update, source, sink).await?;
                                     }
                                 }
                             }
                         }
-                        session.projection.turn = current_turn;
-                        if let Some(output) = prepared.output {
-                            session.projection.active_output(&output);
-                        }
-                        for input in prepared.inputs {
-                            session.projection.pending_input(input);
-                        }
-                        for task in prepared.tasks {
-                            let update = session.projection.pending_exec(&task);
-                            if replay {
-                                let sink = Delivery::Load(&mut tools);
-                                self.send_step(&id, update, ToolSource::Other, sink).await?;
+                        if !resume {
+                            session.projection.turn = current_turn;
+                            session.projection.through = prepared.through;
+                            if let Some(output) = prepared.output {
+                                session.projection.active_output(&output);
+                            }
+                            for input in prepared.inputs {
+                                session.projection.pending_input(input);
+                            }
+                            for task in prepared.tasks {
+                                let update = session.projection.pending_exec(&task);
+                                if replay {
+                                    let sink = Delivery::Load(&mut tools);
+                                    self.send_step(&id, update, ToolSource::Other, sink).await?;
+                                }
                             }
                         }
                         for request in prepared.delegations {
@@ -3513,34 +3534,11 @@ impl Gateway {
                                     .await?;
                             }
                         }
-                        session.questions.clear_branch(&branch);
                         for snapshot in prepared.question_live {
                             session.v2.live.accept(snapshot);
                         }
-                        for (branch, (cut, batches)) in prepared.questions {
-                            session.questions.clear_branch(&branch);
-                            session.question_through.insert(branch.clone(), cut);
-                            for batch in batches {
-                                let calls: Vec<ToolCallView> = batch
-                                    .calls
-                                    .iter()
-                                    .map(|call| ToolCallView {
-                                        id: call.id.clone(),
-                                        name: call.name.clone(),
-                                        input: call.input.clone(),
-                                        mcp: None,
-                                    })
-                                    .collect();
-                                session.questions.asked(
-                                    &branch,
-                                    &batch.event_id,
-                                    &batch.request_id,
-                                    &calls,
-                                );
-                            }
-                        }
+                        session.merge_questions(prepared.questions);
                         session.chain = Some((chain, tools));
-                        session.projection.through = prepared.through;
                         let opened = (self.protocol == ProtocolVersion::V2).then(|| {
                             let meta = crate::lody::model_capabilities_v2(
                                 &session.config,
@@ -3656,8 +3654,9 @@ impl Gateway {
                                 self.title(&id, title, title_revision, title_source).await?;
                             }
                         }
-                        for (source, update) in resumed {
-                            self.send_step(&id, update, source, Delivery::Live).await?;
+                        if resume {
+                            self.catch_up(&id, segments.pop().unwrap(), prepared.child_low)
+                                .await?;
                         }
                         self.apply_live_set(&id, loading.live);
                         self.replay_notices(loading.buffered).await?;
@@ -4251,28 +4250,7 @@ impl Gateway {
                         for snapshot in prepared.question_live {
                             session.v2.live.accept(snapshot);
                         }
-                        for (branch, (cut, batches)) in prepared.questions {
-                            session.questions.clear_branch(&branch);
-                            session.question_through.insert(branch.clone(), cut);
-                            for batch in batches {
-                                let calls: Vec<ToolCallView> = batch
-                                    .calls
-                                    .iter()
-                                    .map(|call| ToolCallView {
-                                        id: call.id.clone(),
-                                        name: call.name.clone(),
-                                        input: call.input.clone(),
-                                        mcp: None,
-                                    })
-                                    .collect();
-                                session.questions.asked(
-                                    &branch,
-                                    &batch.event_id,
-                                    &batch.request_id,
-                                    &calls,
-                                );
-                            }
-                        }
+                        session.merge_questions(prepared.questions);
                         if let Some(prompt) = &mut session.prompt
                             && let Some(input) = input
                             && let Some(finish) = prompt.accepted(input, &mut session.projection)
@@ -4334,12 +4312,6 @@ impl Gateway {
                                 prompt.recovered = true;
                             }
                         }
-                        for (input, user) in &child.inputs {
-                            session
-                                .projection
-                                .inputs
-                                .insert(input.clone(), user.clone());
-                        }
                         session.projection.through = previous_through;
                         let mut snapshots = Vec::new();
                         for event in &child.events {
@@ -4354,24 +4326,7 @@ impl Gateway {
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                             }
                         }
-                        for event in child.events {
-                            if event.sequence <= previous_through
-                                || prepared.child_low.is_some_and(|low| event.sequence < low)
-                            {
-                                if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                                    session.projection.event(&event);
-                                    session.projection.through = event.sequence;
-                                }
-                            } else {
-                                self.event_notice(EventNotice {
-                                    usage_source: None,
-                                    session_id: id.clone(),
-                                    branch_id: branch.clone(),
-                                    event,
-                                })
-                                .await?;
-                            }
-                        }
+                        self.catch_up(&id, child, prepared.child_low).await?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
@@ -5211,9 +5166,16 @@ impl Gateway {
                     }
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
-                    let mut prepared =
-                        read_history(&rpc, &id, attached, directory, true, capabilities, None)
-                            .await?;
+                    let mut prepared = read_history(
+                        &rpc,
+                        &id,
+                        attached,
+                        directory,
+                        Opening::Recover,
+                        capabilities,
+                        None,
+                    )
+                    .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -5239,6 +5201,7 @@ impl Gateway {
                             goal_inputs.push((old.clone(), latest, read));
                         }
                     }
+                    mcp.ensure(&id).await?;
                     let child = prepared.history.last_mut().expect("a history window");
                     let mut missing = missing_inputs(&child.events, if kept { through } else { 0 });
                     if kept {
@@ -5253,23 +5216,42 @@ impl Gateway {
                         }
                     }
                     let now = tokio::time::Instant::now();
-                    let remaining = deadline
-                        .saturating_duration_since(now)
-                        .saturating_sub(std::time::Duration::from_secs(2));
-                    if let Some(low) = restore_inputs(
+                    let limit = now
+                        + deadline
+                            .saturating_duration_since(now)
+                            .saturating_sub(std::time::Duration::from_secs(2))
+                            .min(ANCESTOR_TIMEOUT);
+                    let mut remaining_bytes = crate::FRAME_LIMIT / 2;
+                    restore_inputs(
                         &PageContext::new(&rpc, &id),
                         &prepared.chain,
                         child,
                         prepared.through,
                         prepared.child_low,
-                        missing,
-                        now + ANCESTOR_TIMEOUT.min(remaining),
+                        &mut missing,
+                        limit,
                     )
-                    .await?
-                    {
-                        prepared.child_low = Some(low);
+                    .await?;
+                    for event in child.events.iter().rev() {
+                        if let EventContent::InputConsumed(data) = &event.content
+                            && let Some(user) = child.inputs.get(&data.input_id)
+                        {
+                            let mut size = 0;
+                            for block in &user.content {
+                                size += match block.text() {
+                                    Some(text) => serde_json::to_vec(text).map(|v| v.len() - 2),
+                                    None => serde_json::to_vec(block).map(|v| v.len()),
+                                }
+                                .map_err(|_| Error::internal_error())?;
+                            }
+                            if size > remaining_bytes {
+                                missing.insert(data.input_id.clone());
+                                break;
+                            }
+                            remaining_bytes -= size;
+                        }
                     }
-                    mcp.ensure(&id).await?;
+                    prepared.child_low = child.gap(&missing).or(prepared.child_low);
                     Ok(Box::new(RecoveredSession {
                         prepared,
                         input,
@@ -5282,6 +5264,65 @@ impl Gateway {
                 Work::Recovered { id, result }
             });
         }
+    }
+
+    async fn catch_up(
+        &mut self,
+        id: &str,
+        child: SegmentHistory,
+        low: Option<u64>,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
+            unreachable!()
+        };
+        let through = s.projection.through;
+        let recovering = s.recovery.is_some();
+        s.projection.inputs.extend(child.inputs);
+        for event in child.events {
+            if !recovering && event.sequence <= through {
+                continue;
+            }
+            if event.sequence <= through || low.is_some_and(|low| event.sequence < low) {
+                if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+                    s.projection.event(&event);
+                }
+            } else if recovering {
+                self.event_notice(EventNotice {
+                    usage_source: None,
+                    session_id: id.to_owned(),
+                    branch_id: child.branch.clone(),
+                    event,
+                })
+                .await?;
+            } else {
+                self.project_messages(id, &event, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn project_messages(
+        &mut self,
+        id: &str,
+        event: &Event,
+        resume: bool,
+    ) -> Result<(), Error> {
+        let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
+            unreachable!()
+        };
+        let chain = &s.chain.as_ref().expect("v1 history").0.chain;
+        let offset = chain.offset(chain.current());
+        let catch_up = resume || s.recovery.is_some();
+        for update in s.projection.event(event) {
+            let sink = if catch_up {
+                Delivery::CatchUp
+            } else {
+                Delivery::Live
+            };
+            self.send_step(id, update, ToolSource::of(event, offset), sink)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn event_notice(&mut self, notice: EventNotice) -> Result<(), Error> {
@@ -5667,7 +5708,6 @@ impl Gateway {
             }
             return self.drive_prompts_v2(notice.session_id);
         }
-        let updates = session.projection.event(&notice.event);
         let snapshots = session.subagents.event(
             &notice.session_id,
             &session.projection.branch,
@@ -5687,13 +5727,8 @@ impl Gateway {
         }
         let completed =
             finish.and_then(|result| session.prompt.take().map(|prompt| (prompt, result)));
-        let id = &notice.session_id;
-        let chain = &session.chain.as_ref().expect("v1 history").0.chain;
-        let offset = chain.offset(chain.current());
-        for update in updates {
-            let source = ToolSource::of(&notice.event, offset);
-            self.send_step(id, update, source, Delivery::Live).await?;
-        }
+        self.project_messages(&notice.session_id, &notice.event, false)
+            .await?;
         if self.declarations.subagents {
             for snapshot in snapshots {
                 self.outbox
@@ -6466,24 +6501,19 @@ async fn history_page(
 }
 
 fn missing_inputs(events: &[Event], after: u64) -> HashSet<String> {
-    let present: HashSet<&str> = events
-        .iter()
-        .filter_map(|event| match &event.content {
-            EventContent::Input(_) => Some(event.id.as_str()),
-            _ => None,
-        })
-        .collect();
-    events
-        .iter()
-        .filter_map(|event| match &event.content {
-            EventContent::InputConsumed(data)
-                if event.sequence > after && !present.contains(data.input_id.as_str()) =>
-            {
-                Some(data.input_id.clone())
+    let mut ids = HashSet::new();
+    for event in events.iter().rev() {
+        match &event.content {
+            EventContent::InputConsumed(data) if event.sequence > after => {
+                ids.insert(data.input_id.clone());
             }
-            _ => None,
-        })
-        .collect()
+            EventContent::Input(_) => {
+                ids.remove(&event.id);
+            }
+            _ => {}
+        }
+    }
+    ids
 }
 
 const BACKFILL_TURN_LIMIT: usize = 4096;
@@ -6875,17 +6905,30 @@ impl<'a> PageContext<'a> {
     }
 }
 
+impl SegmentHistory {
+    fn gap(&self, missing: &HashSet<String>) -> Option<u64> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.content {
+                EventContent::InputConsumed(data) if missing.contains(&data.input_id) => {
+                    Some(event.sequence + 1)
+                }
+                _ => None,
+            })
+    }
+}
 async fn restore_inputs(
     context: &PageContext<'_>,
     chain: &Chain,
     child: &mut SegmentHistory,
     through: u64,
     low: Option<u64>,
-    mut missing: HashSet<String>,
+    missing: &mut HashSet<String>,
     deadline: tokio::time::Instant,
-) -> Result<Option<u64>, Error> {
-    if missing.is_empty() {
-        return Ok(None);
+) -> Result<(), Error> {
+    if missing.is_empty() || tokio::time::Instant::now() >= deadline {
+        return Ok(());
     }
     let outcome = tokio::time::timeout_at(
         deadline,
@@ -6895,25 +6938,23 @@ async fn restore_inputs(
             chain.current(),
             low.unwrap_or(1),
             through,
-            &mut missing,
+            missing,
             &mut child.inputs,
         ),
     )
     .await;
-    match outcome {
-        Ok(Ok(())) => Ok(None),
-        Ok(Err(error)) if !degradable(&error) => Err(error),
-        _ => Ok(child
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.content {
-                EventContent::InputConsumed(data) if missing.contains(&data.input_id) => {
-                    Some(event.sequence + 1)
-                }
-                _ => None,
-            })),
+    if let Ok(Err(error)) = outcome
+        && !degradable(&error)
+    {
+        return Err(error);
     }
+    Ok(())
+}
+
+enum Opening {
+    Load,
+    Resume(String),
+    Recover,
 }
 
 async fn read_history(
@@ -6921,7 +6962,7 @@ async fn read_history(
     id: &str,
     attached: Attached,
     directory: Option<dim_client::wire::BranchDirectory>,
-    recovering: bool,
+    opening: Opening,
     capabilities: HistoryCapabilities,
     live_reads: Option<&LiveReads>,
 ) -> Result<Prepared, Error> {
@@ -6975,35 +7016,34 @@ async fn read_history(
         events: history,
         inputs: HashMap::new(),
     };
+    let recovering = matches!(opening, Opening::Recover)
+        || matches!(opening, Opening::Resume(branch) if branch == conversation);
     let mut replay_history = !recovering && live_reads.is_none();
     if !recovering && (conversation != ROOT_BRANCH_ID || replay_history) {
-        let missing = missing_inputs(&child.events, 0);
-        if let Some(low) = restore_inputs(
-            &context, &chain, &mut child, through, before, missing, deadline,
+        let mut missing = missing_inputs(&child.events, 0);
+        restore_inputs(
+            &context,
+            &chain,
+            &mut child,
+            through,
+            before,
+            &mut missing,
+            deadline,
         )
-        .await?
-        {
+        .await?;
+        if let Some(low) = child.gap(&missing) {
             replay_history = false;
             child_low = Some(low);
-            let retained: HashSet<&str> = child
-                .events
-                .iter()
-                .filter(|event| event.sequence >= low)
-                .filter_map(|event| match &event.content {
-                    EventContent::InputConsumed(data) => Some(data.input_id.as_str()),
-                    _ => None,
-                })
-                .collect();
-            for event in &child.events {
-                if event.sequence < low
-                    && retained.contains(event.id.as_str())
-                    && let EventContent::Input(data) = &event.content
-                    && let Some(user) = &data.user
+            let cut = child.events.partition_point(|e| e.sequence < low);
+            let retained = missing_inputs(&child.events[cut..], 0);
+            for event in child.events.drain(..cut) {
+                if retained.contains(&event.id)
+                    && let EventContent::Input(data) = event.content
+                    && let Some(user) = data.user
                 {
-                    child.inputs.insert(event.id.clone(), user.clone());
+                    child.inputs.insert(event.id, user);
                 }
             }
-            child.events.retain(|event| event.sequence >= low);
         }
     }
     let mut segments = Vec::new();
@@ -7075,86 +7115,40 @@ async fn read_history(
         config.model = adopted;
         model_through = cutoff;
     }
-    let mut questions = HashMap::new();
+    let mut read = resume::Read::new(id, &conversation);
+    read.through = Some(through);
+    let mut questions = Vec::new();
     if config.methods.contains("session.question.pending") {
-        let branches: Vec<String> = match &directory {
-            Some(directory) => directory
-                .branches
-                .iter()
-                .filter(|branch| branch.state != "ended")
-                .map(|branch| branch.branch_id.clone())
-                .collect(),
-            None => vec![conversation.clone()],
-        };
-        for branch in branches {
-            let mut params = json!({"sessionId":id,"branchId":branch});
-            if branch == conversation {
-                params["through"] = json!(through);
+        if let Some(tree) = &directory {
+            for branch in tree.branches.iter().filter(|b| b.state != "ended") {
+                let mut read = resume::Read::new(id, &branch.branch_id);
+                read.through = (branch.branch_id == conversation).then_some(through);
+                read.questions(rpc, &mut questions).await?;
             }
-            let mut batches = Vec::new();
-            loop {
-                let page: PendingQuestions = rpc
-                    .typed("session.question.pending", params.clone())
-                    .await?;
-                if page.branch_id != branch
-                    || params.get("through").is_some_and(|cut| cut != page.through)
-                {
-                    return Err(Error::internal_error());
-                }
-                params["through"] = json!(page.through);
-                batches.extend(page.batches);
-                let Some(next) = page.next else {
-                    questions.insert(branch, (page.through, batches));
-                    break;
-                };
-                if params.get("after") == Some(&next) {
-                    return Err(Error::internal_error());
-                }
-                params["after"] = next;
-            }
+        } else {
+            read.questions(rpc, &mut questions).await?;
         }
     }
-    let mut tasks = Vec::new();
-    let mut delegations = Vec::new();
+    let tasks = if config.methods.contains("session.exec.pending") {
+        read.tasks(rpc).await?
+    } else {
+        Vec::new()
+    };
+    let delegations = if config.methods.contains("session.collaboration.pending") {
+        read.delegations(rpc).await?
+    } else {
+        Vec::new()
+    };
     let mut inputs = Vec::new();
-    for method in [
-        "session.exec.pending",
-        "session.collaboration.pending",
-        "session.input.pending",
-    ] {
-        if !config.methods.contains(method) {
-            continue;
-        }
-        let mut params = json!({"sessionId":id,"branchId":&conversation,"through":through});
+    if config.methods.contains("session.input.pending") {
         loop {
-            let value = rpc.call(method, params.clone()).await?;
-            let (branch, cut, next) = match method {
-                "session.exec.pending" => {
-                    let page: PendingTasks = decode_native(value)?;
-                    tasks.extend(page.tasks);
-                    (page.branch_id, page.through, page.next)
-                }
-                "session.input.pending" => {
-                    let page: PendingInputs = decode_native(value)?;
-                    inputs.extend(page.inputs);
-                    (page.branch_id, page.through, page.next)
-                }
-                _ => {
-                    let page: PendingDelegations = decode_native(value)?;
-                    delegations.extend(page.requests);
-                    (page.branch_id, page.through, page.next)
-                }
-            };
-            if branch != conversation || cut != through {
-                return Err(Error::internal_error());
-            }
-            let Some(next) = next else {
+            let page: PendingInputs = rpc
+                .typed("session.input.pending", encode_native(&read)?)
+                .await?;
+            inputs.extend(page.inputs);
+            if !read.advance(page.branch_id, page.through, page.next)? {
                 break;
-            };
-            if params.get("after") == Some(&next) {
-                return Err(Error::internal_error());
             }
-            params["after"] = next;
         }
     }
     let turn: TurnRead = rpc
@@ -7187,9 +7181,10 @@ async fn read_history(
             )
             .await?;
         } else if capabilities.form && config.methods.contains("session.question.respond") {
-            for (branch, (_, batches)) in &questions {
-                if !batches.is_empty() {
-                    question_live.push(resume::read_live(rpc, id, branch).await?);
+            let mut seen = HashSet::new();
+            for page in &questions {
+                if !page.batches.is_empty() && seen.insert(&page.branch_id) {
+                    question_live.push(resume::read_live(rpc, id, &page.branch_id).await?);
                 }
             }
         }

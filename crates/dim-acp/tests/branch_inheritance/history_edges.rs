@@ -6,7 +6,9 @@ enum Scenario {
     StalledInput,
     Inherited(u64),
     Recover(u64),
-    CancelledResume(u64),
+    HeldResume(u64),
+    SlowMcp,
+    LargeInputs,
     CatchUp {
         first: u64,
         stall_load: bool,
@@ -50,6 +52,11 @@ impl History {
         let daemon_cwd = cwd.clone();
         let (requests, reads) = tokio::sync::mpsc::unbounded_channel();
         let (live, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let servers = if matches!(scenario, Scenario::SlowMcp) {
+            json!([{"type":"http","name":"fixture","url":"http://127.0.0.1:9/mcp","headers":[]}])
+        } else {
+            json!([])
+        };
         let server = tokio::spawn(async move {
             let _home = home;
             let (stream, _) = listener.accept().await.unwrap();
@@ -62,7 +69,10 @@ impl History {
                 features.push("mcp.temporary.capabilities");
             } else if matches!(
                 scenario,
-                Scenario::McpResume(_) | Scenario::CancelledResume(_)
+                Scenario::McpResume(_)
+                    | Scenario::HeldResume(_)
+                    | Scenario::Recover(_)
+                    | Scenario::SlowMcp
             ) {
                 features.push("mcp.temporary.capabilities");
             }
@@ -102,6 +112,10 @@ impl History {
                             recovered = true;
                             continue;
                         }
+                        if event["method"] == "session.model.progress" {
+                            send(&mut write,event).await;
+                            continue;
+                        }
                         head = event["sequence"].as_u64().unwrap();
                         send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":branch,"event":event}})).await;
                         continue;
@@ -116,31 +130,40 @@ impl History {
                 let mut args = request["params"].clone();
                 if method == "session.attach" {
                     attaches += 1;
-                    if matches!(scenario, Scenario::CancelledResume(_)) && attaches == 2 {
-                        requests.send(request.clone()).unwrap();
-                        incoming.recv().await.unwrap();
-                    }
-                    if let Scenario::CatchUp {
-                        first,
-                        stall_recovery,
-                        ..
-                    } = scenario
-                        && attaches == 2
-                    {
-                        stall = stall_recovery;
-                        if !recovered {
-                            for event in items
-                                .iter()
-                                .filter(|e| e["sequence"].as_u64().unwrap() > first)
-                            {
-                                send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":branch,"event":event}})).await;
-                            }
+                    let first = match scenario {
+                        Scenario::HeldResume(first) if attaches == 2 => {
+                            requests.send(request.clone()).unwrap();
+                            incoming.recv().await.unwrap();
+                            stall = true;
+                            Some(first)
+                        }
+                        Scenario::HeldResume(_) => {
+                            stall = false;
+                            None
+                        }
+                        Scenario::CatchUp {
+                            first,
+                            stall_recovery,
+                            ..
+                        } if attaches == 2 => {
+                            stall = stall_recovery;
+                            (!recovered).then_some(first)
+                        }
+                        _ => None,
+                    };
+                    if let Some(first) = first {
+                        for event in items
+                            .iter()
+                            .filter(|e| e["sequence"].as_u64().unwrap() > first)
+                        {
+                            send(&mut write,json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":branch,"event":event}})).await;
                         }
                     }
                 }
                 let head = match scenario {
+                    Scenario::SlowMcp | Scenario::LargeInputs if attaches == 1 => 4,
                     Scenario::Recover(first)
-                    | Scenario::CancelledResume(first)
+                    | Scenario::HeldResume(first)
                     | Scenario::CatchUp { first, .. }
                         if attaches == 1 =>
                     {
@@ -190,11 +213,17 @@ impl History {
                                 continue;
                             }
                         }
-                        if args["before"].is_number() && std::mem::take(&mut stall) {
+                        if args["before"].is_number()
+                            && through == head
+                            && std::mem::take(&mut stall)
+                        {
                             continue;
                         }
                         if args["before"].is_null() && args["through"].is_null() {
                             args["limit"] = json!(cap);
+                        }
+                        if matches!(scenario, Scenario::LargeInputs) && args["before"].is_number() {
+                            args["limit"] = json!(1);
                         }
                         if matches!(scenario, Scenario::Sparse) {
                             args["limit"] = json!(1);
@@ -207,6 +236,20 @@ impl History {
                         } else {
                             timeline_page(&items, &args)
                         }
+                    }
+                    "session.mcp_temporary.attach" => {
+                        if recovered {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                        json!({})
+                    }
+                    "session.mcp_temporary.renew" | "session.mcp_temporary.detach" => json!({}),
+                    "session.turn.get" if recovered && matches!(scenario, Scenario::SlowMcp) => {
+                        tokio::time::sleep(Duration::from_secs(24)).await;
+                        stall = true;
+                        requests.send(request.clone()).unwrap();
+                        serve_empty(&mut write, method, &request).await;
+                        continue;
                     }
                     "session.submit" => {
                         requests.send(args).unwrap();
@@ -248,7 +291,7 @@ impl History {
         let mut read = BufReader::new(reader);
         send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await;
         assert!(reply_long(&mut read, 1).await["error"].is_null());
-        send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":method,"params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
+        send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":method,"params":{"sessionId":"session","cwd":cwd,"mcpServers":servers}})).await;
         let mut loaded = Vec::new();
         let cursor = loop {
             let message = read_frame_long(&mut read).await.unwrap();
@@ -1255,9 +1298,203 @@ async fn same_connection_resume_delivers_the_new_suffix_after_reply_once() {
 }
 
 #[tokio::test]
+async fn resume_keeps_streamed_text_offsets() {
+    for text in ["abc", "abcDEF"] {
+        let events = vec![
+            item(1, "start", "turn", "start", json!({"turn_id":"t"})),
+            item(
+                2,
+                "text",
+                "step",
+                "text",
+                json!({"turn_id":"t","request_id":"r","delta":text}),
+            ),
+        ];
+        let mut history = History::load(
+            "main",
+            events,
+            16,
+            Scenario::CatchUp {
+                first: 1,
+                stall_load: false,
+                stall_recovery: false,
+            },
+        )
+        .await;
+        history.live.send(json!({"jsonrpc":"2.0","method":"session.model.progress","params":{"sessionId":"session","branchId":"main","requestId":"r","text":"abc","textOffset":0,"thinking":"","thinkingOffset":0}})).unwrap();
+        let mut frames = vec![frame(&mut history.read).await];
+        assert_eq!(update_text(&frames, "agent_message_chunk"), ["abc"]);
+        frames.extend(history.reopen(3, "session/resume").await);
+        frames.extend(history.page(4, 2, 2, 1).await);
+        assert_eq!(update_text(&frames, "agent_message_chunk").concat(), text);
+        history.close().await;
+    }
+}
+
+#[tokio::test]
+async fn resume_finds_a_consumption_missing_from_both_subscriptions() {
+    let mut history = History::load(
+        "main",
+        vec![note(1), queued(2, "A"), note(3), note(4), consumed(5, "A")],
+        2,
+        Scenario::Recover(3),
+    )
+    .await;
+    let mut frames = history.reopen(3, "session/resume").await;
+    assert_eq!(history.reads.len(), 2);
+    frames.extend(history.older(4).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn resume_keeps_a_cursor_for_a_message_missing_from_both_windows() {
+    let mut history = History::load(
+        "main",
+        vec![
+            note(1),
+            queued(2, "A"),
+            note(3),
+            note(4),
+            note(5),
+            consumed(6, "A"),
+        ],
+        2,
+        Scenario::Recover(4),
+    )
+    .await;
+    let mut frames = history.reopen(3, "session/resume").await;
+    assert_eq!(history.reads.len(), 2);
+    assert_eq!(history.cursor["before"], 7);
+    frames.extend(history.older(4).await);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    history.close().await;
+}
+
+#[tokio::test]
+async fn a_load_joining_resume_still_replays_the_queued_input() {
+    let mut history = History::load(
+        "main",
+        vec![
+            note(1),
+            queued(2, "A"),
+            note(3),
+            note(4),
+            note(5),
+            consumed(6, "A"),
+        ],
+        2,
+        Scenario::HeldResume(4),
+    )
+    .await;
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"session","cwd":history.cwd,"mcpServers":[]}})).await;
+    while history.reads.recv().await.unwrap()["method"] != "session.attach" {}
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"session","cwd":history.cwd,"mcpServers":[]}})).await;
+    send(&mut history.write,json!({"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"session","cwd":"/","mcpServers":[]}})).await;
+    assert_eq!(reply(&mut history.read, 5).await["error"]["code"], -32602);
+    history.live.send(Value::Null).unwrap();
+    let mut frames = Vec::new();
+    let mut replies = Vec::new();
+    while replies.len() < 2 {
+        let frame = frame(&mut history.read).await;
+        if let Some(id) = frame["id"].as_u64() {
+            assert!(frame["error"].is_null(), "{frame}");
+            replies.push(id);
+        }
+        frames.push(frame);
+    }
+    replies.sort();
+    assert_eq!(replies, [3, 4]);
+    assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
+    history.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_restores_mcp_before_spending_the_remaining_time_on_input() {
+    let mut history = History::load(
+        "main",
+        vec![
+            note(1),
+            queued(2, "A"),
+            note(3),
+            note(4),
+            note(5),
+            consumed(6, "A"),
+        ],
+        2,
+        Scenario::SlowMcp,
+    )
+    .await;
+    history.live.send(Value::Null).unwrap();
+    while history.reads.recv().await.unwrap()["method"] != "session.turn.get" {}
+    let cursor = loop {
+        let f = read_frame_long(&mut history.read).await.unwrap();
+        let cursor = &f["params"]["update"]["_meta"]["dim/history"];
+        if cursor["replace"] == true {
+            break cursor.clone();
+        }
+    };
+    assert_eq!(cursor["before"], 7);
+    history.cursor = cursor;
+    assert_eq!(
+        update_text(&history.older(3).await, "user_message_chunk"),
+        ["A"]
+    );
+    history.close().await;
+}
+
+#[tokio::test]
+async fn reconnect_keeps_large_inputs_reachable_when_the_reader_pauses() {
+    for in_window in [false, true] {
+        let (a, b) = large_parent_items();
+        let mut events = (1..=4).map(note).collect::<Vec<_>>();
+        events.extend([a, b, note(7), consumed(8, "a-body"), consumed(9, "b-body")]);
+        let mut history = History::load(
+            "main",
+            events,
+            if in_window { 4 } else { 3 },
+            Scenario::LargeInputs,
+        )
+        .await;
+        history.live.send(Value::Null).unwrap();
+        while history.reads.recv().await.unwrap()["before"] != 6 {}
+        let mut frames = Vec::new();
+        loop {
+            let f = read_frame_long(&mut history.read).await.unwrap();
+            let cursor = &f["params"]["update"]["_meta"]["dim/history"];
+            if cursor["replace"] == true {
+                history.cursor = cursor.clone();
+                break;
+            }
+            frames.push(f);
+        }
+        if !in_window {
+            assert_eq!(history.cursor["before"], 9);
+            frames.extend(history.older(3).await);
+        }
+        let texts = update_text(&frames, "user_message_chunk");
+        assert_eq!(texts.len(), 2);
+        let expected = if in_window { *b"ab" } else { *b"ba" };
+        for (body, byte) in texts.iter().zip(expected) {
+            assert_eq!(body.len(), 8 * 1024 * 1024);
+            assert!(body.bytes().all(|b| b == byte));
+        }
+        history.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelling_a_resume_does_not_cancel_the_open_subscription() {
-    let events = vec![note(1), queued(2, "A"), consumed(3, "A")];
-    let mut history = History::load("main", events, 16, Scenario::CancelledResume(2)).await;
+    let events = vec![
+        note(1),
+        note(2),
+        queued(3, "A"),
+        note(4),
+        note(5),
+        consumed(6, "A"),
+    ];
+    let mut history = History::load("main", events, 2, Scenario::HeldResume(4)).await;
+    assert_eq!(history.cursor["before"], 3);
     send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"session","cwd":history.cwd,"mcpServers":[]}})).await;
     assert_eq!(history.reads.recv().await.unwrap()["branchId"], "main");
     assert_eq!(
@@ -1280,7 +1517,8 @@ async fn cancelling_a_resume_does_not_cancel_the_open_subscription() {
             break;
         }
     }
-    frames.extend(history.page(4, 2, 3, 1).await);
+    frames.extend(history.older(4).await);
+    assert_eq!(history.cursor["through"], 4);
     assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
     history.close().await;
 }

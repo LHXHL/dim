@@ -62,7 +62,7 @@ impl TextCursor {
 pub(crate) struct Projection {
     pub(crate) through: u64,
     pub(crate) branch: String,
-    cwd: PathBuf,
+    pub(crate) cwd: PathBuf,
     compaction_updates: bool,
     pub(crate) turn: Option<String>,
     pub(crate) silent_inputs: HashSet<String>,
