@@ -969,10 +969,17 @@ impl Session {
         let mut updates = Vec::new();
         if !self.images.waiting.is_empty()
             && !active
-            && matches!(
-                event.content,
-                EventContent::TurnStart(_) | EventContent::CompactionStart(_)
-            )
+            && match &event.content {
+                EventContent::TurnStart(_) => true,
+                EventContent::CompactionStart(data) => {
+                    data.trigger != CompactionTrigger::Manual
+                        || data
+                            .command
+                            .or(self.v2.activity.pending_manual)
+                            .is_none_or(|command| command >= self.v2.activity.ended_through)
+                }
+                _ => false,
+            }
         {
             updates.extend(self.stop_waiting_for_images());
         }
@@ -1082,7 +1089,7 @@ impl Session {
         }
         if let Some(reason) = settled {
             updates.extend(self.settle_v2(reason));
-        } else if !active && self.active_v2() {
+        } else if !active && self.active_v2() && self.images.waiting.is_empty() {
             updates.extend(self.snapshot(None));
         }
         updates

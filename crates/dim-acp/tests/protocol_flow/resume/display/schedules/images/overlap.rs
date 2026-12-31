@@ -163,6 +163,67 @@ async fn a_manual_compaction_can_start_on_either_side_of_turn_end() {
         read_result(&mut h, &mut c, &read).await;
         final_idle(h, c, "cancelled").await;
     }
+
+    for (outcome, command) in [
+        ("completed", Some(12)),
+        ("failed", Some(12)),
+        ("completed", None),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        open_command(&mut h, &c).await;
+        let compact = pending_compact(&mut h, &mut c).await;
+        let read = hold_result(&mut c, false).await;
+        c.event("main", compact_command(12));
+        c.event("main", ending(13, "cancelled"));
+        let reason = if outcome == "failed" {
+            c.reject(&compact, "compaction_failed");
+            "error"
+        } else {
+            c.ok(&compact, json!({"status":"completed","sequence":15}));
+            "cancelled"
+        };
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        let mut start = compacting(14);
+        start["data"]["command"] = json!(command);
+        c.event("main", start);
+        assert_eq!(
+            update(&mut h, "compaction_update").await["status"],
+            "in_progress"
+        );
+        c.event("main", compacted(15, 14, outcome));
+        assert_eq!(update(&mut h, "compaction_update").await["status"], outcome);
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        read_result(&mut h, &mut c, &read).await;
+        final_idle(h, c, reason).await;
+    }
+}
+
+#[tokio::test]
+async fn a_manual_command_recorded_after_turn_end_releases_idle_before_starting() {
+    let (mut h, mut c) = open(false).await;
+    open_command(&mut h, &c).await;
+    let read = hold_result(&mut c, false).await;
+    c.event("main", ending(12, "cancelled"));
+    c.event("main", compact_command(13));
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    let mut start = compacting(14);
+    start["data"]["command"] = Value::Null;
+    c.event("main", start);
+    let idle = update(&mut h, "state_update").await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "cancelled");
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "in_progress"
+    );
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    read_result(&mut h, &mut c, &read).await;
+    c.event("main", compacted(15, 14, "completed"));
+    assert_eq!(
+        update(&mut h, "compaction_update").await["status"],
+        "completed"
+    );
+    final_idle(h, c, "end_turn").await;
 }
 
 #[tokio::test]
