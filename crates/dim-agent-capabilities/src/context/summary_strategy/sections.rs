@@ -197,6 +197,15 @@ fn item(line: &str, prefix: char) -> (Option<u32>, &str) {
     }
 }
 
+fn shortens(previous: &str, text: &str) -> bool {
+    let common = previous
+        .bytes()
+        .zip(text.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    text.len() < previous.len() && previous.ends_with(&text[text.floor_char_boundary(common)..])
+}
+
 impl Sections {
     pub(super) fn carry(&mut self, previous: &Self, budget: f64) {
         let allowance = (budget * 0.03).min(4096.) * 4.;
@@ -232,7 +241,12 @@ impl Sections {
                         dropped.insert(id);
                         continue;
                     }
-                    let id = id.or_else(|| ids.get(text).copied()).unwrap_or_else(|| {
+                    let reusable = id.filter(|id| {
+                        entries
+                            .get(id)
+                            .is_none_or(|(_, old)| prefix != 'P' && shortens(old, text))
+                    });
+                    let id = ids.get(text).copied().or(reusable).unwrap_or_else(|| {
                         next += 1;
                         while reserved.contains(&next) || entries.contains_key(&next) {
                             next += 1;

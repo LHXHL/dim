@@ -1237,6 +1237,82 @@ async fn consecutive_compactions_keep_numbered_items_until_explicitly_withdrawn(
 }
 
 #[tokio::test]
+async fn restarted_numbering_keeps_unrelated_items_and_shortens_matching_ones() {
+    fn items(chinese: bool) -> [&'static str; 6] {
+        if chinese {
+            [
+                "保留所有公开接口",
+                "保留公开接口",
+                "先跑测试",
+                "不要推送",
+                "编译超时",
+                "缓存已损坏",
+            ]
+        } else {
+            [
+                "Keep all public APIs",
+                "Keep public APIs",
+                "Run tests first",
+                "Never push",
+                "Build timed out",
+                "Invalid cache",
+            ]
+        }
+    }
+    for chinese in [false, true] {
+        let [original, short, second, new, failed, other] = items(chinese);
+        let seed = format!("{original}\n{second}\n{failed}\n{}", "x".repeat(5000));
+        let (agent, session, provider) = with_summary(
+            32_000, 8_000,
+            |n, text| {
+                let [original, short, second, new, failed, other] = items(text.contains("保留"));
+                let (rules, path, failure) = match n {
+                    0 => (format!("[R1] {original}\n- [R2] {second}"), "src/api.rs", failed),
+                    1 => (format!("[R1] {new}"), "src/a.rs", other),
+                    2 => (format!("[R1] {short}"), "src/a.rs", other),
+                    _ => panic!("unexpected repair"),
+                };
+                Summary(format!("## Current Task\nship\n## Next Step\nverify\n## User Rules\n- {rules}\n## Key Paths\n- [P1] {path}\n## Ruled-Out Approaches\n- [F1] {failure}\n## Completed Work\nNone."))
+            },
+            &[&seed, "tail"], None,
+        ).await;
+        for round in 0..3 {
+            if round > 0 {
+                for text in ["filler".repeat(1000), "tail".into()] {
+                    session.input(transcript_input(text), "main").await.unwrap();
+                    session.idle("main").await.unwrap();
+                }
+            }
+            let ContextCompactionResult::Completed { replacement, .. } = compact(&session).await
+            else {
+                panic!("missing summary")
+            };
+            let MessageContent::Text(text) = &replacement[0].content else {
+                unreachable!()
+            };
+            if round > 0 {
+                let first = if round == 1 { original } else { short };
+                assert!(
+                    text.contains(&format!("[R1] {first}\n- [R2] {second}\n- [R3] {new}")),
+                    "{text}"
+                );
+                assert!(text.contains("[P1] src/api.rs\n- [P2] src/a.rs"), "{text}");
+                assert!(
+                    text.contains(&format!("[F1] {failed}\n- [F2] {other}")),
+                    "{text}"
+                );
+                assert_eq!(text.matches("[R").count(), 3);
+                assert_eq!(text.matches("[P").count(), 2);
+                assert_eq!(text.matches("[F").count(), 2);
+                assert_eq!(text.contains(original), round == 1);
+            }
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn summary_lists_bound_item_count_and_preserve_both_ends_of_long_entries() {
     let (agent,session,_) = with_summary(128_000, 12_000, |_,_| {
         let entries = |label| (1..=30).map(|n| format!("- {label} {n}\n")).collect::<String>();
