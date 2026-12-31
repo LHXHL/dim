@@ -991,6 +991,7 @@ fn declarations(
 }
 
 const PRESENT_OR_ABSENT: &[(&str, &str)] = &[
+    ("ContextCompactData", "focus"),
     ("TimelineInfo", "title"),
     ("BranchOptions", "title"),
     ("LaunchRequest", "reasoningEffort"),
