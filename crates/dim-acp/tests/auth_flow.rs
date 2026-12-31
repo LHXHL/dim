@@ -43,7 +43,7 @@ async fn browser_flow(cancel: bool, eof: bool) {
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
         let hello = frame(&mut read).await;
-        send(&mut write,json!({"jsonrpc":"2.0","id":hello["id"],"result":{"instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.input_lookup","account.providers"]}})).await;
+        send(&mut write,json!({"jsonrpc":"2.0","id":hello["id"],"result":{"instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.input_lookup","account.providers","provider.refresh"]}})).await;
         let providers = frame(&mut read).await;
         assert_eq!(providers["method"], "account.providers");
         send(&mut write,json!({"jsonrpc":"2.0","id":providers["id"],"result":[{"providerId":"managed","displayName":"Fixture","loginMethods":["browser"]}]})).await;
@@ -82,6 +82,14 @@ async fn browser_flow(cancel: bool, eof: bool) {
             let status = frame(&mut read).await;
             assert_eq!(status["method"], "account.status");
             send(&mut write,json!({"jsonrpc":"2.0","id":status["id"],"result":{"account":{"displayName":"fixture"}}})).await;
+            let refresh = frame(&mut read).await;
+            assert_eq!(refresh["method"], "provider.refresh");
+            assert_eq!(refresh["params"], json!({"providerId":"managed"}));
+            send(
+                &mut write,
+                json!({"jsonrpc":"2.0","id":refresh["id"],"result":{}}),
+            )
+            .await;
         }
         let mut eof = String::new();
         read.read_line(&mut eof).await.unwrap();

@@ -118,6 +118,10 @@ pub(crate) enum Work {
     },
     Authenticated {
         reply: Responder,
+        provider: String,
+    },
+    LoggedOut {
+        reply: Responder,
         providers: Vec<String>,
         result: Result<Value, Error>,
     },
@@ -1639,7 +1643,7 @@ impl Gateway {
             };
         }
         if request.method == "initialize" {
-            let terminal = if v2 {
+            let (terminal, url) = if v2 {
                 let init = read!(v2::InitializeRequest);
                 self.declarations =
                     crate::lody::Declarations::read_v2(init.capabilities.meta.as_ref());
@@ -1647,13 +1651,14 @@ impl Gateway {
                 if !missing.is_empty() {
                     return reply.respond_with_error(rpc::missing_features(&missing));
                 }
-                self.form = init
-                    .capabilities
-                    .elicitation
-                    .is_some_and(|support| support.form.is_some());
-                init.capabilities
-                    .auth
-                    .is_some_and(|auth| auth.terminal.is_some())
+                let elicitation = init.capabilities.elicitation.as_ref();
+                self.form = elicitation.is_some_and(|support| support.form.is_some());
+                (
+                    init.capabilities
+                        .auth
+                        .is_some_and(|auth| auth.terminal.is_some()),
+                    elicitation.is_some_and(|support| support.supports_url()),
+                )
             } else {
                 if self.initialized || self.initializing {
                     return reply.respond_with_error(Error::invalid_request());
@@ -1688,7 +1693,14 @@ impl Gateway {
                         "App Server lacks required ACP session methods",
                     ));
                 }
-                crate::protocol::terminal_auth(&initialize.client_capabilities)
+                (
+                    crate::protocol::terminal_auth(&initialize.client_capabilities),
+                    initialize
+                        .client_capabilities
+                        .elicitation
+                        .as_ref()
+                        .is_some_and(|support| support.supports_url()),
+                )
             };
             self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
@@ -1698,7 +1710,7 @@ impl Gateway {
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
-                    crate::auth::discover(&rpc, login.as_ref(), terminal, v2)
+                    crate::auth::discover(&rpc, login.as_ref(), terminal, url, v2)
                 );
                 Work::Initialized {
                     reply,
@@ -1905,72 +1917,73 @@ impl Gateway {
             "authenticate" | "auth/login" | "auth/logout"
                 if v2 || request.method == "authenticate" =>
             {
-                let (method, providers) = if request.method == "auth/logout" {
+                if request.method == "auth/logout" {
                     let _ = read!(v2::LogoutAuthRequest);
                     if !self.authenticating.is_empty() {
                         return reply.respond_with_error(busy());
                     }
                     self.authenticating.extend(self.managed());
-                    (None, self.authenticating.iter().cloned().collect())
+                    let providers: Vec<_> = self.authenticating.iter().cloned().collect();
+                    self.spawn(async move {
+                        let result = async {
+                            for provider in &providers {
+                                rpc.call("account.logout", json!({"providerId":provider}))
+                                    .await?;
+                            }
+                            encode_native(v2::LogoutAuthResponse::new())
+                        }
+                        .await;
+                        Work::LoggedOut {
+                            reply,
+                            providers,
+                            result,
+                        }
+                    });
+                    return Ok(());
+                }
+                let id = if v2 {
+                    read!(v2::LoginAuthRequest).method_id.to_string()
                 } else {
-                    let id = if v2 {
-                        read!(v2::LoginAuthRequest).method_id.to_string()
-                    } else {
-                        read!(acp::AuthenticateRequest).method_id.to_string()
-                    };
-                    let Some(method) = self
-                        .auth_methods
-                        .iter()
-                        .find(|m| m.id == id && m.terminal.is_none())
-                        .cloned()
-                    else {
-                        return reply.respond_with_error(Error::invalid_params());
-                    };
-                    if !self.authenticating.insert(method.provider.clone()) {
-                        return reply.respond_with_error(busy());
-                    }
-                    let providers = vec![method.provider.clone()];
-                    (Some(method), providers)
+                    read!(acp::AuthenticateRequest).method_id.to_string()
                 };
+                let Some(method) = self
+                    .auth_methods
+                    .iter()
+                    .find(|m| m.id == id && m.terminal.is_none())
+                    .cloned()
+                else {
+                    return reply.respond_with_error(Error::invalid_params());
+                };
+                if !self.authenticating.insert(method.provider.clone()) {
+                    return reply.respond_with_error(busy());
+                }
                 let login = self.login.clone().expect("advertised login has a host");
-                let cancel = reply.cancellation();
+                let cx = self.cx.clone();
                 let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
-                let generation = self.rpc.generation();
+                let generation = rpc.generation();
+                let tasks = self.tasks.clone();
                 self.tasks.spawn(async move {
-                    let result = async {
-                        if let Some(method) = method {
-                            let result =
-                                crate::auth::authenticate(rpc, login, method, cancel, stop).await;
-                            if !v2 {
-                                result?;
-                                return encode_native(acp::AuthenticateResponse::new());
-                            }
-                            result.map_err(|error| {
-                                if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED
-                                {
-                                    error
-                                } else {
-                                    v2::Error::auth_required().into()
-                                }
-                            })?;
-                            return encode_native(v2::LoginAuthResponse::new());
-                        }
-                        for provider in &providers {
-                            rpc.call("account.logout", json!({"providerId":provider}))
-                                .await?;
-                        }
-                        encode_native(v2::LogoutAuthResponse::new())
+                    let pending = crate::auth::SignIn {
+                        rpc: &rpc,
+                        method: &method,
+                        reply: &reply,
+                        generation,
+                        stop: &stop,
+                        tasks: &tasks,
                     }
+                    .authenticate(&login, &cx)
                     .await;
                     let work = Work::Authenticated {
                         reply,
-                        providers,
-                        result,
+                        provider: method.provider,
                     };
                     let _ = incoming
                         .send(Incoming::Work(generation, Box::new(work)))
                         .await;
+                    if let Some(attempt) = pending {
+                        rpc.cancel_login(attempt).await;
+                    }
                 });
             }
             "session/new" => {
@@ -3155,7 +3168,7 @@ impl Gateway {
     }
 
     async fn work(&mut self, generation: u64, work: Work) -> Result<(), Error> {
-        if let Work::Authenticated { providers, .. } = &work {
+        if let Work::LoggedOut { providers, .. } = &work {
             self.authenticating.retain(|id| !providers.contains(id));
         }
         if generation != self.rpc.generation() {
@@ -3179,7 +3192,8 @@ impl Gateway {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Authenticated { reply, .. }
+                Work::Authenticated { .. } => {}
+                Work::LoggedOut { reply, .. }
                 | Work::Goal(_, _, reply, _)
                 | Work::Providers { reply, .. }
                 | Work::Response { reply, .. }
@@ -3402,7 +3416,11 @@ impl Gateway {
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Authenticated { reply, result, .. } => reply.respond_with_result(result)?,
+            Work::Authenticated { reply, provider } => {
+                self.authenticating.remove(&provider);
+                reply.flush_decision()?;
+            }
+            Work::LoggedOut { reply, result, .. } => reply.respond_with_result(result)?,
             Work::Created {
                 reply,
                 cwd,

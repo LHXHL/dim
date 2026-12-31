@@ -1154,6 +1154,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
