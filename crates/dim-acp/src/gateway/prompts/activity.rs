@@ -544,7 +544,17 @@ impl Session {
     }
 
     pub(in crate::gateway) fn stop_waiting_for_images(&mut self) -> Option<Update> {
-        self.images.waiting.take()?;
+        if self.images.waiting.is_empty() {
+            return None;
+        }
+        self.images.waiting.clear();
+        self.deferred_idle()
+    }
+
+    pub(in crate::gateway) fn deferred_idle(&mut self) -> Option<Update> {
+        if self.active_v2() {
+            return None;
+        }
         let reason = self.v2.activity.deferred.take();
         self.snapshot(reason)
     }
@@ -569,7 +579,7 @@ impl Session {
 
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
         let reason = Self::merge_reason(self.v2.activity.deferred.take(), Some(reason));
-        if self.active_v2() || self.images.waiting.is_some() {
+        if self.active_v2() || !self.images.waiting.is_empty() {
             self.v2.activity.deferred = reason;
             None
         } else {
@@ -593,8 +603,8 @@ impl Session {
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
             && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
-        updates.extend(self.stop_waiting_for_images());
         if !self.active_v2() {
+            updates.extend(self.stop_waiting_for_images());
             self.projection.turn = Some(id.into());
             updates.extend(self.snapshot(None));
         }
@@ -615,14 +625,12 @@ impl Session {
             outcome,
             self.turn_ids,
         ));
-        if self.images.has_foreground(id)
-            && !self.active_v2()
-            && self.v2.switching.is_none()
+        if self.v2.switching.is_none()
             && self.config_delivery == resume::ConfigDelivery::Live
             && self.removal.is_none()
         {
-            self.images.waiting = Some(id.to_owned());
-            if required_action {
+            self.images.wait_for_turn(id);
+            if required_action && !self.images.waiting.is_empty() {
                 updates.extend(self.snapshot(None));
             }
         }
@@ -765,7 +773,7 @@ impl Session {
         background
     }
     pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
-        let running = self.active_v2() || self.images.waiting.is_some();
+        let running = self.active_v2() || !self.images.waiting.is_empty();
         if let Some(reported) = &mut self.v2.close_report {
             if running || *reported != CloseReport::Running {
                 return None;
@@ -959,7 +967,8 @@ impl Session {
     ) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
-        if self.images.waiting.is_some()
+        if !self.images.waiting.is_empty()
+            && !active
             && matches!(
                 event.content,
                 EventContent::TurnStart(_) | EventContent::CompactionStart(_)

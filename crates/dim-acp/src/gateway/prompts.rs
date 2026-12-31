@@ -2459,10 +2459,10 @@ impl Gateway {
                                     .content(std::mem::take(&mut v.pending[i].blocks)),
                             )
                         });
-                        if let Some(idle) = s.stop_waiting_for_images() {
+                        let active = s.active_v2();
+                        if !active && let Some(idle) = s.stop_waiting_for_images() {
                             notify(s, idle)?;
                         }
-                        let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;
                         if let Some(running) = s.waiting_v2(false) {

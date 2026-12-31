@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "images/overlap.rs"]
+mod overlap;
+
 const MISSING_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
 
 async fn advance_clock(seconds: u64) {

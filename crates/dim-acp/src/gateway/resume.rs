@@ -481,9 +481,9 @@ impl Session {
         key: &str,
     ) -> Result<(), Error> {
         if self.images.reads.remove(key).is_some()
-            && let Some(turn) = &self.images.waiting
-            && !self.images.has_foreground(turn)
-            && let Some(idle) = self.stop_waiting_for_images()
+            && self.images.waiting.remove(key)
+            && self.images.waiting.is_empty()
+            && let Some(idle) = self.deferred_idle()
         {
             self.send_update(cx, outbox, id, idle)?;
         }
@@ -1934,16 +1934,18 @@ impl Encoded {
 #[derive(Default)]
 pub(super) struct Images {
     pub(super) connection: CancellationToken,
-    pub(super) waiting: Option<String>,
+    pub(super) waiting: HashSet<String>,
     reads: HashMap<String, (prompts::ImageRead, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Images {
-    pub(super) fn has_foreground(&self, turn: &str) -> bool {
-        self.reads.values().any(|(read, _)| {
-            matches!(read, prompts::ImageRead::Tool { foreground: Some(t), .. } if t == turn)
-        })
+    pub(super) fn wait_for_turn(&mut self, turn: &str) {
+        for (key, (read, _)) in &self.reads {
+            if matches!(read, prompts::ImageRead::Tool { foreground: Some(t), .. } if t == turn) {
+                self.waiting.insert(key.clone());
+            }
+        }
     }
 
     pub(super) fn leave_branch(&mut self) {
