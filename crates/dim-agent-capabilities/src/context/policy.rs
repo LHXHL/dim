@@ -1907,15 +1907,8 @@ impl<'a> Retention<'a> {
                 match &row.event.kind {
                     EventKind::InputMessage(input) => {
                         if let Some(message) = input.user.as_ref().and_then(operator_message) {
-                            let source = input.blocks.first().and_then(|block| {
-                                input.submission_id.as_ref()?;
-                                let InputBlock::Raw { text, .. } = block;
-                                matches!(
-                                    markup::element(text),
-                                    Some("dim-scheduler" | "dim-workflow")
-                                )
-                                .then(|| Message::text(Role::User, text))
-                            });
+                            let source = super::block::instruction_source(&input.blocks)
+                                .map(|text| Message::text(Role::User, text));
                             inputs.insert(row.event.id.clone(), (message, source));
                         }
                     }
