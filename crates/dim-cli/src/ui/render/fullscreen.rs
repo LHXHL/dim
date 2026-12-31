@@ -806,7 +806,7 @@ impl FullScreen {
     }
 
     pub fn transcript_wheel(&self, event: MouseEvent) -> bool {
-        matches!(event.kind, MouseKind::WheelUp | MouseKind::WheelDown)
+        event.is_wheel()
             && self.overlay_area.is_none()
             && usize::from(event.row) < self.view_rows
             && usize::from(event.column) < content_width(self.size.0.into())

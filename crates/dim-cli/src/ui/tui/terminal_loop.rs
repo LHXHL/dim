@@ -107,6 +107,7 @@ pub(super) fn run_loop(
     }
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
+    let mut scroll_pending = false;
     let mut wheel_deadline = None;
     let mut resize: Option<PendingResize> = None;
     let code = loop {
@@ -349,6 +350,7 @@ pub(super) fn run_loop(
                 return code;
             }
             dirty = false;
+            scroll_pending = false;
             last_frame = Some(terminal.now());
         } else if settled || reflow {
             resize = None;
@@ -370,18 +372,32 @@ pub(super) fn run_loop(
                     return code;
                 }
                 dirty = false;
+                scroll_pending = false;
                 last_frame = Some(terminal.now());
             } else {
                 dirty = true;
             }
         }
-        let due = last_frame.is_none_or(|at| now.duration_since(at) >= FRAME_INTERVAL)
-            && !terminal.writing();
-        let draw = dirty && due && resize.is_none();
+        let until_frame = |at| FRAME_INTERVAL.saturating_sub(now.duration_since(at));
+        let due = last_frame.is_none_or(|at| until_frame(at).is_zero()) && !terminal.writing();
+        let mut draw = dirty && due && resize.is_none();
         let deadline = wheel_deadline.take();
         let ready = match deadline {
             Some(end) if now >= end => Some(Wait::Timeout),
             Some(_) if draw => Some(terminal.next_event(Duration::ZERO)),
+            _ if scroll_pending && !draw && resize.is_none() => {
+                let wait = last_frame
+                    .map(until_frame)
+                    .filter(|wait| !wait.is_zero())
+                    .unwrap_or(FRAME_INTERVAL);
+                let next = terminal.next_event(wait);
+                draw = match next {
+                    Wait::Event(InputEvent::Mouse(event)) => !event.is_wheel(),
+                    Wait::Event(_) => true,
+                    _ => false,
+                };
+                Some(next)
+            }
             _ => None,
         };
         let scrolling = matches!(
@@ -402,6 +418,7 @@ pub(super) fn run_loop(
                 return code;
             }
             dirty = false;
+            scroll_pending = false;
             last_frame = Some(terminal.now());
             if let Some(full) = &mut full
                 && !app.shows_member()
@@ -412,9 +429,7 @@ pub(super) fn run_loop(
             }
         }
         let wait = match (dirty && resize.is_none(), last_frame) {
-            (true, Some(at)) if !terminal.writing() => {
-                FRAME_INTERVAL.saturating_sub(now.duration_since(at))
-            }
+            (true, Some(at)) if !terminal.writing() => until_frame(at),
             _ if terminal.writing() => FRAME_INTERVAL,
             _ => app.poll_interval(),
         };
@@ -479,6 +494,7 @@ pub(super) fn run_loop(
                     continue;
                 };
                 dirty |= full.resize(terminal.size());
+                scroll_pending |= event.is_wheel();
                 match full.mouse(event, &app) {
                     MouseOutcome::Ignored => {}
                     MouseOutcome::Redraw => {

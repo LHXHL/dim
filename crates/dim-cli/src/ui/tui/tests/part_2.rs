@@ -2985,8 +2985,8 @@ mod fullscreen_wheel {
         frames
     }
 
-    fn transcript(input: &[(Duration, &str)]) -> Vec<Vec<String>> {
-        let (mut app, _home) = status_app("local", "fixture-model", None);
+    fn transcript_app() -> (App, tempfile::TempDir) {
+        let (mut app, home) = status_app("local", "fixture-model", None);
         app.fullscreen = true;
         app.composer.push_history("old draft");
         app.apply(Update::Snapshot(Box::new(ViewSnapshot {
@@ -2999,6 +2999,11 @@ mod fullscreen_wheel {
         app.awaiting_window = true;
         assert!(app.arm_window());
         assert_eq!(app.history_floor, 2 * HISTORY_WINDOW);
+        (app, home)
+    }
+
+    fn transcript(input: &[(Duration, &str)]) -> Vec<Vec<String>> {
+        let (app, _home) = transcript_app();
         frames(app, input)
     }
 
@@ -3058,12 +3063,15 @@ mod fullscreen_wheel {
         let x = display_width(prefix) + 1;
         let y = row + 1;
         let bytes = format!("{DOWN}\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
-        let frames = tasks(selected, &[(IDLE, &bytes)]);
-        let text = frames.last().unwrap().join("\n");
-        assert!(
-            text.contains(&format!("output-{:02}", selected + 1)),
-            "{text}"
-        );
+        for delay in [IDLE, Duration::ZERO] {
+            let frames = tasks(selected, &[(delay, &bytes)]);
+            let text = frames.last().unwrap().join("\n");
+            assert!(
+                text.contains(&format!("output-{:02}", selected + 1)),
+                "{text}"
+            );
+            assert!(frames[1][row].contains(&format!("task-{:02}", selected + 1)));
+        }
     }
 
     #[test]
@@ -3111,6 +3119,113 @@ mod fullscreen_wheel {
         let mixed = transcript(&[(IDLE, &format!("{reports}\x1b[F{UP}"))]);
         assert_eq!(&mixed[..2], &scrolled);
         assert_eq!(mixed.last(), transcript(&[(IDLE, UP)]).last());
+    }
+
+    #[test]
+    fn end_immediately_after_a_wheel_sees_the_scrolled_frame() {
+        let mixed = transcript(&[(Duration::ZERO, &format!("{UP}\x1b[F"))]);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[1], transcript(&[(IDLE, UP)])[1]);
+        assert_eq!(mixed[2], mixed[0]);
+    }
+
+    #[test]
+    fn end_after_an_immediate_burst_flushes_only_one_scroll_frame() {
+        let (app, _home) = transcript_app();
+        let bytes = format!("{}\x1b[F", UP.repeat(12));
+        let mixed = scripted_frames(app, SIZE, Duration::ZERO, &[(Duration::ZERO, &bytes)]);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[1], transcript(&[(IDLE, UP); 12])[12]);
+        assert_eq!(mixed[2], mixed[0]);
+    }
+
+    #[test]
+    fn an_immediate_dialog_burst_shares_one_frame_before_enter() {
+        let bytes = format!("{}\r", DOWN.repeat(3));
+        let mixed = tasks(0, &[(Duration::ZERO, &bytes)]);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[1], tasks(0, &[(IDLE, DOWN); 3])[3]);
+        assert!(mixed[2].join("\n").contains("output-03"));
+    }
+
+    #[test]
+    fn end_after_an_early_history_request_follows_the_bottom() {
+        let mixed = transcript(&[
+            (Duration::ZERO, "\x1b[H"),
+            (FRAME_INTERVAL, &format!("{UP}\x1b[F")),
+        ]);
+        assert_eq!(mixed.len(), 4);
+        assert!(mixed[2].join("\n").contains("ask 100"));
+        assert!(mixed[3].join("\n").contains("ask 299"));
+    }
+
+    fn click_scrolled_thought(update: bool) {
+        struct AfterWheel(std::cell::Cell<usize>);
+
+        impl SessionPort for AfterWheel {
+            fn send(&self, _: Command) {}
+            fn drain(&self) -> Vec<Update> {
+                let round = self.0.get();
+                self.0.set(round + 1);
+                if round == 1 {
+                    vec![Update::DaemonCapabilities {
+                        can_drain: true,
+                        environments_supported: true,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn shutdown(self: Box<Self>) {}
+        }
+
+        let run = |bytes: &str| {
+            let (mut app, _home) = status_app("local", "fixture-model", None);
+            app.fullscreen = true;
+            app.thinking_detail = Detail::Collapsed;
+            let mut rows = window_rows(20);
+            let mut thought = (*row_with(
+                "thought",
+                "Summary.\nRevealed detail.",
+                RowKind::Thinking,
+                None,
+            ))
+            .clone();
+            thought.display = Some("Summary.".into());
+            rows.insert(16, Arc::new(thought));
+            app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                rows,
+                focus: "main".into(),
+                history_complete: true,
+                ..ViewSnapshot::default()
+            })));
+            if update {
+                app.host = Box::new(AfterWheel(Default::default()));
+            }
+            frames(app, &[(Duration::ZERO, bytes)])
+        };
+        let scrolled = run(UP);
+        let row = scrolled[1]
+            .iter()
+            .position(|line| line.contains("Summary."))
+            .unwrap();
+        assert!(!scrolled[0][row].contains("Summary."));
+        let y = row + 1;
+        let clicked = run(&format!("{UP}\x1b[<0;5;{y}M\x1b[<0;5;{y}m"));
+        assert_eq!(clicked.len(), 3);
+        assert_eq!(clicked[1], scrolled[1]);
+        assert!(clicked[2].join("\n").contains("Revealed detail."));
+    }
+
+    #[test]
+    fn an_immediate_click_expands_the_thought_in_the_scrolled_frame() {
+        click_scrolled_thought(false);
+    }
+
+    #[test]
+    fn a_host_update_before_the_click_keeps_the_scroll_pending() {
+        click_scrolled_thought(true);
     }
 
     #[test]
