@@ -50,6 +50,10 @@ const TERMINAL_ID: &str = "[\"dim\",\"fixture\",\"device\",\"terminal\"]";
 enum Daemon {
     Answer,
     V2Auth,
+    Login {
+        browser: bool,
+        begin: bool,
+    },
     V2Close,
     CloseCommands,
     ToolRead,
@@ -145,6 +149,7 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::Login { .. }
             | Daemon::GoalRuns(_)
             | Daemon::PendingInputs
             | Daemon::ResumeConfig
@@ -253,8 +258,13 @@ async fn greeted(
                 ]);
             }
         }
-        Daemon::V2Auth => {
-            features.retain(|name| !name.starts_with("provider.routes."));
+        Daemon::Login { .. } | Daemon::V2Auth => {
+            if matches!(daemon, Daemon::Login { begin: true, .. }) {
+                features.extend(["account.login.begin", "provider.refresh"]);
+            }
+            if daemon == Daemon::V2Auth {
+                features.retain(|name| !name.starts_with("provider.routes."));
+            }
             features.extend([
                 "account.logout",
                 "account.status",
@@ -298,11 +308,32 @@ async fn start_with(
     buffer_size: usize,
     redirect_uri: String,
 ) -> (Harness, Controls) {
-    let deadline = Instant::now() + LIMIT;
-    let home = tempfile::tempdir_in("/tmp").unwrap();
+    start_at(daemon, v2, buffer_size, redirect_uri, None).await
+}
+
+fn bind_server(home: &tempfile::TempDir) -> std::sync::Arc<UnixListener> {
     let endpoint = home.path().join("daemon.sock");
     let listener = UnixListener::bind(&endpoint).unwrap();
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::sync::Arc::new(listener)
+}
+
+async fn start_at(
+    daemon: Daemon,
+    v2: bool,
+    buffer_size: usize,
+    redirect_uri: String,
+    listener: Option<std::sync::Arc<UnixListener>>,
+) -> (Harness, Controls) {
+    let deadline = Instant::now() + LIMIT;
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = listener.unwrap_or_else(|| bind_server(&home));
+    let endpoint = listener
+        .local_addr()
+        .unwrap()
+        .as_pathname()
+        .unwrap()
+        .to_owned();
     let (release, released) = oneshot::channel();
     let (method_sink, methods) = mpsc::unbounded_channel();
     let (calls, native) = mpsc::unbounded_channel();
@@ -312,6 +343,7 @@ async fn start_with(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::Login { .. }
                 | Daemon::GoalRuns(_)
                 | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach
@@ -401,7 +433,22 @@ async fn start_with(
                     }
                     frame=responses.recv()=>{
                         let Some(frame)=frame else{return};
-                        if let Some(instance)=frame.as_str(){
+                        if frame.is_null() {
+                            wait_for_native_reader(&mut write).await;
+                            method_sink.send("read".into()).unwrap();
+                        }else if frame == true {
+                            method_sink.send("written".into()).unwrap();
+                        }else if let Some(count)=frame.as_u64(){
+                            drop((lines,write));
+                            for _ in 1..count {
+                                let (read,mut writer)=greeted(daemon,"fixture",&listener,deadline).await;
+                                writer.shutdown().await.unwrap();
+                                drop((read,writer));
+                            }
+                            (read,write)=greeted(daemon,"fixture",&listener,deadline).await;
+                            lines=read.lines();
+                            let _=method_sink.send("reconnected".into());
+                        }else if let Some(instance)=frame.as_str(){
                             scoped = daemon == Daemon::GoalRuns(true) && instance != "legacy";
                             drop((lines,write));
                             (read,write)=greeted(daemon,instance,&listener,deadline).await;
@@ -630,7 +677,9 @@ async fn start_with(
     let gateway = gateway.login(Login {
         directory: "https://fixture.invalid".into(),
         redirect_uri,
-        open_browser: if daemon == Daemon::V2Auth {
+        open_browser: if matches!(daemon, Daemon::Login { browser: false, .. }) {
+            None
+        } else if matches!(daemon, Daemon::V2Auth | Daemon::Login { browser: true, .. }) {
             Some(|_| true)
         } else {
             Some(|_| false)
@@ -2453,3 +2502,5 @@ async fn no_available_model_returns_actionable_setup_guidance() {
 
 #[path = "protocol_flow/prompts.rs"]
 mod prompts;
+#[path = "protocol_flow/url_login.rs"]
+mod url_login;
