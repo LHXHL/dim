@@ -3423,3 +3423,60 @@ async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
 
 #[path = "summary_overflow.rs"]
 mod summary_overflow;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_compaction_leaves_room_for_tools_at_the_minimum_window() {
+    let (agent, session) = product_session_on(
+        32_000,
+        Arc::new(MockTools),
+        Arc::new(HonestRecorder {
+            inner: Recorder::default(),
+        }),
+        16_000,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig {
+            tools: Some(vec!["echo".into()]),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    for _ in 0..20 {
+        session
+            .submit(cjk(2_500), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let outcomes = compaction_outcomes(&session).await;
+    assert!(outcomes.len() >= 2);
+    for data in outcomes {
+        let ContextCompactionResult::Completed { diagnostics, .. } = data.outcome else {
+            panic!("unexpected result: {:?}", data.outcome)
+        };
+        assert!(diagnostics.estimated_input_tokens <= 16_000.);
+        assert_eq!(diagnostics.model_call_count, 1);
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let calls = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ModelCall(data) => Some(&data.request),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 20);
+    for request in calls {
+        assert!(
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        assert!(honest_prompt_tokens(request) <= 16_000.);
+    }
+    agent.close().await.unwrap();
+}

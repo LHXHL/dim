@@ -1353,3 +1353,48 @@ async fn recovery_leaves_room_for_a_retry_when_the_provider_window_is_smaller() 
     );
     agent.close().await.unwrap();
 }
+
+struct LongSummary;
+impl ModelDriver for LongSummary {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            let reply = if summarizer(&request) {
+                "s".repeat(3_300)
+            } else {
+                "ok".into()
+            };
+            Ok(stream(&reply, usage(serialized(&request))))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_cannot_commit_without_the_latest_request() {
+    let (agent, session) = session_with(
+        Arc::new(LongSummary),
+        Strategy::Product,
+        Arc::new(BigSystem(60_000)),
+        32_000,
+        16_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed("u".repeat(7_200)).await;
+    assert_eq!(turn.result, Some("failed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 0);
+    assert_eq!(turn.ended, Some("failed"));
+    assert!(
+        turn.error
+            .as_ref()
+            .unwrap()
+            .contains("too large: systemPrompt"),
+        "{turn:?}"
+    );
+    agent.close().await.unwrap();
+}

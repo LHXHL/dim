@@ -747,8 +747,9 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
             .any(|event| matches!(event.kind, EventKind::ToolCall(_)))
     })
     .await;
+    let steer = format!("STEER-MARKER {}", "s".repeat(210));
     session
-        .submit(steer(), InputMode::Steer, "main")
+        .submit(steer.clone(), InputMode::Steer, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -775,7 +776,7 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
         carried.contains(&format!("[input {}]", ids[0])),
         "the carried pin names its own input: {carried}"
     );
-    assert_eq!(second[2], Message::text(Role::User, steer()));
+    assert_eq!(second[2], Message::text(Role::User, steer));
     assert!(events.iter().any(|e| matches!(&e.kind, EventKind::ContextCompaction(ContextCompactionData {
         outcome: ContextCompactionResult::Completed { replacement, pinned_inputs: Some(pins), .. }, ..
     }) if replacement == second && pins == &ids)));

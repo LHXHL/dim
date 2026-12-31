@@ -275,6 +275,7 @@ pub(super) struct PreparedRequest {
 }
 
 struct Composed {
+    latest_fits: bool,
     retain_from: String,
     replacement: Vec<Message>,
     parts: ReplacementParts,
@@ -345,6 +346,7 @@ impl Pass<'_> {
             messages: replacement,
             ids,
             digest,
+            fits,
         } = self.rule.retained(kept, strategy_messages, 0.);
         let parts = ReplacementParts {
             strategy: strategy as u64,
@@ -357,6 +359,7 @@ impl Pass<'_> {
             .compacted(self.rule.model, kept, &replacement, &ids, &baseline)
             .1;
         Ok(Composed {
+            latest_fits: fits,
             retain_from,
             replacement,
             parts,
@@ -1526,6 +1529,23 @@ impl ContextPolicy {
                     .view
                     .check_compacted(pass.rule.model, composed.tokens)
                 {
+                    Ok(()) if !composed.latest_fits => {
+                        let parts = resident_parts(
+                            pass.rule.view,
+                            pass.rule.model,
+                            &composed.baseline,
+                            &composed.replacement,
+                            Some(composed.parts),
+                        );
+                        StepOutcome::Failed {
+                            retain_from: Some(retain_from),
+                            estimated_output_tokens: Some(composed.tokens),
+                            error: resident_overflow(parts, pass.rule.model).unwrap_or_else(|| {
+                                "Compacted context too large: the latest request cannot fit.".into()
+                            }),
+                            diagnostics: Some(diagnostics),
+                        }
+                    }
                     Ok(()) => StepOutcome::Completed {
                         composed,
                         diagnostics,
@@ -1737,6 +1757,7 @@ struct Pin {
 }
 
 struct Retained {
+    fits: bool,
     messages: Vec<Message>,
     ids: Vec<String>,
     digest: Option<DigestEntries>,
@@ -2061,7 +2082,11 @@ impl<'a> Retention<'a> {
         }
     }
 
-    fn truncate(&self, pin: &Pin, share: f64) -> Option<Message> {
+    fn excerpt(&self, pin: &Pin, share: f64) -> Message {
+        let full = self.cost(&pin.message);
+        if full <= share {
+            return pin.message.clone();
+        }
         let text = message_text(&pin.message);
         let kind = if pin.message.role == Role::User {
             "input"
@@ -2080,10 +2105,23 @@ impl<'a> Retention<'a> {
                 format!("{}\n{handle}", truncate_middle(text, keep)),
             )
         };
-        if self.cost(&build(0)) > share {
-            return None;
+        let mut low = 2 * text
+            .chars()
+            .next()
+            .into_iter()
+            .chain(text.chars().next_back())
+            .map(char::len_utf8)
+            .max()
+            .unwrap_or_default();
+        let shortest = build(low);
+        let minimum = self.cost(&shortest);
+        if minimum >= full {
+            return pin.message.clone();
         }
-        let (mut low, mut high) = (0, text.len());
+        if minimum >= share {
+            return shortest;
+        }
+        let mut high = text.len();
         while low < high {
             let middle = (low + high).div_ceil(2);
             if self.cost(&build(middle)) <= share {
@@ -2092,14 +2130,12 @@ impl<'a> Retention<'a> {
                 high = middle - 1;
             }
         }
-        Some(build(low))
+        build(low)
     }
 
     fn retained(&self, kept: usize, mut messages: Vec<Message>, reserved: f64) -> Retained {
-        let (digest, note) = self.digest(kept);
-        messages.extend(note);
+        let (mut digest, note) = self.digest(kept);
         messages.push(Message::text(Role::User, HANDOFF));
-        let first_pin = messages.len() - 1;
         let mut ids = Vec::new();
         let frame = self
             .view
@@ -2116,38 +2152,49 @@ impl<'a> Retention<'a> {
         } else {
             RETAINED_SHARE
         };
-        let limit = (share * self.budget)
-            .min(32_000.)
-            .min(input_budget(self.model) - frame - reserved);
-        let mut remaining = limit;
+        let cap = (share * self.budget).min(32_000.);
+        let available = input_budget(self.model) - frame - reserved;
+        let source_cost = |pin: &Pin| pin.source.as_ref().map_or(0., |source| self.cost(source));
+        let latest = self
+            .pins
+            .iter()
+            .rfind(|p| p.message.role == Role::User)
+            .filter(|p| p.entry <= kept);
+        let minimum = latest.map_or(0., |pin| {
+            self.cost(&self.excerpt(pin, 0.)) + source_cost(pin)
+        });
+        let mut remaining = available.min(cap);
+        if let Some(note) = note {
+            let space = available - self.cost(&note);
+            if latest.is_none() || space >= minimum {
+                remaining = space.min(cap);
+                messages.insert(messages.len() - 1, note);
+            } else {
+                digest = None;
+            }
+        }
+        let fits = latest.is_none() || remaining >= minimum;
+        remaining = remaining.max(minimum);
+        let first_pin = messages.len() - 1;
         let pins = &self.pins[..self.pins.partition_point(|p| p.entry <= kept)];
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
-            let cost = self.cost(&pin.message);
-            let source = pin.source.as_ref().map_or(0., |source| self.cost(source));
+            let source = source_cost(pin);
             let share = if reply && ids.is_empty() && pins.len() > 1 {
                 let previous = &pins[pins.len() - 2];
-                let user = self.cost(&previous.message)
-                    + previous
-                        .source
-                        .as_ref()
-                        .map_or(0., |source| self.cost(source));
-                remaining - user
+                remaining - self.cost(&previous.message) - source_cost(previous)
             } else {
                 remaining - source
             };
-            let message = if cost <= share {
-                pin.message.clone()
-            } else {
-                let Some(message) = self.truncate(pin, share) else {
-                    if reply {
-                        continue;
-                    }
-                    break;
-                };
-                message
-            };
-            remaining -= self.cost(&message);
+            let message = self.excerpt(pin, share);
+            let cost = self.cost(&message);
+            if cost > share {
+                if reply {
+                    continue;
+                }
+                break;
+            }
+            remaining -= cost;
             ids.push(pin.id.clone());
             messages.push(message);
             if let Some(marker) = &pin.source {
@@ -2162,6 +2209,7 @@ impl<'a> Retention<'a> {
         ids.reverse();
         messages[first_pin..].reverse();
         Retained {
+            fits: fits && latest.is_none_or(|pin| ids.contains(&pin.id)),
             messages,
             ids,
             digest,
@@ -2411,6 +2459,22 @@ fn insufficient_space(
     Some(InsufficientSpace { parts: marked })
 }
 
+fn resident_overflow(
+    parts: Vec<(InsufficientSpacePartName, f64)>,
+    model: &dyn ContextModel,
+) -> Option<String> {
+    let resident = parts.iter().map(|(_, tokens)| tokens).sum();
+    let mark = insufficient_space(parts, resident, input_budget(model))?;
+    Some(format!(
+        "Context recovery could not fit the request; too large: {}",
+        mark.parts
+            .iter()
+            .map(|part| format!("{} {:.0} tokens", part.part.name(), part.tokens))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 fn recovery_overflow(
     outcome: &ContextCompactionResult,
     model: &dyn ContextModel,
@@ -2431,20 +2495,8 @@ fn recovery_overflow(
                 replacement,
                 *replacement_parts,
             );
-            let resident: f64 = parts.iter().map(|(_, tokens)| tokens).sum();
-            match insufficient_space(parts, resident, input_budget(model)) {
-                Some(mark) => format!(
-                    "Context recovery could not fit the request; too large: {}",
-                    mark.parts
-                        .iter()
-                        .map(|part| format!("{} {:.0} tokens", part.part.name(), part.tokens))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                None => "Context recovery could not fit the request; the entries the last \
-                         event placed cannot be cut."
-                    .into(),
-            }
+            resident_overflow(parts, model).unwrap_or_else(||
+                "Context recovery could not fit the request; the entries the last event placed cannot be cut.".into())
         }
         _ => "Context recovery could not fit the request.".into(),
     };

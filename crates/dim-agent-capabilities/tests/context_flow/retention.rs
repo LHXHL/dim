@@ -649,7 +649,7 @@ async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
         .await
         .unwrap();
     session
-        .submit("x".repeat(8_000), InputMode::Queue, "main")
+        .input(transcript_input("x".repeat(8_000)), "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();

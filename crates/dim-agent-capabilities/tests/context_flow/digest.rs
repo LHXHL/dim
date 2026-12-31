@@ -859,7 +859,7 @@ async fn a_note_over_the_bound_is_still_recorded_and_kept() {
     turn(
         &script,
         &session,
-        &"y".repeat(4_000),
+        &"y".repeat(3_000),
         vec![Step::Calls(vec![("plain", json!({}))]), Step::Says("done")],
     )
     .await;
@@ -1268,5 +1268,45 @@ async fn only_the_outer_tool_result_can_expose_running_work() {
         !digest.contains("taskId=") && !digest.contains("agentId="),
         "{digest}"
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_latest_request_takes_the_last_space_before_the_tool_digest() {
+    let script = Arc::new(Script::default());
+    let summary = std::str::from_utf8(&[b's'; 15_000]).unwrap();
+    let (agent, session) = effects_session(
+        script.clone(),
+        Context {
+            summary: Some(summary),
+            ..facts(16_064.)
+        },
+    )
+    .await;
+    let request = format!("head{}tail", "x".repeat(10_000));
+    turn(&script, &session, &request, vec![
+        Step::Calls(vec![("declare",json!({"reply":"z".repeat(8_000),"effects":[{"kind":"commandRun","command":"build"}]}))]),
+        Step::Says("done"),
+    ]).await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let input = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::InputMessage(_)))
+        .unwrap();
+    let data = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ContextCompaction(data) => Some(data),
+            _ => None,
+        })
+        .expect("the tool result exceeds the window");
+    let (segments, _, replacement) = parts(data);
+    assert_eq!(segments.unwrap().digest, 0);
+    assert!(replacement.iter().any(|m| {
+        let excerpt = text(m);
+        excerpt.contains("head")
+            && excerpt.contains("tail")
+            && excerpt.contains(&format!("[input {}]", input.id))
+    }));
     agent.close().await.unwrap();
 }
