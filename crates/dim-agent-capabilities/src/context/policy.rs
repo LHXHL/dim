@@ -2134,7 +2134,6 @@ impl<'a> Retention<'a> {
     }
 
     fn retained(&self, kept: usize, mut messages: Vec<Message>, reserved: f64) -> Retained {
-        let (mut digest, note) = self.digest(kept);
         messages.push(Message::text(Role::User, HANDOFF));
         let mut ids = Vec::new();
         let frame = self
@@ -2164,13 +2163,12 @@ impl<'a> Retention<'a> {
             self.cost(&self.excerpt(pin, 0.)) + source_cost(pin)
         });
         let mut remaining = available.min(cap);
+        let (digest, note) = self.digest(kept, available - minimum);
         if let Some(note) = note {
             let space = available - self.cost(&note);
             if latest.is_none() || space >= minimum {
                 remaining = space.min(cap);
                 messages.insert(messages.len() - 1, note);
-            } else {
-                digest = None;
             }
         }
         let fits = latest.is_none() || remaining >= minimum;
@@ -2218,7 +2216,7 @@ impl<'a> Retention<'a> {
         }
     }
 
-    fn digest(&self, kept: usize) -> (Option<DigestEntries>, Option<Message>) {
+    fn digest(&self, kept: usize, space: f64) -> (Option<DigestEntries>, Option<Message>) {
         let previous = self
             .view
             .reused_compaction
@@ -2230,46 +2228,72 @@ impl<'a> Retention<'a> {
             }
             _ => None,
         };
-        let mut dropped = prior.is_some_and(|d| d.dropped);
-        let mut seen = std::collections::HashSet::new();
-        let mut entries: Vec<_> = self
-            .effects
-            .iter()
-            .rev()
-            .filter(|(entry, index, _)| {
-                *entry <= kept
-                    && !self
-                        .running
-                        .covers(&self.view.history[*entry - 1].event_id, *index)
-            })
-            .map(|(_, _, effect)| effect)
-            .chain(
-                prior
-                    .into_iter()
-                    .flat_map(|prior| prior.entries.iter().rev()),
-            )
-            .filter(|effect| seen.insert(digest_key(effect)))
-            .cloned()
-            .collect();
-        entries.reverse();
         let position = &self.view.history[kept - 1].position;
         let through = if self.order.branches.last() == Some(&position.branch_id) {
             position.sequence
         } else {
             0
         };
+        let dropped = prior.is_some_and(|d| d.dropped);
+        let collect = |visible: bool| {
+            let mut seen = std::collections::HashSet::new();
+            let mut entries: Vec<_> = self
+                .effects
+                .iter()
+                .rev()
+                .filter(|(entry, index, _)| {
+                    *entry <= kept
+                        && (!visible
+                            || !self
+                                .running
+                                .covers(&self.view.history[*entry - 1].event_id, *index))
+                })
+                .map(|(_, _, effect)| effect)
+                .chain(
+                    prior
+                        .into_iter()
+                        .flat_map(|prior| prior.entries.iter().rev())
+                        .filter(|effect| !visible || !self.running.covers_prior(effect, through)),
+                )
+                .filter(|effect| seen.insert(digest_key(effect)))
+                .cloned()
+                .collect();
+            entries.reverse();
+            entries
+        };
+        let entries = collect(false);
         let mut running = self.running.lines(through, false);
         if !dropped && entries.is_empty() && running.is_empty() {
             return (None, None);
         }
+        let limit = DIGEST_SHARE * self.budget;
+        let (record, saved) = self.bound_digest(entries, dropped, vec![], limit);
+        if running.is_empty() && self.cost(&saved) <= space {
+            return (record, Some(saved));
+        }
+        let limit = limit.min(space);
+        if !running.is_empty()
+            && self.cost(&digest_with_running(std::iter::empty(), false, &running)) > limit
+        {
+            running = self.running.lines(through, true);
+        }
+        let (_, message) = self.bound_digest(collect(true), dropped, running, limit);
+        (record, Some(message))
+    }
+
+    fn bound_digest(
+        &self,
+        mut entries: Vec<ToolEffect>,
+        mut dropped: bool,
+        mut running: Vec<String>,
+        limit: f64,
+    ) -> (Option<DigestEntries>, Message) {
         let render = |entries: &[ToolEffect], dropped, running: &[String]| {
             digest_with_running(entries.iter(), dropped, running)
         };
-        let limit = DIGEST_SHARE * self.budget;
-        if !running.is_empty() && self.cost(&render(&[], false, &running)) > limit {
-            running = self.running.lines(through, true);
-        }
-        if self.cost(&render(&entries, dropped, &running)) > limit {
+        if (dropped || !entries.is_empty() || !running.is_empty())
+            && self.cost(&render(&entries, dropped, &running)) > limit
+        {
             let (mut low, mut high) = (0, entries.len() + running.len());
             while low < high {
                 let middle = low + (high - low) / 2;
@@ -2290,7 +2314,7 @@ impl<'a> Retention<'a> {
         }
         let message = render(&entries, dropped, &running);
         let record = (dropped || !entries.is_empty()).then_some(DigestEntries { entries, dropped });
-        (record, Some(message))
+        (record, message)
     }
 
     fn planned(&self, kept: usize, replacement_size: f64) -> f64 {

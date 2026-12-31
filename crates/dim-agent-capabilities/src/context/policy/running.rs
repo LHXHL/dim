@@ -4,12 +4,12 @@ use dim_agent_runtime::{
     QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, Timeline, TimelineQueryScope,
 };
 use dim_agent_types::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Running {
     lines: Vec<(u64, String, String)>,
-    commands: HashSet<(String, usize)>,
+    commands: HashMap<(String, usize), (u64, String)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -175,7 +175,10 @@ impl Running {
                                     else {
                                         unreachable!()
                                     };
-                                    running.commands.insert((row.event.id.clone(), index));
+                                    running.commands.insert(
+                                        (row.event.id.clone(), index),
+                                        (row.position.sequence, command.clone()),
+                                    );
                                     format!("{brief}: {command}")
                                 }
                                 _ => brief.clone(),
@@ -221,6 +224,20 @@ impl Running {
     }
 
     pub(super) fn covers(&self, id: &str, index: usize) -> bool {
-        self.commands.contains(&(id.to_owned(), index))
+        self.commands.contains_key(&(id.to_owned(), index))
+    }
+
+    pub(super) fn covers_prior(&self, effect: &ToolEffect, through: u64) -> bool {
+        let ToolEffect::CommandRun {
+            command,
+            exit_code: None,
+            signal: None,
+        } = effect
+        else {
+            return false;
+        };
+        self.commands
+            .values()
+            .any(|(at, active)| *at <= through && active == command)
     }
 }

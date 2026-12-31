@@ -1185,13 +1185,26 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
             },
         },
     ));
+    let entries = entries.unwrap();
     assert!(
         entries
-            .unwrap()
             .entries
             .iter()
             .all(|entry| matches!(entry, ToolEffect::CommandRun { .. }))
     );
+    assert!(entries.entries.iter().any(|entry| matches!(entry, ToolEffect::CommandRun { command, .. } if command == "cd repo\ntest")));
+    turn(
+        &script,
+        &session,
+        &"w".repeat(10_000),
+        vec![Step::Says("still running")],
+    )
+    .await;
+    turn(&script, &session, "next", vec![Step::Says("ok")]).await;
+    let (command, events) = compact_now(&session).await;
+    let (_, retained, again) = parts(&completed(&events, command));
+    assert_eq!(retained.as_ref(), Some(&entries));
+    assert_eq!(again[1], replacement[1]);
     append(EventKind::ExecEnded(ExecEndedData {
         task_id: "live".into(),
         status: ExecStatus::Completed,
@@ -1227,6 +1240,11 @@ async fn running_work_is_scoped_to_the_compaction_and_superseded_by_later_update
     let (_, _, replacement) = parts(&completed(&events, command));
     assert!(!text(&replacement[1]).contains("taskId="));
     assert!(!text(&replacement[1]).contains("agentId="));
+    assert_eq!(text(&replacement[1]).matches(r"cd repo\ntest").count(), 1);
+    assert_eq!(
+        text(&replacement[1]).matches("exit not observed").count(),
+        3
+    );
     start("before-import", 1);
     delegate("before-import", 2);
     append(EventKind::Extension(
