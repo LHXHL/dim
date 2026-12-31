@@ -1189,12 +1189,21 @@ impl ContextPolicy {
                 .into(),
             )
             .map_err(|e| HostError::failed(e.to_string()))?;
+        let summary_prompt = Arc::default();
         let replan_chunk_tokens = Arc::default();
         let input = |history: Vec<HistoryEntry>,
                      checkpoint: Option<CompactionCheckpoint>,
                      retain_limit: Option<String>,
                      cuts: Vec<CompactionCut>,
                      prior: Option<StrategyDiagnostics>| CompactionInput {
+            tool_effects: rule
+                .effects
+                .iter()
+                .filter_map(|(entry, _, effect)| {
+                    let offset = view.history.len() - history.len();
+                    (*entry > offset).then(|| (*entry - offset, effect.clone()))
+                })
+                .collect(),
             history,
             checkpoint,
             request: view.prepared.clone(),
@@ -1208,6 +1217,7 @@ impl ContextPolicy {
             delta_tokens: estimate.delta,
             provider_budget: step.provider_budget.clone(),
             prior,
+            summary_prompt: Arc::clone(&summary_prompt),
             replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
         };
         let first_input = input(

@@ -80,7 +80,7 @@ async fn display_windows_and_live_compaction_use_one_typed_detail_with_a_frame_b
         "replacement":[{"role":"user","content":"中".repeat(800_000)}],
         "strategy":"summary","diagnostics":{
             "reason":"auto","trigger":"threshold","estimatedInputTokens":700_000,
-            "entriesReplaced":1,"modelCallCount":1,"durationMs":1,"strategy":{"kind":"summary"}
+            "entriesReplaced":1,"modelCallCount":1,"durationMs":1,"strategy":{"kind":"summary","missingSections":["Next Step"]}
         },"context_baseline":[]
     }))
     .unwrap();
@@ -97,6 +97,7 @@ async fn display_windows_and_live_compaction_use_one_typed_detail_with_a_frame_b
     let summary = &notice["params"]["item"];
     assert_eq!(summary["id"], event.id);
     assert_eq!(summary["type"], "display");
+    assert_eq!(summary["missingSections"], json!(["Next Step"]));
     assert_eq!(summary["data"], json!({"strategy":"summary"}));
     assert!(serde_json::to_vec(&notice).unwrap().len() < 1024);
     let original = loop {

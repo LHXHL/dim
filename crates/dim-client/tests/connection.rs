@@ -259,7 +259,7 @@ fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
     assert!(earlier.before.is_none());
     let page: DisplayPage = serde_json::from_value(json!({
         "items":[event(1),{"id":"compaction-2","sequence":2,"create_at":2,
-            "type":"display","name":"compaction","data":{"strategy":"summary"}}],
+            "type":"display","name":"compaction","missingSections":["Next Step"],"data":{"strategy":"summary"}}],
         "through":2,"nextAfter":2,"nextBefore":1,"done":true
     }))
     .unwrap();
@@ -270,7 +270,7 @@ fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
     assert_eq!(items.len(), 2);
     assert_eq!(display.params("session", "main")["limit"], 256);
     assert!(
-        matches!(&items[1].content, EventContent::CompactionSummary(summary) if summary.strategy=="summary")
+        matches!(&items[1].content, EventContent::CompactionSummary(summary) if summary.strategy=="summary" && summary.missing_sections == ["Next Step"])
     );
     assert_eq!(items[1].id, "compaction-2");
     let page: DisplayPage = serde_json::from_value(json!({

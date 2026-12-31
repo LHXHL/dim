@@ -2804,7 +2804,7 @@ async fn changed_settings_restart_with_a_local_count_after_restore() {
     );
     assert_eq!(turns[3].estimate(), 100_496.5);
     assert_eq!(turns[3].result, Some("completed"));
-    assert_eq!(turns[3].usage, Some(46_754.));
+    assert_eq!(turns[3].usage, Some(46_782.5));
 }
 
 struct Corrections {
@@ -2983,7 +2983,7 @@ async fn changed_settings_leave_the_next_compaction_available() {
     assert_eq!(turns[1].start, None);
     assert_eq!(turns[2].estimate(), 89_102.);
     assert_eq!(turns[2].result, Some("completed"));
-    assert_eq!(turns[2].usage, Some(96_255.75));
+    assert_eq!(turns[2].usage, Some(96_270.));
 }
 
 struct ObservedRoutes {

@@ -527,6 +527,7 @@ impl CompactionItem {
             data: dim_agent_types::CompactionSummary {
                 start: data.start,
                 strategy: strategy.clone(),
+                missing_sections: diagnostics.strategy.missing_sections(),
                 insufficient_space: diagnostics.insufficient_space.clone(),
             },
         })
@@ -536,7 +537,12 @@ impl CompactionItem {
 impl Serialize for CompactionItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut item = serializer.serialize_struct("CompactionItem", 6)?;
+        let missing = &self.data.missing_sections;
+        let mut item =
+            serializer.serialize_struct("CompactionItem", 6 + usize::from(!missing.is_empty()))?;
+        if !missing.is_empty() {
+            item.serialize_field("missingSections", missing)?;
+        }
         item.serialize_field("id", &self.id)?;
         item.serialize_field("sequence", &self.sequence)?;
         item.serialize_field("create_at", &self.create_at)?;

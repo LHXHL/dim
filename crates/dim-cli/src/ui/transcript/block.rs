@@ -56,6 +56,7 @@ pub enum Block {
         detail: Option<crate::model::view::CompactionDetail>,
         target: Option<crate::model::view::CompactionTarget>,
         branch: Option<String>,
+        missing_sections: Vec<String>,
         insufficient: Vec<CompactionPartSize>,
         expanded: bool,
     },
@@ -143,6 +144,7 @@ pub fn project_row(
                 detail: compaction.detail.clone(),
                 target: None,
                 branch: row.branch_id.clone(),
+                missing_sections: compaction.missing_sections.clone(),
                 insufficient: compaction.insufficient.clone(),
                 expanded: detail == Detail::Expanded,
             },
@@ -1189,6 +1191,7 @@ mod tests {
                 detail: None,
                 state: CompactionState::Completed,
                 text: text.into(),
+                missing_sections: Vec::new(),
                 insufficient: Vec::new(),
             });
             let rows = shared(&[completed]);
@@ -1232,6 +1235,7 @@ mod tests {
                     detail: None,
                     state: CompactionState::Completed,
                     text: content.into(),
+                    missing_sections: Vec::new(),
                     insufficient: Vec::new(),
                 });
                 let rendered = compaction_rows(&shared(&[completed]), Detail::Expanded);

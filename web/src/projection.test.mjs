@@ -875,3 +875,10 @@ test("removing rows around a pending applied slot keeps the relocated row at its
   paged.prepend(projectAll(events.slice(0, 1)), "before-2")
   assert.deepEqual(withoutKeys(paged.rows), withoutKeys(whole.rows))
 })
+
+test("only incomplete compactions add a missing section notice", () => {
+  const projection = new Projection()
+  projection.apply(event(1, { kind: "context-compacted" }))
+  projection.apply(event(2, { kind: "context-compacted", missingSections: ["Next Step"] }))
+  assert.deepEqual(projection.rows, [{ kind: "compaction", key: "compaction-2", missingSections: ["Next Step"] }])
+})

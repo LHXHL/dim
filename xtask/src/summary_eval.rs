@@ -746,6 +746,8 @@ impl PreparedStep {
             delta_tokens: None,
             provider_budget: None,
             prior: None,
+            tool_effects: Vec::new(),
+            summary_prompt: Default::default(),
             replan_chunk_tokens: Default::default(),
         }
     }

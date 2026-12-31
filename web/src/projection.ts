@@ -38,6 +38,7 @@ export type TimelineRow =
   | { kind: "source-ended"; key: string; branch: string }
   | { kind: "hook-follow-up"; key: string; body: string; lines: number }
   | { kind: "error"; key: string; text: string; details?: ModelFailure; failure?: TimelineFailure; presentation?: ProviderPresentation }
+  | { kind: "compaction"; key: string; missingSections: string[] }
   | { kind: "stopped"; key: string }
   | { kind: "turn-start"; key: string; turnId: string; at: number }
   | { kind: "turn-end"; key: string; turnId: string; at: number; sequence: number; completed: boolean }
@@ -489,6 +490,9 @@ export class Projection {
         if (content.outcome === "cancelled") this.push({ kind: "stopped", key: `stopped-${event.sequence}` })
         break
       }
+      case "context-compacted":
+        if (content.missingSections?.length) this.push({ kind: "compaction", key: `compaction-${event.sequence}`, missingSections: content.missingSections })
+        break
       case "context-configured":
         this.model = content.model
         break

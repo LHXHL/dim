@@ -734,6 +734,7 @@ impl Projection {
                     detail: None,
                     state: CompactionState::Running,
                     text: String::new().into(),
+                    missing_sections: Vec::new(),
                     insufficient: Vec::new(),
                 });
                 self.compaction_rows.insert(sequence, index);
@@ -753,6 +754,7 @@ impl Projection {
                             state: CompactionDetailState::Unloaded,
                         }),
                         text: String::new().into(),
+                        missing_sections: data.missing_sections.clone(),
                         insufficient: compaction_sizes(data.insufficient_space.as_ref()),
                     },
                 );
@@ -2798,6 +2800,7 @@ impl Projection {
 }
 
 fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
+    let mut missing_sections = Vec::new();
     let (state, text, insufficient) = match outcome {
         ContextCompactionResult::Completed {
             replacement,
@@ -2806,6 +2809,7 @@ fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
             ..
         } => {
             let text = replacement_text(replacement, *replacement_parts);
+            missing_sections = diagnostics.strategy.missing_sections();
             let insufficient = compaction_sizes(diagnostics.insufficient_space.as_ref());
             (CompactionState::Completed, text, insufficient)
         }
@@ -2823,6 +2827,7 @@ fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
         detail: None,
         state,
         text: text.into(),
+        missing_sections,
         insufficient,
     }
 }
@@ -5836,6 +5841,7 @@ mod tests {
                 detail: None,
                 state: CompactionState::Running,
                 text: String::new().into(),
+                missing_sections: Vec::new(),
                 insufficient: Vec::new(),
             })
         );
@@ -5884,6 +5890,7 @@ mod tests {
                 detail: None,
                 state: CompactionState::Completed,
                 text: "<dim-summary>\nThe parser is half done.\n</dim-summary>".into(),
+                missing_sections: Vec::new(),
                 insufficient: Vec::new(),
             })
         );
@@ -6017,6 +6024,7 @@ mod tests {
                 detail: None,
                 state: CompactionState::Failed,
                 text: "context is not configured".into(),
+                missing_sections: Vec::new(),
                 insufficient: Vec::new(),
             })
         );

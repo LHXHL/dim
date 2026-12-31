@@ -6835,7 +6835,7 @@ fn tui_compact_displays_committed_outcomes_and_reports_an_unsupported_daemon() {
                          "data":{"through":10,"start":11,"status":"completed","retain_from":"dim-2","strategy":"summary",
                                  "replacement":[{"role":"user","content":"<dim-summary>\nThe parser is half done.\n</dim-summary>"}],
                                  "diagnostics":{"reason":"manual","trigger":"manual","estimatedInputTokens":300.0,
-                                                "entriesReplaced":3,"modelCallCount":1,"durationMs":10,"strategy":{"kind":"summary"}}}}}));
+                                                "entriesReplaced":3,"modelCallCount":1,"durationMs":10,"strategy":{"kind":"summary","missingSections":["Next Step"]}}}}}));
                     wire.reply(&compact, json!({"status":"completed","sequence":12}));
                     wire.no_context();
                 }
@@ -6863,7 +6863,7 @@ fn tui_compact_displays_committed_outcomes_and_reports_an_unsupported_daemon() {
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
     terminal.write(b"/compact\r");
-    terminal.until("Context compacted");
+    terminal.until("Context compacted · missing sections: Next Step");
     terminal.write(b"/compact\r");
     terminal.until("Context compaction skipped · nothing to cut");
     terminal.write(b"/compact\r");

@@ -2434,6 +2434,7 @@ async fn compaction_items(
                             "data.start",
                             "data.strategy",
                             "data.diagnostics.insufficientSpace",
+                            "data.diagnostics.strategy.missingSections",
                             "data.status",
                         ]
                         .map(String::from)
@@ -2463,8 +2464,9 @@ async fn compaction_items(
             start,
             strategy,
             insufficient_space,
+            missing_sections,
             status,
-        ]: [_; 7] = row.values.try_into().expect("compaction summary fields");
+        ]: [_; 8] = row.values.try_into().expect("compaction summary fields");
         let value = |value| match value {
             QueryValue::Value { value } => value,
             _ => unreachable!("required compaction summary field"),
@@ -2486,6 +2488,9 @@ async fn compaction_items(
                 start: optional(start)
                     .map(|value| serde_json::from_value(value).expect("compaction start")),
                 strategy: serde_json::from_value(value(strategy)).expect("compaction strategy"),
+                missing_sections: optional(missing_sections)
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default(),
                 insufficient_space: optional(insufficient_space)
                     .map(|value| serde_json::from_value(value).expect("insufficient space")),
             },

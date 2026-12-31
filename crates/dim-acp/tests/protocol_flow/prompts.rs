@@ -1985,10 +1985,23 @@ async fn manual_compactions_without_session_cancellation_do_not_stop_the_branch(
         };
         c.event("main", compacting(10));
         h.state("running").await;
-        c.event("main", compacted(11, 10, "completed"));
+        let mut finished = compacted(11, 10, "completed");
+        finished["missingSections"] = json!(["Next Step"]);
+        c.event("main", finished);
         if let Some(call) = compact {
             c.ok(&call, json!({"status":"completed"}));
         }
+        let mut frame = h.frame().await;
+        if frame["params"]["update"]["status"] == "in_progress" {
+            frame = h.frame().await;
+        }
+        let update = &frame["params"]["update"];
+        assert_eq!(update["status"], "completed", "{frame}");
+        assert_eq!(
+            update["_meta"]["lody"]["missingSections"],
+            json!(["Next Step"]),
+            "{frame}"
+        );
         assert_eq!(h.state("idle").await["stopReason"], "end_turn");
         h.request(4, "session/list", json!({})).await;
         c.answer("session.list", json!([])).await;

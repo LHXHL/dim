@@ -101,6 +101,16 @@ async fn seeded(
     respond: fn(usize, &str) -> Reply,
     texts: &[&str],
 ) -> (MinimalHost, Session, Arc<Provider>) {
+    with_summary(window, output, respond, texts, Some("s".repeat(563).into())).await
+}
+
+async fn with_summary(
+    window: u64,
+    output: u64,
+    respond: fn(usize, &str) -> Reply,
+    texts: &[&str],
+    system_prompt: Option<Arc<str>>,
+) -> (MinimalHost, Session, Arc<Provider>) {
     let provider = Arc::new(Provider {
         failures: Default::default(),
         rejected_sizes: Default::default(),
@@ -113,7 +123,10 @@ async fn seeded(
         Arc::new(MockTools),
         provider.clone(),
         output,
-        ProductSummaryStrategyConfig::default(),
+        ProductSummaryStrategyConfig {
+            system_prompt,
+            ..Default::default()
+        },
         SessionConfig::default(),
         None,
         Arc::new(Local),
@@ -1057,4 +1070,74 @@ async fn output_cutoffs_bound_each_retry_even_when_the_learned_limit_changes() {
     let replan = r.iter().find(|s| s.contains("yyyy")).unwrap();
     assert!(replan.contains("SSSS") && piece(replan).len() <= 2048);
     agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_missing_sections_are_repaired_once_after_the_last_chunk() {
+    for failure in ["failed", "truncated", ""] {
+        let respond: fn(usize, &str) -> Reply = if failure == "truncated" {
+            |n, _| match n {
+                0 => Summary(DRAFT.into()),
+                1 => CutOff,
+                _ => panic!("extra repair"),
+            }
+        } else if !failure.is_empty() {
+            |n, _| match n {
+                0 => Summary(DRAFT.into()),
+                1 => Reject(ServerError),
+                _ => panic!("extra repair"),
+            }
+        } else {
+            |n, text| match n {
+                0 => Summary(DRAFT.into()),
+                1 => {
+                    assert!(text.contains("ship") && text.contains("seed"));
+                    Summary("## Next Step\nverify\n## Completed Work\nwrong".into())
+                }
+                _ => panic!("extra repair"),
+            }
+        };
+        const DRAFT: &str = "## Completed Work\nready\n~~~\n## Next Step\nfake\n~~~\n## User Rules\nNone.\n## 1) current task:\nship";
+        let (agent, session, provider) = with_summary(
+            32_000,
+            8_000,
+            respond,
+            &[&"seed".repeat(1500), "tail"],
+            None,
+        )
+        .await;
+        let ContextCompactionResult::Completed {
+            replacement,
+            diagnostics,
+            ..
+        } = compact(&session).await
+        else {
+            panic!("usable draft lost")
+        };
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert_eq!(diagnostics.model_call_count, 2);
+        assert_eq!(diagnostics.strategy.details["chunkCount"], 1);
+        let MessageContent::Text(text) = &replacement[0].content else {
+            unreachable!()
+        };
+        assert!(text.contains("## Completed Work\nready") && !text.contains("wrong"));
+        assert!(text.find("ship").unwrap() < text.find("## Completed Work").unwrap());
+        assert_eq!(text.contains("verify"), failure.is_empty());
+        assert_eq!(text.matches("<dim-summary>").count(), 1);
+        if !failure.is_empty() {
+            assert_eq!(
+                diagnostics.strategy.details["missingSections"],
+                serde_json::json!(["Next Step"])
+            );
+        } else {
+            assert!(
+                diagnostics
+                    .strategy
+                    .details
+                    .get("missingSections")
+                    .is_none()
+            );
+        }
+        agent.close().await.unwrap();
+    }
 }
