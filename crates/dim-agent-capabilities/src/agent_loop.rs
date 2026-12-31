@@ -148,6 +148,7 @@ impl Applied {
 }
 struct Command {
     sequence: u64,
+    focus: Option<String>,
     consumed: bool,
     running: Option<CancellationToken>,
 }
@@ -168,7 +169,7 @@ impl CompactionSlot {
             .is_some_and(|command| command.consumed && command.running.is_none())
     }
 }
-pub const ALREADY_IN_PROGRESS: &str = "a compaction is already in progress";
+pub use dim_agent_types::COMPACTION_BUSY as ALREADY_IN_PROGRESS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopSubmissionAction {
@@ -561,10 +562,27 @@ fn start_prepared(
 #[rutis::service]
 impl AgentLoop {
     pub fn compact(&self) -> std::result::Result<u64, LoopOperationError> {
+        self.request_compaction(ContextCompactData::default())?
+            .ok_or_else(|| LoopOperationError::Commit {
+                message: ALREADY_IN_PROGRESS.into(),
+            })
+    }
+
+    pub fn request_compaction(
+        &self,
+        request: ContextCompactData,
+    ) -> std::result::Result<Option<u64>, LoopOperationError> {
+        let request = ContextCompactData::new(request.focus.as_deref()).map_err(|message| {
+            LoopOperationError::Commit {
+                message: message.into(),
+            }
+        })?;
         match &self.0 {
             LoopDriver::Native(native) => {
                 native.ensure_open()?;
-                native.compact_inner().map_err(LoopOperationError::from)
+                native
+                    .compact_inner(request)
+                    .map_err(LoopOperationError::from)
             }
             LoopDriver::External(external) => {
                 external.ensure_open()?;
@@ -725,24 +743,25 @@ impl NativeAgentLoop {
     fn driven(&self) -> bool {
         self.first_driving_input().is_some()
     }
-    fn compact_inner(&self) -> Result<u64> {
+    fn compact_inner(&self, request: ContextCompactData) -> Result<Option<u64>> {
         let mut compaction = self.compaction.lock().unwrap();
         if self.ending.load(Ordering::Acquire) {
             return Err(AgentError::BranchEnded(self.branch.clone()));
         }
         if let Some(command) = &compaction.command {
-            return Ok(command.sequence);
+            return Ok((command.focus == request.focus).then_some(command.sequence));
         }
         let sequence = self
             .timeline
-            .append(EventKind::ContextCompact(ContextCompactData {}).into())?
+            .append(EventKind::ContextCompact(request.clone()).into())?
             .sequence;
         compaction.command = Some(Command {
             sequence,
+            focus: request.focus,
             consumed: false,
             running: None,
         });
-        Ok(sequence)
+        Ok(Some(sequence))
     }
     fn stop_turn_inner(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
         let mut slot = self.turn.lock().unwrap();
@@ -991,11 +1010,12 @@ impl NativeAgentLoop {
         let cancel = self.lifecycle.child_token();
         let command = compaction.command.as_mut().expect("a waiting step");
         command.running = Some(cancel.clone());
+        let focus = command.focus.clone();
         let command = command.sequence;
         compaction.stop_reason = None;
         let owner = self.clone();
         self.tasks.spawn(async move {
-            let result = AssertUnwindSafe(owner.run_step(turn_id, command, through, cancel))
+            let result = AssertUnwindSafe(owner.run_step(turn_id, command, focus, through, cancel))
                 .catch_unwind()
                 .await
                 .map_err(|panic| AgentError::fault("Loop", dim_agent_runtime::panic_message(panic)))
@@ -1009,6 +1029,7 @@ impl NativeAgentLoop {
         &self,
         turn_id: Option<String>,
         command: u64,
+        focus: Option<String>,
         through: u64,
         cancel: CancellationToken,
     ) -> Result<()> {
@@ -1085,6 +1106,7 @@ impl NativeAgentLoop {
         policy
             .compact_step(
                 CompactionStep {
+                    focus,
                     turn_id,
                     request_id: None,
                     command: Some(command),
@@ -2272,7 +2294,7 @@ impl NativeAgentLoop {
                 drop(compaction);
                 return self.try_start(&mut slot);
             }
-            EventKind::ContextCompact(_) => {
+            EventKind::ContextCompact(data) => {
                 let mut compaction = self.compaction.lock().unwrap();
                 match compaction.command.as_mut() {
                     Some(command) if command.sequence == event.sequence => command.consumed = true,
@@ -2315,6 +2337,7 @@ impl NativeAgentLoop {
                     None => {
                         compaction.command = Some(Command {
                             sequence: event.sequence,
+                            focus: data.focus.clone(),
                             consumed: true,
                             running: None,
                         })

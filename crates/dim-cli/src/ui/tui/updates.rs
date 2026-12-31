@@ -730,6 +730,15 @@ impl App {
                         [t("Context compaction failed"), " · ", message.as_str()].concat(),
                         Tone::Warning,
                     ),
+                    CompactReply::Busy => (
+                        [
+                            t("Context compaction skipped"),
+                            " · ",
+                            dim_agent_types::COMPACTION_BUSY,
+                        ]
+                        .concat(),
+                        Tone::Warning,
+                    ),
                     CompactReply::Unsupported => (
                         t("This daemon does not support context compaction").to_owned(),
                         Tone::Warning,

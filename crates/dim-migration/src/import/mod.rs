@@ -449,7 +449,7 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
     let command = through + 1;
     push(
         &mut events,
-        EventKind::ContextCompact(ContextCompactData {}),
+        EventKind::ContextCompact(ContextCompactData::default()),
         now,
         vec![source_tag.clone()],
     );

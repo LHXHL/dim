@@ -430,6 +430,7 @@ pub enum Command {
         session: Origin,
     },
     Compact {
+        focus: Option<String>,
         line: String,
         session: Origin,
     },
@@ -1155,6 +1156,7 @@ pub enum MemberContext {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactReply {
+    Busy,
     Failed(String),
     Unsupported,
 }

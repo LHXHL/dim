@@ -445,7 +445,15 @@ impl App {
                 Outcome::Continue
             }
             "compact" => {
+                let request = match dim_agent_types::ContextCompactData::new(Some(args.trim())) {
+                    Ok(request) => request,
+                    Err(message) => {
+                        self.set_notice(message);
+                        return Outcome::Continue;
+                    }
+                };
                 self.host.send(Command::Compact {
+                    focus: request.focus,
                     line: self.target_line(),
                     session: self.target_session(),
                 });

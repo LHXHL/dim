@@ -1909,9 +1909,10 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
         .await
         .expect("the continuation's request");
 
-    let step = fixture
-        .probe
-        .emit("main", EventKind::ContextCompact(ContextCompactData {}));
+    let step = fixture.probe.emit(
+        "main",
+        EventKind::ContextCompact(ContextCompactData::default()),
+    );
     let compaction = fixture.probe.emit(
         "main",
         EventKind::ContextCompaction(ContextCompactionData {

@@ -1646,6 +1646,35 @@ async fn repeated_and_concurrent_requests_join_the_outstanding_command() {
     assert!(commands.iter().all(|joined| *joined == command));
     strategy.entered.notified().await;
     assert_eq!(loop_service.compact().unwrap(), command);
+    assert_eq!(
+        loop_service
+            .request_compaction(ContextCompactData::new(Some("   ")).unwrap())
+            .unwrap(),
+        Some(command)
+    );
+    assert_eq!(
+        loop_service
+            .request_compaction(ContextCompactData::new(Some("tests")).unwrap())
+            .unwrap(),
+        None
+    );
+    let routed = agent.routed_session(session.id()).unwrap();
+    for (request, expected) in [
+        (serde_json::json!({}), Some(command)),
+        (serde_json::json!({"focus":"tests"}), None),
+    ] {
+        let result = routed
+            .scope()
+            .line_call(LineCall::new(
+                "main",
+                "agentLoop",
+                "requestCompaction",
+                vec![request],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_or_default(), serde_json::json!(expected));
+    }
     strategy.release.notify_one();
     let events = until(&session, |events| result_for(events, command).is_some()).await;
     assert_eq!(
@@ -1706,7 +1735,7 @@ async fn a_second_command_consumed_while_one_is_outstanding_is_skipped() {
     let raw = timeline
         .get()
         .unwrap()
-        .append(EventKind::ContextCompact(ContextCompactData {}).into())
+        .append(EventKind::ContextCompact(ContextCompactData::default()).into())
         .unwrap()
         .sequence;
     let events = until(&session, |events| result_for(events, raw).is_some()).await;

@@ -1643,7 +1643,7 @@ impl Gateway {
         match &local.kind {
             LocalKind::Slash { name, words } => {
                 let server_compact = name == "compact"
-                    && words.is_empty()
+                    && words.len() <= dim_agent_types::COMPACTION_FOCUS_BYTES
                     && s.config.methods.contains("session.context.compact");
                 let (name, words) = (name.clone(), words.clone());
                 self.spawn(async move {
@@ -1651,8 +1651,8 @@ impl Gateway {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&format!("compact:{id}")).await;
                         if !cancel.is_cancelled() && sent.set(true).is_ok() {
-                            match crate::commands::compact(&rpc, &id, &branch).await {
-                                Ok(end) => (Ok(None), end),
+                            match crate::commands::compact(&rpc, &id, &branch, &words).await {
+                                Ok((message, end)) => (Ok(message), end),
                                 Err(error) => (Err(error), None),
                             }
                         } else {

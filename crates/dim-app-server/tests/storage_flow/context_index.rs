@@ -125,7 +125,7 @@ async fn context_switch_filters_keep_their_results() {
                     .with_context_flags(false, false),
             ),
         ),
-        record(6, EventKind::ContextCompact(ContextCompactData {})),
+        record(6, EventKind::ContextCompact(ContextCompactData::default())),
     ];
     append(&store, key("context-index", "main"), records.clone())
         .await
@@ -244,7 +244,7 @@ async fn history_renderer_context_read_uses_the_partial_index() {
     for sequence in 1..=12_000 {
         records.push(record(
             sequence,
-            EventKind::ContextCompact(ContextCompactData {}),
+            EventKind::ContextCompact(ContextCompactData::default()),
         ));
     }
     records.push(record(

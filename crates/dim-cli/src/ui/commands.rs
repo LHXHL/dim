@@ -107,12 +107,16 @@ pub const COMMANDS: &[Command] = &[
         Needs::Nothing,
     ),
     slash("models", "select a model", &[], Needs::Nothing),
-    slash(
-        "compact",
-        "compact the context of the shown line",
-        &[],
-        Needs::Session,
-    ),
+    Command {
+        argument: Some("[focus]"),
+        argument_optional: true,
+        ..slash(
+            "compact",
+            "compact the context of the shown line",
+            &[],
+            Needs::Session,
+        )
+    },
     slash(
         "usage",
         "show the context window usage",

@@ -467,7 +467,10 @@ async fn d6_compaction_steps_decide_nothing() {
     env.turn_start("main", "t2");
     env.consume("main", &continuation.id);
     for _ in 0..3 {
-        env.emit("main", EventKind::ContextCompact(ContextCompactData {}));
+        env.emit(
+            "main",
+            EventKind::ContextCompact(ContextCompactData::default()),
+        );
     }
     assert_eq!(
         env.settled("main").await.len(),
@@ -496,7 +499,10 @@ async fn d6_compaction_steps_decide_nothing() {
     env2.end_turn("main", "t2", "completed");
     let before = env2.settled("main").await.len();
     for _ in 0..3 {
-        env2.emit("main", EventKind::ContextCompact(ContextCompactData {}));
+        env2.emit(
+            "main",
+            EventKind::ContextCompact(ContextCompactData::default()),
+        );
     }
     assert_eq!(env2.settled("main").await.len(), before);
     env2.close().await;
@@ -507,7 +513,10 @@ async fn d6_compaction_steps_decide_nothing() {
     let first = env3.wait_for("main", r#"kind="continuation""#).await;
     let before = env3.settled("main").await.len();
     for _ in 0..2 {
-        env3.emit("main", EventKind::ContextCompact(ContextCompactData {}));
+        env3.emit(
+            "main",
+            EventKind::ContextCompact(ContextCompactData::default()),
+        );
     }
     assert_eq!(
         env3.settled("main").await.len(),

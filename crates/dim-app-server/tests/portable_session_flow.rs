@@ -1957,7 +1957,7 @@ async fn compaction_rest_point_and_tool_batch_pairing_are_enforced_before_key_re
         mk_archive(vec![mk_event(
             "cmp-only",
             1,
-            EventKind::ContextCompact(ContextCompactData {}),
+            EventKind::ContextCompact(ContextCompactData::default()),
         )]),
         mk_archive(vec![
             mk_event(
@@ -2090,7 +2090,11 @@ async fn compaction_rest_point_and_tool_batch_pairing_are_enforced_before_key_re
     assert_eq!(summaries.as_array().unwrap().len(), 0);
 
     let pre_start_cancelled = mk_archive(vec![
-        mk_event("cmp-1", 1, EventKind::ContextCompact(ContextCompactData {})),
+        mk_event(
+            "cmp-1",
+            1,
+            EventKind::ContextCompact(ContextCompactData::default()),
+        ),
         mk_event(
             "cr-1",
             2,
@@ -2563,7 +2567,7 @@ async fn concurrent_compaction_sequence_round_trips_and_rejects_partial_cut() {
         mk_event(
             "cmp-manual",
             5,
-            EventKind::ContextCompact(ContextCompactData {}),
+            EventKind::ContextCompact(ContextCompactData::default()),
         ),
         mk_event(
             "stop-1",

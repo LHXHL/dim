@@ -66,11 +66,18 @@ impl DynPlugin for ContextMethodsPlugin {
                         #[serde(rename_all = "camelCase")]
                         struct Params {
                             branch_id: String,
+                            #[serde(
+                                default,
+                                deserialize_with = "dim_agent_types::optional_non_null"
+                            )]
+                            focus: Option<String>,
                         }
-                        let Params { branch_id } = params(value)?;
+                        let Params { branch_id, focus } = params(value)?;
                         match method.as_str() {
                             "session.context.compact" => {
-                                compact(&tree, &scope, &branch_id, &cancel).await
+                                let request = ContextCompactData::new(focus.as_deref())
+                                    .map_err(RpcError::invalid)?;
+                                compact(&tree, &scope, &branch_id, request, &cancel).await
                             }
                             _ => usage(&scope, &branch_id, cancel).await,
                         }
@@ -85,15 +92,32 @@ async fn compact(
     tree: &TimelineTree,
     scope: &SessionScope,
     branch_id: &str,
+    request: ContextCompactData,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
-    let command: u64 = serde_json::from_value(
+    #[derive(serde::Serialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    enum CompactReply<'a> {
+        Completed { sequence: &'a Value },
+        Skipped { reason: &'a str },
+    }
+    let command: Option<u64> = serde_json::from_value(
         scope
-            .line_call(LineCall::new(branch_id, "agentLoop", "compact", vec![]))
+            .line_call(LineCall::new(
+                branch_id,
+                "agentLoop",
+                "requestCompaction",
+                vec![reply(request)?],
+            ))
             .await?
             .unwrap_or_default(),
     )
     .map_err(|error| RpcError::app(-32603, "compaction", error.to_string()))?;
+    let Some(command) = command else {
+        return reply(CompactReply::Skipped {
+            reason: COMPACTION_BUSY,
+        });
+    };
     let mut after = command;
     loop {
         let head = published_head(scope, branch_id).await?;
@@ -161,12 +185,15 @@ async fn compact(
                     unreachable!("compaction has a sequence and status")
                 };
                 return match status.as_str() {
-                    "completed" => reply(json!({"status": "completed", "sequence": sequence})),
+                    "completed" => reply(CompactReply::Completed { sequence }),
                     "skipped" => {
-                        let QueryValue::Value { value: reason } = reason else {
+                        let QueryValue::Value {
+                            value: Value::String(reason),
+                        } = reason
+                        else {
                             unreachable!("skipped compaction has a reason")
                         };
-                        reply(json!({"status": "skipped", "reason": reason}))
+                        reply(CompactReply::Skipped { reason })
                     }
                     "failed" => {
                         let QueryValue::Value {

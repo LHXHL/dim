@@ -112,6 +112,7 @@ const zhCN: Messages = {
   "command.basisProvider": "由服务商统计",
   "chat.compactionMissing": "上下文已压缩 · 缺少栏目：{sections}",
   "command.compactSkipped": "已跳过压缩",
+  "command.focusTooLong": "压缩重点不能超过 2048 个 UTF-8 字节",
   "command.compacted": "上下文已压缩",
   "command.unavailable": "此处暂不支持该命令。",
   "command.noArguments": "该命令不接受参数。",

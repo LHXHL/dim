@@ -16966,7 +16966,7 @@ async fn branch_end_tool_rejects_or_cancels_compaction_while_final_delivery_is_h
         .line(&child)
         .unwrap()
         .timeline()
-        .append(EventKind::ContextCompact(ContextCompactData {}).into())
+        .append(EventKind::ContextCompact(ContextCompactData::default()).into())
         .unwrap()
         .sequence;
     patient(session.reached(&child, late_compact))
