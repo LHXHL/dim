@@ -149,4 +149,6 @@ An external driver can request a decision before any tool call exists. Recording
 
 Record the turn as the source of such approvals. Keep branch sources unchanged. Preserve earlier approval records as written, including synthetic identifiers. Readers associate approvals with tools only when the recorded identifiers match a real call.
 
+For approval requests, scripts should use `approval_id` as the stable key to match `Notification` and `PermissionRequest` hook payloads. For turn and tool approvals, `turn_id` identifies the turn that requested approval. Several requests can share a turn. Host and user approvals omit `turn_id`. Only approvals for actual tool calls include `tool_use_id`, so scripts must handle its absence.
+
 Older readers reject an unfamiliar approval source. Advance the SQLite marker from `v74` to `v75` and the PostgreSQL marker from `v14` to `v15` without changing business tables. The first open upgrades supported stores in place, even if no Session has used turn approvals. Older builds then refuse the store before reading Sessions and leave it intact. Returning to an older build requires a pre-upgrade backup. The portable Session archive version stays at `1` because older readers already reject an unfamiliar source before import.
