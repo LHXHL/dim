@@ -184,7 +184,11 @@ async fn a_manual_compaction_can_start_on_either_side_of_turn_end() {
         };
         assert!(drain_updates(&mut h, &mut c).await.is_empty());
         let mut start = compacting(14);
-        start["data"]["command"] = json!(command);
+        if let Some(command) = command {
+            start["data"]["command"] = json!(command);
+        } else {
+            start["data"].as_object_mut().unwrap().remove("command");
+        }
         c.event("main", start);
         assert_eq!(
             update(&mut h, "compaction_update").await["status"],
@@ -207,7 +211,7 @@ async fn a_manual_command_recorded_after_turn_end_releases_idle_before_starting(
     c.event("main", compact_command(13));
     assert!(drain_updates(&mut h, &mut c).await.is_empty());
     let mut start = compacting(14);
-    start["data"]["command"] = Value::Null;
+    start["data"].as_object_mut().unwrap().remove("command");
     c.event("main", start);
     let idle = update(&mut h, "state_update").await;
     assert_eq!(idle["state"], "idle");
