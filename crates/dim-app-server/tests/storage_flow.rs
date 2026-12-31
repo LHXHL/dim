@@ -2011,12 +2011,12 @@ async fn a_cut_after_the_read_window_fails_the_stream() {
         .await
         .unwrap();
     for entry in [
-        record(1, EventKind::ContextCompact(ContextCompactData::default())),
+        record(1, EventKind::ContextCompact(ContextCompactData {})),
         record(
             2,
             EventKind::ContextCompaction(completed("event-3", "short", 3)),
         ),
-        record(3, EventKind::ContextCompact(ContextCompactData::default())),
+        record(3, EventKind::ContextCompact(ContextCompactData {})),
     ] {
         append(&store, key("session", "main"), vec![entry])
             .await
@@ -2287,12 +2287,9 @@ async fn a_cut_beyond_the_ancestor_cut_fails_the_stream() {
         .create_session("session", &SessionConfig::default())
         .await
         .unwrap();
-    for entry in (1..=5).map(|sequence| {
-        record(
-            sequence,
-            EventKind::ContextCompact(ContextCompactData::default()),
-        )
-    }) {
+    for entry in
+        (1..=5).map(|sequence| record(sequence, EventKind::ContextCompact(ContextCompactData {})))
+    {
         append(&store, key("session", "main"), vec![entry])
             .await
             .unwrap();
@@ -2343,12 +2340,12 @@ async fn a_cut_that_precedes_the_cut_in_effect_fails_the_stream() {
         .await
         .unwrap();
     for entry in [
-        record(1, EventKind::ContextCompact(ContextCompactData::default())),
+        record(1, EventKind::ContextCompact(ContextCompactData {})),
         record(
             2,
             EventKind::ContextCompaction(completed("event-3", "first", 3)),
         ),
-        record(3, EventKind::ContextCompact(ContextCompactData::default())),
+        record(3, EventKind::ContextCompact(ContextCompactData {})),
         record(
             4,
             EventKind::ContextCompaction(completed("event-1", "second", 4)),
@@ -2405,7 +2402,7 @@ async fn a_cut_on_an_unflagged_event_replays_with_and_without_its_checkpoint() {
             3,
             EventKind::InputMessage(InputMessageData::text("kept", None)),
         ),
-        record(4, EventKind::ContextCompact(ContextCompactData::default())),
+        record(4, EventKind::ContextCompact(ContextCompactData {})),
         record(
             5,
             EventKind::ContextCompaction(completed("event-4", "short", 4)),
@@ -2430,7 +2427,7 @@ async fn a_cut_on_an_unflagged_event_replays_with_and_without_its_checkpoint() {
     .await
     .unwrap();
     assert_eq!(
-        EventKind::ContextCompact(ContextCompactData::default()).context_flags(),
+        EventKind::ContextCompact(ContextCompactData {}).context_flags(),
         (false, false)
     );
     let renderer = HistoryRenderer::default();

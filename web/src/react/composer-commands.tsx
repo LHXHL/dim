@@ -58,7 +58,7 @@ function onLine(method: string, run: (session: Session, words: string) => Promis
 export const commands = [
   command("new", context => context.newSession),
   command("models", context => picker(context.models)),
-  command("compact", onLine("session.context.compact", (session, words) => contextCommand("compact", session, words)), [], "optional"),
+  command("compact", onLine("session.context.compact", session => contextCommand("compact", session))),
   command("usage", onLine("session.context.usage", session => contextCommand("usage", session))),
   command("effort", ({ session, models }) => {
     const efforts = session?.efforts
@@ -287,11 +287,9 @@ export function CommandPalette({ id, choices, selected, skillsOnly, choose }: {
   </div>
 }
 
-async function contextCommand(name: "compact" | "usage", { sessionId, branchId }: Session, words?: string): Promise<string> {
+async function contextCommand(name: "compact" | "usage", { sessionId, branchId }: Session): Promise<string> {
   if (name === "compact") {
-    const focus = words?.trim() || undefined
-    if (focus && new TextEncoder().encode(focus).length > 2048) throw new Error(translate("command.focusTooLong"))
-    const result = await chat.compact(sessionId, branchId, focus)
+    const result = await chat.compact(sessionId, branchId)
     return result.status === "completed" ? translate("command.compacted") : `${translate("command.compactSkipped")} · ${result.reason}`
   }
   const [reading, totals] = await Promise.all([

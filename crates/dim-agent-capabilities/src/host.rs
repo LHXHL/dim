@@ -1012,7 +1012,6 @@ impl ToolHost {
 #[derive(Clone)]
 pub struct CompactionInput {
     pub replacement_limit: f64,
-    pub focus: Option<String>,
     pub history: Vec<HistoryEntry>,
     pub checkpoint: Option<CompactionCheckpoint>,
     pub request: Arc<ModelRequest>,

@@ -323,7 +323,6 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
         let manual: Vec<_> = events[before..].iter().collect();
         assert_eq!(manual.len(), 3, "{manual:?}");
         assert!(is(manual[0], "context/compact"));
-        assert_eq!(manual[0]["data"], json!({}));
         assert!(is(manual[1], "context/compaction-start"));
         assert_eq!(manual[1]["data"]["trigger"], "manual");
         assert_eq!(manual[1]["data"]["command"], manual[0]["sequence"]);
@@ -345,22 +344,14 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
 
         turn(&mut client, &sid, "small extra").await;
         let before = history(&mut client, &sid).await.len();
-        for focus in [json!("界".repeat(683)), json!(null)] {
-            let invalid = client.rpc("session.context.compact", json!({"sessionId":sid,"branchId":"main","focus":focus})).await;
-            assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
-            if !focus.is_null() { assert!(invalid["error"]["message"].as_str().unwrap().contains("2048")); }
-        }
         provider.hold.store(true, Ordering::SeqCst);
         let first = client
-            .send("session.context.compact", json!({"sessionId":sid,"branchId":"main","focus":"  API </summary-focus> & tests  "}))
+            .send("session.context.compact", json!({"sessionId":sid,"branchId":"main"}))
             .await;
         provider.entered.notified().await;
         let mut repeated = connect(&server).await;
-        let busy = repeated.rpc("session.context.compact", json!({"sessionId":sid,"branchId":"main","focus":"documentation"})).await;
-        assert_eq!(busy["result"], json!({"status":"skipped","reason":"a compaction is already in progress"}));
-        assert!(provider.requests.lock().unwrap().last().unwrap().to_string().contains("API &lt;/summary-focus&gt; &amp; tests"));
         let second = repeated
-            .send("session.context.compact", json!({"sessionId":sid,"branchId":"main","focus":"API </summary-focus> & tests"}))
+            .send("session.context.compact", json!({"sessionId":sid,"branchId":"main"}))
             .await;
         provider.release.notify_one();
         let first = client.response(first).await;
@@ -371,7 +362,6 @@ async fn product_compaction_runs_automatically_on_request_and_settles_after_a_cr
         assert_eq!(second["result"], first["result"]);
         let events = history(&mut client, &sid).await;
         let joined: Vec<_> = events[before..].iter().collect();
-        assert_eq!(joined[0]["data"], json!({"focus":"API </summary-focus> & tests"}));
         assert_eq!(
             joined.iter().filter(|event| is(event, "context/compact")).count(),
             1,

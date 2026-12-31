@@ -522,29 +522,7 @@ pub struct ContextPrepareData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ContextCompactData {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub focus: Option<String>,
-}
-
-pub const COMPACTION_BUSY: &str = "a compaction is already in progress";
-pub const COMPACTION_FOCUS_BYTES: usize = 2048;
-
-impl ContextCompactData {
-    pub fn new(focus: Option<&str>) -> Result<Self, &'static str> {
-        let focus = focus.map(str::trim).filter(|text| !text.is_empty());
-        if focus.is_some_and(|text| text.len() > COMPACTION_FOCUS_BYTES) {
-            return Err("Compaction focus must be at most 2048 UTF-8 bytes");
-        }
-        Ok(Self {
-            focus: focus.map(str::to_owned),
-        })
-    }
-}
+pub struct ContextCompactData {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

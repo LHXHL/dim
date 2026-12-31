@@ -847,12 +847,7 @@ fn acp_compact_commands_report_each_native_outcome_once_and_cancel_without_submi
             wire.created();
             command_session(wire, &["session.context.compact"]);
             let compact = wire.read("session.context.compact");
-            let expected = if outcome == "cancelled" {
-                json!({"sessionId":"session","branchId":"main","focus":"API contracts"})
-            } else {
-                json!({"sessionId":"session","branchId":"main"})
-            };
-            assert_eq!(compact["params"], expected);
+            assert_eq!(compact["params"], json!({"sessionId":"session","branchId":"main"}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":event(9,"start","context","compaction-start",json!({"through":8,"trigger":"manual","strategy":"summary"}))}));
             if outcome == "cancelled" {
                 let stop = wire.read("session.stop");
@@ -889,16 +884,14 @@ fn acp_compact_commands_report_each_native_outcome_once_and_cancel_without_submi
         assert!(peer.response(2).get("error").is_none());
         assert_eq!(peer.commands(), ["compact"]);
         assert!(
-            peer.command(3, "session", &format!("/compact {}", "界".repeat(683)))
-                .contains("2048")
+            peer.command(3, "session", "/compact please")
+                .contains("Usage:")
         );
         peer.updates.clear();
         peer.send(
             4,
             "session/prompt",
-            json!({"sessionId":"session","prompt":[{"type":"text",
-                "text":if outcome=="cancelled" {"/compact API contracts"} else {"/compact"}
-            }]}),
+            json!({"sessionId":"session","prompt":[{"type":"text","text":"/compact"}]}),
         );
         if outcome == "cancelled" {
             let started = peer.frame();

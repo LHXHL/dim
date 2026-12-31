@@ -1009,7 +1009,7 @@ async fn column_header_latest_snapshot_hits_checkpoint_without_reading_anchor_bo
             3,
             EventKind::InputMessage(InputMessageData::text("after compaction", None)),
         ),
-        record(4, EventKind::ContextCompact(ContextCompactData::default())),
+        record(4, EventKind::ContextCompact(ContextCompactData {})),
         record(
             5,
             EventKind::ContextCompaction(completed("event-4", "checkpoint summary", 4)),

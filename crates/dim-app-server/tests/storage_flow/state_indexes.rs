@@ -317,7 +317,7 @@ async fn unfinished_operations_match_memory_with_composite_keys_residuals_and_pu
             push(preparation(&turn, &request));
             push(call(&turn, &request));
             push(output_end(&turn, &request));
-            let command = push(EventKind::ContextCompact(ContextCompactData::default()));
+            let command = push(EventKind::ContextCompact(ContextCompactData {}));
             let start = push(EventKind::ContextCompactionStart(
                 ContextCompactionStartData {
                     turn_id: None,
@@ -343,7 +343,7 @@ async fn unfinished_operations_match_memory_with_composite_keys_residuals_and_pu
         push(call("old-turn", "shared-request"));
         push(output_end("old-turn", "shared-request"));
         push(preparation("closing-in-tail", "tail-request"));
-        let command = push(EventKind::ContextCompact(ContextCompactData::default()));
+        let command = push(EventKind::ContextCompact(ContextCompactData {}));
         let head = records.len() as u64;
         append(&store, key("operations", "main"), records.clone())
             .await

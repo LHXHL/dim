@@ -3,15 +3,6 @@ use dim_agent_types::*;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactParams<'a> {
-    pub session_id: &'a str,
-    pub branch_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focus: Option<&'a str>,
-}
-
 pub struct Event {
     pub id: String,
     pub sequence: u64,

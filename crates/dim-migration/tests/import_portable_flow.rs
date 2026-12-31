@@ -1103,7 +1103,7 @@ fn compaction_lifecycle_and_withdrawal_rest_point_invariants_are_enforced() {
     let dangling_compact = mk_archive(vec![event(
         "cmp-1",
         1,
-        EventKind::ContextCompact(ContextCompactData::default()),
+        EventKind::ContextCompact(ContextCompactData {}),
     )]);
     assert!(matches!(
         validate_portable_archive(&dangling_compact),
@@ -1194,11 +1194,7 @@ fn compaction_lifecycle_and_withdrawal_rest_point_invariants_are_enforced() {
     ));
 
     let pre_start_cancel = mk_archive(vec![
-        event(
-            "cmp-1",
-            1,
-            EventKind::ContextCompact(ContextCompactData::default()),
-        ),
+        event("cmp-1", 1, EventKind::ContextCompact(ContextCompactData {})),
         event(
             "cr-1",
             2,
@@ -1217,11 +1213,7 @@ fn compaction_lifecycle_and_withdrawal_rest_point_invariants_are_enforced() {
     validate_portable_archive(&pre_start_cancel).unwrap();
 
     let manual_started_and_settled = mk_archive(vec![
-        event(
-            "cmp-1",
-            1,
-            EventKind::ContextCompact(ContextCompactData::default()),
-        ),
+        event("cmp-1", 1, EventKind::ContextCompact(ContextCompactData {})),
         event(
             "cs-1",
             2,
@@ -1912,7 +1904,7 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
         event(
             "cmp-manual",
             5,
-            EventKind::ContextCompact(ContextCompactData::default()),
+            EventKind::ContextCompact(ContextCompactData {}),
         ),
         event(
             "stop-1",
@@ -1984,7 +1976,7 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
         event(
             "cmp-manual",
             3,
-            EventKind::ContextCompact(ContextCompactData::default()),
+            EventKind::ContextCompact(ContextCompactData {}),
         ),
         event(
             "cr-manual",
@@ -2023,11 +2015,7 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
     ));
 
     let manual_running_with_second_skipped = mk_archive(vec![
-        event(
-            "cmp-a",
-            1,
-            EventKind::ContextCompact(ContextCompactData::default()),
-        ),
+        event("cmp-a", 1, EventKind::ContextCompact(ContextCompactData {})),
         event(
             "cs-a",
             2,
@@ -2040,11 +2028,7 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
                 strategy: "summary".into(),
             }),
         ),
-        event(
-            "cmp-b",
-            3,
-            EventKind::ContextCompact(ContextCompactData::default()),
-        ),
+        event("cmp-b", 3, EventKind::ContextCompact(ContextCompactData {})),
         event(
             "cr-b",
             4,
@@ -2094,11 +2078,7 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
     validate_portable_archive(&manual_running_with_second_skipped).unwrap();
 
     let started_command_settled_without_start = mk_archive(vec![
-        event(
-            "cmp-a",
-            1,
-            EventKind::ContextCompact(ContextCompactData::default()),
-        ),
+        event("cmp-a", 1, EventKind::ContextCompact(ContextCompactData {})),
         event(
             "cs-a",
             2,
@@ -2147,7 +2127,7 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
         event(
             "cmp-manual",
             2,
-            EventKind::ContextCompact(ContextCompactData::default()),
+            EventKind::ContextCompact(ContextCompactData {}),
         ),
         event(
             "cr-wrong",

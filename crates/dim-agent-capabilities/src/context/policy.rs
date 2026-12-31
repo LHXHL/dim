@@ -101,7 +101,6 @@ pub(crate) struct ContextPolicy {
 }
 
 pub(crate) struct CompactionStep {
-    pub focus: Option<String>,
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
     pub command: Option<u64>,
@@ -1038,7 +1037,6 @@ impl ContextPolicy {
                 });
             }
             let step = CompactionStep {
-                focus: None,
                 turn_id: Some(source.turn_id.clone()),
                 request_id: Some(source.request_id.clone()),
                 command: None,
@@ -1199,7 +1197,6 @@ impl ContextPolicy {
                      cuts: Vec<CompactionCut>,
                      prior: Option<StrategyDiagnostics>| CompactionInput {
             replacement_limit: f64::INFINITY,
-            focus: step.focus.clone(),
             tool_effects: rule
                 .effects
                 .iter()

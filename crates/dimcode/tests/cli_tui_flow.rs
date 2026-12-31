@@ -6819,15 +6819,11 @@ fn tui_compact_displays_committed_outcomes_and_reports_an_unsupported_daemon() {
         wire.no_context();
         let providers = wire.read("account.providers");
         wire.reply(&providers, json!([]));
-        for attempt in 0..4 {
+        for attempt in 0..3 {
             let compact = wire.read("session.context.compact");
             assert_eq!(
                 compact["params"],
-                if attempt == 0 {
-                    json!({"sessionId":"session","branchId":"main","focus":"public API"})
-                } else {
-                    json!({"sessionId":"session","branchId":"main"})
-                }
+                json!({"sessionId":"session","branchId":"main"})
             );
             match attempt {
                 0 => {
@@ -6855,7 +6851,6 @@ fn tui_compact_displays_committed_outcomes_and_reports_an_unsupported_daemon() {
                     wire.reply(&compact, json!({"status":"skipped","reason":"nothing to cut"}));
                     wire.no_context();
                 }
-                2 => wire.reply(&compact, json!({"status":"skipped","reason":"a compaction is already in progress"})),
                 _ => wire.send(json!({"jsonrpc":"2.0","id":compact["id"],"error":
                     {"code":-32601,"message":"Unknown method: session.context.compact","data":{"appError":"unknown_method"}}})),
             }
@@ -6867,12 +6862,10 @@ fn tui_compact_displays_committed_outcomes_and_reports_an_unsupported_daemon() {
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("test / model");
-    terminal.write(b"/compact public API\r");
+    terminal.write(b"/compact\r");
     terminal.until("Context compacted · missing sections: Next Step");
     terminal.write(b"/compact\r");
     terminal.until("Context compaction skipped · nothing to cut");
-    terminal.write(b"/compact\r");
-    terminal.until("Context compaction skipped · a compaction is already in progress");
     terminal.write(b"/compact\r");
     terminal.until("This daemon does not support context compaction");
     terminal.write(b"/exit\r");

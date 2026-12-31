@@ -2354,7 +2354,7 @@ impl Gateway {
                         id: command_id,
                         reply,
                         compact: name == "compact"
-                            && words.len() <= dim_agent_types::COMPACTION_FOCUS_BYTES
+                            && words.is_empty()
                             && config.methods.contains("session.context.compact"),
                         cancelled: cancelled.clone(),
                     });

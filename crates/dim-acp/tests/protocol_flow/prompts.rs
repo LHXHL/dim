@@ -1196,9 +1196,8 @@ async fn interrupted_restore_keeps_the_original_submission_instance() {
 #[tokio::test]
 async fn cancelled_command_settles_before_the_next_command() {
     let (mut h, mut c) = open(false).await;
-    h.unkeyed(3, "/compact public API").await;
+    h.unkeyed(3, "/compact").await;
     let compact = c.call("session.context.compact").await;
-    assert_eq!(compact["params"]["focus"], "public API");
     h.answer(3).await;
     h.state("running").await;
     c.event("main", compact_command(9));

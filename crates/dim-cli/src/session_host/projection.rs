@@ -1292,13 +1292,13 @@ pub(super) fn compact_reply(
     #[serde(tag = "status", rename_all = "snake_case")]
     enum Reply {
         Completed {},
-        Skipped { reason: String },
+        Skipped {
+            #[serde(rename = "reason")]
+            _reason: String,
+        },
     }
     match result {
         Ok(value) => match serde_json::from_value::<Reply>(value) {
-            Ok(Reply::Skipped { reason }) if reason == dim_agent_types::COMPACTION_BUSY => {
-                Some(CompactReply::Busy)
-            }
             Ok(Reply::Completed { .. } | Reply::Skipped { .. }) => None,
             Err(_) => Some(CompactReply::Failed(
                 "Invalid session.context.compact response".into(),

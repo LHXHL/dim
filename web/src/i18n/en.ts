@@ -113,7 +113,6 @@ const en = {
   "command.basisProvider": "counted by the provider",
   "chat.compactionMissing": "Context compacted · Missing sections: {sections}",
   "command.compactSkipped": "Compaction skipped",
-  "command.focusTooLong": "Compaction focus must be at most 2048 UTF-8 bytes",
   "command.compacted": "Context compacted",
   "command.unavailable": "This command is unavailable here.",
   "command.noArguments": "This command takes no arguments.",

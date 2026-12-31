@@ -26,8 +26,6 @@ export interface AgentLoop {
   /** @throws {LoopOperationErrorThrown} */
   compact(): Promise<number | bigint>
   /** @throws {LoopOperationErrorThrown} */
-  requestCompaction(request: ContextCompactData): Promise<number | bigint | null>
-  /** @throws {LoopOperationErrorThrown} */
   stopTurn(turnId: string, reason: string): Promise<number | bigint | null>
   state(): Promise<LoopSnapshot>
   observe(listener: (arg0: LoopSnapshot) => void | Promise<void>, cancelled: () => Promise<void>): Promise<void>
@@ -5365,9 +5363,7 @@ export type ContextPrepareData = {
   failure_chain?: FailureChain
 }
 
-export type ContextCompactData = {
-  focus?: string
-}
+export type ContextCompactData = Record<string, never>
 
 export type CompactionTrigger = "threshold" | "provider_output_budget_exhausted" | "manual"
 

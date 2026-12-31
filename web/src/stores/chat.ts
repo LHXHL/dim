@@ -1643,8 +1643,8 @@ function uploadReason(body: string): string {
   }
 
   /** Compacts `branchId`'s context, or the centre's when no line is named. */
-  async function compact(sessionId: string, branchId = defaultBranch(sessionId), focus?: string) {
-    return client().call("session.context.compact", { sessionId, branchId, ...(focus ? { focus } : {}) }, readCompactResult, COMPACT_TIMEOUT_MS)
+  async function compact(sessionId: string, branchId = defaultBranch(sessionId)) {
+    return client().call("session.context.compact", { sessionId, branchId }, readCompactResult, COMPACT_TIMEOUT_MS)
   }
 
   function readLineGoal(sessionId: string, branchId: string): Promise<Goal | undefined> {

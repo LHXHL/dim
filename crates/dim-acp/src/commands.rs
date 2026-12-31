@@ -51,7 +51,7 @@ fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T)
         (
             "compact",
             "Compact the current conversation context",
-            Some("[FOCUS]"),
+            None,
             &["session.context.compact"][..],
         ),
         (
@@ -139,11 +139,8 @@ pub(crate) async fn run<'a>(
         )));
     }
     let text = match name {
-        "compact" => {
-            return compact(rpc, id, branch, words)
-                .await
-                .map(|(message, _)| message);
-        }
+        "compact" if words.is_empty() => return compact(rpc, id, branch).await.map(|_| None),
+        "compact" => "Usage: /compact".into(),
         "usage" if words.is_empty() => {
             usage(rpc, &config.model.as_ref().unwrap().provider_id, cancelled).await?
         }
@@ -155,34 +152,16 @@ pub(crate) async fn run<'a>(
     Ok(Some(text))
 }
 
-pub(crate) async fn compact(
-    rpc: &Rpc,
-    id: &str,
-    branch: &str,
-    words: &str,
-) -> Result<(Option<String>, Option<u64>), Error> {
-    let request = match dim_agent_types::ContextCompactData::new(Some(words)) {
-        Ok(request) => request,
-        Err(message) => return Ok((Some(message.to_owned()), None)),
-    };
-    let params = dim_client::wire::CompactParams {
-        session_id: id,
-        branch_id: branch,
-        focus: request.focus.as_deref(),
-    };
+pub(crate) async fn compact(rpc: &Rpc, id: &str, branch: &str) -> Result<Option<u64>, Error> {
     let value = rpc
         .call(
             "session.context.compact",
-            serde_json::to_value(params).expect("compact request"),
+            json!({"sessionId":id,"branchId":branch}),
         )
         .await?;
     match value["status"].as_str() {
-        Some("completed") => Ok((None, value["sequence"].as_u64())),
-        Some("skipped") => Ok((
-            (value["reason"] == dim_agent_types::COMPACTION_BUSY)
-                .then(|| format!("Skipped: {}", dim_agent_types::COMPACTION_BUSY)),
-            None,
-        )),
+        Some("completed") => Ok(value["sequence"].as_u64()),
+        Some("skipped") => Ok(None),
         _ => Err(Error::internal_error()),
     }
 }

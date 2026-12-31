@@ -182,7 +182,7 @@ impl Worker {
                 Some(vec![DraftPart::Text(text.clone())]),
                 KEPT,
             ),
-            Command::Compact { line, session, .. } => (
+            Command::Compact { line, session } => (
                 session,
                 Some(line),
                 None,
@@ -749,7 +749,7 @@ impl Worker {
                     self.send(Update::UsageReport(usage));
                 }
             }
-            Command::Compact { line, focus, .. } => self.compact(&line, focus.as_deref()).await,
+            Command::Compact { line, .. } => self.compact(&line).await,
             Command::Report(request) => self.report_request(request).await,
             Command::Copy { .. } => {
                 let text = match self.last_assistant_message().await {
@@ -1871,13 +1871,8 @@ impl Worker {
         }
     }
 
-    pub(super) async fn compact(&mut self, line: &str, focus: Option<&str>) {
-        let params = serde_json::to_value(dim_client::wire::CompactParams {
-            session_id: &self.session_id,
-            branch_id: line,
-            focus,
-        })
-        .expect("compact request");
+    pub(super) async fn compact(&mut self, line: &str) {
+        let params = json!({"sessionId": self.session_id, "branchId": line});
         match self.client.send("session.context.compact", params).await {
             Ok(request) => self.compact_requests.push(request),
             Err(error) => self.send(Update::Compacted(CompactReply::Failed(error.to_string()))),
