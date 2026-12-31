@@ -1,6 +1,6 @@
 use super::session_goal::{
-    Model, answer, close, expect_stop, fail, load_via_proxy, native, observer, open,
-    reconnect_proxy, waiting_question,
+    Model, answer, close, disconnect_proxy, expect_stop, fail, load_via_proxy, native, observer,
+    open, waiting_question,
 };
 use super::*;
 
@@ -197,7 +197,7 @@ fn reconnect_at_consumption(failed: bool) {
     let first = model.next("First question");
     let mut client = observer(&home, &model, &id);
     let proxy = Home::new();
-    let (socket, reconnect, daemon) = reconnect_proxy(&home, &proxy);
+    let (socket, reconnect, daemon) = disconnect_proxy(&home, &proxy, true);
     let mut peer = load_via_proxy(&home, &proxy, &id);
     peer.send(
         3,

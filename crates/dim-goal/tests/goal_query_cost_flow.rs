@@ -10,7 +10,12 @@ async fn native_goal_saves_business_changes_and_serves_live_get_without_sql() {
     let db = SqliteStorage::open(path.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     let env = Env::start_store(store.clone()).await;
-    env.set("ship it").await;
+    let trigger = env.set("ship it").await;
+    let params = serde_json::json!({"run":trigger.sequence});
+    store.record_query_statistics();
+    let active = env.goal("get", params.clone()).await.unwrap();
+    assert_eq!(active["run"], serde_json::json!({"status":"active"}));
+    assert!(store.take_query_statistics().is_empty());
     env.emit("main", user("a new instruction", InputMode::Queue));
     env.goal("get", serde_json::json!({})).await.unwrap();
     let business_count = |events: Vec<std::sync::Arc<AgentEvent>>| {
@@ -28,6 +33,13 @@ async fn native_goal_saves_business_changes_and_serves_live_get_without_sql() {
         2,
         "pause saves one complete business state"
     );
+    store.record_query_statistics();
+    let stopped = env.goal("get", params.clone()).await.unwrap();
+    assert_eq!(
+        stopped["run"],
+        serde_json::json!({"status":"stopped","turnId":null})
+    );
+    assert!(store.take_query_statistics().is_empty());
     let env = env.restore().await;
     let value = env.goal("get", serde_json::json!({})).await.unwrap();
     assert_eq!(value["goal"]["objective"], "ship it");
@@ -42,6 +54,17 @@ async fn native_goal_saves_business_changes_and_serves_live_get_without_sql() {
     assert!(
         store.take_query_statistics().is_empty(),
         "a ready Goal getter reads memory"
+    );
+    store.record_query_statistics();
+    let restored = env.goal("get", params).await.unwrap();
+    assert_eq!(restored["run"], stopped["run"]);
+    let stats = store.take_query_statistics();
+    assert!(
+        stats
+            .iter()
+            .flat_map(|stmt| &stmt.plan)
+            .any(|line| line.contains("timeline_events_inputs")),
+        "{stats:#?}"
     );
     env.close().await;
     store.close().await.unwrap();
