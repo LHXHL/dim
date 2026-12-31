@@ -143,7 +143,7 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
 
 ## 13. Turn-Scoped Approvals and Store Format Markers (`SQLite v75` / `PostgreSQL v15`)
 
-**Proposed** for `#3527`, pending maintainer acceptance.
+**Accepted** for `#3527` / PR `#3577`, confirmed by `@yyhhyyyyyy`.
 
 An external driver can request a decision before any tool call exists. Recording a made-up call ID gives readers a reference they cannot resolve. Inferring the source from the absence of a matching call would make the answer depend on which part of the history a reader has seen.
 
