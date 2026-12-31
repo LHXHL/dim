@@ -1554,7 +1554,7 @@ impl Gateway {
                     &id,
                     attached,
                     directory,
-                    None,
+                    false,
                     capabilities,
                     v2.then_some(&reads),
                 )
@@ -4351,7 +4351,9 @@ impl Gateway {
                             }
                         }
                         for event in child.events {
-                            if event.sequence <= previous_through {
+                            if event.sequence <= previous_through
+                                || prepared.child_low.is_some_and(|low| event.sequence < low)
+                            {
                                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                                     session.projection.event(&event);
                                     session.projection.through = event.sequence;
@@ -5205,20 +5207,9 @@ impl Gateway {
                     }
                     let (attached, directory) =
                         attach_history(&rpc, &id, Some(cwd), None, None).await?;
-                    let prepared = read_history(
-                        &rpc,
-                        &id,
-                        attached,
-                        directory,
-                        Some(RecoveryWindow {
-                            deadline,
-                            branch: &conversation,
-                            through,
-                        }),
-                        capabilities,
-                        None,
-                    )
-                    .await?;
+                    let mut prepared =
+                        read_history(&rpc, &id, attached, directory, true, capabilities, None)
+                            .await?;
                     let kept = conversation == prepared.branch;
                     let prompt_turn = if !kept {
                         None
@@ -5238,11 +5229,41 @@ impl Gateway {
                         && rpc.supports("session.turn.get.inputId")
                         && rpc.supports("session.turn.get.replacedBy")
                     {
-                        for old in pending {
+                        for old in &pending {
                             let mut latest = old.clone();
                             let read = input_turn(&rpc, &id, &prepared, &mut latest).await?;
-                            goal_inputs.push((old, latest, read));
+                            goal_inputs.push((old.clone(), latest, read));
                         }
+                    }
+                    let child = prepared.history.last_mut().expect("a history window");
+                    let mut missing = missing_inputs(&child.events, if kept { through } else { 0 });
+                    if kept {
+                        if let Some(input) = &input {
+                            missing.remove(input);
+                        }
+                        for id in pending
+                            .iter()
+                            .chain(goal_inputs.iter().map(|(_, latest, _)| latest))
+                        {
+                            missing.remove(id);
+                        }
+                    }
+                    let now = tokio::time::Instant::now();
+                    let remaining = deadline
+                        .saturating_duration_since(now)
+                        .saturating_sub(std::time::Duration::from_secs(2));
+                    if let Some(low) = restore_inputs(
+                        &PageContext::new(&rpc, &id),
+                        &prepared.chain,
+                        child,
+                        prepared.through,
+                        prepared.child_low,
+                        missing,
+                        now + ANCESTOR_TIMEOUT.min(remaining),
+                    )
+                    .await?
+                    {
+                        prepared.child_low = Some(low);
                     }
                     mcp.ensure(&id).await?;
                     Ok(Box::new(RecoveredSession {
@@ -6837,10 +6858,57 @@ async fn attach_history(
     Ok((attached, directory))
 }
 
-struct RecoveryWindow<'a> {
-    deadline: tokio::time::Instant,
-    branch: &'a str,
+impl<'a> PageContext<'a> {
+    fn new(rpc: &'a Rpc, session: &'a str) -> Self {
+        Self {
+            rpc,
+            session,
+            mode: DisplayMode::negotiate(|feature| rpc.supports(feature)),
+            display: rpc.supports("session.history.display")
+                && rpc.supports("session.history.detail"),
+        }
+    }
+}
+
+async fn restore_inputs(
+    context: &PageContext<'_>,
+    chain: &Chain,
+    child: &mut SegmentHistory,
     through: u64,
+    low: Option<u64>,
+    mut missing: HashSet<String>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<u64>, Error> {
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let outcome = tokio::time::timeout_at(
+        deadline,
+        resolve_inputs(
+            context,
+            chain,
+            chain.current(),
+            low.unwrap_or(1),
+            through,
+            &mut missing,
+            &mut child.inputs,
+        ),
+    )
+    .await;
+    match outcome {
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(error)) if !degradable(&error) => Err(error),
+        _ => Ok(child
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.content {
+                EventContent::InputConsumed(data) if missing.contains(&data.input_id) => {
+                    Some(event.sequence + 1)
+                }
+                _ => None,
+            })),
+    }
 }
 
 async fn read_history(
@@ -6848,7 +6916,7 @@ async fn read_history(
     id: &str,
     attached: Attached,
     directory: Option<dim_client::wire::BranchDirectory>,
-    recovery: Option<RecoveryWindow<'_>>,
+    recovering: bool,
     capabilities: HistoryCapabilities,
     live_reads: Option<&LiveReads>,
 ) -> Result<Prepared, Error> {
@@ -6874,14 +6942,7 @@ async fn read_history(
         None
     };
 
-    let display = rpc.supports("session.history.display") && rpc.supports("session.history.detail");
-    let mode = DisplayMode::negotiate(|feature| rpc.supports(feature));
-    let context = PageContext {
-        rpc,
-        session: id,
-        mode,
-        display,
-    };
+    let context = PageContext::new(rpc, id);
     let (history, through, before) = {
         if !rpc.supports("session.history.latestTurn") {
             return Err(Error::internal_error().data(json!({"code":"bounded_history_unavailable"})));
@@ -6901,88 +6962,50 @@ async fn read_history(
     };
     let chain = Chain::new(directory.as_ref(), &conversation);
     let current = chain.current();
-    let ancestor_deadline = recovery.as_ref().map(|window| window.deadline);
-    let limit = ancestor_deadline.map_or(ANCESTOR_TIMEOUT, |deadline| {
-        ANCESTOR_TIMEOUT.min(
-            deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .saturating_sub(std::time::Duration::from_secs(2)),
-        )
-    });
-    let deadline = tokio::time::Instant::now() + limit;
-    let mut history = history;
+    let deadline = tokio::time::Instant::now() + ANCESTOR_TIMEOUT;
     let mut child_low = before;
-    let mut child_inputs = HashMap::new();
-    let mut replay_history = ancestor_deadline.is_none() && live_reads.is_none();
-    if conversation != ROOT_BRANCH_ID || live_reads.is_none() {
-        let after = recovery
-            .filter(|window| window.branch == conversation)
-            .map_or(0, |window| window.through);
-        let mut missing = missing_inputs(&history, after);
-        if !missing.is_empty() {
-            let outcome = tokio::time::timeout_at(
-                deadline,
-                resolve_inputs(
-                    &context,
-                    &chain,
-                    current,
-                    child_low.unwrap_or(1),
-                    through,
-                    &mut missing,
-                    &mut child_inputs,
-                ),
-            )
-            .await;
-            replay_history &= matches!(outcome, Ok(Ok(())));
-            if let Ok(Err(error)) = outcome
-                && !degradable(&error)
-            {
-                return Err(error);
-            }
-            if !missing.is_empty() {
-                let mut order = HashMap::new();
-                for event in &history {
-                    if let EventContent::InputConsumed(data) = &event.content {
-                        order.insert(data.input_id.as_str(), event.sequence);
-                    }
-                }
-                if let Some(sequence) = missing
-                    .iter()
-                    .filter_map(|id| order.get(id.as_str()).copied())
-                    .max()
+    let mut child = SegmentHistory {
+        offset: chain.offset(current),
+        branch: conversation.clone(),
+        events: history,
+        inputs: HashMap::new(),
+    };
+    let mut replay_history = !recovering && live_reads.is_none();
+    if !recovering && (conversation != ROOT_BRANCH_ID || replay_history) {
+        let missing = missing_inputs(&child.events, 0);
+        if let Some(low) = restore_inputs(
+            &context, &chain, &mut child, through, before, missing, deadline,
+        )
+        .await?
+        {
+            replay_history = false;
+            child_low = Some(low);
+            let retained: HashSet<&str> = child
+                .events
+                .iter()
+                .filter(|event| event.sequence >= low)
+                .filter_map(|event| match &event.content {
+                    EventContent::InputConsumed(data) => Some(data.input_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for event in &child.events {
+                if event.sequence < low
+                    && retained.contains(event.id.as_str())
+                    && let EventContent::Input(data) = &event.content
+                    && let Some(user) = &data.user
                 {
-                    let retained: HashSet<&str> = history
-                        .iter()
-                        .filter(|event| event.sequence > sequence)
-                        .filter_map(|event| match &event.content {
-                            EventContent::InputConsumed(data) => Some(data.input_id.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    for event in &history {
-                        if event.sequence <= sequence
-                            && retained.contains(event.id.as_str())
-                            && let EventContent::Input(data) = &event.content
-                            && let Some(user) = &data.user
-                        {
-                            child_inputs.insert(event.id.clone(), user.clone());
-                        }
-                    }
-                    history.retain(|event| event.sequence > sequence);
-                    child_low = Some(sequence + 1);
+                    child.inputs.insert(event.id.clone(), user.clone());
                 }
             }
+            child.events.retain(|event| event.sequence >= low);
         }
     }
     let mut segments = Vec::new();
     let mut before_cursor = chain.encode(current, child_low);
-    if conversation != ROOT_BRANCH_ID
-        && ancestor_deadline.is_none()
-        && before.is_none()
-        && child_low.is_none()
-    {
+    if conversation != ROOT_BRANCH_ID && !recovering && before.is_none() && child_low.is_none() {
         let mut cursor = chain.encode(current, None);
-        let mut rows = count_row_identities(&history);
+        let mut rows = count_row_identities(&child.events);
         let mut pages = 0;
         let outcome = tokio::time::timeout_at(
             deadline,
@@ -7010,15 +7033,7 @@ async fn read_history(
             segment.events = settle_inherited_events(std::mem::take(&mut segment.events));
         }
     }
-    segments.insert(
-        0,
-        SegmentHistory {
-            offset: chain.offset(current),
-            branch: conversation.clone(),
-            events: history,
-            inputs: child_inputs,
-        },
-    );
+    segments.insert(0, child);
     segments.reverse();
     if replay_history
         && let Some(segment) = segments.first_mut()

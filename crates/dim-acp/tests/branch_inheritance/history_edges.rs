@@ -214,7 +214,10 @@ impl History {
                     }
                     "session.input_lookup" => json!({"status":"accepted","event":items[1]}),
                     "session.turn.get" if args["inputId"] == "B" => {
-                        json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":20,"ended":false}})
+                        let end = items.iter().find(|e| e["id"] == "owned-end").unwrap();
+                        let data: dim_agent_types::TurnEndData =
+                            serde_json::from_value(end["data"].clone()).unwrap();
+                        json!({"branchId":branch,"through":through,"turn":{"turnId":data.turn_id,"sequence":20,"ended":true,"outcome":data.outcome}})
                     }
                     "session.turn.get" if matches!(scenario, Scenario::Live) => {
                         json!({"branchId":branch,"through":through,"turn":{"turnId":"t","sequence":1,"ended":false}})
@@ -519,36 +522,65 @@ async fn reconnect_delivers_new_consumptions_or_keeps_them_reachable() {
 
 #[tokio::test(start_paused = true)]
 async fn clipped_consumption_still_settles_the_recovered_prompt() {
-    let mut events: Vec<_> = (1..=19).map(note).collect();
-    events[1] = queued(2, "B");
-    events.push(item(20, "turn", "turn", "start", json!({"turn_id":"t"})));
-    events.push(consumed(21, "B"));
-    let scenario = Scenario::CatchUp {
-        first: 1,
-        stall_load: false,
-        stall_recovery: true,
-    };
-    let mut history = History::load("main", events, 16, scenario).await;
-    send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"B"}]}})).await;
-    while history.reads.recv().await.unwrap()["submissionId"].is_null() {}
-    let mut frames = history.reconnect().await;
-    assert_eq!(history.cursor["before"], 22);
-    history
-        .live
-        .send(item(
-            22,
-            "end",
+    for status in ["completed", "cancelled", "failed"] {
+        let mut events: Vec<_> = (1..=19).map(note).collect();
+        events[1] = queued(2, "B");
+        events[2] = queued(3, "A");
+        events.push(item(20, "turn", "turn", "start", json!({"turn_id":"t"})));
+        events.push(consumed(21, "B"));
+        let mut outcome = json!({"turn_id":"t","status":status});
+        if status == "failed" {
+            events.push(item(22,"limited","step","model-output-end",json!({
+                "turn_id":"t","request_id":"model","status":"failed","error":"fixture rate limit",
+                "failure":{"kind":"rate_limited","status":429,"attempts":2,"waitedMs":0,"retried":true}
+            })));
+            outcome["error"] = json!("fixture rate limit");
+        } else {
+            events.push(note(22));
+            outcome["reason"] = json!(if status == "completed" {
+                "end_turn"
+            } else {
+                "cancelled"
+            });
+        }
+        events.push(item(23, "owned-end", "turn", "end", outcome.clone()));
+        events.push(item(
+            24,
+            "next",
             "turn",
-            "end",
-            json!({"turn_id":"t","status":"completed","reason":"end_turn"}),
-        ))
-        .unwrap();
-    let reply = reply_long(&mut history.read, 3).await;
-    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
-    frames.extend(history.older(4).await);
-    assert_eq!(update_text(&frames, "user_message_chunk"), ["B"]);
-    assert!(frames.iter().all(|f| f["id"] != 3));
-    history.close().await;
+            "start",
+            json!({"turn_id":"other"}),
+        ));
+        events.push(consumed(25, "A"));
+        let scenario = Scenario::CatchUp {
+            first: 1,
+            stall_load: false,
+            stall_recovery: true,
+        };
+        let mut history = History::load("main", events, 16, scenario).await;
+        send(&mut history.write,json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"B"}]}})).await;
+        while history.reads.recv().await.unwrap()["submissionId"].is_null() {}
+        let frames = history.reconnect().await;
+        assert_eq!(history.cursor["before"], 26);
+        assert!(update_text(&frames, "user_message_chunk").is_empty());
+        let replies: Vec<_> = frames.iter().filter(|f| f["id"] == 3).collect();
+        assert_eq!(replies.len(), 1, "{frames:?}");
+        let reply = replies[0];
+        if status == "failed" {
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["message"], "fixture rate limit");
+            assert_eq!(
+                reply["error"]["data"],
+                json!({"code":"turn_failed","errorKind":"rate_limit"})
+            );
+        } else {
+            assert_eq!(reply["result"]["stopReason"], outcome["reason"], "{reply}");
+        }
+        let retry = history.page(4, 26, 25, 1).await;
+        assert_eq!(update_text(&retry, "user_message_chunk"), ["A"]);
+        assert!(retry.iter().all(|f| f["id"] != 3));
+        history.close().await;
+    }
 }
 
 fn batch(name: &str, input: &Value) -> Vec<Value> {
