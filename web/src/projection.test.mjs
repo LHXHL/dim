@@ -880,11 +880,46 @@ test("only incomplete compactions add a missing section notice", () => {
   const projection = new Projection()
   projection.apply(event(1, { kind: "context-compacted" }))
   projection.apply(event(2, { kind: "context-compacted", missingSections: ["Next Step"] }))
-  assert.deepEqual(projection.rows, [{ kind: "compaction", key: "compaction-2", missingSections: ["Next Step"] }])
+  assert.deepEqual(projection.rows, [
+    { kind: "compaction", key: "compaction-1", missingSections: [] },
+    { kind: "compaction", key: "compaction-2", missingSections: ["Next Step"] },
+  ])
 })
 
 test("fallback compactions add a notice even without missing sections", () => {
   const projection = new Projection()
   projection.apply(event(1, { kind: "context-compacted", fallback: true }))
   assert.deepEqual(projection.rows, [{ kind: "compaction", key: "compaction-1", fallback: true }])
+})
+
+test("a page boundary before the new answer preserves the full answer or the terminal window warning", () => {
+  const draft = [
+    event(1, { kind: "turn-start", turnId: "t" }),
+    event(2, { kind: "text", requestId: "draft", delta: "DO NOT " }),
+    event(3, { kind: "tool-use", requestId: "draft", callId: "cut", name: "echo", input: {} }),
+    event(4, { kind: "text", requestId: "draft", delta: "EVER " }),
+    event(5, { kind: "tool-completed", requestId: "draft", callId: "cut",
+      result: { content: [{ type: "text", text: "not executed" }], isError: true } }),
+    event(6, { kind: "model-end", requestId: "draft" }),
+  ]
+  for (const success of [false, true]) {
+    const result = success ? [
+      event(7, { kind: "context-compacted" }),
+      event(8, { kind: "text", requestId: "retry", delta: "DO NOT DEPLOY" }),
+      event(9, { kind: "model-end", requestId: "retry" }),
+    ] : [
+      event(9, { kind: "model-end", requestId: "retry", error: "full",
+        failure: { kind: "output_limit", providerCode: "model_context_window_exceeded", attempts: 1, waitedMs: 0 } }),
+    ]
+    const events = [...draft, ...result, event(10, { kind: "turn-end", turnId: "t", outcome: "completed" })]
+    for (let split = 1; split < events.length; split++) {
+      const page = projectAll(events.slice(split))
+      page.prepend(projectAll(events.slice(0, split)), "earlier")
+      const answers = page.rows.filter(row => row.kind === "assistant" && row.turnEnd)
+      assert.deepEqual(answers.map(row => row.text), [success ? "DO NOT DEPLOY" : "EVER "])
+      assert.equal(page.rows.filter(row => row.kind === "compaction").length, Number(success))
+      assert.deepEqual(page.rows.filter(row => row.kind === "error").map(row => row.text),
+        success ? [] : ["The context window is full. Compact the conversation or start a new session."])
+    }
+  }
 })

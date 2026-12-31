@@ -976,7 +976,11 @@ function TranscriptRow({ row, sessionId, linesById, actions, expanded, toggle, p
         if (row.failure) actions.report?.({ failure: row.failure, description: row.text })
       }}>{translate("report.create")}</Button>}
     </>
-    case "compaction": return <p className="rw-notice">{row.fallback ? translate("chat.compactionFallback") : translate("chat.compactionMissing", { sections: row.missingSections.join(", ") })}</p>
+    case "compaction": return <p className="rw-notice">{row.fallback
+      ? translate("chat.compactionFallback")
+      : row.missingSections.length
+        ? translate("chat.compactionMissing", { sections: row.missingSections.join(", ") })
+        : translate("command.compacted")}</p>
     case "stopped": return <p className="rw-notice">Stopped</p>
     case "line": {
       const title = lineDisplayName({ title: row.title }) || lineDisplayName({ title: linesById?.get(row.branchId)?.title })
