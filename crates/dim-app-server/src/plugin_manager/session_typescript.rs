@@ -468,6 +468,42 @@ impl Resolver for BinaryPluginResolver {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct BinarySessionResolver {
+    sessions: SessionResolver,
+}
+
+impl BinarySessionResolver {
+    pub(crate) fn new(catalog: &ServiceCatalog) -> Self {
+        Self {
+            sessions: SessionResolver::new(catalog),
+        }
+    }
+
+    pub(crate) fn attach(&self, loader: &rutis_loader::Loader) {
+        self.sessions.attach(loader);
+    }
+}
+
+impl Resolver for BinarySessionResolver {
+    fn resolve<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Arc<Resolved>, LoaderError>> {
+        Box::pin(async move {
+            let matches_binary_row = name.split_once(':').is_some_and(|(row, plugin)| {
+                row.starts_with(BINARY_ROW_PREFIX) && !plugin.is_empty()
+            });
+            if !matches_binary_row {
+                return Err(LoaderError::NotFound {
+                    name: name.to_owned(),
+                });
+            }
+            self.sessions.resolve(name).await
+        })
+    }
+}
+
 struct BinaryPluginFactory {
     row: String,
 }
