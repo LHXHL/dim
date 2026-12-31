@@ -696,15 +696,37 @@ impl Projection {
     }
 
     pub(crate) fn pending_input(&mut self, input: dim_agent_types::PendingInput) {
-        if !input.applied {
-            self.unconsumed_input(input);
+        if !input.applied
+            && let Some(user) = input.user
+        {
+            self.inputs.insert(input.input_id, user);
         }
     }
 
-    pub(crate) fn unconsumed_input(&mut self, input: dim_agent_types::PendingInput) {
-        if let Some(user) = input.user {
-            self.inputs.insert(input.input_id, user);
+    pub(crate) fn remember_input(&mut self, id: String, user: Option<UserInput>) {
+        if let Some(user) = user {
+            self.inputs.insert(id, user);
+        } else {
+            self.silent_inputs.insert(id);
         }
+    }
+
+    pub(crate) fn track_input(&mut self, event: &Event) -> Option<UserInput> {
+        match &event.content {
+            EventContent::Input(data) => self.remember_input(event.id.clone(), data.user.clone()),
+            EventContent::InputConsumed(data) => {
+                let user = self.inputs.remove(&data.input_id);
+                if !self.silent_inputs.remove(&data.input_id) {
+                    return user;
+                }
+            }
+            EventContent::InputDeleted(data) => {
+                self.inputs.remove(&data.input_id);
+                self.silent_inputs.remove(&data.input_id);
+            }
+            _ => {}
+        }
+        None
     }
 
     pub(crate) fn pending_exec(
@@ -853,17 +875,11 @@ impl Projection {
             _ => self.turn.clone(),
         };
         let mut messages = Messages::new(turn);
+        let user = self.track_input(event);
         match &event.content {
             EventContent::TurnStart(data) => self.turn = Some(data.turn_id.clone()),
-            EventContent::Input(data) => {
-                if let Some(user) = &data.user {
-                    self.inputs.insert(event.id.clone(), user.clone());
-                }
-            }
             EventContent::InputConsumed(data) => {
-                let user = self.inputs.remove(&data.input_id);
-                let silent = self.silent_inputs.remove(&data.input_id);
-                if !silent && let Some(user) = user {
+                if let Some(user) = user {
                     for (index, content) in user.content.into_iter().enumerate() {
                         match content {
                             ContentBlock::Text { text } => match loaded_skill(index, &text) {
@@ -892,10 +908,6 @@ impl Projection {
                         }
                     }
                 }
-            }
-            EventContent::InputDeleted(data) => {
-                self.inputs.remove(&data.input_id);
-                self.silent_inputs.remove(&data.input_id);
             }
             EventContent::Text(data) => messages.chunk(
                 acp::SessionUpdate::AgentMessageChunk,

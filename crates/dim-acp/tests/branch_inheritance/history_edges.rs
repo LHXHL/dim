@@ -14,6 +14,7 @@ enum Scenario {
     PagedResume,
     StreamResume,
     GoalImage,
+    GoalEdit,
     ResumeFault(bool),
     LargeInputs,
     CatchUp {
@@ -86,6 +87,7 @@ impl History {
             } else if matches!(
                 scenario,
                 Scenario::PendingResume
+                    | Scenario::GoalEdit
                     | Scenario::Applied(_)
                     | Scenario::PagedResume
                     | Scenario::StreamResume
@@ -153,6 +155,7 @@ impl History {
                     attaches += 1;
                     let first = match scenario {
                         Scenario::PagedResume if attaches == 2 => Some(10),
+                        Scenario::GoalEdit if attaches == 2 && !recovered => Some(8),
                         Scenario::HeldResume(first) if attaches == 2 => {
                             requests.send(request.clone()).unwrap();
                             incoming.recv().await.unwrap();
@@ -191,7 +194,7 @@ impl History {
                     {
                         10
                     }
-                    Scenario::GoalImage if attaches == 1 => 8,
+                    Scenario::GoalEdit | Scenario::GoalImage if attaches == 1 => 8,
                     Scenario::SlowMcp | Scenario::LargeInputs if attaches == 1 => 4,
                     Scenario::Applied(first)
                     | Scenario::Recover(first)
@@ -204,6 +207,7 @@ impl History {
                     _ => head,
                 };
                 let (branch, cut, head, main_head) = match scenario {
+                    Scenario::GoalEdit if branch == "child" => ("child", 2, head, 2),
                     Scenario::McpResume(Some(point)) if attaches > 1 => ("child", point, 1, head),
                     _ => (branch, cut, head, cut.max(head)),
                 };
@@ -288,7 +292,10 @@ impl History {
                         if args["through"].is_null() && cut == 0 {
                             args["through"] = json!(head);
                         }
-                        if cut > 0 && args["branchId"] == "child" {
+                        if matches!(scenario, Scenario::GoalEdit) {
+                            args["through"] = json!(through);
+                            timeline_page(&items, &args)
+                        } else if cut > 0 && args["branchId"] == "child" {
                             timeline_page(&[note(1)], &args)
                         } else {
                             timeline_page(&items, &args)
@@ -360,6 +367,14 @@ impl History {
                         } else {
                             json!({"data":"","eof":true})
                         }
+                    }
+                    "session.input.pending"
+                        if matches!(scenario, Scenario::GoalEdit) && attaches == 1 =>
+                    {
+                        let edit = items.iter().find(|e| e["id"] == "edit").unwrap();
+                        json!({"branchId":branch,"through":through,"inputs":[{
+                            "inputId":"edit","sequence":edit["sequence"],"mode":"append","applied":true,"user":null
+                        }],"next":null})
                     }
                     "session.input.pending"
                         if matches!(scenario, Scenario::Applied(_)) && attaches == 1 =>
@@ -1921,7 +1936,7 @@ async fn load_keeps_off_page_applied_messages_for_live_consumption() {
 }
 
 #[tokio::test]
-async fn resume_cannot_count_an_older_input_skipped_by_catch_up() {
+async fn resume_uses_an_older_input_found_in_the_new_window() {
     let mut history = History::load(
         "main",
         vec![
@@ -1938,7 +1953,7 @@ async fn resume_cannot_count_an_older_input_skipped_by_catch_up() {
     )
     .await;
     let mut frames = history.reopen(3, "session/resume").await;
-    assert_eq!(history.cursor["before"], 8);
+    assert_eq!(history.cursor["before"], 3);
     frames.extend(history.older(4).await);
     assert_eq!(update_text(&frames, "user_message_chunk"), ["A"]);
     history.close().await;
@@ -2064,4 +2079,96 @@ async fn deferred_image_keeps_the_previous_goal_failure_and_permission_change() 
     frames.extend(older);
     assert_eq!(frames.iter().filter(|msg| msg["id"] == 3).count(), 1);
     history.close().await;
+}
+
+async fn internal_input(branch: &'static str, sequence: u64, reconnect: bool) {
+    let mut events = vec![
+        note(1),
+        item(2, "start", "turn", "start", json!({"turn_id":"t"})),
+        delta(3, "r", "before"),
+        batch("read", &json!({"path":"one"})).pop().unwrap(),
+        item(
+            5,
+            "running",
+            "step",
+            "tool-start",
+            json!({"turn_id":"t","request_id":"r","call_event_id":"batch","call_id":"call_xyz"}),
+        ),
+        note(6),
+        note(7),
+        item(8, "applied", "input", "applied", json!({"input_id":"edit"})),
+        result(9),
+        consumed(10, "edit"),
+        delta(12, "next", "after"),
+    ];
+    events[sequence as usize - 1] = item(
+        sequence,
+        "edit",
+        "input",
+        "message",
+        json!({
+            "mode":"append","blocks":[{"type":"raw","key":"goal:state","text":"state"}]
+        }),
+    );
+    let mut history = History::load(branch, events, 6, Scenario::GoalEdit).await;
+    let before = history.cursor["before"].clone();
+    assert_eq!(before, if branch == "child" { 5 } else { 3 });
+    assert_eq!(
+        update_text(&history.loaded, "agent_message_chunk"),
+        ["before"]
+    );
+    let id = json!([branch, "r", "call_xyz"]).to_string();
+    let statuses = |frames: &[Value]| {
+        frames
+            .iter()
+            .map(|f| &f["params"]["update"])
+            .filter(|u| u["toolCallId"] == id)
+            .map(|u| u["status"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(statuses(&history.loaded).last().unwrap(), "in_progress");
+    let mut frames = if reconnect {
+        history.reconnect().await
+    } else {
+        history.reopen(3, "session/resume").await
+    };
+    history.live.send(delta(13, "marker", "end")).unwrap();
+    while !update_text(&frames, "agent_message_chunk")
+        .iter()
+        .any(|t| t == "end")
+    {
+        frames.push(frame(&mut history.read).await);
+    }
+    assert_eq!(statuses(&frames), [json!("completed")]);
+    assert_eq!(
+        update_text(&frames, "agent_message_chunk"),
+        ["after", "end"]
+    );
+    assert!(update_text(&frames, "user_message_chunk").is_empty());
+    assert_eq!(history.cursor["before"], before);
+    assert_eq!(history.reads.len(), 2);
+    let older = history.older(4).await;
+    assert!(statuses(&older).is_empty());
+    assert!(update_text(&older, "agent_message_chunk").is_empty());
+    history.close().await;
+}
+
+#[tokio::test]
+async fn resume_delivers_a_tool_result_before_a_bodyless_input() {
+    internal_input("main", 7, false).await;
+}
+
+#[tokio::test]
+async fn resume_recognizes_a_bodyless_input_only_in_the_pending_snapshot() {
+    internal_input("main", 1, false).await;
+}
+
+#[tokio::test]
+async fn child_resume_keeps_the_cursor_for_a_bodyless_input() {
+    internal_input("child", 1, false).await;
+}
+
+#[tokio::test]
+async fn reconnect_skips_lookup_for_a_known_bodyless_input() {
+    internal_input("main", 1, true).await;
 }

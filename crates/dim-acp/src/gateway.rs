@@ -3506,10 +3506,7 @@ impl Gateway {
                         });
                         if let Some(old) = previous {
                             let child = prepared.history.last().expect("a history window");
-                            let first = child
-                                .events
-                                .partition_point(|e| e.sequence <= old.projection.through);
-                            let mut missing = missing_inputs(&child.events[first..], 0);
+                            let mut missing = missing_inputs(&child.events, old.projection.through);
                             missing.retain(|id| {
                                 !old.projection.inputs.contains_key(id)
                                     && !old.projection.silent_inputs.contains(id)
@@ -3672,7 +3669,9 @@ impl Gateway {
                         }
                         for input in prepared.inputs {
                             if self.protocol == ProtocolVersion::V1 {
-                                session.projection.unconsumed_input(input);
+                                session
+                                    .projection
+                                    .remember_input(input.input_id, input.user);
                             } else {
                                 session.projection.pending_input(input);
                             }
@@ -4494,7 +4493,9 @@ impl Gateway {
                                 session.projection.active_output(&output);
                             }
                             for input in prepared.inputs {
-                                session.projection.unconsumed_input(input);
+                                session
+                                    .projection
+                                    .remember_input(input.input_id, input.user);
                             }
                             for task in prepared.tasks {
                                 let update = session.projection.pending_exec(&task);
@@ -5256,6 +5257,7 @@ impl Gateway {
                     session.cwd.clone(),
                     session.projection.branch.clone(),
                     session.projection.through,
+                    session.projection.silent_inputs.clone(),
                     session
                         .prompt
                         .as_ref()
@@ -5283,8 +5285,17 @@ impl Gateway {
             self.recovering = false;
         }
         let capabilities = self.history_capabilities();
-        for (id, cwd, conversation, through, submission, accepted_input, turn_id, pending) in
-            sessions
+        for (
+            id,
+            cwd,
+            conversation,
+            through,
+            silent,
+            submission,
+            accepted_input,
+            turn_id,
+            pending,
+        ) in sessions
         {
             let rpc = self.rpc.clone();
             let mcp = self.mcp.clone();
@@ -5359,6 +5370,7 @@ impl Gateway {
                     let child = prepared.history.last_mut().expect("a history window");
                     let mut missing = missing_inputs(&child.events, if kept { through } else { 0 });
                     if kept {
+                        missing.retain(|id| !silent.contains(id));
                         if let Some(input) = &input {
                             missing.remove(input);
                         }
@@ -5433,12 +5445,16 @@ impl Gateway {
         let through = s.projection.through;
         let recovering = s.recovery.is_some();
         s.projection.inputs.extend(child.inputs);
-        for event in child.events {
-            if event.sequence <= through {
-                if recovering && let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
-                    s.projection.event(&event);
-                }
-            } else if recovering {
+        let mut events = child.events.into_iter().peekable();
+        while let Some(event) = events.next_if(|e| e.sequence <= through) {
+            if recovering {
+                s.projection.event(&event);
+            } else {
+                s.projection.track_input(&event);
+            }
+        }
+        for event in events {
+            if recovering {
                 self.event_notice(EventNotice {
                     usage_source: None,
                     session_id: id.to_owned(),
