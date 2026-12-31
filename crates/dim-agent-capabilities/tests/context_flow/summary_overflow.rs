@@ -1838,6 +1838,7 @@ async fn repair_never_turns_a_successful_primary_summary_into_a_failure() {
 async fn forced_fallback_does_not_retry_the_conversation_on_provider_failures() {
     for kind in [
         ModelFailureKind::Network,
+        ModelFailureKind::RateLimited,
         ModelFailureKind::QuotaExhausted,
         ModelFailureKind::AuthRejected,
         ModelFailureKind::NotFound,
@@ -1865,11 +1866,60 @@ async fn forced_fallback_does_not_retry_the_conversation_on_provider_failures() 
         let requests = provider.requests.lock().unwrap().len();
         assert_eq!(
             requests,
-            if matches!(kind, ModelFailureKind::Network | ServerError) {
+            if matches!(
+                kind,
+                ModelFailureKind::Network | ModelFailureKind::RateLimited | ServerError
+            ) {
                 8
             } else {
                 1
             },
+            "{kind:?}"
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_fallback_resumes_after_an_unusable_summary_response() {
+    for (kind, attempts) in [
+        (ModelFailureKind::ContentFiltered, 1),
+        (ModelFailureKind::Unknown, 1),
+        (ModelFailureKind::MalformedResponse, 2),
+    ] {
+        let (agent, session, provider) = seeded(
+            32_000,
+            16_000,
+            move |_, _| Reject(kind),
+            &[&"x".repeat(70_000)],
+        )
+        .await;
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            attempts,
+            "{kind:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Completed { strategy, .. }, ..
+                }) if strategy == "fallback"
+            )),
+            "{kind:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::ModelCall(_)))
+                .count(),
+            1
+        );
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::TurnEnd(TurnEndData {outcome: TurnOutcome::Completed {reason}, ..})
+                if reason == "end_turn"
+            )),
             "{kind:?}"
         );
         agent.close().await.unwrap();

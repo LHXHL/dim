@@ -7,15 +7,26 @@ impl StepOutcome {
             Self::Failed {
                 error: HostError::Failed { kind, model, .. },
                 ..
-            } => match model.as_deref() {
-                Some(failure) => matches!(
-                    failure.kind,
-                    ModelFailureKind::ContextTooLong
-                        | ModelFailureKind::OutputLimit
-                        | ModelFailureKind::MalformedResponse
-                        | ModelFailureKind::InvalidRequest
+            } => match model.as_deref().map(|failure| failure.kind) {
+                Some(ModelFailureKind::Unknown) | None => !matches!(
+                    kind,
+                    HostErrorKind::Transport
+                        | HostErrorKind::OwnerClosed
+                        | HostErrorKind::NoAvailableModel
+                        | HostErrorKind::Http {
+                            status: Some(401..=404 | 408 | 429 | 500..=599),
+                            ..
+                        }
                 ),
-                None => matches!(kind, HostErrorKind::Other | HostErrorKind::RequestTooLarge),
+                Some(kind) => !matches!(
+                    kind,
+                    ModelFailureKind::Network
+                        | ModelFailureKind::RateLimited
+                        | ModelFailureKind::ServerError
+                        | ModelFailureKind::AuthRejected
+                        | ModelFailureKind::QuotaExhausted
+                        | ModelFailureKind::NotFound
+                ),
             },
             _ => false,
         }
