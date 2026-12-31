@@ -1,152 +1,21 @@
 use super::model_startup::{reasoning_provider, start_configured};
 use super::*;
 use dim_acp::{AcpGateway, Io};
-use rutis::host::FiberView;
-use tokio::io::DuplexStream;
 use tokio::sync::oneshot;
 
+#[path = "acp_v2/tool_live.rs"]
+mod tool_live;
 #[path = "acp_v2/usage.rs"]
 mod usage;
 
 const BASE: &str = "http://127.0.0.1:1/v1";
 const ROUTE: &str = "http://127.0.0.1:2/routed/v1";
 
-pub(super) struct Peer {
-    stream: BufReader<DuplexStream>,
-    root: rutis::Ctx,
-    mounted: FiberView,
-    finished: oneshot::Receiver<dim_client::Result<()>>,
-    updates: Vec<Value>,
-    next_id: u64,
-}
+#[path = "../fixtures/acp_peer.rs"]
+mod peer;
+pub(super) use peer::Peer;
 
 impl Peer {
-    async fn connect(server: &RunningServer) -> Self {
-        Self::connect_as(server, None).await
-    }
-
-    async fn connect_as(server: &RunningServer, agent_id: Option<String>) -> Self {
-        Self::connect_to(server.unix_path.clone().unwrap(), agent_id).await
-    }
-
-    async fn connect_to(endpoint: std::path::PathBuf, agent_id: Option<String>) -> Self {
-        let native = dim_client::Client::connect_with_features(
-            &dim_client::ConnectionConfig {
-                endpoint,
-                server: dim_client::Server {
-                    program: "unused".into(),
-                    embedded: false,
-                },
-                profile: None,
-                client_kind: "other",
-                client_name: "AcpGateway",
-                protocol_version: 3,
-            },
-            &[dim_agent_types::USAGE_SOURCE_FEATURE],
-        )
-        .await
-        .unwrap();
-        Self::mount(native, agent_id).await
-    }
-
-    async fn mount(native: dim_client::Client, agent_id: Option<String>) -> Self {
-        let (peer, gateway) = tokio::io::duplex(65536);
-        let (reader, writer) = tokio::io::split(gateway);
-        let (gateway, finished) = AcpGateway::new(
-            native,
-            Io {
-                reader: Box::new(reader),
-                writer: Box::new(writer),
-            },
-            agent_id,
-            env!("CARGO_PKG_VERSION").into(),
-        );
-        let root = rutis::Ctx::root().unwrap();
-        let mounted = root.plugin(
-            gateway
-                .login(dim_acp::auth::Login {
-                    directory: String::new(),
-                    redirect_uri: String::new(),
-                    open_browser: Some(|_| panic!("no browser login expected")),
-                    terminal_args: None,
-                })
-                .protocol_v2(),
-        );
-        (&mounted).await.unwrap();
-        Self {
-            stream: BufReader::new(peer),
-            root,
-            mounted,
-            finished,
-            updates: Vec::new(),
-            next_id: 0,
-        }
-    }
-
-    async fn initialize(&mut self) -> Value {
-        let init = self
-            .ok(
-                "initialize",
-                json!({"protocolVersion":2,"info":{"name":"test","version":"1"}}),
-            )
-            .await;
-        assert_eq!(init["protocolVersion"], 2);
-        init
-    }
-
-    async fn send(&mut self, method: &str, params: Value) -> u64 {
-        self.next_id += 1;
-        let frame = json!({"jsonrpc":"2.0","method":method,"id":self.next_id,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-        self.next_id
-    }
-
-    async fn notify(&mut self, method: &str, params: Value) {
-        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
-        self.stream
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-
-    async fn read(&mut self) -> Value {
-        let mut line = String::new();
-        let count = settled("ACP frame", self.stream.read_line(&mut line))
-            .await
-            .unwrap();
-        assert_ne!(count, 0, "unexpected ACP EOF");
-        serde_json::from_str(&line).unwrap()
-    }
-
-    fn update(&mut self, frame: Value) {
-        assert_eq!(frame["method"], "session/update", "{frame}");
-        let update = &frame["params"]["update"];
-        assert_ne!(update["sessionUpdate"], "current_mode_update");
-        self.updates.push(update.clone());
-    }
-
-    async fn reply(&mut self, id: u64) -> Value {
-        loop {
-            let frame = self.read().await;
-            if frame["id"] == id {
-                return frame;
-            }
-            self.update(frame);
-        }
-    }
-
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
-        let id = self.send(method, params).await;
-        let frame = self.reply(id).await;
-        assert!(frame["result"].is_object(), "{method}: {frame}");
-        frame["result"].clone()
-    }
-
     async fn error(&mut self, method: &str, params: Value, code: i32) -> Value {
         let id = self.send(method, params).await;
         let frame = self.reply(id).await;
@@ -154,7 +23,7 @@ impl Peer {
         frame["error"]["data"].clone()
     }
 
-    async fn wait_update(&mut self, matches: impl Fn(&Value) -> bool) {
+    pub(super) async fn wait_update(&mut self, matches: impl Fn(&Value) -> bool) {
         while !self.updates.iter().any(&matches) {
             let frame = self.read().await;
             self.update(frame);
@@ -201,31 +70,6 @@ impl Peer {
             .map(|u| u["content"][1].clone())
             .collect()
     }
-
-    pub(super) async fn finish(mut self) {
-        self.stream.get_mut().shutdown().await.unwrap();
-        settled("gateway shutdown", self.finished)
-            .await
-            .unwrap()
-            .unwrap();
-        self.mounted.dispose().await.unwrap();
-        self.root.shutdown().await.unwrap();
-        loop {
-            let mut trailing = String::new();
-            if settled("ACP EOF", self.stream.read_line(&mut trailing))
-                .await
-                .unwrap()
-                == 0
-            {
-                break;
-            }
-            let frame: Value = serde_json::from_str(&trailing).unwrap();
-            assert_eq!(
-                frame["params"]["update"]["sessionUpdate"], "usage_update",
-                "unexpected trailing frame {trailing}"
-            );
-        }
-    }
 }
 
 fn option<'a>(response: &'a Value, key: &str) -> &'a Value {
@@ -237,19 +81,48 @@ fn option<'a>(response: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {key} in {response}"))
 }
 
-async fn assert_inactive(peer: &mut Peer, cwd: &std::path::Path, id: &str, model: &str) {
-    for (method, params) in [
-        ("session/options", json!({"cwd":cwd,"sessionId":id})),
-        (
+async fn assert_inactive(peer: &mut Peer, id: &str, model: &str) {
+    assert_eq!(
+        peer.error(
             "session/set_config_option",
             json!({"sessionId":id,"configId":"model","type":"id","value":model}),
-        ),
-    ] {
-        assert_eq!(
-            peer.error(method, params, -32002).await,
-            json!({"sessionId":id})
-        );
-    }
+            -32002,
+        )
+        .await,
+        json!({"sessionId":id})
+    );
+}
+
+async fn wait_for_execution_settings(server: &RunningServer, id: &str) {
+    use dim_agent_capabilities::agent_loop::execution_prompt::SNAPSHOT_SOURCE;
+    use dim_agent_types::InputBlock;
+
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let mut dispatched = session.dispatch_watch("main").unwrap();
+    let marker = format!("<dim-state source=\"{SNAPSHOT_SOURCE}\">");
+    settled("the new execution settings are applied", async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let snapshot = events
+                .iter()
+                .rev()
+                .take_while(|event| !matches!(event.kind, EventKind::PermissionChanged(_)))
+                .find(|event| {
+                    matches!(&event.kind, EventKind::InputMessage(data)
+                        if data.blocks.iter().any(|block| matches!(block,
+                            InputBlock::Raw { text, .. } if text.starts_with(&marker))))
+                });
+            if snapshot.is_some_and(|snapshot| {
+                events.iter().any(|event| {
+                    matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == snapshot.id)
+                })
+            }) {
+                return;
+            }
+            dispatched.changed().await.unwrap();
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -275,7 +148,16 @@ async fn session_configuration_title_listing_close_and_delete() {
         assert!(capabilities.get(absent).is_none(), "{init}");
     }
     assert!(!init.to_string().contains("goalControl"));
-    assert_inactive(&mut peer, &cwd, "missing", &beta).await;
+    assert_eq!(
+        peer.error(
+            "session/options",
+            json!({"cwd":cwd,"sessionId":"missing"}),
+            -32002
+        )
+        .await,
+        json!({"sessionId":"missing"})
+    );
+    assert_inactive(&mut peer, "missing", &beta).await;
     for method in ["session/close", "session/delete"] {
         assert_eq!(
             peer.ok(method, json!({"sessionId":"missing"})).await,
@@ -286,6 +168,21 @@ async fn session_configuration_title_listing_close_and_delete() {
         .await;
     peer.error("session/new", json!({"cwd":"relative"}), -32602)
         .await;
+    let extra = temp_dir("dim-acp-v2-extra-");
+    let data = peer
+        .error(
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":[extra.path()]}),
+            -32602,
+        )
+        .await;
+    assert_eq!(data["code"], "unsupported_additional_directories");
+    assert_eq!(
+        native
+            .rpc("session.summaries", json!({"includeClosed":true}))
+            .await["result"],
+        json!([])
+    );
     let mode = json!({"configId":"mode","type":"id","value":"workspace-write"});
     peer.error(
         "session/new",
@@ -345,6 +242,7 @@ async fn session_configuration_title_listing_close_and_delete() {
     assert!(resumed["availableCommands"].is_array());
     assert_eq!(reader.updates.len(), 1, "{:?}", reader.updates);
     assert_eq!(reader.updates[0]["state"], "idle");
+    wait_for_execution_settings(&server, id).await;
     reader.finish().await;
     peer.wait_update(|u| u["sessionUpdate"] == "config_option_update")
         .await;
@@ -353,6 +251,7 @@ async fn session_configuration_title_listing_close_and_delete() {
         json!({"sessionId":id,"configId":"mode","type":"id","value":"workspace-write"}),
     )
     .await;
+    wait_for_execution_settings(&server, id).await;
     peer.error(
         "session/set_config_option",
         json!({"sessionId":id,"configId":"mode","type":"boolean","value":true}),
@@ -412,7 +311,23 @@ async fn session_configuration_title_listing_close_and_delete() {
     let mut other = Peer::connect(&server).await;
     other.initialize().await;
     assert_eq!(other.ok("session/close", session.clone()).await, json!({}));
-    assert_inactive(&mut other, &cwd, id, &beta).await;
+    let args = json!({"sessionId":id,"cwd":cwd});
+    let current = peer.ok("session/options", args.clone()).await;
+    peer.wait_update(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "First")
+        .await;
+    peer.updates.clear();
+    wait_for_execution_settings(&server, id).await;
+    let uses = server.uses(id);
+    let before = native.rpc("session.summaries", json!({})).await;
+    let loaded = other.ok("session/options", args.clone()).await;
+    assert_eq!(loaded, current);
+    assert!(other.updates.is_empty());
+    assert_eq!(server.uses(id), uses);
+    assert_eq!(
+        native.rpc("session.summaries", json!({})).await["result"],
+        before["result"]
+    );
+    assert_inactive(&mut other, id, &beta).await;
     assert_eq!(
         other
             .ok(
@@ -424,6 +339,12 @@ async fn session_configuration_title_listing_close_and_delete() {
     );
     peer.wait_update(|u| u["sessionUpdate"] == "session_info_update" && u["title"] == "Renamed")
         .await;
+    assert_eq!(
+        peer.updates.len(),
+        1,
+        "unexpected updates: {:?}",
+        peer.updates
+    );
     other.finish().await;
     let list = peer.ok("session/list", json!({"cwd":cwd})).await;
     assert_eq!(list["sessions"][0]["sessionId"], id, "{list}");
@@ -434,19 +355,61 @@ async fn session_configuration_title_listing_close_and_delete() {
         json!([])
     );
     assert_eq!(peer.ok("session/close", session.clone()).await, json!({}));
-    assert_inactive(&mut peer, &cwd, id, &beta).await;
+    assert_inactive(&mut peer, id, &beta).await;
+    let agent = server.agent().unwrap();
+    settled("unload after close", async {
+        while agent.get_session(id).is_some() || server.has_session_slot(id) {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    peer.updates.clear();
+    let before = native.rpc("session.summaries", json!({})).await;
+    assert_ok(&before);
+    peer.error(
+        "session/options",
+        json!({"sessionId":id,"cwd":cwd.parent().unwrap()}),
+        -32602,
+    )
+    .await;
+    let saved = peer.ok("session/options", args.clone()).await;
+    assert_eq!(saved, current);
+    assert!(peer.updates.is_empty());
+    assert!(agent.get_session(id).is_none());
+    assert!(!server.has_session_slot(id));
+    assert_eq!(
+        native.rpc("session.summaries", json!({})).await["result"],
+        before["result"]
+    );
+    let resumed = peer.ok("session/resume", args.clone()).await;
+    assert_eq!(resumed["configOptions"], saved["configOptions"]);
+    peer.ok("session/close", session.clone()).await;
     assert_eq!(
         peer.ok("session/list", json!({})).await["sessions"][0]["sessionId"],
         id
     );
-    for method in [
-        "session/close",
-        "session/delete",
-        "session/delete",
-        "session/close",
-    ] {
+    assert_eq!(peer.ok("session/close", session.clone()).await, json!({}));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let request = peer.send("session/delete", session.clone()).await;
+            let reply = peer.reply(request).await;
+            if reply.get("error").is_none() {
+                assert_eq!(reply["result"], json!({}), "{reply}");
+                break;
+            }
+            assert_eq!(
+                reply["error"]["data"]["nativeAppError"], "session_active",
+                "session/delete: {reply}"
+            );
+        }
+    })
+    .await
+    .expect("session/delete did not succeed within 10 seconds after close");
+    for method in ["session/delete", "session/close"] {
         assert_eq!(peer.ok(method, session.clone()).await, json!({}));
     }
+    peer.error("session/options", args, -32002).await;
     assert_eq!(
         peer.ok("session/list", json!({})).await["sessions"],
         json!([])
@@ -463,6 +426,240 @@ async fn session_configuration_title_listing_close_and_delete() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_options_keep_an_unspecified_effort() {
+    snapshotless_options(LegacyModel::Adopted(None), "provider-default").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_options_keep_effort_from_the_recorded_protocol() {
+    snapshotless_options(LegacyModel::Adopted(Some("low")), "low").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshotless_options_keep_initial_effort_without_an_adopted_model() {
+    snapshotless_options(LegacyModel::Initial, "low").await;
+}
+
+enum LegacyModel {
+    Initial,
+    Adopted(Option<&'static str>),
+}
+
+async fn snapshotless_options(source: LegacyModel, expected: &str) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    use dim_app_server::agents::AgentIndex;
+
+    let home = temp_dir("dim-acp-v2-legacy-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(cwd.clone()),
+            target_home: Some(cwd.join("native")),
+            idle_unload_after: Duration::from_secs(3600),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = uuid::Uuid::new_v4().to_string();
+    super::default_effort::create_provider(
+        &mut native,
+        &provider,
+        "openai-compatible",
+        BASE,
+        vec![super::default_effort::model(
+            "alpha",
+            Some("high"),
+            &["low", "high"],
+        )],
+    )
+    .await;
+    let legacy = |effort: Option<&str>| dim_agent_types::ModelSelection {
+        provider_id: provider.clone(),
+        model_id: "alpha".into(),
+        capability_snapshot: None,
+        config: effort.map(|value| {
+            serde_json::from_value(json!({
+                "providerOptions":{"openai":{"reasoningEffort":value}}
+            }))
+            .unwrap()
+        }),
+        metadata: Some(
+            serde_json::from_value(json!({"providerProtocol":"openai-responses"})).unwrap(),
+        ),
+    };
+    let agent = server.agent().unwrap();
+    let session = agent
+        .create_session(
+            dim_agent_runtime::SessionConfig {
+                cwd: cwd.to_str().unwrap().into(),
+                model: legacy(Some("low")),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let id = session.id().to_owned();
+    let index = server.service::<AgentIndex>().unwrap();
+    index.insert_version(&id, index.default_agent_id(), 3);
+    if let LegacyModel::Adopted(effort) = source {
+        let prompt = session.line("main").unwrap().service::<Prompt>().unwrap();
+        prompt
+            .configure(PromptConfigure {
+                model: Some(legacy(effort)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let args = json!({"sessionId":id,"cwd":cwd});
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    let stored = adopted_model(&mut native, &args).await;
+    assert_eq!(
+        stored.is_object(),
+        matches!(source, LegacyModel::Adopted(_)),
+        "{stored}"
+    );
+    assert!(stored.get("capabilitySnapshot").is_none(), "{stored}");
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let live = peer.ok("session/options", args.clone()).await;
+    let preview = native.rpc("session.model.preview", args.clone()).await;
+    assert_ok(&preview);
+    assert_eq!(
+        preview["result"].get("capabilitySnapshot").is_some(),
+        matches!(source, LegacyModel::Initial),
+        "{preview}"
+    );
+    drop((session, native));
+    settled("unload legacy session", async {
+        while agent.get_session(&id).is_some() {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let cold = peer.ok("session/options", args.clone()).await;
+    assert!(agent.get_session(&id).is_none());
+    let resumed = peer.ok("session/resume", args).await;
+    assert_eq!(option(&resumed, "effort")["currentValue"], expected);
+    assert_eq!(live["configOptions"], cold["configOptions"]);
+    assert_eq!(cold["configOptions"], resumed["configOptions"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_options_follow_the_default_branch_and_its_inheritance_cut() {
+    let home = temp_dir("dim-acp-v2-saved-");
+    let cwd = home.path().canonicalize().unwrap();
+    let server = start_configured(&cwd, false, ServerConfig::default()).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    assert!(
+        native
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.model.preview.session"))
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .fallback(super::model_startup::endpoint)
+        .with_state(Default::default());
+    let fixture = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = reasoning_provider(&mut native, &base).await;
+    let second = reasoning_provider(&mut native, BASE).await;
+    let fresh = native
+        .rpc("session.model.preview", json!({"cwd":cwd}))
+        .await;
+    assert_ok(&fresh);
+    assert!(fresh["result"].get("agentId").is_none());
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let created = peer
+        .ok(
+            "session/new",
+            json!({"cwd":cwd,"configOptions":[
+                {"configId":"model","type":"id","value":format!("{provider}/alpha")},
+                {"configId":"effort","type":"id","value":"low"},
+                {"configId":"mode","type":"id","value":"read-only"}
+            ]}),
+        )
+        .await;
+    let id = created["sessionId"].as_str().unwrap();
+    let args = json!({"sessionId":id,"cwd":cwd});
+    for (key, value) in [
+        ("agentId", json!("a")),
+        ("model", json!({"provider":provider,"modelId":"alpha"})),
+        ("modelPreferences", json!({})),
+        ("startup", json!({})),
+    ] {
+        let mut mixed = args.clone();
+        mixed[key] = value;
+        let error = native.rpc("session.model.preview", mixed).await;
+        assert_eq!(error["error"]["code"], -32602, "{error}");
+    }
+    let history = native
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&history);
+    let child = native.rpc("session.branch_create", json!({
+        "sessionId":id,"parentBranchId":"main","at":history["result"]["through"],"prompt":"child"
+    })).await;
+    assert_ok(&child);
+    let line = json!({"sessionId":id,"branchId":child["result"]["branch"]["branchId"]});
+    assert_ok(&native.rpc("session.idle", line.clone()).await);
+    for (key, value) in [
+        ("model", format!("{second}/beta")),
+        ("mode", "workspace-write".into()),
+    ] {
+        peer.ok(
+            "session/set_config_option",
+            json!({
+                "sessionId":id,"configId":key,"type":"id","value":value
+            }),
+        )
+        .await;
+    }
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    assert_ok(&native.rpc("session.branch_set_default", line).await);
+    let view = native.rpc("session.model.preview", args.clone()).await;
+    assert_ok(&view);
+    assert!(view["result"]["agentId"].is_string());
+    assert_eq!(view["result"]["model"]["providerId"], provider);
+    assert_eq!(view["result"]["modelPreferences"]["reasoningEffort"], "low");
+    assert_eq!(view["result"]["permissionPolicy"]["preset"], "read-only");
+    settled("unload branch", async {
+        while server.agent().unwrap().get_session(id).is_some() {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let preview = peer.ok("session/options", args.clone()).await;
+    assert!(server.agent().unwrap().get_session(id).is_none());
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{provider}/alpha")
+    );
+    assert_eq!(option(&preview, "effort")["currentValue"], "low");
+    assert_eq!(option(&preview, "mode")["currentValue"], "read-only");
+    let resumed = peer.ok("session/resume", args).await;
+    assert_eq!(preview["configOptions"], resumed["configOptions"]);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -595,6 +792,19 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
         .await
         .unwrap();
     assert!(request.starts_with("POST "), "{request}");
+    let mut observer = Peer::connect(&server).await;
+    observer.initialize().await;
+    let before = native.rpc("session.active", json!({})).await;
+    let options = observer
+        .ok("session/options", json!({"sessionId":id,"cwd":home.path()}))
+        .await;
+    assert_eq!(options["configOptions"], opened["configOptions"]);
+    assert!(observer.updates.is_empty());
+    assert_eq!(
+        native.rpc("session.active", json!({})).await["result"],
+        before["result"]
+    );
+    observer.finish().await;
     peer.updates.clear();
     assert_eq!(
         peer.ok("session/close", json!({"sessionId":id})).await,
@@ -701,7 +911,7 @@ async fn shutdown_while_waiting_for_detach_answers_once() {
         }
     });
     let (reader, writer) = tokio::io::split(transport);
-    let client = dim_client::Client::connect_io(
+    let client = dim_client::Client::connect_io_with_features(
         reader,
         writer,
         dim_client::HandshakeConfig {
@@ -710,6 +920,7 @@ async fn shutdown_while_waiting_for_detach_answers_once() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();
@@ -859,6 +1070,22 @@ async fn temporary_stdio_capability_follows_server_policy_before_creation() {
         let init = peer.initialize().await;
         let mcp = &init["capabilities"]["session"]["mcp"];
         assert_eq!(mcp["http"], json!({}), "{init}");
+        assert!(mcp.get("sse").is_none(), "{init}");
+        peer.error(
+            "session/new",
+            json!({
+                "cwd":home.path(),
+                "mcpServers":[{"type":"sse","name":"events","url":"http://127.0.0.1:9/sse","headers":[]}]
+            }),
+            -32602,
+        )
+        .await;
+        assert_eq!(
+            native
+                .rpc("session.summaries", json!({"includeClosed":true}))
+                .await["result"],
+            json!([])
+        );
         if disabled {
             peer.error(
                 "session/new",
@@ -939,6 +1166,116 @@ async fn explicit_model_bypasses_a_disabled_default_route() {
         plain
     );
     assert!(adopted["result"]["configuration"]["modelPreferences"]["reasoningEffort"].is_null());
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_model_options_apply_only_mode_on_create_resume_and_fork() {
+    let home = temp_dir("dim-acp-fixed-");
+    let cwd = home.path().canonicalize().unwrap();
+    let mut config = ServerConfig::default();
+    let models = super::agent_models::configured_models();
+    config.session_defaults.model.provider_id = models.default_model().provider_id.clone();
+    config.session_defaults.model.model_id = models.default_model().model_id.clone();
+    config.model_catalog = Some(models);
+    config.target_home = Some(cwd.join("native"));
+    config.session_defaults.permission_policy.preset =
+        dim_agent_types::PermissionPreset::WorkspaceWrite;
+    config.session_defaults.permission_policy.disallowed_tools = vec!["write".into()];
+    let server = launch(Arc::new(MockTools), config).await;
+    let mut native = Client::new_version(&server, false, 3).await;
+    let features = native.features.as_array().unwrap();
+    assert!(!features.contains(&json!("provider.models.query")));
+    for method in [
+        "session.model.preview",
+        "session.permission.get",
+        "session.permission.update",
+    ] {
+        assert!(features.contains(&json!(method)), "{method}");
+    }
+    let args = json!({"cwd":cwd});
+    let defaults = native.rpc("session.model.preview", args.clone()).await;
+    assert_eq!(
+        defaults["result"]["permissionPolicy"]["preset"], "workspace-write",
+        "{defaults}"
+    );
+
+    let mut peer = Peer::connect(&server).await;
+    let init = peer.initialize().await;
+    assert_eq!(
+        init["capabilities"]["session"]["options"],
+        json!({}),
+        "{init}"
+    );
+    let preview = peer.ok("session/options", args.clone()).await;
+    assert_eq!(preview["configOptions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        option(&preview, "mode")["currentValue"],
+        defaults["result"]["permissionPolicy"]["preset"]
+    );
+    let mode = json!({"configId":"mode","type":"id","value":"read-only"});
+    peer.error(
+        "session/new",
+        json!({"cwd":cwd,"configOptions":[mode,mode]}),
+        -32602,
+    )
+    .await;
+    assert_eq!(
+        peer.ok("session/list", json!({})).await["sessions"],
+        json!([])
+    );
+
+    let opened = peer.ok("session/new", args).await;
+    assert_eq!(preview["configOptions"], opened["configOptions"]);
+    let options = json!([
+        {"configId":"model","type":"id","value":"missing/model"},
+        {"configId":"effort","type":"id","value":"high"}, mode
+    ]);
+    let id = &opened["sessionId"];
+    let original = native
+        .rpc(
+            "session.permission.get",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(
+        original["result"]["policy"],
+        defaults["result"]["permissionPolicy"]
+    );
+    peer.ok("session/close", json!({"sessionId":id})).await;
+    for method in ["session/new", "session/fork", "session/resume"] {
+        let mut params = json!({"cwd":cwd,"configOptions":options});
+        if method != "session/new" {
+            params["sessionId"] = id.clone();
+        }
+        let result = peer.ok(method, params).await;
+        assert_eq!(result["configOptions"].as_array().unwrap().len(), 1);
+        assert_eq!(option(&result, "mode")["currentValue"], "read-only");
+        let target = if method == "session/resume" {
+            id
+        } else {
+            &result["sessionId"]
+        };
+        let policy = native
+            .rpc(
+                "session.permission.get",
+                json!({"sessionId":target,"branchId":"main"}),
+            )
+            .await;
+        assert_eq!(
+            policy["result"]["policy"]["preset"], "read-only",
+            "{method}: {policy}"
+        );
+        assert_eq!(
+            policy["result"]["policy"]["disallowedTools"],
+            json!(["write"])
+        );
+        if method == "session/new" {
+            assert_eq!(policy["result"]["version"], original["result"]["version"]);
+        }
+    }
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
@@ -1229,6 +1566,14 @@ async fn v2_resume_rebinds_an_expired_route_on_real_server() {
     peer.initialize().await;
     let session_id = opened["sessionId"].as_str().unwrap();
 
+    let preview = peer
+        .ok("session/options", json!({"sessionId":session_id,"cwd":cwd}))
+        .await;
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{provider}/alpha")
+    );
+    assert!(server.agent().unwrap().get_session(session_id).is_none());
     let unrecovered = peer
         .error(
             "session/resume",
@@ -1373,7 +1718,7 @@ async fn previewed_model_survives_a_project_change_before_create() {
                 .unwrap();
         }
     });
-    let client = dim_client::Client::connect_io(
+    let client = dim_client::Client::connect_io_with_features(
         reader,
         requests_out,
         dim_client::HandshakeConfig {
@@ -1382,6 +1727,7 @@ async fn previewed_model_survives_a_project_change_before_create() {
             client_name: "AcpGateway",
             protocol_version: 3,
         },
+        dim_acp::NATIVE_FEATURES,
     )
     .await
     .unwrap();
@@ -1694,6 +2040,527 @@ async fn managed_model_values_survive_a_later_catalog_entry() {
     server.join().await.unwrap();
 }
 
+#[path = "acp_v2/admission.rs"]
+mod admission;
+
+async fn subagent_server(
+    home: &tempfile::TempDir,
+    runs: Arc<AtomicUsize>,
+    extra: impl FnOnce(&mut AgentBuilder),
+) -> (RunningServer, Client, String) {
+    let cwd = home.path().canonicalize().unwrap();
+    let server = launch_inner_with_model(
+        Arc::new(super::collaboration::MemberApprovalTools(runs)),
+        Some(Arc::new(super::collaboration::MemberApprovalModel)),
+        ServerConfig {
+            product_home: Some(home.path().to_owned()),
+            target_home: Some(home.path().join("native")),
+            idle_unload_after: Duration::from_secs(3600),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec![
+                    "agent".into(),
+                    "branch".into(),
+                    "echo".into(),
+                    "wait".into(),
+                    "danger".into(),
+                    "member_approval_allow".into(),
+                    "member_approval_reject".into(),
+                ]),
+                ..Default::default()
+            },
+            ..ServerConfig::default()
+        },
+        dim_app_server::collaboration::install,
+        extra,
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
+    assert_ok(
+        &native
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000004",
+                    "displayName": "Team fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": "http://localhost/v1",
+                        "auth": {"type": "anonymous"}
+                    },
+                    "models": [{
+                        "modelId": "alpha",
+                        "displayName": "alpha",
+                        "status": "active",
+                        "capabilities": capabilities
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000004",
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    let created = native
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": cwd,
+                    "tools": ["agent", "branch", "echo", "danger", "member_approval_allow", "member_approval_reject"],
+                    "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+                }),
+            )
+            .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    (server, native, lead)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let home = temp_dir("dim-acp-subagent-");
+        let cwd = home.path().canonicalize().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (server, native, lead) = subagent_server(&home, runs.clone(), |_| {}).await;
+        drop(native);
+
+        let mut peer = Peer::connect(&server).await;
+        peer.initialize().await;
+        peer.ok("session/resume", json!({"sessionId": lead, "cwd": cwd}))
+            .await;
+        peer.updates.clear();
+
+        let prompt_text = format!(
+            "tool:agent {}",
+            json!({
+                "action": "request",
+                "title": "Verifier",
+                "profile": {
+                    "name": "approval-worker",
+                    "description": "approval fixture",
+                    "systemPrompt": "work",
+                    "tools": ["agent", "danger"]
+                },
+                "prompt": "tool:danger {\"command\":\"cargo test\"}"
+            })
+        );
+        let prompt_id = peer
+            .send(
+                "session/prompt",
+                json!({
+                    "sessionId": lead,
+                    "prompt": [{"type": "text", "text": prompt_text}]
+                }),
+            )
+            .await;
+
+        let mut child_id: Option<String> = None;
+        let mut saw_child_running = false;
+        let mut saw_background = false;
+        let mut saw_permission = false;
+        let mut saw_child_idle = false;
+        let mut saw_parent_idle_mirror = false;
+        let mut saw_report = false;
+        let mut saw_final_idle = false;
+        let mut prompt_answered = false;
+
+        while !(prompt_answered
+            && saw_permission
+            && saw_child_idle
+            && saw_parent_idle_mirror
+            && saw_report
+            && saw_final_idle)
+        {
+            let frame = peer.read().await;
+            if frame["id"] == prompt_id {
+                assert!(frame["result"]["messageId"].is_string(), "{frame}");
+                prompt_answered = true;
+                continue;
+            }
+            if frame["method"] == "session/request_permission" {
+                let expected = child_id
+                    .as_deref()
+                    .expect("subagent must be announced before permission request");
+                assert_eq!(frame["params"]["sessionId"], expected, "{frame}");
+                assert!(frame["params"].get("subject").is_none(), "{frame}");
+                saw_permission = true;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+                });
+                peer.stream
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                continue;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            let session = frame["params"]["sessionId"].as_str().unwrap();
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str().unwrap() {
+                "subagent_update" => {
+                    assert_eq!(session, lead, "{frame}");
+                    assert!(update.get("capabilities").is_none(), "{frame}");
+                    let announced = update["sessionId"].as_str().unwrap().to_owned();
+                    if let Some(existing) = &child_id {
+                        assert_eq!(existing, &announced);
+                    } else {
+                        assert_eq!(update["title"], "Verifier", "{frame}");
+                        child_id = Some(announced);
+                    }
+                    if update["state"]["state"] == "idle" {
+                        assert_eq!(update["state"]["stopReason"], "end_turn", "{frame}");
+                        saw_parent_idle_mirror = true;
+                    }
+                }
+                "agent_message_chunk" => {
+                    if session == lead
+                        && update["content"]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("Action executed"))
+                    {
+                        saw_report = true;
+                    }
+                }
+                "state_update" => {
+                    if Some(session) == child_id.as_deref() {
+                        if update["state"] == "running" {
+                            saw_child_running = true;
+                        } else if update["state"] == "idle" {
+                            assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                            saw_child_idle = true;
+                        }
+                    } else if session == lead {
+                        let bg = update["background"].as_array().unwrap();
+                        if child_id.as_deref().is_some_and(|cid| {
+                            bg.iter()
+                                .any(|item| item["type"] == "subagent" && item["sessionId"] == cid)
+                        }) {
+                            saw_background = true;
+                        } else if saw_report && update["state"] == "idle" && bg.is_empty() {
+                            saw_final_idle = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_child_running);
+        assert!(saw_background);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let child = child_id.unwrap();
+        peer.error(
+            "session/prompt",
+            json!({"sessionId": child, "prompt": [{"type": "text", "text": "no"}]}),
+            -32602,
+        )
+        .await;
+        peer.error("session/close", json!({"sessionId": child}), -32602)
+            .await;
+        let member = json!({"sessionId":child,"cwd":cwd});
+        for method in ["session/options", "session/resume"] {
+            peer.error(method, member.clone(), -32602).await;
+        }
+        peer.finish().await;
+
+        let mut peer2 = Peer::connect(&server).await;
+        peer2.initialize().await;
+        for method in ["session/options", "session/resume"] {
+            peer2.error(method, member.clone(), -32602).await;
+        }
+        assert!(peer2.updates.is_empty());
+        let resume_id = peer2
+            .send(
+                "session/resume",
+                json!({"sessionId": lead, "cwd": cwd, "replayFrom": {"type": "start"}}),
+            )
+            .await;
+        let mut replayed = Vec::new();
+        loop {
+            let frame = peer2.read().await;
+            if frame["id"] == resume_id {
+                assert!(frame["result"].is_object(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            replayed.push((
+                frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                frame["params"]["update"].clone(),
+            ));
+        }
+
+        let root_marker = replayed
+            .iter()
+            .position(|(s, u)| s == &lead && u["sessionUpdate"] == "replay_complete")
+            .expect("root replay_complete");
+        let child_marker = replayed
+            .iter()
+            .position(|(s, u)| s == &child && u["sessionUpdate"] == "replay_complete")
+            .expect("child replay_complete");
+        let announce = replayed
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["sessionId"] == child
+                    && u.get("state").is_none()
+            })
+            .expect("replayed subagent announcement");
+        let child_state = replayed
+            .iter()
+            .position(|(s, u)| {
+                s == &child
+                    && u["sessionUpdate"] == "state_update"
+                    && u["state"] == "idle"
+                    && u["stopReason"] == "end_turn"
+            })
+            .expect("current child idle state");
+        let mirror_state = replayed
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["sessionId"] == child
+                    && u["state"]["state"] == "idle"
+                    && u["state"]["stopReason"] == "end_turn"
+            })
+            .expect("current parent mirror state");
+        assert!(announce < root_marker);
+        assert!(announce < child_marker);
+        assert!(child_marker < child_state);
+        assert!(root_marker < mirror_state);
+        assert!(
+            !replayed[..child_marker]
+                .iter()
+                .any(|(s, u)| s == &child && u["sessionUpdate"] == "state_update")
+        );
+        assert_eq!(replayed[announce].1["title"], "Verifier");
+        peer2.finish().await;
+
+        let mut native = Client::new_version(&server, false, 3).await;
+        assert_ok(
+            &native
+                .rpc("session.attach", json!({"sessionId": lead}))
+                .await,
+        );
+        let branches = native
+            .rpc("session.branches", json!({"sessionId": lead}))
+            .await;
+        assert_ok(&branches);
+        let branch_point = branches["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["branchId"] == "main")
+            .unwrap()["head"]
+            .as_u64()
+            .unwrap();
+
+        let off_branch_prompt = format!(
+            "tool:agent {}",
+            json!({
+                "action": "request",
+                "title": "OffBranch",
+                "profile": {
+                    "name": "off-branch-worker",
+                    "description": "off-branch fixture",
+                    "systemPrompt": "work",
+                    "tools": ["agent", "danger"]
+                },
+                "prompt": "tool:danger {\"command\":\"cargo check\"}"
+            })
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId": lead,
+                        "branchId": "main",
+                        "text": off_branch_prompt,
+                        "mode": "queue"
+                    }),
+                )
+                .await,
+        );
+        let approval = native.notice("approval.request").await;
+        let approval_req_id = approval["params"]["requestId"].as_str().unwrap().to_owned();
+
+        let created_branch = native
+            .rpc(
+                "session.branch_create",
+                json!({
+                    "sessionId": lead,
+                    "parentBranchId": "main",
+                    "at": branch_point,
+                    "prompt": "sibling"
+                }),
+            )
+            .await;
+        assert_ok(&created_branch);
+        let sibling = created_branch["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ok(
+            &native
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": lead, "branchId": sibling}),
+                )
+                .await,
+        );
+        assert_ok(
+            &native
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId": lead, "branchId": sibling}),
+                )
+                .await,
+        );
+
+        let mut peer3 = Peer::connect(&server).await;
+        peer3.initialize().await;
+        let fresh_resume_id = peer3
+            .send(
+                "session/resume",
+                json!({"sessionId": lead, "cwd": cwd, "replayFrom": {"type": "start"}}),
+            )
+            .await;
+        let mut fresh_frames = Vec::new();
+        loop {
+            let frame = peer3.read().await;
+            if frame["id"] == fresh_resume_id {
+                assert!(frame["result"].is_object(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            fresh_frames.push((
+                frame["params"]["sessionId"].as_str().unwrap().to_owned(),
+                frame["params"]["update"].clone(),
+            ));
+        }
+        let off_announce = fresh_frames
+            .iter()
+            .position(|(s, u)| {
+                s == &lead
+                    && u["sessionUpdate"] == "subagent_update"
+                    && u["title"] == "OffBranch"
+                    && u.get("state").is_none()
+            })
+            .expect("fresh connection must announce off-branch subagent");
+        let off_child = fresh_frames[off_announce].1["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(off_child, child);
+        let off_marker = fresh_frames
+            .iter()
+            .position(|(s, u)| s == &off_child && u["sessionUpdate"] == "replay_complete")
+            .expect("fresh connection must send replay_complete for off-branch subagent");
+        let off_unknown = fresh_frames
+            .iter()
+            .position(|(s, u)| {
+                s == &off_child && u["sessionUpdate"] == "state_update" && u["state"] == "unknown"
+            })
+            .expect("fresh connection must report off-branch subagent as unknown");
+        assert!(off_announce < off_marker && off_marker < off_unknown);
+        let last_fresh_root = fresh_frames
+            .iter()
+            .rev()
+            .find(|(s, u)| s == &lead && u["sessionUpdate"] == "state_update")
+            .expect("fresh connection root state_update");
+        assert!(
+            last_fresh_root.1["background"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "subagent" && item["sessionId"] == off_child),
+            "off-branch subagent missing from fresh connection background: {last_fresh_root:?}"
+        );
+
+        assert_ok(
+            &native
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": lead,
+                        "branchId": "main",
+                        "requestId": approval_req_id,
+                        "decision": "allow"
+                    }),
+                )
+                .await,
+        );
+
+        let mut saw_off_idle = false;
+        let mut saw_off_mirror = false;
+        let mut saw_off_bg_cleared = false;
+        while !(saw_off_idle && saw_off_mirror && saw_off_bg_cleared) {
+            let frame = peer3.read().await;
+            if frame["method"] != "session/update" {
+                continue;
+            }
+            let session = frame["params"]["sessionId"].as_str().unwrap();
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str().unwrap() {
+                "state_update" if session == off_child && update["state"] == "idle" => {
+                    assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                    saw_off_idle = true;
+                }
+                "subagent_update"
+                    if session == lead
+                        && update["sessionId"] == off_child
+                        && update["state"]["state"] == "idle" =>
+                {
+                    assert_eq!(update["state"]["stopReason"], "end_turn", "{frame}");
+                    saw_off_mirror = true;
+                }
+                "state_update" if session == lead && saw_off_idle => {
+                    let bg = update["background"].as_array().unwrap();
+                    if !bg
+                        .iter()
+                        .any(|item| item["type"] == "subagent" && item["sessionId"] == off_child)
+                    {
+                        saw_off_bg_cleared = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_ok(
+            &native
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": lead, "branchId": "main"}),
+                )
+                .await,
+        );
+        drop(native);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        peer3.finish().await;
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .expect("real app-server subagent flow finished in time");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_route_recovery_skips_write_for_disabled_target_provider() {
     let home = temp_dir("acp-rebind-disabled-");
@@ -1997,6 +2864,13 @@ async fn fork_accepts_archived_source_session_on_real_server() {
     )
     .await;
 
+    let preview = peer
+        .ok("session/options", json!({"sessionId":sid,"cwd":cwd}))
+        .await;
+    assert_eq!(
+        option(&preview, "model")["currentValue"],
+        format!("{p}/beta")
+    );
     let forked = peer
         .ok("session/fork", json!({"sessionId": sid, "cwd": cwd}))
         .await;
@@ -2138,6 +3012,7 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
         "_meta": {
             "ai.lody/session_title": {"version": 1},
             "ai.lody/goal": {"version": 1},
+            "ai.lody/fork_at_turn": {"version": 1},
             "ai.lody/usage": {"version": 1}
         }
     });
@@ -2149,7 +3024,19 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
         )
         .await;
     assert_eq!(init["protocolVersion"], 2, "{init}");
-    assert!(init["capabilities"]["_meta"].get("ai.lody/goal").is_none());
+    assert_eq!(
+        init["capabilities"]["_meta"]["ai.lody/goal"],
+        json!({
+            "version": 1,
+            "actions": ["set", "pause", "resume", "clear"],
+            "controlActions": ["pause", "clear"],
+            "promptActions": ["set", "pause", "resume", "clear"],
+        })
+    );
+    assert_eq!(
+        init["capabilities"]["_meta"]["ai.lody/fork_at_turn"],
+        json!({"version": 1})
+    );
     assert!(init["capabilities"]["_meta"].get("lody").is_none());
 
     let opened = peer.ok("session/new", json!({"cwd": store.0})).await;
@@ -2288,4 +3175,84 @@ async fn v2_declared_extensions_deliver_current_title_goal_and_usage_across_reco
     server.shutdown();
     server.join().await.unwrap();
     mock_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_unmatched_permission_stays_out_of_history_and_load() {
+    use dim_agent_capabilities::permission::approval::{Approval, PromptRequest};
+    use dim_agent_types::{ApprovalCallData, ApprovalSource};
+
+    let store = super::deletion::Store::new();
+    let server = launch_inner_with_model(
+        Arc::new(MockTools),
+        None,
+        store.config(),
+        dim_app_server::collaboration::install,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let created = native.rpc("session.create", json!({"cwd":store.0})).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let target = json!({"sessionId":id,"branchId":"main"});
+    assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let approval = session.line("main").unwrap().service::<Approval>().unwrap();
+    let prompt = tokio::spawn(async move {
+        approval
+            .prompt(
+                PromptRequest {
+                    source: ApprovalSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "synthetic".into(),
+                        call_id: "invented".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "phantom".into(),
+                        input: Default::default(),
+                    },
+                    reason: "confirm".into(),
+                    risk: None,
+                    env: None,
+                },
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await
+    });
+    let request = native.notice("approval.request").await;
+    assert_eq!(request["params"]["source"]["call_id"], "invented");
+    let mut answer = target.clone();
+    answer["requestId"] = request["params"]["requestId"].clone();
+    answer["decision"] = json!("allow");
+    assert_ok(&native.rpc("approval.respond", answer).await);
+    prompt.await.unwrap().unwrap();
+    let history = native.rpc("session.history", target).await;
+    assert_ok(&history);
+    let events = history["result"]["events"].as_array().unwrap();
+    assert!(
+        events.iter().all(|event| event["type"] != "approval"
+            && !(event["type"] == "step" && event["name"] == "tool-call")),
+        "{events:?}"
+    );
+    let (mut peer, _) = tool_live::mount_gateway(server.unix_path.as_ref().unwrap(), false).await;
+    peer.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    peer.ok(
+        "session/load",
+        json!({"sessionId":id,"cwd":store.0,"mcpServers":[]}),
+    )
+    .await;
+    assert!(
+        peer.updates
+            .iter()
+            .all(|u| u["sessionUpdate"] != "tool_call" && u["sessionUpdate"] != "tool_call_update")
+    );
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
 }

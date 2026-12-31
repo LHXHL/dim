@@ -1121,7 +1121,7 @@ mod tests {
                             name: "confirm".into(),
                             input: Default::default(),
                         },
-                        dim_agent_types::BranchSource::Tool {
+                        dim_agent_types::ApprovalSource::Tool {
                             turn_id: ctx.turn_id,
                             request_id: ctx.request_id,
                             call_id: call.id,

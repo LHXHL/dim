@@ -1,8 +1,14 @@
 use super::deletion::Store;
 use super::*;
+use dim_agent_capabilities::hooks::{
+    CallbackHookEvent, HookCallbackDecision, HookCallbackRegistration, HookCallbackReply,
+    HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot, OnFailure,
+    ReadHookSources,
+};
 use dim_agent_capabilities::host::{
     ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream, ToolConcurrency,
 };
+use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus};
 use dim_agent_types::{
     ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND, TOOL_LIVE_NOTICE_SOURCE, ToolLiveCall,
     ToolLivePhase, ToolLiveSnapshot, ToolLiveWaiting,
@@ -123,6 +129,27 @@ async fn step(client: &mut Client, name: &str) -> Value {
             return notice["params"].clone();
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_omits_tool_live_when_only_tool_methods_are_installed() {
+    let store = Store::new();
+    let mut parts = None;
+    let (server, _) = launch_with(Arc::new(MockTools), store.config(), |builder| {
+        builder
+            .feature(Feature::new("ToolLive"))
+            .exclude_part("ToolLive");
+        parts = Some(builder.parts());
+    })
+    .await;
+    let parts = parts.unwrap();
+    let session = dim_agent_runtime::PartScope::Session;
+    assert!(dim_agent_runtime::has_part(&parts, session, "ToolMethods"));
+    assert!(!dim_agent_runtime::has_part(&parts, session, "ToolLive"));
+    let client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    assert!(!has_feature(&client, TOOL_LIVE_FEATURE));
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,6 +542,21 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             },
         ]
     );
+    let pending_pair = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending_pair);
+    let pair_through = pending_pair["result"]["through"].as_u64().unwrap();
+    assert_eq!(
+        pending_pair["result"]["batches"][0]["calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     assert_ok(
         &client_a
@@ -576,6 +618,13 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
         ]
     );
     assert_eq!(read_live(&mut client_b, &sid, "main").await, last);
+    let pending_after_first = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": pair_through}),
+        )
+        .await;
+    assert_eq!(pending_after_first["result"], pending_pair["result"]);
 
     assert_ok(
         &client_b
@@ -615,6 +664,20 @@ async fn two_questions_two_clients_answer_first_removes_only_first_from_waiting(
             )
             .await,
     );
+    let pending_after_settlement = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": pair_through}),
+        )
+        .await;
+    assert_eq!(pending_after_settlement["result"], pending_pair["result"]);
+    let pending_at_head = client_b
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(pending_at_head["result"]["batches"], json!([]));
 
     server.shutdown();
     server.join().await.unwrap();
@@ -1483,7 +1546,17 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
         "plain client failed: {:?}",
         plain_result.err()
     );
-    let (mut slow, live_snapshots) = live_result.expect("slow live observer must not disconnect");
+    let (mut slow, mut live_snapshots) =
+        live_result.expect("slow live observer must not disconnect");
+    settled("slow observer received the final live snapshot", async {
+        while live_snapshots
+            .last()
+            .is_none_or(|snapshot| snapshot.batch.is_some() || !snapshot.waiting.is_empty())
+        {
+            live_snapshots.push(next_live_notice(&mut slow).await);
+        }
+    })
+    .await;
     for pair in live_snapshots.windows(2) {
         assert!(
             pair[1].revision > pair[0].revision,
@@ -1491,6 +1564,7 @@ async fn slow_live_observer_coalesces_snapshots_without_disconnecting() {
         );
     }
     let settled_live = read_live(&mut slow, &sid, "main").await;
+    assert_eq!(live_snapshots.last(), Some(&settled_live));
     assert!(settled_live.batch.is_none());
     assert!(settled_live.waiting.is_empty());
 
@@ -2132,6 +2206,632 @@ async fn oversized_live_snapshot_is_skipped_without_stalling_subsequent_notices(
 
     drop(another);
     assert_ok(&client.rpc("daemon.ping", json!({})).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct MultiTurnBatchModel {
+    turns: std::sync::Mutex<std::collections::VecDeque<Vec<ToolCall>>>,
+}
+
+impl MultiTurnBatchModel {
+    fn new(turns: Vec<Vec<ToolCall>>) -> Self {
+        Self {
+            turns: std::sync::Mutex::new(turns.into()),
+        }
+    }
+}
+
+impl ModelDriver for MultiTurnBatchModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let user_turn =
+            dim_agent_capabilities::defaults::adapters::EchoModel::last_message(&request)
+                .is_some_and(|message| message.role == dim_agent_types::Role::User);
+        let calls = if user_turn {
+            self.turns.lock().unwrap().pop_front().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: "multi-batch".into(),
+            })];
+            if calls.is_empty() {
+                chunks.push(Ok(ModelChunk::Text("done".into())));
+                chunks.push(Ok(ModelChunk::TextEnd));
+                chunks.push(Ok(ModelChunk::MessageStop {
+                    message_id: "multi-batch".into(),
+                    reason: ModelStopReason::EndTurn,
+                }));
+                return Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream);
+            }
+            for call in calls {
+                chunks.push(Ok(ModelChunk::ToolStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                }));
+                chunks.push(Ok(ModelChunk::ToolUse(call)));
+            }
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id: "multi-batch".into(),
+                reason: ModelStopReason::ToolUse,
+            }));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+struct BlockingExclusiveTool {
+    entered: Notify,
+    release: Notify,
+}
+
+impl ToolDriver for BlockingExclusiveTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut def = dim_agent_capabilities::tool_registry::definition(
+            "slow_exclusive",
+            "Blocking exclusive tool",
+            json!({"type": "object"}),
+        );
+        def.risk = Some("read".into());
+        vec![def]
+    }
+
+    fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+        ToolConcurrency::Exclusive
+    }
+
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(ToolResult::error("cancelled")),
+                _ = self.release.notified() => Ok(ToolResult::text("exclusive output")),
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct LiveHookSources {
+    callbacks: std::sync::Mutex<Vec<HookCallbackRegistration>>,
+}
+
+impl ReadHookSources for LiveHookSources {
+    fn sources(
+        &self,
+        _: &std::path::Path,
+        _: CancellationToken,
+    ) -> HostFuture<'_, HookSourcesSnapshot> {
+        Box::pin(async move {
+            Ok(HookSourcesSnapshot {
+                sources: vec![HookSourceSnapshot {
+                    id: HookSourceId::User,
+                    path: None,
+                    enabled: true,
+                    state: HookSourceState::Missing,
+                    document: None,
+                }],
+            })
+        })
+    }
+
+    fn home(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        self.callbacks.lock().unwrap().clone()
+    }
+}
+
+fn live_question_call(id: &str, text: &str) -> ToolCall {
+    let input = serde_json::from_value(json!({
+        "questions": [{
+            "question": text,
+            "options": [{"label": "Yes"}, {"label": "No"}]
+        }]
+    }))
+    .unwrap();
+    ToolCall {
+        id: id.into(),
+        name: "ask_user".into(),
+        input,
+    }
+}
+
+async fn reconnect_actionable_questions(
+    server: &RunningServer,
+    sid: &str,
+    branch: &str,
+) -> (Client, ToolLiveSnapshot, Vec<(String, String, String)>) {
+    let mut client = Client::new_version_offering(server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let live = read_live(&mut client, sid, branch).await;
+    let pending = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": branch}),
+        )
+        .await;
+    assert_ok(&pending);
+    let waiting: std::collections::HashSet<(&str, &str)> = live
+        .waiting
+        .iter()
+        .map(|item| (item.request_id.as_str(), item.call_id.as_str()))
+        .collect();
+    let mut actionable = Vec::new();
+    for batch in pending["result"]["batches"].as_array().unwrap() {
+        let request_id = batch["requestId"].as_str().unwrap();
+        for call in batch["calls"].as_array().unwrap() {
+            let call_id = call["id"].as_str().unwrap();
+            if waiting.contains(&(request_id, call_id)) {
+                let prompt = call["input"]["questions"][0]["question"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                actionable.push((request_id.to_owned(), call_id.to_owned(), prompt));
+            }
+        }
+    }
+    (client, live, actionable)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_tool_gates_following_question_until_eligible_or_denied_across_reconnect() {
+    let store = Store::new();
+    let hook_home = temp_dir("tool-live-exclusive-hook-home-");
+    let platform = HostPlatform::from_facts(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "test",
+            reason: "test".into(),
+        })
+        .unwrap()
+        .with_home(hook_home.path()),
+    )
+    .unwrap();
+    let hook_sources = Arc::new(LiveHookSources::default());
+    let gate_deny = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_entered = Arc::new(Notify::new());
+    let hook_release = Arc::new(Notify::new());
+    {
+        let gate_deny = gate_deny.clone();
+        let hook_entered = hook_entered.clone();
+        let hook_release = hook_release.clone();
+        hook_sources
+            .callbacks
+            .lock()
+            .unwrap()
+            .push(HookCallbackRegistration {
+                id: 1,
+                plugin: "test-exclusive-question-guard".into(),
+                event: CallbackHookEvent::PreToolUse,
+                matcher: Some("ask_user".into()),
+                timeout_ms: Some(10_000),
+                on_failure: OnFailure::Block,
+                lifetime: CancellationToken::new(),
+                callback: Arc::new(move |_event, _cancelled| {
+                    let gate_deny = gate_deny.clone();
+                    let hook_entered = hook_entered.clone();
+                    let hook_release = hook_release.clone();
+                    Box::pin(async move {
+                        if gate_deny.load(std::sync::atomic::Ordering::SeqCst) {
+                            hook_entered.notify_one();
+                            hook_release.notified().await;
+                            Ok(HookCallbackReply {
+                                decision: Some(HookCallbackDecision::Deny),
+                                reason: Some("blocked by PreToolUse".into()),
+                                ..HookCallbackReply::default()
+                            })
+                        } else {
+                            Ok(HookCallbackReply::default())
+                        }
+                    })
+                }),
+            });
+    }
+
+    let exclusive = Arc::new(BlockingExclusiveTool {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let model = Arc::new(MultiTurnBatchModel::new(vec![
+        vec![
+            ToolCall {
+                id: "ex-1".into(),
+                name: "slow_exclusive".into(),
+                input: Default::default(),
+            },
+            live_question_call("q-eligible", "Ship after write?"),
+        ],
+        vec![
+            ToolCall {
+                id: "ex-2".into(),
+                name: "slow_exclusive".into(),
+                input: Default::default(),
+            },
+            live_question_call("q-denied", "Denied after write?"),
+        ],
+    ]));
+    let sources_for_builder = hook_sources.clone();
+    let server = launch_inner_with_model(
+        exclusive.clone(),
+        Some(model),
+        store.config(),
+        dim_app_server::collaboration::install,
+        move |builder| {
+            builder
+                .process_value(Arc::new(platform))
+                .session_value(Arc::new(HookSources::new(sources_for_builder)));
+            dim_agent_capabilities::hooks::install(builder);
+            dim_agent_questions::install(builder);
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let mut watcher = Client::new_version(&server, false, 4).await;
+    assert_ok(&watcher.rpc("session.attention.watch", json!({})).await);
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "interactive": true,
+                "tools": ["slow_exclusive", "ask_user"],
+                "permissionPolicy": {"allowedTools": ["slow_exclusive", "ask_user"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "turn 1"}),
+            )
+            .await,
+    );
+    settled(
+        "slow_exclusive entered for turn 1",
+        exclusive.entered.notified(),
+    )
+    .await;
+    let asked_1 = step(&mut client, "tool-call").await;
+    let request_1 = asked_1["event"]["data"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut gated_live = read_live(&mut client, &sid, "main").await;
+    while gated_live.batch.is_none() {
+        gated_live = next_live_notice_newer(&mut client, gated_live.revision).await;
+    }
+    assert!(gated_live.waiting.is_empty(), "{gated_live:?}");
+    assert_eq!(
+        gated_live.batch.as_ref().unwrap().calls,
+        vec![
+            ToolLiveCall {
+                call_id: "ex-1".into(),
+                phase: ToolLivePhase::Active,
+            },
+            ToolLiveCall {
+                call_id: "q-eligible".into(),
+                phase: ToolLivePhase::Pending,
+            },
+        ]
+    );
+    assert_eq!(
+        watcher.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        watcher
+            .notices
+            .iter()
+            .all(|n| n["method"] != "session.attention.changed")
+    );
+    let premature = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_1,
+                "callId": "q-eligible",
+                "answers": [{"questionId": "1", "selected": ["Yes"]}]
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&premature), "question_not_pending");
+
+    let pending_1 = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending_1);
+    assert_eq!(pending_1["result"]["batches"].as_array().unwrap().len(), 1);
+    let cut_1 = pending_1["result"]["through"].as_u64().unwrap();
+
+    let (mut reconnected_gated, reconnect_live_1, actionable_1) =
+        reconnect_actionable_questions(&server, &sid, "main").await;
+    assert!(reconnect_live_1.waiting.is_empty());
+    assert!(actionable_1.is_empty());
+
+    exclusive.release.notify_one();
+    let mut eligible_live = gated_live.clone();
+    while eligible_live.waiting.is_empty() {
+        eligible_live = next_live_notice_newer(&mut client, eligible_live.revision).await;
+    }
+    assert_eq!(
+        eligible_live.waiting,
+        vec![ToolLiveWaiting {
+            request_id: request_1.clone(),
+            call_id: "q-eligible".into(),
+        }]
+    );
+    assert_eq!(
+        eligible_live.batch.as_ref().unwrap().calls,
+        vec![
+            ToolLiveCall {
+                call_id: "ex-1".into(),
+                phase: ToolLivePhase::Ended,
+            },
+            ToolLiveCall {
+                call_id: "q-eligible".into(),
+                phase: ToolLivePhase::Pending,
+            },
+        ]
+    );
+    let mut reconnected_notice = reconnect_live_1;
+    while reconnected_notice.waiting.is_empty() {
+        reconnected_notice =
+            next_live_notice_newer(&mut reconnected_gated, reconnected_notice.revision).await;
+    }
+    assert_eq!(reconnected_notice.waiting, eligible_live.waiting);
+    let attention = watcher.notice("session.attention.changed").await;
+    assert_eq!(attention["params"]["pendingQuestionCount"], 1);
+
+    let (mut reconnected_eligible, reconnect_live_2, actionable_2) =
+        reconnect_actionable_questions(&server, &sid, "main").await;
+    assert_eq!(reconnect_live_2.waiting, eligible_live.waiting);
+    assert_eq!(
+        actionable_2,
+        vec![(
+            request_1.clone(),
+            "q-eligible".to_owned(),
+            "Ship after write?".to_owned()
+        )]
+    );
+
+    assert_ok(
+        &reconnected_eligible
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": request_1,
+                    "callId": "q-eligible",
+                    "answers": [{"questionId": "1", "selected": ["Yes"]}]
+                }),
+            )
+            .await,
+    );
+    let mut cleared_1 = eligible_live;
+    while !cleared_1.waiting.is_empty() || cleared_1.batch.is_some() {
+        cleared_1 = next_live_notice_newer(&mut client, cleared_1.revision).await;
+    }
+    let cleared_attention = watcher.notice("session.attention.changed").await;
+    assert_eq!(cleared_attention["params"]["pendingQuestionCount"], 0);
+    let result_1 = step(&mut client, "tool-result").await;
+    let results_1 = result_1["event"]["data"]["results"].as_array().unwrap();
+    assert_eq!(results_1[0]["call_id"], "ex-1");
+    assert_eq!(results_1[1]["call_id"], "q-eligible");
+    assert_eq!(
+        results_1[1]["result"]["content"],
+        "User answered:\n1. Ship after write?\n   -> Yes"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let same_cut_1 = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": cut_1}),
+        )
+        .await;
+    assert_eq!(same_cut_1["result"], pending_1["result"]);
+    assert_eq!(
+        client
+            .rpc(
+                "session.question.pending",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await["result"]["batches"],
+        json!([])
+    );
+    drop(reconnected_gated);
+    drop(reconnected_eligible);
+
+    gate_deny.store(true, std::sync::atomic::Ordering::SeqCst);
+    client.notices.clear();
+    watcher.notices.clear();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "turn 2"}),
+            )
+            .await,
+    );
+    settled(
+        "slow_exclusive entered for turn 2",
+        exclusive.entered.notified(),
+    )
+    .await;
+    settled(
+        "PreToolUse hook entered for turn 2",
+        hook_entered.notified(),
+    )
+    .await;
+    let asked_2 = step(&mut client, "tool-call").await;
+    let request_2 = asked_2["event"]["data"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut turn2_live = read_live(&mut client, &sid, "main").await;
+    while turn2_live.batch.is_none() {
+        turn2_live = next_live_notice_newer(&mut client, turn2_live.revision).await;
+    }
+    assert!(turn2_live.waiting.is_empty());
+    let pending_2 = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending_2);
+    assert_eq!(pending_2["result"]["batches"].as_array().unwrap().len(), 1);
+    let cut_2 = pending_2["result"]["through"].as_u64().unwrap();
+
+    let (reconnected_before_deny, live_before_deny, actionable_before_deny) =
+        reconnect_actionable_questions(&server, &sid, "main").await;
+    assert!(live_before_deny.waiting.is_empty());
+    assert!(actionable_before_deny.is_empty());
+    drop(reconnected_before_deny);
+
+    exclusive.release.notify_one();
+    let mut ex2_ended = turn2_live;
+    while !ex2_ended.batch.as_ref().is_some_and(|batch| {
+        batch
+            .calls
+            .iter()
+            .any(|call| call.call_id == "ex-2" && call.phase == ToolLivePhase::Ended)
+    }) {
+        ex2_ended = next_live_notice_newer(&mut client, ex2_ended.revision).await;
+    }
+    assert!(ex2_ended.waiting.is_empty());
+    assert_eq!(
+        ex2_ended.batch.as_ref().unwrap().calls,
+        vec![
+            ToolLiveCall {
+                call_id: "ex-2".into(),
+                phase: ToolLivePhase::Ended,
+            },
+            ToolLiveCall {
+                call_id: "q-denied".into(),
+                phase: ToolLivePhase::Pending,
+            },
+        ]
+    );
+    let premature_2 = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_2,
+                "callId": "q-denied",
+                "declined": true
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&premature_2), "question_not_pending");
+    let (reconnected_mid_deny, live_mid_deny, actionable_mid_deny) =
+        reconnect_actionable_questions(&server, &sid, "main").await;
+    assert!(live_mid_deny.waiting.is_empty());
+    assert!(actionable_mid_deny.is_empty());
+    drop(reconnected_mid_deny);
+
+    hook_release.notify_one();
+    let mut turn2_done = ex2_ended;
+    while turn2_done.batch.is_some() {
+        turn2_done = next_live_notice_newer(&mut client, turn2_done.revision).await;
+        assert!(turn2_done.waiting.is_empty());
+    }
+    let result_2 = step(&mut client, "tool-result").await;
+    let results_2 = result_2["event"]["data"]["results"].as_array().unwrap();
+    assert_eq!(results_2[0]["call_id"], "ex-2");
+    assert_eq!(results_2[1]["call_id"], "q-denied");
+    assert_eq!(results_2[1]["result"]["isError"], json!(true));
+    assert!(
+        results_2[1]["result"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("blocked by PreToolUse")
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(
+        client
+            .notices
+            .iter()
+            .filter(|n| is_tool_live_notice(n))
+            .all(|n| parse_live_notice(n).waiting.is_empty()),
+        "denied question must never enter live waiting"
+    );
+    assert!(
+        watcher
+            .notices
+            .iter()
+            .all(|n| n["method"] != "session.attention.changed"),
+        "denied question must never emit attention notices"
+    );
+    let same_cut_2 = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": cut_2}),
+        )
+        .await;
+    assert_eq!(same_cut_2["result"], pending_2["result"]);
+    assert_eq!(
+        client
+            .rpc(
+                "session.question.pending",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await["result"]["batches"],
+        json!([])
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 }

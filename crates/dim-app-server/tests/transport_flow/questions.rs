@@ -1,7 +1,20 @@
 use super::deletion::Store;
 use super::*;
-use dim_agent_capabilities::host::{ModelChunk, ModelConnection, ModelDriver, ModelStream};
-use dim_agent_types::{MessageContent, MessagePart, ModelRequest, ToolContent};
+use dim_agent_capabilities::{
+    hooks::{
+        CallbackHookEvent, HookCallbackDecision, HookCallbackRegistration, HookCallbackReply,
+        HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot,
+        OnFailure, ReadHookSources,
+    },
+    host::{ModelChunk, ModelConnection, ModelDriver, ModelStream},
+    host_platform::{HostFacts, HostPlatform, ShellStatus},
+    permission::{AdviceReply, Permission},
+};
+use dim_agent_types::{
+    MessageContent, MessagePart, ModelRequest, TOOL_LIVE_FEATURE, TOOL_LIVE_NOTICE_KIND,
+    TOOL_LIVE_NOTICE_SOURCE, ToolContent, ToolLiveSnapshot,
+};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 
 const ASK: &str = r#"tool:ask_user {"questions":[{"header":"Database","question":"Which database?","options":[{"label":"PostgreSQL","description":"managed"},{"label":"SQLite"}]}]}"#;
 
@@ -677,7 +690,7 @@ async fn child_questions_replay_and_settle_on_the_original_batch() {
     let mut mobile = Client::new_version(&server, false, 4).await;
     let attach = json!({"sessionId":sid});
     assert_ok(&mobile.rpc("session.attach", attach.clone()).await);
-    let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.structuredContent.answers[0].selected[0];"#;
+    let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.content;"#;
     submit(
         &mut desktop,
         sid,
@@ -739,6 +752,534 @@ async fn child_questions_replay_and_settle_on_the_original_batch() {
         .await;
     assert_eq!(pending["result"]["batches"], json!([]));
     assert_ok(&desktop.rpc("session.idle", pending_params.clone()).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declined_question_with_custom_reason_and_is_error_through_rpc() {
+    let store = Store::new();
+    let server = launch_questions(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client, true).await;
+
+    submit(&mut client, &sid, ASK).await;
+    let asked = step(&mut client, "tool-call").await;
+    let call_id = asked["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request_id = request(&asked);
+    waiting(&mut client, &sid, &request_id, &call_id).await;
+
+    for invalid in [
+        json!({
+            "sessionId": sid, "branchId": "main", "requestId": request_id, "callId": call_id,
+            "answers": [{"questionId": "1", "selected": ["SQLite"]}],
+            "reason": "host note"
+        }),
+        json!({
+            "sessionId": sid, "branchId": "main", "requestId": request_id, "callId": call_id,
+            "answers": [{"questionId": "1", "selected": ["SQLite"]}],
+            "isError": true
+        }),
+        json!({
+            "sessionId": sid, "branchId": "main", "requestId": request_id, "callId": call_id,
+            "declined": true, "reason": "   "
+        }),
+        json!({
+            "sessionId": sid, "branchId": "main", "requestId": request_id, "callId": call_id,
+            "declined": true, "reason": "a".repeat(4097)
+        }),
+    ] {
+        let reply = client.rpc("session.question.respond", invalid).await;
+        assert_eq!(app_error(&reply), "invalid_params", "{reply}");
+    }
+
+    let reason = "Prompt timed out after 30s on host channel.";
+    let reply = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true,
+                "reason": reason,
+                "isError": true
+            }),
+        )
+        .await;
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    let settled = step(&mut client, "tool-result").await;
+    assert_eq!(
+        settled["event"]["data"]["results"][0]["result"],
+        json!({
+            "content": reason,
+            "isError": true,
+            "structuredContent": {"answers": [], "declined": true, "reason": reason}
+        })
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    submit(&mut client, &sid, ASK).await;
+    let asked = step(&mut client, "tool-call").await;
+    let call_id = asked["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request_id = request(&asked);
+    waiting(&mut client, &sid, &request_id, &call_id).await;
+
+    let non_error_reason = "Skipped by host policy; use SQLite.";
+    let reply = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true,
+                "reason": non_error_reason,
+                "isError": false
+            }),
+        )
+        .await;
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    let settled = step(&mut client, "tool-result").await;
+    assert_eq!(
+        settled["event"]["data"]["results"][0]["result"],
+        json!({
+            "content": non_error_reason,
+            "structuredContent": {"answers": [], "declined": true, "reason": non_error_reason}
+        })
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[derive(Default)]
+struct QuestionHookSources {
+    callbacks: std::sync::Mutex<Vec<HookCallbackRegistration>>,
+}
+
+impl ReadHookSources for QuestionHookSources {
+    fn sources(
+        &self,
+        _: &std::path::Path,
+        _: CancellationToken,
+    ) -> HostFuture<'_, HookSourcesSnapshot> {
+        Box::pin(async move {
+            Ok(HookSourcesSnapshot {
+                sources: vec![HookSourceSnapshot {
+                    id: HookSourceId::User,
+                    path: None,
+                    enabled: true,
+                    state: HookSourceState::Missing,
+                    document: None,
+                }],
+            })
+        })
+    }
+
+    fn home(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn callbacks(&self) -> Vec<HookCallbackRegistration> {
+        self.callbacks.lock().unwrap().clone()
+    }
+}
+
+struct QuestionAdvisorGate {
+    deny: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+struct QuestionAdvisorPlugin {
+    permission: Key<Permission>,
+    gate: Arc<QuestionAdvisorGate>,
+}
+
+impl DynPlugin for QuestionAdvisorPlugin {
+    fn name(&self) -> &str {
+        "test.app-server-questions-advisor"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.permission.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let permission = ctx.require_at(&self.permission)?;
+            let gate = self.gate.clone();
+            permission.advise(ctx, "test-question-advisor".into(), move |request| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    if request.call.name == "ask_user"
+                        && gate.deny.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                        return Ok(AdviceReply::Deny {
+                            reason: "denied by permission.advise".into(),
+                        });
+                    }
+                    Ok(AdviceReply::None)
+                })
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denied_ask_user_by_pre_tool_use_and_permission_advise_emits_no_pending_or_live_notices() {
+    let store = Store::new();
+    let hook_sources = Arc::new(QuestionHookSources::default());
+    let hook_deny = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hook_entered = Arc::new(tokio::sync::Notify::new());
+    let hook_release = Arc::new(tokio::sync::Notify::new());
+    {
+        let hook_deny = hook_deny.clone();
+        let hook_entered = hook_entered.clone();
+        let hook_release = hook_release.clone();
+        hook_sources
+            .callbacks
+            .lock()
+            .unwrap()
+            .push(HookCallbackRegistration {
+                id: 1,
+                plugin: "test-guard".into(),
+                event: CallbackHookEvent::PreToolUse,
+                matcher: Some("ask_user".into()),
+                timeout_ms: Some(10_000),
+                on_failure: OnFailure::Block,
+                lifetime: CancellationToken::new(),
+                callback: Arc::new(move |_event, _cancelled| {
+                    let hook_deny = hook_deny.clone();
+                    let hook_entered = hook_entered.clone();
+                    let hook_release = hook_release.clone();
+                    Box::pin(async move {
+                        if hook_deny.load(std::sync::atomic::Ordering::SeqCst) {
+                            hook_entered.notify_one();
+                            hook_release.notified().await;
+                            Ok(HookCallbackReply {
+                                decision: Some(HookCallbackDecision::Deny),
+                                reason: Some("blocked by PreToolUse".into()),
+                                ..HookCallbackReply::default()
+                            })
+                        } else {
+                            Ok(HookCallbackReply::default())
+                        }
+                    })
+                }),
+            });
+    }
+    let advisor_gate = Arc::new(QuestionAdvisorGate {
+        deny: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let hook_home = private_temp_dir("dim-question-hook-home-");
+    let platform = HostPlatform::from_facts(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "test",
+            reason: "test".into(),
+        })
+        .unwrap()
+        .with_home(hook_home.path()),
+    )
+    .unwrap();
+    let sources_for_builder = hook_sources.clone();
+    let advisor_for_builder = advisor_gate.clone();
+    let server = launch_with(Arc::new(MockTools), store.config(), move |builder| {
+        builder
+            .process_value(Arc::new(platform))
+            .session_value(Arc::new(HookSources::new(sources_for_builder)));
+        dim_agent_capabilities::hooks::install(builder);
+        dim_agent_questions::install(builder);
+        builder.require_feature(Feature::new("test.app-server-questions-advisor").branch(
+            "test.app-server-questions-advisor",
+            move |names| {
+                Ok(Box::new(QuestionAdvisorPlugin {
+                    permission: names.key()?,
+                    gate: advisor_for_builder.clone(),
+                }))
+            },
+        ));
+    })
+    .await
+    .0;
+
+    let mut client = Client::new_version_offering(&server, false, 4, &[TOOL_LIVE_FEATURE]).await;
+    let sid = session(&mut client, true).await;
+    let mut watcher = Client::new_version(&server, false, 4).await;
+    assert_ok(&watcher.rpc("session.attention.watch", json!({})).await);
+
+    let is_live_notice = |notice: &Value| {
+        notice["method"] == "session.notice"
+            && notice["params"]["source"] == TOOL_LIVE_NOTICE_SOURCE
+            && notice["params"]["kind"] == TOOL_LIVE_NOTICE_KIND
+    };
+
+    submit(&mut client, &sid, ASK).await;
+    tokio::time::timeout(Duration::from_secs(10), hook_entered.notified())
+        .await
+        .expect("PreToolUse entered");
+    let asked = step(&mut client, "tool-call").await;
+    let request_id = request(&asked);
+    let call_id = asked["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let premature = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&premature), "question_not_pending");
+    let pending_before = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending_before);
+    assert_eq!(
+        pending_before["result"]["batches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let pre_cut = pending_before["result"]["through"].as_u64().unwrap();
+    let live = client
+        .rpc(
+            TOOL_LIVE_FEATURE,
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&live);
+    let snap: ToolLiveSnapshot = serde_json::from_value(live["result"].clone()).unwrap();
+    assert!(snap.waiting.is_empty());
+    assert_eq!(
+        watcher.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+
+    hook_release.notify_one();
+    let settled = step(&mut client, "tool-result").await;
+    assert_eq!(
+        settled["event"]["data"]["results"][0]["result"]["isError"],
+        json!(true)
+    );
+    assert!(
+        settled["event"]["data"]["results"][0]["result"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("blocked by PreToolUse")
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let pending_same_cut = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": pre_cut}),
+        )
+        .await;
+    assert_eq!(pending_same_cut["result"], pending_before["result"]);
+    let pending_live_head = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(pending_live_head["result"]["batches"], json!([]));
+    assert!(client.notices.iter().all(|n| !is_live_notice(n)));
+    assert!(
+        watcher
+            .notices
+            .iter()
+            .all(|n| n["method"] != "session.attention.changed")
+    );
+
+    hook_deny.store(false, std::sync::atomic::Ordering::SeqCst);
+    advisor_gate
+        .deny
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    submit(&mut client, &sid, ASK).await;
+    tokio::time::timeout(Duration::from_secs(10), advisor_gate.entered.notified())
+        .await
+        .expect("permission.advise entered");
+    let asked = step(&mut client, "tool-call").await;
+    let request_id = request(&asked);
+    let call_id = asked["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let premature = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "callId": call_id,
+                "declined": true
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&premature), "question_not_pending");
+    let pending_before = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending_before);
+    assert_eq!(
+        pending_before["result"]["batches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let advise_cut = pending_before["result"]["through"].as_u64().unwrap();
+    let live = client
+        .rpc(
+            TOOL_LIVE_FEATURE,
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&live);
+    let snap: ToolLiveSnapshot = serde_json::from_value(live["result"].clone()).unwrap();
+    assert!(snap.waiting.is_empty());
+
+    advisor_gate.release.notify_one();
+    let settled = step(&mut client, "tool-result").await;
+    assert_eq!(
+        settled["event"]["data"]["results"][0]["result"]["isError"],
+        json!(true)
+    );
+    assert!(
+        settled["event"]["data"]["results"][0]["result"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("denied by permission.advise")
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let pending_same_cut = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main", "through": advise_cut}),
+        )
+        .await;
+    assert_eq!(pending_same_cut["result"], pending_before["result"]);
+    let pending_live_head = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(pending_live_head["result"]["batches"], json!([]));
+    assert!(client.notices.iter().all(|n| !is_live_notice(n)));
+    assert!(
+        watcher
+            .notices
+            .iter()
+            .all(|n| n["method"] != "session.attention.changed")
+    );
+
+    advisor_gate
+        .deny
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    submit(&mut client, &sid, ASK).await;
+    let attention = watcher.notice("session.attention.changed").await;
+    assert_eq!(attention["params"]["pendingQuestionCount"], 1);
+    let live = client
+        .rpc(
+            TOOL_LIVE_FEATURE,
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&live);
+    let snap: ToolLiveSnapshot = serde_json::from_value(live["result"].clone()).unwrap();
+    assert_eq!(snap.waiting.len(), 1);
+    let pending = client
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending);
+    assert_eq!(pending["result"]["batches"].as_array().unwrap().len(), 1);
+
+    let reply = client
+        .rpc(
+            "session.question.respond",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": snap.waiting[0].request_id,
+                "callId": snap.waiting[0].call_id,
+                "declined": true,
+                "reason": "Answered out of band."
+            }),
+        )
+        .await;
+    assert_ok(&reply);
+    let cleared = watcher.notice("session.attention.changed").await;
+    assert_eq!(cleared["params"]["pendingQuestionCount"], 0);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 }

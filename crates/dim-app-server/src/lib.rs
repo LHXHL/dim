@@ -103,6 +103,7 @@ pub struct ServerConfig {
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
     pub mcp_disable_local_stdio: bool,
+    pub mcp_max_inline_text_bytes: usize,
     pub code_mode: Option<dim_codemode::CodeModeConfig>,
     pub peer_id: Option<String>,
     pub expose_env: Option<String>,
@@ -116,6 +117,8 @@ pub struct ServerConfig {
     pub publication_hold: Option<Arc<PublicationHold>>,
     #[cfg(feature = "testing")]
     pub assembly_probe: Option<Arc<AssemblyProbe>>,
+    #[cfg(feature = "testing")]
+    pub submission_probe: Option<Arc<SubmissionProbe>>,
     #[cfg(feature = "testing")]
     pub write_failure: Option<std::io::ErrorKind>,
     #[cfg(feature = "testing")]
@@ -165,6 +168,7 @@ impl Default for ServerConfig {
             plugin_files: None,
             plugin_tools: true,
             mcp_disable_local_stdio: false,
+            mcp_max_inline_text_bytes: mcp::DEFAULT_MAX_INLINE_TEXT_BYTES,
             code_mode: None,
             peer_id: None,
             expose_env: None,
@@ -178,6 +182,8 @@ impl Default for ServerConfig {
             publication_hold: None,
             #[cfg(feature = "testing")]
             assembly_probe: None,
+            #[cfg(feature = "testing")]
+            submission_probe: None,
             #[cfg(feature = "testing")]
             write_failure: None,
             #[cfg(feature = "testing")]
@@ -261,6 +267,15 @@ pub struct WorktreeCreationHold {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
     pub abandon: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Default)]
+pub struct SubmissionProbe {
+    pub hold_search: std::sync::atomic::AtomicBool,
+    pub searching: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+    pub matched: tokio::sync::Notify,
 }
 
 #[cfg(feature = "testing")]
@@ -860,6 +875,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if config.idle_unload_after.is_zero() {
         return Err(ServerError::Configuration(
             "the idle unload grace period must be positive".into(),
+        ));
+    }
+    if config.mcp_max_inline_text_bytes == 0 {
+        return Err(ServerError::Configuration(
+            "mcp_max_inline_text_bytes must be positive".into(),
         ));
     }
     if let Some(code_mode) = &config.code_mode {
@@ -1635,13 +1655,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             },
         )?);
         let mcp_platform_home = platform_home.clone();
+        let mcp_max_inline_text_bytes = config.mcp_max_inline_text_bytes;
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
                     mcp::McpPlugin::new(names, home_root)?
-                        .with_platform_home(mcp_platform_home.clone()),
+                        .with_platform_home(mcp_platform_home.clone())
+                        .with_max_inline_text_bytes(mcp_max_inline_text_bytes),
                 ))
             },
         )?);
@@ -2078,13 +2100,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let rows: Vec<_> = parts.runtimes().map(|foreign| foreign.row).collect();
         (sessions, snapshots, rows)
     });
+    let binary_sessions = (sessions.is_none() && plugins.is_some())
+        .then(|| plugin_manager::session_typescript::BinarySessionResolver::new(builder.catalog()));
     let mut resolver = rutis_loader::Chain::new()
         .with(builtins)
         .with_shared(go_resolver);
+    if sessions.is_some() {
+        resolver = resolver.with(plugin_manager::session_typescript::IsolatedNodeResolver);
+    }
+    if plugins.is_some() {
+        resolver = resolver.with(plugin_manager::session_typescript::BinaryPluginResolver);
+    }
     if let Some((_, snapshots, _)) = &sessions {
-        resolver = resolver
-            .with(plugin_manager::session_typescript::IsolatedNodeResolver)
-            .with_shared(snapshots.clone());
+        resolver = resolver.with_shared(snapshots.clone());
+    } else if let Some(binary_sessions) = &binary_sessions {
+        resolver = resolver.with(binary_sessions.clone());
     }
     let plugin = rutis_loader::LoaderPlugin::new(
         resolver,
@@ -2096,6 +2126,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let loader = plugin.handle();
     if let Some((sessions, _, _)) = &sessions {
         sessions.attach(&loader);
+    } else if let Some(binary_sessions) = &binary_sessions {
+        binary_sessions.attach(&loader);
     }
     let loader_view = root.plugin(plugin);
     let go_runtimes_view = root.plugin(go_runtimes);

@@ -140,7 +140,7 @@ fn minimal_turn_with_tool_and_approval() -> Vec<AgentEvent> {
             12,
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: "apr-1".into(),
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "turn-1".into(),
                     request_id: "req-1".into(),
                     call_id: "call-1".into(),
@@ -584,7 +584,7 @@ fn broken_tool_integrity_and_open_execution_are_rejected() {
             1,
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: "a1".into(),
-                source: BranchSource::Host {
+                source: ApprovalSource::Host {
                     operation_id: "op-1".into(),
                 },
                 call: ApprovalCallData {
@@ -2829,7 +2829,7 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
             Some("outer-1"),
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: "ap-inner-1".into(),
-                source: BranchSource::Tool {
+                source: ApprovalSource::Tool {
                     turn_id: "t1".into(),
                     request_id: "r1".into(),
                     call_id: "inner-1".into(),

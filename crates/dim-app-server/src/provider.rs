@@ -1596,6 +1596,8 @@ pub struct ProviderService {
     adoptions: Mutex<HashMap<AdoptionKey, AdoptionWaiter>>,
     startup: Mutex<startup::StartupBindings>,
     #[cfg(feature = "testing")]
+    pub(crate) route_configured_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
+    #[cfg(feature = "testing")]
     before_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
     #[cfg(feature = "testing")]
     after_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
@@ -1801,7 +1803,7 @@ impl SqliteStorage {
                 [&scope], |row| row.get(0),
             ).optional().map_err(storage)?;
             if version != expected_version {
-                return Ok(None);
+                return Ok(Err(version));
             }
             let version = version.unwrap_or(0).checked_add(1)
                 .ok_or_else(|| storage("selection version overflow"))?;
@@ -1811,12 +1813,22 @@ impl SqliteStorage {
                 params![scope, version, target.provider_id, target.model_id],
             ).map_err(storage)?;
             tx.commit().map_err(storage)?;
-            Ok(Some(ProviderSelection {
+            Ok(Ok(ProviderSelection {
                 provider_id: target.provider_id,
                 model_id: target.model_id,
                 version,
             }))
-        }).await?.ok_or_else(|| ProviderError::Conflict("Selection version changed".into()))
+        }).await?.map_err(|current| {
+            ProviderError::Conflict(match (expected_version, current) {
+                (None, Some(version)) => format!(
+                    "Missing expectedVersion. The current selection version is {version}."
+                ),
+                (Some(expected), Some(version)) => format!(
+                    "Received expectedVersion {expected}. The current selection version is {version}."
+                ),
+                (_, None) => "No selection exists in this scope. Omit expectedVersion to create one.".into(),
+            })
+        })
     }
 }
 
@@ -4342,6 +4354,8 @@ impl DynPlugin for ProviderPlugin {
                     adoptions: Mutex::new(HashMap::new()),
                     startup: Mutex::new(startup::StartupBindings::default()),
                     #[cfg(feature = "testing")]
+                    route_configured_hold: Mutex::new(None),
+                    #[cfg(feature = "testing")]
                     before_retain_hold: Mutex::new(None),
                     #[cfg(feature = "testing")]
                     after_retain_hold: Mutex::new(None),
@@ -4468,6 +4482,12 @@ pub mod testing {
     pub struct StartupRetainHold {
         pub entered: tokio::sync::Notify,
         pub release: tokio::sync::Notify,
+    }
+
+    pub fn hold_after_route_configuration(provider: &ProviderService) -> Arc<StartupRetainHold> {
+        let hold = Arc::new(StartupRetainHold::default());
+        *provider.route_configured_hold.lock().unwrap() = Some(hold.clone());
+        hold
     }
 
     pub fn hold_before_startup_retain(provider: &ProviderService) -> Arc<StartupRetainHold> {

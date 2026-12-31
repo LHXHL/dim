@@ -36,7 +36,13 @@ pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const OUTPUT_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(any(test, feature = "testing"))]
-static READ_GAPS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+enum ReadGap {
+    Unlink(PathBuf),
+    WaitForCancellation(tokio::sync::oneshot::Sender<()>),
+}
+
+#[cfg(any(test, feature = "testing"))]
+static READ_GAPS: Mutex<Vec<(String, ReadGap)>> = Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "testing"))]
 pub struct ReadGapGuard {
@@ -51,11 +57,26 @@ impl ReadGapGuard {
         READ_GAPS
             .lock()
             .unwrap()
-            .push((file_id.clone(), directory.clone()));
+            .push((file_id.clone(), ReadGap::Unlink(directory.clone())));
         Self {
             file_id,
             drop_path: Some(directory),
         }
+    }
+
+    pub fn hold_until_cancelled(file_id: &str) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        READ_GAPS
+            .lock()
+            .unwrap()
+            .push((file_id.to_owned(), ReadGap::WaitForCancellation(entered)));
+        (
+            Self {
+                file_id: file_id.to_owned(),
+                drop_path: None,
+            },
+            ready,
+        )
     }
 }
 
@@ -73,11 +94,23 @@ impl Drop for ReadGapGuard {
 }
 
 #[cfg(any(test, feature = "testing"))]
-fn read_gap_fire(file_id: &str) {
-    let mut gaps = READ_GAPS.lock().unwrap();
-    if let Some(position) = gaps.iter().position(|(id, _)| id == file_id) {
-        let (_, path) = gaps.remove(position);
-        let _ = std::fs::remove_dir_all(path);
+async fn read_gap_fire(file_id: &str, cancel: &CancellationToken) {
+    let gap = {
+        let mut gaps = READ_GAPS.lock().unwrap();
+        let Some(position) = gaps.iter().position(|(id, _)| id == file_id) else {
+            return;
+        };
+        gaps.remove(position).1
+    };
+    match gap {
+        ReadGap::Unlink(path) => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        ReadGap::WaitForCancellation(entered) => {
+            if entered.send(()).is_ok() {
+                cancel.cancelled().await;
+            }
+        }
     }
 }
 
@@ -966,7 +999,7 @@ impl SessionFilesService for Files {
                 .await
                 .map_err(blob_error)?;
             #[cfg(any(test, feature = "testing"))]
-            read_gap_fire(&file_id);
+            read_gap_fire(&file_id, &cancel).await;
             let range = self
                 .run_blob(
                     &cancel,

@@ -18,6 +18,7 @@ pub(crate) struct Declarations {
     pub(crate) model_capabilities: bool,
     pub(crate) rate_limits: bool,
     pub(crate) goal: bool,
+    pub(crate) fork_at_turn: bool,
     pub(crate) usage: bool,
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
@@ -40,6 +41,7 @@ impl Declarations {
             model_capabilities: declared,
             rate_limits: declared,
             goal: declared,
+            fork_at_turn: declared,
             usage: declared && version("usage").is_none_or(|v| v == 1),
             subagents: version("subagentEvents") == Some(&json!(1)),
             elicitation: version("elicitation") == Some(&json!(1))
@@ -85,6 +87,7 @@ impl Declarations {
             ),
             rate_limits: feature(crate::protocol::RATE_LIMITS, "rateLimits", true),
             goal: feature(crate::protocol::GOAL, "goal", true),
+            fork_at_turn: feature(crate::protocol::FORK_AT_TURN, "forkAtTurn", true),
             usage: feature(crate::protocol::USAGE_V2, "usage", true),
             subagents: false,
             elicitation: feature(crate::protocol::ELICITATION_NAME, "elicitation", false),
@@ -135,12 +138,96 @@ impl ActionName {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Action {
     version: u32,
     pub action: ActionName,
     pub objective: Option<String>,
+}
+
+fn parse_goal_control(value: &Value) -> Result<Action, Error> {
+    let control: Action =
+        serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+    if control.version != 1
+        || match control.action {
+            ActionName::Set => control
+                .objective
+                .as_ref()
+                .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
+            _ => value.get("objective").is_some(),
+        }
+    {
+        return Err(Error::invalid_params());
+    }
+    Ok(control)
+}
+
+fn extension_field<'a>(meta: Option<&'a v2::Meta>, top: &str, legacy: &str) -> Option<&'a Value> {
+    let meta = meta?;
+    let key = format!("{}{top}", crate::protocol::LODY_PREFIX);
+    match meta.get(&key) {
+        Some(value) => Some(value),
+        None => meta
+            .get(crate::protocol::LODY)
+            .and_then(Value::as_object)
+            .and_then(|lody| lody.get(legacy)),
+    }
+}
+
+pub(crate) fn goal_control_v2(
+    meta: Option<&v2::Meta>,
+    declared: bool,
+    supported: bool,
+) -> Result<Option<Action>, Error> {
+    if !declared {
+        return Ok(None);
+    }
+    let Some(value) = extension_field(meta, crate::protocol::GOAL_CONTROL, "goalControl") else {
+        return Ok(None);
+    };
+    if !supported {
+        return Err(unsupported("goalControl"));
+    }
+    if !value.is_object() {
+        return Err(Error::invalid_params());
+    }
+    parse_goal_control(value).map(Some)
+}
+
+fn parse_fork_turn(value: &Value) -> Result<Option<String>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Anchor {
+        version: u32,
+        turn_id: Option<String>,
+    }
+    let anchor: Anchor =
+        serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
+    if anchor.version != 1 || anchor.turn_id.as_ref().is_some_and(String::is_empty) {
+        return Err(Error::invalid_params());
+    }
+    Ok(anchor.turn_id)
+}
+
+pub(crate) fn fork_turn_v2(
+    meta: Option<&v2::Meta>,
+    declared: bool,
+) -> Result<Option<String>, Error> {
+    if !declared {
+        return Ok(None);
+    }
+    match extension_field(meta, crate::protocol::FORK_AT_TURN, "forkAtTurn") {
+        Some(value) if value.is_object() => parse_fork_turn(value),
+        Some(_) => Err(Error::invalid_params()),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn turn_meta_v2(turn: &str) -> acp::Meta {
+    let mut meta = crate::protocol::named([(crate::protocol::TURN_ID, json!(turn))]);
+    meta.insert(crate::protocol::LODY.to_owned(), json!({"turnId": turn}));
+    meta
 }
 
 pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Controls, Error> {
@@ -158,20 +245,7 @@ pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Contr
         if !goals || method != "session/prompt" {
             return Err(unsupported("goalControl"));
         }
-        let control: Action =
-            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
-        if control.version != 1
-            || match control.action {
-                ActionName::Set => control
-                    .objective
-                    .as_ref()
-                    .is_none_or(|text| text.trim().is_empty() || text.chars().count() > 4000),
-                _ => value.get("objective").is_some(),
-            }
-        {
-            return Err(Error::invalid_params());
-        }
-        controls.goal = Some(control);
+        controls.goal = Some(parse_goal_control(value)?);
     }
     if let Some(value) = meta.get("sessionConfig") {
         #[derive(Deserialize)]
@@ -244,21 +318,11 @@ pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Contr
         };
     }
     if let Some(value) = meta.get("forkAtTurn") {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Anchor {
-            version: u32,
-            turn_id: Option<String>,
-        }
-        let anchor: Anchor =
-            serde_json::from_value(value.clone()).map_err(|_| Error::invalid_params())?;
-        if anchor.version != 1 || anchor.turn_id.as_ref().is_some_and(String::is_empty) {
-            return Err(Error::invalid_params());
-        }
+        let turn_id = parse_fork_turn(value)?;
         if method != "session/fork" {
             return Err(unsupported("forkAtTurn"));
         }
-        controls.fork_turn = anchor.turn_id;
+        controls.fork_turn = turn_id;
     }
     Ok(controls)
 }
@@ -388,17 +452,35 @@ pub(crate) fn model_capabilities_v2(
     })
 }
 
+fn goal_capability() -> Value {
+    let actions = ["set", "pause", "resume", "clear"];
+    json!({
+        "version": 1,
+        "actions": actions,
+        "controlActions": ["pause", "clear"],
+        "promptActions": actions
+    })
+}
+
 pub(crate) fn capabilities_v2(
+    fork: bool,
     declarations: &Declarations,
     session_title: bool,
     rate_limits: bool,
+    goals: bool,
 ) -> Option<acp::Meta> {
     let mut entries = Vec::new();
+    if goals {
+        entries.push((crate::protocol::GOAL, goal_capability()));
+    }
     if declarations.session_title && session_title {
         entries.push((crate::protocol::SESSION_TITLE, json!({"version":1})));
     }
     if declarations.usage {
         entries.push((crate::protocol::USAGE_V2, json!({"version":1})));
+    }
+    if declarations.fork_at_turn && fork {
+        entries.push((crate::protocol::FORK_AT_TURN, json!({"version":1})));
     }
     if declarations.rate_limits && rate_limits {
         entries.push((
@@ -424,10 +506,7 @@ pub(crate) fn capabilities(
         value["usage"] = json!({"version":1});
     }
     if goals {
-        let actions = ["set", "pause", "resume", "clear"];
-        value[crate::protocol::GOAL] = json!({
-            "version":1, "actions":actions, "controlActions":["pause","clear"], "promptActions":actions
-        });
+        value[crate::protocol::GOAL] = goal_capability();
     }
     if session_title {
         value["sessionTitle"] = json!({"version":1});

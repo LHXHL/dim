@@ -28,7 +28,7 @@ pub(crate) use timeline::{
     append_batch, fork_branch_timeline, fork_timeline, insert_root, save_snapshot,
 };
 
-pub const FORMAT: i32 = 14;
+pub const FORMAT: i32 = 15;
 
 const ADD_SESSION_ARCHIVE: &str = "ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS archived_at_ms BIGINT CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0);";
 
@@ -87,7 +87,8 @@ async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
         let version = row.try_get(0).map_err(db_error)?;
         if !matches!(version, 1..=FORMAT) {
             return Err(AgentError::Storage(format!(
-                "unsupported PostgreSQL Session store format v{version}; supported formats are 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 and 13 (upgraded on open) and {FORMAT}"
+                "unsupported PostgreSQL Session store format v{version}; supported formats are 1 through {} (upgraded on open) and {FORMAT}",
+                FORMAT - 1
             )));
         }
         return Ok(Some((version, row.try_get(1).map_err(db_error)?)));
@@ -320,7 +321,7 @@ impl PostgresStorage {
                     .await
                     .map_err(db_error)?;
             }
-            if matches!(version, Some(1..=13)) {
+            if version.is_some_and(|v| v < FORMAT) {
                 tx.execute(
                     "UPDATE dim_store_format SET version=$1 WHERE singleton",
                     &[&FORMAT],

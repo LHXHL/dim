@@ -14,7 +14,7 @@
 
 An event-driven Timeline connects what an agent senses to what it does next. The runtime is built entirely from plugins. A plugin written in Rust, TypeScript or Python can give the agent a new way to act and the vocabulary to understand when to use it.
 
-In the Rust alpha, you can ask Dim to write a TypeScript tool for itself in a session with permission to do so. Once the plugin loads, Dim can call the tool on its next model request, edit the implementation and reload it in the same session. [Plugin authoring inside Dim](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md)
+In the Rust alpha, you can ask Dim to write a TypeScript tool for itself in a session with permission to do so. Once the plugin loads, Dim can call the tool on its next model request, edit the implementation and reload it in the same session. [Build on Dim (DEVELOPERS.md)](DEVELOPERS.md) · [Plugin authoring skill](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md)
 
 ## Install
 
@@ -89,6 +89,10 @@ An ACP client can also start a source-built binary with an explicit home and mod
   --home /absolute/path/to/isolated-home \
   --model-config /absolute/path/to/model.json
 ```
+
+`dimcode acp` defaults to ACP v1. To try the ACP v2 preview, set the client’s launch command to `dimcode acp --protocol auto` and reconnect. Clients requesting v1 still get v1. The version stays fixed for the connection. To return to v1 only, remove `--protocol auto` and reconnect.
+
+With v2, you can send another message while a turn runs. If your client saved a v1 model name without its provider, new v2 sessions use the default model. Select the model again to save the provider-qualified name.
 
 ## API-key setup
 
@@ -168,7 +172,7 @@ Dim’s original source is licensed under [MIT](LICENSE). The distribution retai
 | Component | Use and attribution |
 | --- | --- |
 | rutis | Plugin loading, named services and cross-language bindings. [Plugin model decisions](docs/decisions/plugin-model-and-routing.md) |
-| Aimux | Model protocol implementations, taken from crates.io as `aimux-core`, `aimux-provider`, `aimux-provider-utils` and `aimux-providers`, distributed under MIT. [Upstream](https://github.com/arcships/aimux) |
+| Aimux | Model protocol implementations, taken from crates.io as `aimux-core`, `aimux-devtools`, `aimux-provider`, `aimux-provider-utils` and `aimux-providers`, distributed under MIT. [Upstream](https://github.com/arcships/aimux) |
 | grok-build and Ratatui | The native terminal uses components from xAI’s grok-build, including its Ratatui-derived inline terminal. The distribution carries the Apache-2.0 license and upstream attributions under `licenses/grok-build/`. [Source and revision](vendor/grok-build/SOURCE.md) · [Notices](vendor/grok-build/NOTICE) |
 | Rust, Web and plugin dependencies | Native archives include `licenses/RUST-THIRD-PARTY-NOTICES.txt`, which covers the Rust dependency licenses, aimux among them. The Web workspace ships `THIRD-PARTY-NOTICES.txt`, including the SIL Open Font License for Geist and Geist Mono. Bundled TypeScript plugins retain their npm license files. [Full inventory](NOTICE) |
 

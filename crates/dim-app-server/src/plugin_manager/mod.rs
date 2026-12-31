@@ -436,11 +436,7 @@ impl Manager {
             && missing_instance_names(self.state.catalog.get().expect("set at startup"), code)
                 .is_empty()
         {
-            let row = if code.isolated {
-                crate::plugin_manager::session_typescript::isolated_node_row(&name)
-            } else {
-                row_id(&name)
-            };
+            let row = dedicated_runtime_row(&name, code).unwrap_or_else(|| row_id(&name));
             if let Err(error) = self.loader.reload(&row).await {
                 tracing::warn!(%row, %error, "plugin overwrite reload refused");
             }
@@ -800,21 +796,38 @@ impl Manager {
                     name,
                     own_id(name, used.as_ref().expect("in use")).expect("not a built-in"),
                     &dir,
+                    &manifest.name,
                     code,
                 );
-                let same = current.as_ref().is_some_and(|entry| {
-                    entry.options["name"] == json!(module)
-                        && entry.options.get("inject").cloned().unwrap_or(json!([]))
-                            == json!(code.inject)
-                        && entry.options.get("config")
-                            == Some(&self.state.config_of(name, &code.config))
-                });
+                let expected_runtime_row = runtime_row_value(name, &dir, code);
+                let runtime_same = match &expected_runtime_row {
+                    Some(expected) => self
+                        .loader
+                        .get(expected["id"].as_str().expect("runtime row id"))
+                        .is_some_and(|entry| {
+                            entry.options["name"] == expected["name"]
+                                && entry.options.get("config") == expected.get("config")
+                        }),
+                    None => true,
+                };
+                let same = runtime_same
+                    && current.as_ref().is_some_and(|entry| {
+                        entry.options["name"] == json!(module)
+                            && entry.options.get("inject").cloned().unwrap_or(json!([]))
+                                == json!(code.inject)
+                            && entry.options.get("provides").cloned().unwrap_or(json!({}))
+                                == Value::Object(code.provides.clone())
+                            && entry.options.get("config")
+                                == Some(&self.state.config_of(name, &code.config))
+                    });
                 if same {
-                    if code.isolated {
-                        let iso =
-                            crate::plugin_manager::session_typescript::isolated_node_row(name);
-                        if let Err(error) = self.loader.reload(&iso).await {
-                            tracing::warn!(%iso, %error, "isolated plugin runtime reload refused");
+                    if let Some(runtime_row) = dedicated_runtime_row(name, code) {
+                        if let Err(error) = self.loader.reload(&runtime_row).await {
+                            tracing::warn!(
+                                %runtime_row,
+                                %error,
+                                "dedicated plugin runtime reload refused"
+                            );
                         }
                     } else if let Err(error) = self.loader.reload(&row).await {
                         tracing::warn!(%row, %error, "plugin reload refused");
@@ -1206,12 +1219,18 @@ impl Manager {
             .await;
         if let Some(code) = &manifest.code {
             if request_runtime && let Some(runtimes) = self.ctx.get_at(&self.runtimes) {
-                let runtime = if is_python(code) {
-                    crate::plugin_manager::runtime_manager::Kind::Python
-                } else {
-                    crate::plugin_manager::runtime_manager::Kind::Node
+                let runtime = match code.runtime {
+                    record::CodeRuntime::Python => {
+                        Some(crate::plugin_manager::runtime_manager::Kind::Python)
+                    }
+                    record::CodeRuntime::Node => {
+                        Some(crate::plugin_manager::runtime_manager::Kind::Node)
+                    }
+                    record::CodeRuntime::Binary => None,
                 };
-                if let Err(error) = runtimes.install(runtime) {
+                if let Some(runtime) = runtime
+                    && let Err(error) = runtimes.install(runtime)
+                {
                     tracing::warn!(%error, "the runtime configuration did not read");
                 }
             }
@@ -1248,28 +1267,30 @@ impl Manager {
     fn code_status(&self, name: &str, code: &record::Code) -> Value {
         let row = row_id(name);
         let status = self.status(&row);
-        if !code.isolated || status["status"] == "running" {
+        let Some(runtime_row) = dedicated_runtime_row(name, code) else {
+            return status;
+        };
+        if status["status"] == "running" {
             return status;
         }
-        let iso = crate::plugin_manager::session_typescript::isolated_node_row(name);
         if let Some(runtime) = self
             .ctx
-            .get_at(&crate::plugin_manager::session_typescript::RuntimeStatus::key(&iso))
+            .get_at(&crate::plugin_manager::session_typescript::RuntimeStatus::key(&runtime_row))
             && let crate::plugin_manager::session_typescript::RuntimeState::Down(why) =
                 runtime.state()
         {
             return json!({"status": "failed", "error": why});
         }
-        if let Some(iso_entry) = self.loader.get(&iso)
+        if let Some(runtime_entry) = self.loader.get(&runtime_row)
             && !matches!(
-                iso_entry.status,
+                runtime_entry.status,
                 EntryStatus::Running(rutis::host::Snapshot {
                     state: rutis::host::FiberState::Active,
                     ..
                 })
             )
         {
-            return status_value(&self.loader, &iso_entry);
+            return status_value(&self.loader, &runtime_entry);
         }
         status
     }

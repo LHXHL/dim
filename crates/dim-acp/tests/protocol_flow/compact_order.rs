@@ -17,7 +17,7 @@ impl Withdrawal {
         c.event("main", compact_command(9));
         c.event("main", compacting(10));
         h.unkeyed(4, "held").await;
-        c.queued("held", 11).await;
+        let held = c.queued("held", 11).await;
         c.event(
             "main",
             json!({"id":"edited","sequence":12,"create_at":1,"type":"input","name":"message",
@@ -26,8 +26,11 @@ impl Withdrawal {
         c.event("main", replaced("held", "edited", 13));
         h.barrier(&mut c, 5).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        assert_eq!(withdraw["params"]["inputId"], "edited");
+        let withdraw = c.stop_submission().await;
+        assert_eq!(
+            withdraw["params"]["submissionId"],
+            held["data"]["submission_id"]
+        );
         c.event("main", terminal("edited", 15, "deleted"));
         h.barrier(&mut c, 6).await;
         Self {
@@ -53,8 +56,7 @@ impl Withdrawal {
     }
 
     async fn release(&mut self) {
-        self.c
-            .ok(&self.withdraw, json!({"status":"deleted","sequence":15}));
+        self.c.ok(&self.withdraw, withdrawn(15));
         assert_eq!(self.h.answer(4).await["error"]["code"], -32800);
     }
 
@@ -255,7 +257,7 @@ async fn disconnect_during_compaction_withdrawal_preserves_a_pending_cancel() {
     c.queued("held", 10).await;
     h.barrier(&mut c, 5).await;
     h.cancel().await;
-    c.call("session.input.withdraw").await;
+    c.stop_submission().await;
     c.frames.send(json!("fixture")).unwrap();
     c.call("session.attach").await;
     assert_eq!(h.state("idle").await["stopReason"], "cancelled");
@@ -314,7 +316,7 @@ async fn failed_close_or_cancel_on_another_branch_preserves_the_command_result()
             f.c.reject(&request, "busy");
             assert_eq!(f.h.answer(20).await["error"]["code"], -32001);
         } else {
-            let retry = redirect_during_compaction(&mut f.h, &mut f.c).await;
+            let retry = reload_during_compaction(&mut f.h, &mut f.c).await;
             f.c.reject(&retry, "input_blocked");
             assert!(f.h.answer(4).await["error"].is_object());
             f.h.cancel().await;
@@ -385,7 +387,7 @@ async fn a_late_summary_does_not_block_named_stops_or_another_branch() {
     c.ok(&stop, json!({"stopped":false}));
     c.event("main", turn("earlier", 10, Some("done")));
     h.state("idle").await;
-    let retry = redirect_during_compaction(&mut h, &mut c).await;
+    let retry = reload_during_compaction(&mut h, &mut c).await;
     c.reject(&retry, "input_blocked");
     assert!(h.answer(4).await["error"].is_object());
     c.event("other", compacting(11));
@@ -449,8 +451,8 @@ async fn a_released_input_expires_the_compaction_stop_before_turn_start() {
         let held = c.queued("held", 11).await;
         h.barrier(&mut c, 4).await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        c.ok(&withdraw, json!({"status":"notHeld"}));
+        let withdraw = c.stop_submission().await;
+        c.ok(&withdraw, stop_none());
         let lookup = c.call("session.input_lookup").await;
         if notice_first {
             c.event("main", compacted(12, 10, "completed"));
@@ -489,7 +491,7 @@ async fn a_fresh_cancel_after_release_can_stop_the_branch_before_the_turn_appear
     let held = c.queued("held", 10).await;
     h.barrier(&mut c, 5).await;
     h.cancel().await;
-    let withdraw = c.call("session.input.withdraw").await;
+    let withdraw = c.stop_submission().await;
     c.event("main", compacting(11));
     c.event("main", compacted(12, 11, "completed"));
     c.event("main", compacting(14));
@@ -498,7 +500,7 @@ async fn a_fresh_cancel_after_release_can_stop_the_branch_before_the_turn_appear
     h.barrier(&mut c, 7).await;
     c.ok(&compact, json!({"status":"completed","sequence":12}));
     h.barrier(&mut c, 8).await;
-    c.ok(&withdraw, json!({"status":"notHeld"}));
+    c.ok(&withdraw, stop_none());
     c.answer("session.input_lookup", accepted("main", held, "released"))
         .await;
     assert_eq!(h.answer(4).await["result"]["messageId"], "held");
@@ -529,13 +531,16 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         c.event("main", compacting(10));
         h.state("running").await;
         h.unkeyed(3, "held").await;
-        c.queued("held", 11).await;
+        let held = c.queued("held", 11).await;
         h.barrier(&mut c, 4).await;
         h.prompt(5, "shared").await;
         let lookup = c.call("session.input_lookup").await;
         h.cancel().await;
-        let withdraw = c.call("session.input.withdraw").await;
-        assert_eq!(withdraw["params"]["inputId"], "held");
+        let withdraw = c.stop_submission().await;
+        assert_eq!(
+            withdraw["params"]["submissionId"],
+            held["data"]["submission_id"]
+        );
         let message = input(&lookup, "shared-msg", sequence);
         if sequence == 12 {
             c.event("main", message.clone());
@@ -545,7 +550,7 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         assert_eq!(reply["id"], 5, "{reply}");
         assert_eq!(reply["result"]["messageId"], "shared-msg");
         assert!(collect_stops(&mut h, &mut c, 6).await.is_empty());
-        c.ok(&withdraw, json!({"status":"deleted","sequence":13}));
+        c.ok(&withdraw, withdrawn(13));
         assert_eq!(h.answer(3).await["error"]["code"], -32800);
         let stops = collect_stops(&mut h, &mut c, 8).await;
         assert_eq!(
@@ -556,5 +561,53 @@ async fn a_released_key_expires_only_older_compaction_stops() {
         c.event("main", compacted(14, 10, "completed"));
         h.state("idle").await;
         h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn ownership_disconnect_does_not_resend_an_unscoped_compaction_stop() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(9));
+    h.state("running").await;
+    h.cancel().await;
+    let first = c.call("session.stop").await;
+    assert_eq!(
+        first["params"],
+        json!({"sessionId":"session","branchId":"main"})
+    );
+    c.frames.send(json!("fixture")).unwrap();
+    c.attach("main").await;
+    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    assert!(collect_stops(&mut h, &mut c, 3).await.is_empty());
+    h.cancel().await;
+    assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);
+    h.finish().await;
+}
+#[tokio::test]
+async fn ownership_shared_close_preserves_an_earlier_stop_only_for_the_same_compaction() {
+    for successor in [false, true] {
+        let mut f = Withdrawal::begin().await;
+        f.h.request(20, "session/close", json!({"sessionId":"session"}))
+            .await;
+        f.h.barrier(&mut f.c, 21).await;
+        if successor {
+            f.end();
+            f.c.event("main", turn("other", 17, None));
+            f.h.barrier(&mut f.c, 22).await;
+        }
+        f.release().await;
+        if !successor {
+            let stop = f.c.call("session.stop").await;
+            assert_eq!(
+                stop["params"],
+                json!({"sessionId":"session","branchId":"main"})
+            );
+            f.c.ok(&stop, json!({}));
+        }
+        f.c.directory("main").await;
+        f.c.clients(2).await;
+        assert_eq!(f.c.next_method().await, "session.detach");
+        assert!(f.h.answer(20).await["result"].is_object());
+        f.h.finish().await;
     }
 }

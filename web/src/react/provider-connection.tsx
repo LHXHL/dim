@@ -176,6 +176,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
       {(!provider || provider.source === "custom") && <Label className="grid w-full gap-1">{text("Provider name", "供应商名称")}
         <Input fullWidth required value={draft.name} onChange={(event) => edit({ name: event.target.value })} />
       </Label>}
+      {!provider && <p>{text("Dim automatically generates the required provider ID (a canonical lowercase UUID).", "Dim 会自动生成供应商 ID，格式必须为规范的小写 UUID。")}</p>}
       {!managed && <Label className="grid w-full gap-1">{text("API URL", "API URL")}
         <Input fullWidth type="url" required value={draft.baseUrl} onChange={(event) => edit({ baseUrl: event.target.value })} />
       </Label>}

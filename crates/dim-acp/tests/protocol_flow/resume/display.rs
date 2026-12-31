@@ -438,6 +438,7 @@ async fn live_tools_and_replay_fold_identically_across_branches() {
         if branch == "child" {
             c.event("main", changed("child", 18));
             c.switched("child").await;
+            reload_warning(&mut h).await;
         }
         for event in &events {
             c.event(branch, event.clone());
@@ -806,6 +807,7 @@ async fn switching_away_follows_only_previously_visible_calls() {
     c.event("main", changed("child", 11));
     c.switched("child").await;
     assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    reload_warning(&mut h).await;
     c.event(
         "main",
         step(
@@ -879,6 +881,7 @@ async fn switching_branches_keeps_both_images_during_the_second_read() {
     assert_eq!(pending["params"]["fileId"], "two");
     c.event("main", changed("child", 10));
     c.switched("child").await;
+    reload_warning(&mut h).await;
     c.event("child", turn("next", 9, None));
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
     c.ok(&pending, json!({"eof":false,"data":"BAUG"}));
@@ -1088,6 +1091,7 @@ async fn command_on_previous_branch() -> (Harness, Controls, Value) {
     c.event("main", changed("child", 11));
     c.switched("child").await;
     assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    reload_warning(&mut h).await;
     (h, c, id)
 }
 
@@ -1236,6 +1240,7 @@ async fn child_replay_keeps_the_parent_command_live_until_exit() {
         assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
         c.event("main", changed("child", 15));
         c.switched("child").await;
+        reload_warning(&mut h).await;
         c.event("child", turn("next", 9, None));
         let running = update(&mut h, "state_update").await;
         assert_eq!(running["state"], "running");
@@ -1333,6 +1338,7 @@ async fn overflow_during_switch_does_not_cancel_an_already_finished_tool() {
     expect_built(&mut h, &id).await;
     assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    reload_warning(&mut h).await;
     close_externally(&c);
     assert_eq!(
         update(&mut h, "state_update").await["stopReason"],
@@ -1388,6 +1394,7 @@ async fn switching_waits_for_the_command_result_after_detachment() {
     c.ok(&read, json!({"branchId":"child","through":0,"turn":null}));
     c.directory("child").await;
     assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    reload_warning(&mut h).await;
     c.event("child", turn("next", 9, None));
     assert_eq!(update(&mut h, "state_update").await["state"], "running");
     h.finish().await;
@@ -1977,6 +1984,7 @@ async fn file_changes_follow_open_calls_across_resume_and_branch_switches() {
     c.event("main", changed("child", 11));
     c.switched("child").await;
     assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+    reload_warning(&mut h).await;
     let mut result = delayed_result();
     result["sequence"] = json!(12);
     result["data"]["results"][0]["result"]["structuredContent"] = json!({

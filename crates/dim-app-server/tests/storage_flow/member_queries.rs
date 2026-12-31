@@ -172,7 +172,7 @@ fn origin(family: usize, sequence: u64, other_group: bool) -> EventKind {
         }),
         4 => EventKind::ApprovalRequest(ApprovalRequestData {
             approval_id: format!("approval-{sequence}"),
-            source: BranchSource::Host {
+            source: ApprovalSource::Host {
                 operation_id: "approval".into(),
             },
             call: ApprovalCallData {

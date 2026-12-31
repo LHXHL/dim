@@ -312,6 +312,9 @@ const NODE_ROW: &str = "session-node";
 const PYTHON_ROW: &str = "py";
 const ISOLATED_NODE_PREFIX: &str = "isolated-node:";
 const ISOLATED_ROW_PREFIX: &str = "iso-node-";
+const BINARY_PLUGIN_PREFIX: &str = "binary-plugin:";
+const BINARY_ROW_PREFIX: &str = "bin-";
+const HOST_RUTIS_RESOLVER_IMPORT: &str = r#"data:text/javascript,import{createRequire,registerHooks}from"node:module";import{join}from"node:path";import{pathToFileURL}from"node:url";const req=createRequire(pathToFileURL(join(process.cwd(),"package.json")));registerHooks({resolve(s,c,n){try{return n(s,c)}catch(e){if((e?.code==="ERR_MODULE_NOT_FOUND"||e?.code==="MODULE_NOT_FOUND")&&(s==="@arcships/rutis"||s.startsWith("@arcships/rutis/")))return{url:pathToFileURL(req.resolve(s)).href,shortCircuit:true};throw e}}});"#;
 
 const GREETING_TIMEOUT: Duration = Duration::from_secs(30);
 const ISOLATED_CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -322,7 +325,7 @@ const ISOLATED_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-pub(crate) fn isolated_node_row(name: &str) -> String {
+fn prefixed_runtime_row(prefix: &str, name: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
     for ch in name.chars() {
@@ -337,7 +340,7 @@ pub(crate) fn isolated_node_row(name: &str) -> String {
     }
     let slug = slug.trim_end_matches('-');
     if !slug.is_empty() && slug == name {
-        return format!("{ISOLATED_ROW_PREFIX}{slug}");
+        return format!("{prefix}{slug}");
     }
     let digest = Sha256::digest(name.as_bytes());
     let suffix = format!(
@@ -345,14 +348,26 @@ pub(crate) fn isolated_node_row(name: &str) -> String {
         digest[0], digest[1], digest[2], digest[3]
     );
     if slug.is_empty() {
-        format!("{ISOLATED_ROW_PREFIX}{suffix}")
+        format!("{prefix}{suffix}")
     } else {
-        format!("{ISOLATED_ROW_PREFIX}{slug}-{suffix}")
+        format!("{prefix}{slug}-{suffix}")
     }
+}
+
+pub(crate) fn isolated_node_row(name: &str) -> String {
+    prefixed_runtime_row(ISOLATED_ROW_PREFIX, name)
 }
 
 pub(crate) fn isolated_node_module(row: &str) -> String {
     format!("{ISOLATED_NODE_PREFIX}{row}")
+}
+
+pub(crate) fn binary_plugin_row(name: &str) -> String {
+    prefixed_runtime_row(BINARY_ROW_PREFIX, name)
+}
+
+pub(crate) fn binary_plugin_module(row: &str) -> String {
+    format!("{BINARY_PLUGIN_PREFIX}{row}")
 }
 
 pub(crate) struct IsolatedNodeResolver;
@@ -399,20 +414,155 @@ impl PluginFactory<Value> for IsolatedNodeFactory {
     }
 
     fn build(&self, _config: &Value) -> std::result::Result<Box<dyn DynPlugin>, Error> {
-        Ok(Box::new(IsolatedRuntimeConnection::new(self.row.clone())))
+        Ok(Box::new(IsolatedRuntimeConnection::from_service(
+            self.row.clone(),
+            Key::dynamic("nodeRuntime"),
+        )))
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinaryRuntimeConfig {
+    entry: PathBuf,
+    dir: PathBuf,
+}
+
+impl BinaryRuntimeConfig {
+    fn parse(config: &Value) -> std::result::Result<Self, Error> {
+        let parsed: Self = serde_json::from_value(config.clone()).map_err(|error| {
+            Error::msg(format!("invalid binary plugin runtime config: {error}"))
+        })?;
+        if !parsed.entry.is_absolute() || !parsed.dir.is_absolute() {
+            return Err(Error::msg(
+                "binary plugin runtime entry and dir must be absolute paths",
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+pub(crate) struct BinaryPluginResolver;
+
+impl Resolver for BinaryPluginResolver {
+    fn resolve<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Arc<Resolved>, LoaderError>> {
+        Box::pin(async move {
+            let Some(row) = name.strip_prefix(BINARY_PLUGIN_PREFIX) else {
+                return Err(LoaderError::NotFound {
+                    name: name.to_owned(),
+                });
+            };
+            if !row.starts_with(BINARY_ROW_PREFIX) || PeerId::new(row).is_err() {
+                return Err(LoaderError::Resolve {
+                    name: name.to_owned(),
+                    message: format!("invalid binary plugin runtime row {row:?}"),
+                });
+            }
+            Ok(Arc::new(Resolved::new(Arc::new(BinaryPluginFactory {
+                row: row.to_owned(),
+            }))))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BinarySessionResolver {
+    sessions: SessionResolver,
+}
+
+impl BinarySessionResolver {
+    pub(crate) fn new(catalog: &ServiceCatalog) -> Self {
+        Self {
+            sessions: SessionResolver::new(catalog),
+        }
+    }
+
+    pub(crate) fn attach(&self, loader: &rutis_loader::Loader) {
+        self.sessions.attach(loader);
+    }
+}
+
+impl Resolver for BinarySessionResolver {
+    fn resolve<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Arc<Resolved>, LoaderError>> {
+        Box::pin(async move {
+            let matches_binary_row = name.split_once(':').is_some_and(|(row, plugin)| {
+                row.starts_with(BINARY_ROW_PREFIX) && !plugin.is_empty()
+            });
+            if !matches_binary_row {
+                return Err(LoaderError::NotFound {
+                    name: name.to_owned(),
+                });
+            }
+            self.sessions.resolve(name).await
+        })
+    }
+}
+
+struct BinaryPluginFactory {
+    row: String,
+}
+
+impl PluginFactory<Value> for BinaryPluginFactory {
+    fn name(&self) -> &str {
+        &self.row
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        Vec::new()
+    }
+
+    fn validate_config(&self, config: &Value) -> std::result::Result<(), Error> {
+        BinaryRuntimeConfig::parse(config).map(|_| ())
+    }
+
+    fn build(&self, config: &Value) -> std::result::Result<Box<dyn DynPlugin>, Error> {
+        let cfg = BinaryRuntimeConfig::parse(config)?;
+        let launcher = Launcher::new(&cfg.entry)
+            .cwd(&cfg.dir)
+            .inherit_fd()
+            .stdin(Stdio::Null)
+            .stdout(Stdio::Null)
+            .stderr(log_lines_owned(self.row.clone()));
+        let command = Arc::new(LaunchCommand {
+            launcher,
+            anchor: cfg.dir,
+            status: Arc::new(RuntimeStatus::new()),
+        });
+        Ok(Box::new(IsolatedRuntimeConnection::direct(
+            self.row.clone(),
+            command,
+        )))
+    }
+}
+
+enum IsolatedLaunch {
+    Service(Key<LaunchCommand>),
+    Direct(Arc<LaunchCommand>),
 }
 
 struct IsolatedRuntimeConnection {
     row: String,
-    command: Key<LaunchCommand>,
+    source: IsolatedLaunch,
 }
 
 impl IsolatedRuntimeConnection {
-    fn new(row: String) -> Self {
+    fn from_service(row: String, command: Key<LaunchCommand>) -> Self {
         Self {
             row,
-            command: Key::dynamic("nodeRuntime"),
+            source: IsolatedLaunch::Service(command),
+        }
+    }
+
+    fn direct(row: String, command: Arc<LaunchCommand>) -> Self {
+        Self {
+            row,
+            source: IsolatedLaunch::Direct(command),
         }
     }
 }
@@ -515,11 +665,17 @@ impl DynPlugin for IsolatedRuntimeConnection {
         &self.row
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.command.erase()]
+        match &self.source {
+            IsolatedLaunch::Service(command) => vec![command.erase()],
+            IsolatedLaunch::Direct(_) => Vec::new(),
+        }
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, std::result::Result<Effect, Error>> {
         Box::pin(async move {
-            let command = ctx.require_at(&self.command)?;
+            let command = match &self.source {
+                IsolatedLaunch::Service(command) => ctx.require_at(command)?,
+                IsolatedLaunch::Direct(command) => command.clone(),
+            };
             let status = Arc::new(RuntimeStatus::new());
             status.set(RuntimeState::Starting);
             ctx.provide_at(RuntimeStatus::key(&self.row), status.clone())?;
@@ -710,6 +866,8 @@ impl ForeignRuntime {
             "nodeRuntime",
             Launcher::new(interpreter)
                 .arg("--import")
+                .arg(HOST_RUTIS_RESOLVER_IMPORT)
+                .arg("--import")
                 .arg("tsx")
                 .arg(js_runtime.join("src/runner.mjs"))
                 .cwd(js_runtime),
@@ -743,8 +901,13 @@ impl ForeignRuntime {
 }
 
 fn log_lines(runtime: &'static str) -> Stdio {
+    log_lines_owned(runtime.to_owned())
+}
+
+fn log_lines_owned(runtime: String) -> Stdio {
     Stdio::Pipe(Arc::new(move || {
         let (reader, writer) = std::io::pipe()?;
+        let runtime = runtime.clone();
         std::thread::Builder::new()
             .name(format!("{runtime} stderr"))
             .spawn(move || {
@@ -752,7 +915,7 @@ fn log_lines(runtime: &'static str) -> Stdio {
                 let mut line = Vec::new();
                 while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
                     let text = String::from_utf8_lossy(&line);
-                    tracing::warn!(runtime, "{}", text.trim_end());
+                    tracing::warn!(%runtime, "{}", text.trim_end());
                     line.clear();
                 }
             })?;

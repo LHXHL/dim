@@ -140,6 +140,8 @@ export type CreateParams = {
   appendSystemPrompt?: string
   projectInstructions?: InstructionMode
   userInstructions?: InstructionMode
+  environmentContext?: InstructionMode
+  inputGuide?: InstructionMode
   tools?: string[]
   skills?: string[]
   permissionPolicy?: PermissionPolicy
@@ -317,6 +319,8 @@ export type BranchSourceWire =
   | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
   | { kind: "host"; operation_id: string }
   | { kind: "user"; operation_id: string }
+
+export type ApprovalSourceWire = BranchSourceWire | { kind: "turn"; turn_id: string }
 
 export type SessionGrant = {
   path: string
@@ -652,7 +656,7 @@ export type WireApprovalRequest = {
   sessionId: string
   branchId: string
   requestId: string
-  source: BranchSourceWire
+  source: ApprovalSourceWire
   call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
   env?: string

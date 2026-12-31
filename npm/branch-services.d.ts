@@ -1895,15 +1895,16 @@ export type Decision =
 
 export type DecisionError = { cancelled: { reason: string } } | "closed"
 
-export type BranchSource =
+export type ApprovalSource =
   | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
+  | { kind: "turn"; turn_id: string }
   | { kind: "host"; operation_id: string }
   | { kind: "user"; operation_id: string }
 
 export type AdmitDecisionRequest = {
   call: ApprovalCallData
   risk?: string | null
-  source: BranchSource
+  source: ApprovalSource
 }
 
 export type DecisionReply = {
@@ -1912,7 +1913,7 @@ export type DecisionReply = {
 }
 
 export type AdviceRequest = {
-  source: BranchSource
+  source: ApprovalSource
   call: ApprovalCallData
   risk?: string | null
   decision: Decision
@@ -1940,7 +1941,7 @@ export interface Permission {
 
 export type ApprovalRequestData = {
   approval_id: string
-  source: BranchSource
+  source: ApprovalSource
   call: ApprovalCallData
   reason: string
   env?: string | null
@@ -1974,7 +1975,7 @@ export type DecideError =
 
 export type AdmitRequest = {
   call: ApprovalCallData
-  source: BranchSource
+  source: ApprovalSource
   risk?: string | null
   env?: string | null
 }
@@ -1983,7 +1984,7 @@ export type AdmitError = { denied: { reason: string } } | { cancelled: { reason:
 
 export type PromptRequest = {
   call: ApprovalCallData
-  source: BranchSource
+  source: ApprovalSource
   reason: string
   risk?: string | null
   env?: string | null
@@ -2356,6 +2357,11 @@ export interface SkillsBranch {
   /** @throws {SkillsFaceErrorThrown} */
   list(): Promise<SkillSummary[]>
 }
+
+export type BranchSource =
+  | { kind: "tool"; turn_id: string; request_id: string; call_id: string }
+  | { kind: "host"; operation_id: string }
+  | { kind: "user"; operation_id: string }
 
 export type TimelineInfo = {
   id: string
@@ -2753,6 +2759,7 @@ export type QuestionAnswer = {
 export type AskQuestionsReply = {
   answers?: QuestionAnswer[] | null
   declined?: boolean
+  isError?: boolean | null
   resultText: string
 }
 
@@ -4424,6 +4431,7 @@ export interface EventHub {
 export type GoalLineFailure =
   | { InvalidInput: string }
   | { NoGoal: string }
+  | { RunNotActive: string }
   | { InUse: string }
   | { Closed: string }
   | { UnknownBranch: string }
@@ -4442,12 +4450,21 @@ export type GoalLineFailure =
   | { Framework: { message: string; plugin?: GoalLineFailure | null } }
   | { Multiple: GoalLineFailure[] }
 
+export type GoalRun =
+  | { status: "active" }
+  | { status: "stopped"; turnId?: string | null }
+  | { status: "unknown" }
+
+export type GoalRunRead = {
+  run?: GoalRun | null
+} & import('./plugin.js').GoalRead
+
 export type Judge = "model" | "evaluator"
 
 export type Change2 =
   | { op: "set"; objective: string; judge: Judge }
   | { op: "edit"; objective: string }
-  | { op: "pause" }
+  | { op: "pause"; run?: number | bigint | null }
   | { op: "resume" }
   | { op: "clear" }
   | { op: "report"; completed: boolean; summary: string }
@@ -4455,6 +4472,8 @@ export type Change2 =
 export interface GoalLine {
   /** @throws {GoalLineFailureThrown} */
   read(): Promise<import('./plugin.js').GoalRead>
+  /** @throws {GoalLineFailureThrown} */
+  readRun(sequence: number | bigint): Promise<GoalRunRead>
   /** @throws {GoalLineFailureThrown} */
   change(change: Change2): Promise<number | bigint>
 }
@@ -4770,7 +4789,7 @@ export type ExternalAgentErrorThrown = RustError<"ExternalAgentError", "not_inst
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
 /** What a method returning `Err(GoalLineFailure)` throws. */
-export type GoalLineFailureThrown = RustError<"GoalLineFailure", "InvalidInput" | "NoGoal" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", GoalLineFailure>
+export type GoalLineFailureThrown = RustError<"GoalLineFailure", "InvalidInput" | "NoGoal" | "RunNotActive" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", GoalLineFailure>
 
 /** What a method returning `Err(GuideEntryError)` throws. */
 export type GuideEntryErrorThrown = RustError<"GuideEntryError", "invalid_entry" | "duplicate_marker" | "too_large" | "closed", GuideEntryError>

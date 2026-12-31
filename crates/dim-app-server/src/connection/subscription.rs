@@ -12,8 +12,8 @@ use dim_agent_capabilities::permission::approval::ApprovalToolMetas;
 use dim_agent_capabilities::prompt::state::PromptSnapshot;
 use dim_agent_runtime::BranchStatus;
 use dim_agent_types::{
-    APPROVAL_GRANT_FEATURE, APPROVAL_TOOL_FEATURE, AgentEvent, ApprovalToolMeta, EventKind,
-    ROOT_BRANCH_ID,
+    APPROVAL_GRANT_FEATURE, APPROVAL_TOOL_FEATURE, APPROVAL_TURN_FEATURE, AgentEvent,
+    ApprovalSource, EventKind, ROOT_BRANCH_ID,
 };
 use futures_util::{StreamExt, future::BoxFuture as Pending, stream::FuturesUnordered};
 use rutis::Disposer;
@@ -603,39 +603,10 @@ impl Forward {
                             && names_identity(&event.kind))
                         .then(|| mcp_identity::live(&self.session, branch_id))
                         .flatten();
-                        let approval = (version >= 3
-                            && (connection.offers(APPROVAL_TOOL_FEATURE)
-                                || connection.offers(APPROVAL_GRANT_FEATURE)))
-                        .then(|| match &event.kind {
-                            EventKind::ApprovalRequest(data) => self
-                                .session
-                                .line(branch_id)
-                                .ok()
-                                .and_then(|owner| owner.get::<ApprovalToolMetas>())
-                                .and_then(|metas| metas.get(&data.approval_id).cloned()),
-                            _ => None,
-                        })
-                        .flatten();
-                        let approval_tool = (version >= 3
-                            && connection.offers(APPROVAL_TOOL_FEATURE))
-                        .then(|| {
-                            approval
-                                .as_ref()
-                                .map(|identity| identity.for_reader(&connection.id))
-                        })
-                        .flatten();
-                        let approval_grant = (version >= 3
-                            && connection.offers(APPROVAL_GRANT_FEATURE))
-                        .then(|| {
-                            approval
-                                .as_ref()
-                                .and_then(|identity| identity.grant.clone())
-                        })
-                        .flatten();
                         project(
-                            version,
+                            &connection,
                             self.display,
-                            &self.session_id,
+                            &self.session,
                             branch_id,
                             event.clone(),
                             Projection {
@@ -655,8 +626,6 @@ impl Forward {
                                     }
                                     _ => None,
                                 },
-                                approval_tool,
-                                approval_grant,
                             },
                         )
                     };
@@ -722,13 +691,11 @@ struct Projection {
     thread_ref: bool,
     replace: bool,
     replaced_by: Option<String>,
-    approval_tool: Option<ApprovalToolMeta>,
-    approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 }
 fn project(
-    version: u32,
+    connection: &Connection,
     display: bool,
-    session_id: &str,
+    session: &Session,
     branch_id: &str,
     event: Arc<AgentEvent>,
     projection: Projection,
@@ -741,9 +708,9 @@ fn project(
         thread_ref,
         replace,
         replaced_by,
-        approval_tool,
-        approval_grant,
     } = projection;
+    let version = connection.protocol_version();
+    let session_id = session.id();
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
             session_id: session_id.to_owned(),
@@ -753,13 +720,11 @@ fn project(
     }
     match &event.kind {
         EventKind::ApprovalRequest(data) => Some(approval_request(
-            version,
-            session_id,
+            connection,
+            session,
             branch_id.to_owned(),
             data.clone(),
             identities.as_ref(),
-            approval_tool,
-            approval_grant,
         )),
         EventKind::ApprovalCancelled(data) if version == 1 => {
             Some(Notification::ApprovalCancelled(ApprovalCancelled {
@@ -811,14 +776,14 @@ fn project(
 }
 
 fn approval_request(
-    version: u32,
-    session_id: &str,
+    connection: &Connection,
+    session: &Session,
     branch_id: String,
     request: dim_agent_types::ApprovalRequestData,
     identities: Option<&Arc<ToolIdentities>>,
-    approval_tool: Option<ApprovalToolMeta>,
-    approval_grant: Option<dim_agent_types::grant::SessionGrant>,
 ) -> Notification {
+    let version = connection.protocol_version();
+    let session_id = session.id();
     if version == 1 {
         Notification::ApprovalRequest(ApprovalRequest {
             session_id: session_id.to_owned(),
@@ -835,11 +800,34 @@ fn approval_request(
         } else {
             None
         };
+        let tool = version >= 3 && connection.offers(APPROVAL_TOOL_FEATURE);
+        let grant = version >= 3 && connection.offers(APPROVAL_GRANT_FEATURE);
+        let identity = if tool || grant {
+            session
+                .line(&branch_id)
+                .ok()
+                .and_then(|owner| owner.get::<ApprovalToolMetas>())
+                .and_then(|metas| metas.get(&request.approval_id).cloned())
+        } else {
+            None
+        };
+        let source = match request.source {
+            ApprovalSource::Turn { turn_id }
+                if version < 3 || !connection.offers(APPROVAL_TURN_FEATURE) =>
+            {
+                ApprovalSource::Tool {
+                    turn_id,
+                    request_id: request.approval_id.clone(),
+                    call_id: request.approval_id.clone(),
+                }
+            }
+            source => source,
+        };
         Notification::TreeApprovalRequest(wire::ApprovalRequest {
             session_id: session_id.to_owned(),
             branch_id,
             request_id: request.approval_id,
-            source: request.source,
+            source,
             call: dim_agent_types::ApprovalCallView {
                 name: request.call.name,
                 input: request.call.input,
@@ -847,8 +835,11 @@ fn approval_request(
             },
             reason: request.reason,
             env: request.env,
-            tool: approval_tool,
-            grant: approval_grant,
+            tool: identity
+                .as_ref()
+                .filter(|_| tool)
+                .map(|meta| meta.for_reader(&connection.id)),
+            grant: identity.filter(|_| grant).and_then(|meta| meta.grant),
         })
     }
 }
@@ -981,16 +972,9 @@ impl Connection {
                 .get::<PromptSnapshot>()
                 .and_then(|snapshot| snapshot.configuration);
             let has_adopted_model = current.is_some();
-            let pre_adoption = current.map_or_else(
-                || session.config().model.clone(),
-                |model| dim_agent_types::ModelSelection {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
-                    capability_snapshot: model.capability_snapshot,
-                    config: model.config,
-                    metadata: model.metadata,
-                },
-            );
+            let pre_adoption = current
+                .map(crate::agents::configured_selection)
+                .unwrap_or_else(|| session.config().model.clone());
             if session.is_restored()
                 && pre_adoption
                     .metadata
@@ -1050,22 +1034,50 @@ impl Connection {
                 )
                 .await?;
                 configuration_outcome(outcome)?;
-                let retained = match rpc
-                    .ctx
-                    .get::<dim_agent_capabilities::model_provider::service::ProviderService>(
-                ) {
-                    Some(face) => face
-                        .retain_startup(
-                            dim_agent_capabilities::model_provider::service::RetainStartupRequest {
-                                session_id: session.id().to_owned(),
-                                generation: session.instance().ok().map(|id| id.to_string()),
-                                model: route.model.clone(),
-                            },
+                #[cfg(feature = "testing")]
+                {
+                    let hold = provider.route_configured_hold.lock().unwrap().take();
+                    if let Some(hold) = hold {
+                        hold.entered.notify_one();
+                        hold.release.notified().await;
+                    }
+                }
+                let retained = async {
+                    let position = rpc
+                        .index
+                        .session_position(&session, version)
+                        .map_err(RpcError::from_session_read)?;
+                    if position.default_branch.branch_id != record.default_branch.branch_id
+                        && let Some(expected) = &params.expected_config
+                    {
+                        crate::agents::check_configuration(
+                            &session,
+                            session.config(),
+                            &position.default_branch,
+                            expected,
+                            RpcError::from_session_read,
                         )
-                        .await
-                        .map_err(port_error),
-                    None => Err(RpcError::reloading()),
-                };
+                        .await?;
+                    }
+                    record.info.sequence = position.sequence;
+                    record.info.running = position.running;
+                    record.default_branch = position.default_branch;
+                    record.turn_id = position.turn_id;
+                    let face = rpc
+                        .ctx
+                        .get::<dim_agent_capabilities::model_provider::service::ProviderService>()
+                        .ok_or_else(RpcError::reloading)?;
+                    face.retain_startup(
+                        dim_agent_capabilities::model_provider::service::RetainStartupRequest {
+                            session_id: session.id().to_owned(),
+                            generation: session.instance().ok().map(|id| id.to_string()),
+                            model: route.model.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(port_error)
+                }
+                .await;
                 if let Err(error) = retained {
                     let rollback = crate::agents::configure_prompt(
                         rpc.index.as_ref(),
@@ -1079,11 +1091,6 @@ impl Connection {
                     .await?;
                     configuration_outcome(rollback)?;
                     return Err(error);
-                }
-                record.info.sequence =
-                    rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence();
-                if record.default_branch.branch_id == ROOT_BRANCH_ID {
-                    record.default_branch.sequence = record.info.sequence;
                 }
                 scoped_admission = Some(admission);
             }
@@ -1171,38 +1178,12 @@ impl Connection {
             let identities = (version >= 3 && self.mcp_identity())
                 .then(|| mcp_identity::live(&session, &branch_id))
                 .flatten();
-            let approval = (version >= 3
-                && (self.offers(APPROVAL_TOOL_FEATURE) || self.offers(APPROVAL_GRANT_FEATURE)))
-            .then(|| {
-                session
-                    .line(&branch_id)
-                    .ok()
-                    .and_then(|owner| owner.get::<ApprovalToolMetas>())
-                    .and_then(|metas| metas.get(&request.approval_id).cloned())
-            })
-            .flatten();
-            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
-                .then(|| {
-                    approval
-                        .as_ref()
-                        .map(|identity| identity.for_reader(&self.id))
-                })
-                .flatten();
-            let approval_grant = (version >= 3 && self.offers(APPROVAL_GRANT_FEATURE))
-                .then(|| {
-                    approval
-                        .as_ref()
-                        .and_then(|identity| identity.grant.clone())
-                })
-                .flatten();
             pending_notices.push(approval_request(
-                version,
-                &session_id,
+                self,
+                &session,
                 branch_id,
                 request,
                 identities.as_ref(),
-                approval_tool,
-                approval_grant,
             ));
         }
         #[cfg(feature = "testing")]
@@ -1249,79 +1230,31 @@ impl Connection {
                 .ok()
                 .flatten()
                 .and_then(|snapshot| snapshot.configuration);
-            let compaction_window = match adopted
-                .as_ref()
-                .map(|configuration| &configuration.metadata)
-            {
-                Some(metadata) => metadata.as_ref(),
-                None => session.config().model.metadata.as_ref(),
-            }
-            .and_then(|metadata| metadata.startup.as_ref())
-            .map(|startup| {
-                (
-                    startup.auto_compact_window,
-                    startup.auto_compact_window_explicit,
-                )
-            });
-            let (model, mut model_preferences, mut capability_snapshot, catalog_provider_id) =
-                match adopted {
-                    Some(configuration) => (
-                        dim_agent_types::ModelId {
-                            provider_id: configuration.provider_id.clone(),
-                            model_id: configuration.model_id.clone(),
-                        },
-                        crate::provider::adopted_selection_preferences(
-                            configuration.config.as_ref(),
-                            configuration.metadata.as_ref(),
-                        ),
-                        configuration.capability_snapshot,
-                        crate::provider::scoped_routes::logical_provider(
-                            configuration.metadata.as_ref(),
-                        )
-                        .map(str::to_owned),
-                    ),
-                    None => (
-                        record_info.model.clone(),
-                        crate::provider::adopted_selection_preferences(
-                            session.config().model.config.as_ref(),
-                            session.config().model.metadata.as_ref(),
-                        ),
-                        session.config().model.capability_snapshot.clone(),
-                        crate::provider::scoped_routes::logical_provider(
-                            session.config().model.metadata.as_ref(),
-                        )
-                        .map(str::to_owned),
-                    ),
-                };
-            if capability_snapshot.is_none()
-                && let Some(selection) = catalog_model.as_ref().filter(|selection| {
-                    selection.provider_id == model.provider_id
-                        && selection.model_id == model.model_id
-                })
-            {
-                capability_snapshot = selection.capability_snapshot.clone();
-                if model_preferences.is_none() {
-                    model_preferences = crate::provider::adopted_selection_preferences(
-                        selection.config.as_ref(),
-                        selection.metadata.as_ref(),
-                    );
+            let mut view = match adopted {
+                Some(configuration) => ModelConfigurationView::from(configuration),
+                None => {
+                    let mut view = ModelConfigurationView::from(session.config().model.clone());
+                    view.model = record_info.model;
+                    view
                 }
+            };
+            if let Some(selection) = catalog_model {
+                view.fill_from_catalog(selection);
             }
             let record = SessionInfo {
                 attached_clients,
-                model,
+                model: view.model,
                 ..record_info
             };
             let reply = AttachResult {
                 session: record,
                 default_branch: record_default,
                 turn_id,
-                model_preferences,
-                capability_snapshot: capability_snapshot.map(Box::new),
-                catalog_provider_id,
-                auto_compact_window: compaction_window.and_then(|(window, _)| window),
-                auto_compact_window_explicit: compaction_window
-                    .is_some_and(|(_, explicit)| explicit),
+                model_preferences: view.model_preferences,
+                capability_snapshot: view.capability_snapshot,
+                catalog_provider_id: view.catalog_provider_id,
+                auto_compact_window: view.auto_compact_window,
+                auto_compact_window_explicit: view.auto_compact_window_explicit,
             };
             if self
                 .sender

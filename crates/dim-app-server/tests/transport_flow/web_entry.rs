@@ -460,6 +460,17 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
 
     let mut web = web_client(&address, &cookie).await;
     let features = web.features.as_array().unwrap();
+    for feature in [
+        "daemon.shutdown.completed",
+        "daemon.shutdown.ifIdle",
+        "daemon.shutdown.drain",
+    ] {
+        assert!(
+            local.features.as_array().unwrap().contains(&json!(feature)),
+            "{feature}"
+        );
+        assert!(!features.contains(&json!(feature)), "{feature}");
+    }
     for method in [
         "session.create",
         "session.model.preview",

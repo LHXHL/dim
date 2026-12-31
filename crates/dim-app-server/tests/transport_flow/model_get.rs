@@ -369,13 +369,21 @@ struct DispatchGate {
     release: tokio::sync::watch::Receiver<bool>,
 }
 
-struct HeldDispatch {
+pub(super) struct HeldDispatch {
     gate: Arc<DispatchGate>,
     arrived: tokio::sync::mpsc::UnboundedReceiver<()>,
     released: tokio::sync::watch::Sender<bool>,
 }
 impl HeldDispatch {
-    fn new() -> Self {
+    pub(super) fn install(&self, builder: &mut AgentBuilder) {
+        hold_dispatch(self.gate.clone())(builder);
+    }
+    pub(super) async fn pause(&mut self, timeline: &Timeline, branch: &str) {
+        self.arm();
+        pending_prompt_change(timeline, branch);
+        self.arrived().await;
+    }
+    pub(super) fn new() -> Self {
         let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
         let (released, release) = tokio::sync::watch::channel(false);
         Self {
@@ -394,7 +402,7 @@ impl HeldDispatch {
     async fn arrived(&mut self) {
         let _ = self.arrived.recv().await;
     }
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.released.send_replace(true);
     }
 }

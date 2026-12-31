@@ -63,6 +63,7 @@ pub(crate) const EXIT_BUDGET: Duration = Duration::from_millis(1000);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const FENCE_TIMEOUT: Duration = Duration::from_millis(300);
 const CURSOR_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_READS_PER_POLL: usize = 16;
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(30);
 const REPLY_STALL: Duration = Duration::from_secs(5);
 
@@ -161,22 +162,140 @@ impl WriteThread {
     }
 }
 
+#[cfg(test)]
+struct Script {
+    now: Instant,
+    event_cost: Duration,
+    reads: std::collections::VecDeque<(Duration, Vec<u8>)>,
+}
+
+struct TerminalInput {
+    #[cfg(test)]
+    script: Option<Script>,
+    decoder: input::Decoder,
+    last_input: Instant,
+    coalesce_min_run: usize,
+    queue: std::collections::VecDeque<InputEvent>,
+}
+
+impl TerminalInput {
+    fn new(coalesce_min_run: usize) -> Self {
+        Self {
+            #[cfg(test)]
+            script: None,
+            decoder: input::Decoder::new(),
+            last_input: Instant::now(),
+            coalesce_min_run,
+            queue: Default::default(),
+        }
+    }
+
+    fn next_event(
+        &mut self,
+        timeout: Duration,
+        now: impl Fn() -> Instant,
+        mut read: impl FnMut(&mut [u8], Duration) -> sys::ReadOutcome,
+    ) -> Wait {
+        if let Some(event) = self.queue.pop_front() {
+            return Wait::Event(event);
+        }
+        let deadline = now() + timeout;
+        let mut buf = [0u8; 4096];
+        for _ in 0..MAX_READS_PER_POLL {
+            let pending_until = self.decoder.has_pending().then(|| {
+                self.last_input
+                    + if self.decoder.holds_reply() {
+                        REPLY_STALL
+                    } else {
+                        ESCAPE_TIMEOUT
+                    }
+            });
+            let wait = pending_until
+                .unwrap_or(deadline)
+                .min(deadline)
+                .saturating_duration_since(now());
+            match read(&mut buf, wait) {
+                sys::ReadOutcome::Data(n) => self.ingest(&buf[..n], now()),
+                sys::ReadOutcome::Timeout => {
+                    if pending_until.is_some_and(|end| now() >= end) {
+                        self.queue.extend(self.decoder.flush_timeout());
+                    } else {
+                        return Wait::Timeout;
+                    }
+                }
+                sys::ReadOutcome::Closed => return Wait::Lost,
+            }
+            if let Some(event) = self.queue.pop_front() {
+                return Wait::Event(event);
+            }
+            if !timeout.is_zero() && now() >= deadline {
+                break;
+            }
+        }
+        Wait::Timeout
+    }
+
+    fn ingest(&mut self, bytes: &[u8], now: Instant) {
+        self.last_input = now;
+        let events = self.decoder.feed(bytes);
+        self.queue
+            .extend(input::coalesce_paste(events, self.coalesce_min_run));
+    }
+}
+
 pub struct Terminal {
     writer: WriteThread,
-    decoder: input::Decoder,
-    coalesce_min_run: Option<usize>,
-    queue: std::collections::VecDeque<InputEvent>,
+    input: TerminalInput,
     keyboard: KeyboardProtocol,
     mouse_requested: bool,
     background_report: Option<String>,
     clipboard: bool,
     program_status: bool,
-    last_input: Instant,
     left: bool,
     last_size: std::cell::Cell<(u16, u16)>,
 }
 
 impl Terminal {
+    #[cfg(test)]
+    pub(crate) fn scripted(
+        size: (u16, u16),
+        event_cost: Duration,
+        reads: impl IntoIterator<Item = (Duration, Vec<u8>)>,
+    ) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (sender, writes) = mpsc::channel();
+        let mut input = TerminalInput::new(input::COALESCE_MIN_RUN_UNIX);
+        input.script = Some(Script {
+            now: Instant::now(),
+            event_cost,
+            reads: reads.into_iter().collect(),
+        });
+        let terminal = Self {
+            writer: WriteThread {
+                sender: Some(sender),
+                handle: None,
+                lost: Default::default(),
+                pending: Default::default(),
+            },
+            input,
+            keyboard: KeyboardProtocol::Legacy,
+            mouse_requested: true,
+            background_report: None,
+            clipboard: false,
+            program_status: false,
+            left: true,
+            last_size: std::cell::Cell::new(size),
+        };
+        (terminal, writes)
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(script) = &self.input.script {
+            return script.now;
+        }
+        Instant::now()
+    }
+
     pub fn enter() -> Result<Self, TerminalError> {
         if !sys::is_tty(sys::STDIN) || !sys::is_tty(sys::STDOUT) {
             return Err(TerminalError::NotATerminal);
@@ -187,16 +306,13 @@ impl Terminal {
 
         let mut terminal = Self {
             writer: WriteThread::start(),
-            decoder: input::Decoder::new(),
-            last_input: Instant::now(),
-            coalesce_min_run: Some(
+            input: TerminalInput::new(
                 if cfg!(windows) || std::env::var_os("DIM_COALESCE_PASTE").is_some() {
                     input::COALESCE_MIN_RUN
                 } else {
                     input::COALESCE_MIN_RUN_UNIX
                 },
             ),
-            queue: Default::default(),
             keyboard: KeyboardProtocol::Legacy,
             mouse_requested: false,
             background_report: None,
@@ -244,16 +360,28 @@ impl Terminal {
     }
 
     pub fn report_status(&mut self, report: Vec<u8>) -> io::Result<()> {
+        #[cfg(test)]
+        if self.input.script.is_some() {
+            return Ok(());
+        }
         modes::mark(Mode::Status);
         self.writer.send(report)
     }
 
     pub fn report_progress(&mut self, bar: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.input.script.is_some() {
+            return Ok(());
+        }
         modes::mark(Mode::Progress);
         self.writer.send(bar.to_vec())
     }
 
     pub fn set_mouse(&mut self, on: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if self.input.script.is_some() {
+            return Ok(());
+        }
         if on == self.mouse_requested {
             return Ok(());
         }
@@ -309,7 +437,7 @@ impl Terminal {
         let mut carry = scan.typeahead;
         carry.extend_from_slice(&scan.rest);
         if !carry.is_empty() {
-            self.ingest(&carry);
+            self.input.ingest(&carry, Instant::now());
         }
         if scan.complete && scan.kitty {
             sys::write_all(sys::STDOUT, Mode::KittyKeyboard.enable_sequence())?;
@@ -335,6 +463,10 @@ impl Terminal {
     }
 
     pub fn writing(&self) -> bool {
+        #[cfg(test)]
+        if self.input.script.is_some() {
+            return false;
+        }
         self.writer.pending.load(Ordering::SeqCst) > 0
     }
 
@@ -343,6 +475,10 @@ impl Terminal {
     }
 
     pub fn lost(&mut self) -> i32 {
+        #[cfg(test)]
+        if self.input.script.is_some() {
+            return EXIT_TERMINAL_LOST;
+        }
         self.left = true;
         let deadline = Instant::now() + EXIT_BUDGET;
         self.writer.drain(Some(deadline));
@@ -352,56 +488,37 @@ impl Terminal {
     }
 
     pub fn next_event(&mut self, timeout: Duration) -> Wait {
-        if let Some(event) = self.queue.pop_front() {
-            return Wait::Event(event);
-        }
-        let deadline = Instant::now() + timeout;
-        let mut buf = [0u8; 4096];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = if self.decoder.holds_reply() {
-                REPLY_STALL
-                    .saturating_sub(self.last_input.elapsed())
-                    .min(remaining)
-                    .max(Duration::from_millis(1))
-            } else if self.decoder.has_pending() {
-                ESCAPE_TIMEOUT.min(remaining.max(Duration::from_millis(1)))
-            } else {
-                remaining
-            };
-            match sys::read_timeout(sys::STDIN, &mut buf, wait) {
-                sys::ReadOutcome::Data(n) => {
-                    self.ingest(&buf[..n]);
-                    if let Some(event) = self.queue.pop_front() {
-                        return Wait::Event(event);
+        #[cfg(test)]
+        if let Some(mut script) = self.input.script.take() {
+            let now = std::cell::Cell::new(script.now);
+            let event = self.input.next_event(
+                timeout,
+                || now.get(),
+                |buf, wait| {
+                    let Some((delay, _)) = script.reads.front_mut() else {
+                        return sys::ReadOutcome::Closed;
+                    };
+                    let elapsed = wait.min(*delay);
+                    now.set(now.get() + elapsed);
+                    *delay -= elapsed;
+                    if !delay.is_zero() {
+                        return sys::ReadOutcome::Timeout;
                     }
-                }
-                sys::ReadOutcome::Timeout => {
-                    let stalled =
-                        !self.decoder.holds_reply() || self.last_input.elapsed() >= REPLY_STALL;
-                    if self.decoder.has_pending() && stalled {
-                        self.queue.extend(self.decoder.flush_timeout());
-                        if let Some(event) = self.queue.pop_front() {
-                            return Wait::Event(event);
-                        }
-                    }
-                    if remaining.is_zero() || Instant::now() >= deadline {
-                        return Wait::Timeout;
-                    }
-                }
-                sys::ReadOutcome::Closed => return Wait::Lost,
+                    let (_, bytes) = script.reads.pop_front().unwrap();
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    sys::ReadOutcome::Data(bytes.len())
+                },
+            );
+            script.now = now.get();
+            if matches!(event, Wait::Event(_)) {
+                script.now += script.event_cost;
             }
+            self.input.script = Some(script);
+            return event;
         }
-    }
-
-    fn ingest(&mut self, bytes: &[u8]) {
-        self.last_input = Instant::now();
-        let events = self.decoder.feed(bytes);
-        let events = match self.coalesce_min_run {
-            Some(min_run) => input::coalesce_paste(events, min_run),
-            None => events,
-        };
-        self.queue.extend(events);
+        self.input.next_event(timeout, Instant::now, |buf, wait| {
+            sys::read_timeout(sys::STDIN, buf, wait)
+        })
     }
 
     pub fn cursor_position(&mut self) -> Option<(u16, u16)> {
@@ -426,12 +543,16 @@ impl Terminal {
             }
         }
         if !seen.is_empty() {
-            self.ingest(&seen);
+            self.input.ingest(&seen, Instant::now());
         }
         found
     }
 
     pub fn size(&self) -> (u16, u16) {
+        #[cfg(test)]
+        if self.input.script.is_some() {
+            return self.last_size.get();
+        }
         match sys::window_size() {
             Some(size) => {
                 self.last_size.set(size);
@@ -615,6 +736,54 @@ pub fn to_crossterm(key: KeyEvent) -> Option<crossterm::event::KeyEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_wheel_poll_preserves_split_input_and_escape_deadlines() {
+        let mut input = TerminalInput::new(4);
+        let start = Instant::now();
+        let mut poll = |ms, bytes: &[u8]| {
+            let mut chunk = Some(bytes).filter(|chunk| !chunk.is_empty());
+            input.next_event(
+                Duration::ZERO,
+                || start + Duration::from_millis(ms),
+                |buf, wait| {
+                    assert_eq!(wait, Duration::ZERO);
+                    let Some(chunk) = chunk.take() else {
+                        return sys::ReadOutcome::Timeout;
+                    };
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    sys::ReadOutcome::Data(chunk.len())
+                },
+            )
+        };
+        assert!(matches!(
+            poll(0, b"\x1b[<64;1;1M\x1b"),
+            Wait::Event(InputEvent::Mouse(_))
+        ));
+        assert!(matches!(poll(4, b""), Wait::Timeout));
+        assert!(matches!(poll(8, b"[<65;"), Wait::Timeout));
+        assert!(matches!(
+            poll(12, b"2;3M"),
+            Wait::Event(InputEvent::Mouse(MouseEvent {
+                kind: MouseKind::WheelDown,
+                column: 1,
+                row: 2
+            }))
+        ));
+        assert!(matches!(poll(13, b"\x1b[200~abc"), Wait::Timeout));
+        assert!(
+            matches!(poll(90, b"def\x1b[201~text\x1b"), Wait::Event(InputEvent::Paste(text)) if text == "abcdef")
+        );
+        assert!(matches!(poll(90, b""), Wait::Event(InputEvent::Paste(text)) if text == "text"));
+        assert!(matches!(poll(119, b""), Wait::Timeout));
+        assert!(matches!(
+            poll(120, b""),
+            Wait::Event(InputEvent::Key(KeyEvent {
+                code: KeyCode::Esc,
+                ..
+            }))
+        ));
+    }
 
     #[test]
     fn cursor_report_is_taken_out_of_the_stream() {

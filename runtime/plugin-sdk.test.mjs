@@ -695,6 +695,11 @@ const _createInvalidPrefs: import('dimcode/client-protocol').CreateParams = {
   // @ts-expect-error ModelPreferenceUpdate rejects unknown preference keys.
   modelPreferences: { unknownKey: 'high' },
 };
+const _turnApproval: import('dimcode/client-protocol').WireApprovalRequest = {
+  sessionId: 'session', branchId: 'main', requestId: 'approval',
+  source: { kind: 'turn', turn_id: 'turn' },
+  call: { name: 'shell', input: {} }, reason: 'Run command',
+};
 const _checkWire = (notice: import('dimcode/client-protocol').WireNotification) => {
   if (notice.method === 'session.display') {
     const tokens: number | undefined = notice.params.item.data.insufficientSpace?.parts[0]?.tokens;
@@ -740,7 +745,7 @@ const _queryCheck = (
 const _validCancel: import('dimcode/plugin').CancelSignal = () => new Promise<void>(() => {});
 // @ts-expect-error CancelSignal requires a Promise<void>, never a synchronous () => {}.
 const _invalidCancel: import('dimcode/plugin').CancelSignal = () => {};
-void [_extraProcessSpec, _createValid, _createInvalidWorktree, _createInvalidPrefs, _checkWire, _wireRetryNull, _adviceCheck, _queryCheck, _validCancel, _invalidCancel];
+void [_extraProcessSpec, _createValid, _createInvalidWorktree, _createInvalidPrefs, _checkWire, _turnApproval, _wireRetryNull, _adviceCheck, _queryCheck, _validCancel, _invalidCancel];
 type _ScopedOverlap = keyof ProcessServices & keyof SessionServices & keyof BranchServices;
 const _emptyOverlap: _ScopedOverlap[] = [];
 void [_processSpec, _sessionSpec, _branchSpec, _emptyOverlap];

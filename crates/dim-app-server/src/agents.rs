@@ -56,7 +56,7 @@ use tokio_util::sync::CancellationToken;
 
 mod attention;
 mod configuration;
-pub(crate) use configuration::check_configuration;
+pub(crate) use configuration::{PreviewModel, check_configuration, configured_selection};
 mod fork;
 pub(crate) use fork::{
     cut_before_attachment_companion, in_field, interrupted_at, read_one, running_background_filter,
@@ -418,6 +418,13 @@ pub(crate) struct SummaryCutoff {
     pub(crate) preview_through: u64,
     pub(crate) activity_through: u64,
     pub(crate) default: String,
+}
+
+pub(crate) struct SessionPosition {
+    pub(crate) sequence: u64,
+    pub(crate) default_branch: crate::protocol::BranchCursor,
+    pub(crate) running: bool,
+    pub(crate) turn_id: Option<String>,
 }
 
 pub(crate) struct SessionUse {
@@ -2195,12 +2202,10 @@ impl AgentIndex {
         self.acquire_checked(id, None).await
     }
 
-    pub(crate) async fn acquire_checked(
+    async fn require_owned_slot(
         &self,
         id: &str,
-        expected_cwd: Option<&std::path::Path>,
-    ) -> dim_agent_runtime::Result<SessionUse> {
-        let activity = Arc::new(self.hold_session_use().await?);
+    ) -> dim_agent_runtime::Result<(Arc<AgentHost>, Arc<SessionSlot>)> {
         if let Some(reason) = self.unavailable_session(id) {
             return Err(AgentError::Storage(reason));
         }
@@ -2214,6 +2219,15 @@ impl AgentIndex {
             }
             return Err(AgentError::Closed(id.into()));
         };
+        Ok((host, slot))
+    }
+    pub(crate) async fn acquire_checked(
+        &self,
+        id: &str,
+        expected_cwd: Option<&std::path::Path>,
+    ) -> dim_agent_runtime::Result<SessionUse> {
+        let activity = Arc::new(self.hold_session_use().await?);
+        let (host, slot) = self.require_owned_slot(id).await?;
         if self.stopping.is_cancelled() {
             return Err(AgentError::Reloading("process admission".into()));
         }
@@ -2562,7 +2576,10 @@ impl AgentIndex {
     }
 
     pub(crate) fn observe_thread_target(self: &Arc<Self>, id: &str) -> ThreadTargetGuard {
-        let slot = self.slot(id);
+        self.observe_slot(id, self.slot(id))
+    }
+
+    fn observe_slot(self: &Arc<Self>, id: &str, slot: Arc<SessionSlot>) -> ThreadTargetGuard {
         ThreadTargetGuard {
             index: self.clone(),
             id: id.to_owned(),
@@ -2637,9 +2654,7 @@ impl AgentIndex {
             (None, true) => self.archived_at_in_memory(session.id()),
             _ => None,
         };
-        let default = default_line(session)?;
-        let line = self.line(session.id(), &default)?;
-        let state = line.context().state().ok();
+        let position = self.session_position(session, version)?;
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
                 session_id: session.id().to_owned(),
@@ -2649,8 +2664,8 @@ impl AgentIndex {
                     model_id: session.config().model.model_id.clone(),
                 },
                 created_at: session.created_at(),
-                running: state.as_ref().is_some_and(|state| state.running),
-                sequence: self.line(session.id(), ROOT_BRANCH_ID)?.sequence(),
+                running: position.running,
+                sequence: position.sequence,
                 attached_clients: 0,
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
                 origin,
@@ -2658,8 +2673,33 @@ impl AgentIndex {
                 archived_at,
                 title,
             },
+            default_branch: position.default_branch,
+            turn_id: position.turn_id,
+        })
+    }
+
+    pub(crate) fn session_position(
+        &self,
+        session: &Session,
+        version: u32,
+    ) -> dim_agent_runtime::Result<SessionPosition> {
+        let directory = session_tree::directory(session)?;
+        let head = |id: &str| {
+            directory
+                .lines
+                .iter()
+                .find(|line| line.info.id == id)
+                .map(|line| line.head)
+                .ok_or_else(|| AgentError::UnknownBranch(id.into()))
+        };
+        let default = directory.default;
+        let line = self.line(session.id(), &default)?;
+        let state = line.context().state().ok();
+        Ok(SessionPosition {
+            sequence: head(ROOT_BRANCH_ID)?,
+            running: state.as_ref().is_some_and(|state| state.running),
             default_branch: crate::protocol::BranchCursor {
-                sequence: line.sequence(),
+                sequence: head(&default)?,
                 branch_id: default,
             },
             turn_id: if version >= 3 {
@@ -3799,7 +3839,7 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
-        let target = fork::fork_branch(&usage.session, branch_id)
+        let target = fork::fork_branch(&usage.session, branch_id, None)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
         let line = self.line(source, &target)?;
         let tree = usage
@@ -3855,12 +3895,12 @@ impl AgentIndex {
                 ),
             ));
         }
-        let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID))
+        let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID), Some(at))
             .map_err(|error| RpcError::invalid(error.to_string()))?;
         let branch = self.line(source, &target)?;
+        let tree =
+            session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
         let prepared: std::result::Result<u64, AgentError> = async {
-            let tree =
-                session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
             let at = fork::cut_before_attachment_companion(&tree, &target, at).await?;
             fork::validate_cut(&branch, at).await?;
             Ok(at)
@@ -3873,7 +3913,7 @@ impl AgentIndex {
         let chain = if target == ROOT_BRANCH_ID {
             None
         } else {
-            Some(fork::branch_chain(session, &target, at)?)
+            Some(fork::branch_chain(&tree.directory(), &target, at)?)
         };
         let creation_below = chain.as_ref().map_or(at, |segments| {
             segments.first().map_or(at, |(_, through)| *through)
@@ -3927,8 +3967,7 @@ impl AgentIndex {
         if usage.host.driver.is_none()
             && let Some((provider, scope)) = scope
         {
-            let adopted = session
-                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+            let adopted = tree
                 .adopted_configuration(target, Some(at))
                 .await?
                 .configuration;

@@ -864,8 +864,23 @@ async fn wait_mcp_state<T>(
     root: &Ctx,
     session: &Session,
     timeout: Duration,
-    mut pick: impl FnMut(&McpSessionState) -> Option<T>,
+    pick: impl FnMut(&McpSessionState) -> Option<T>,
 ) -> T {
+    try_wait_mcp_state(root, session, timeout, pick)
+        .await
+        .unwrap_or_else(|state| {
+            panic!(
+                "the MCP state never reached the awaited condition within {timeout:?}: {state:?}"
+            )
+        })
+}
+
+async fn try_wait_mcp_state<T>(
+    root: &Ctx,
+    session: &Session,
+    timeout: Duration,
+    mut pick: impl FnMut(&McpSessionState) -> Option<T>,
+) -> std::result::Result<T, McpSessionState> {
     let mcp = session.session_service::<McpSession>().unwrap();
     let (tx, mut rx) = tokio::sync::watch::channel(());
     let listener = root
@@ -886,9 +901,7 @@ async fn wait_mcp_state<T>(
         }
     })
     .await
-    .unwrap_or_else(|_| {
-        panic!("the MCP state never reached the awaited condition within {timeout:?}")
-    });
+    .map_err(|_| mcp.state());
     let _ = listener.dispose().await;
     result
 }
@@ -2318,18 +2331,22 @@ async fn a_refresh_after_a_failed_discovery_starts_a_new_generation() {
         "the first discovery initialized"
     );
     env.remote.fail_listing.store(false, Ordering::SeqCst);
-    session
-        .session_service::<McpSession>()
-        .unwrap()
-        .refresh()
-        .unwrap();
+    let view = session.session_service::<McpSession>().unwrap();
+    view.refresh().unwrap();
     tokio::time::timeout(FLOW_GUARD, async {
         while env.remote.initializes.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the refresh starts a new generation");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the refresh did not start a new generation within {FLOW_GUARD:?}, \
+             initialize count={}, {:?}",
+            env.remote.initializes.load(Ordering::SeqCst),
+            view.state(),
+        )
+    });
     ready(env.agent.root(), &session).await;
     env.close().await;
 }
@@ -2340,17 +2357,25 @@ async fn unreadable_catalog_preserves_adopted_tools_until_a_valid_update() {
     let session = env.session(true, PermissionPreset::FullAccess).await;
     let view = session.session_service::<McpSession>().unwrap();
     let mut version = ready(env.agent.root(), &session).await;
-    for (path, disconnect) in [
-        (env.home.join("mcp.json"), false),
-        (env.home.join("project/.mcp.json"), true),
+    for (round, path, disconnect) in [
+        (1, env.home.join("mcp.json"), false),
+        (2, env.home.join("project/.mcp.json"), true),
     ] {
+        let timed_out = |phase: &str, state: McpSessionState| {
+            panic!(
+                "catalog round {round} timed out after {FLOW_GUARD:?} waiting for {phase}, \
+                 initialize count={}, {state:?}",
+                env.remote.initializes.load(Ordering::SeqCst),
+            )
+        };
         let original = std::fs::read(&path).ok();
         std::fs::write(&path, "{ invalid json").unwrap();
         view.refresh().unwrap();
-        until(env.agent.root(), &session, |state| {
-            state.catalog_error.is_some()
+        try_wait_mcp_state(env.agent.root(), &session, FLOW_GUARD, |state| {
+            state.catalog_error.is_some().then_some(())
         })
-        .await;
+        .await
+        .unwrap_or_else(|state| timed_out("a catalog error", state));
         assert_eq!(
             view.state().servers.get("docs"),
             Some(&McpSourceState::Ready {
@@ -2392,14 +2417,16 @@ async fn unreadable_catalog_preserves_adopted_tools_until_a_valid_update() {
             std::fs::remove_file(&path).unwrap();
         }
         view.refresh().unwrap();
-        until(env.agent.root(), &session, |state| {
-            state.catalog_error.is_none()
+        try_wait_mcp_state(env.agent.root(), &session, FLOW_GUARD, |state| {
+            (state.catalog_error.is_none()
                 && matches!(
                     state.servers.get("docs"),
                     Some(McpSourceState::Ready { version: current }) if current != &version
-                )
+                ))
+            .then_some(())
         })
-        .await;
+        .await
+        .unwrap_or_else(|state| timed_out("a new Ready version", state));
         version = ready(env.agent.root(), &session).await;
     }
     std::fs::write(env.home.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
@@ -3685,6 +3712,7 @@ async fn a_probe_expands_references_with_the_entry_origin() {
 
 #[tokio::test]
 async fn mcp_configuration_names_references_from_the_overlay_but_keeps_file_guards() {
+    const OVERLAY: &str = "Bearer made-up-overlay-value";
     unsafe {
         std::env::set_var("DIMCODE_TEST_952_FILE", "made-up-file-value");
         std::env::set_var("DIMCODE_TEST_952_OVERLAY", "made-up-overlay-value");
@@ -3760,13 +3788,14 @@ async fn mcp_configuration_names_references_from_the_overlay_but_keeps_file_guar
     assert_eq!(configuration["configuration"]["unsetVariables"], json!([]));
 
     let session = env.session(true, PermissionPreset::FullAccess).await;
+    let view = session.session_service::<McpSession>().unwrap();
     ready(env.agent.root(), &session).await;
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let seen = env.remote.seen();
             let overlay = seen
                 .iter()
-                .any(|(_, authorization)| authorization == "Bearer made-up-overlay-value");
+                .any(|(_, authorization)| authorization == OVERLAY);
             let file = seen.iter().any(|(generation, _)| generation.is_empty());
             if overlay && file {
                 return;
@@ -3775,7 +3804,33 @@ async fn mcp_configuration_names_references_from_the_overlay_but_keeps_file_guar
         }
     })
     .await
-    .expect("the mixed entry connects");
+    .unwrap_or_else(|_| {
+        let requests: Vec<_> = env
+            .remote
+            .seen()
+            .iter()
+            .map(|(generation, authorization)| {
+                let generation = match generation.as_str() {
+                    "" => "empty",
+                    "one" => "one",
+                    _ => "other",
+                };
+                let authorization = match authorization.as_str() {
+                    "" => "empty",
+                    OVERLAY => "overlay",
+                    _ => "other",
+                };
+                (generation, authorization)
+            })
+            .collect();
+        panic!(
+            "the mixed entry did not send the expected headers within {FLOW_GUARD:?}, \
+             initialize count={}, requests (X-Generation, Authorization)={requests:?}, \
+             {:?}",
+            env.remote.initializes.load(Ordering::SeqCst),
+            view.state(),
+        )
+    });
     env.close().await;
 }
 

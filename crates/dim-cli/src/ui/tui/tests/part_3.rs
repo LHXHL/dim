@@ -2795,14 +2795,14 @@ pub(super) fn fullscreen_tools_keep_each_level_independent_across_live_settle_an
                     .find_map(|(row, line)| {
                         let block = Some(app.dropped() + index);
                         (strip_escapes(line).contains(label)
-                            && app.disclosure(block, cols, row).is_some())
+                            && app.disclosure(block, Layout::new(cols), row).is_some())
                         .then_some((block, row))
                     })
             })
             .or_else(|| {
                 frame.live.iter().enumerate().find_map(|(row, line)| {
                     (strip_escapes(line).contains(label)
-                        && app.disclosure(None, cols, row).is_some())
+                        && app.disclosure(None, Layout::new(cols), row).is_some())
                     .then_some((None, row))
                 })
             })

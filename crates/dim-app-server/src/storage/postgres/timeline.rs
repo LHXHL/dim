@@ -6,8 +6,8 @@ use dim_agent_runtime::{
     TimelineStore, TimelineTrace,
 };
 use dim_agent_types::{
-    AgentEvent, BranchCreateAt, BranchSource, EventKind, ROOT_BRANCH_ID, RecoverySnapshot,
-    SessionForkedData,
+    AgentEvent, ApprovalSource, BranchCreateAt, BranchSource, EventKind, ROOT_BRANCH_ID,
+    RecoverySnapshot, SessionForkedData,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
@@ -261,7 +261,21 @@ impl EventHeaders {
             EventKind::InputDeleted(d) => h.input_id = bytes(&d.input_id),
             EventKind::ApprovalRequest(d) => {
                 h.approval_id = bytes(&d.approval_id);
-                fill_source(&mut h, &d.source);
+                match &d.source {
+                    ApprovalSource::Tool {
+                        request_id,
+                        call_id,
+                        ..
+                    } => {
+                        h.source_request_id = bytes(request_id);
+                        h.source_call_id = bytes(call_id);
+                    }
+                    ApprovalSource::Host { operation_id }
+                    | ApprovalSource::User { operation_id } => {
+                        h.source_operation_id = bytes(operation_id);
+                    }
+                    ApprovalSource::Turn { .. } => {}
+                }
             }
             EventKind::ApprovalRespond(d) => h.approval_id = bytes(&d.approval_id),
             EventKind::ApprovalCancelled(d) => h.approval_id = bytes(&d.approval_id),

@@ -497,7 +497,8 @@ async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
             json!([
                 "session.mcp.identity",
                 "session.approval.tool",
-                "session.approval.grant"
+                "session.approval.grant",
+                "session.approval.turn"
             ])
         );
         let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{
@@ -655,7 +656,8 @@ async fn from_io_completes_hello_handshake_and_typed_rpc_round_trip() {
             json!([
                 "session.mcp.identity",
                 "session.approval.tool",
-                "session.approval.grant"
+                "session.approval.grant",
+                "session.approval.turn"
             ])
         );
         write_frame(
@@ -802,6 +804,7 @@ async fn connect_io_negotiates_features_falls_back_and_validates_hello() {
                 "session.mcp.identity",
                 "session.approval.tool",
                 "session.approval.grant",
+                "session.approval.turn",
                 "session.lagged"
             ])
         );

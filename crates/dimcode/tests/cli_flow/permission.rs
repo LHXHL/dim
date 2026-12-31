@@ -962,9 +962,9 @@ impl Model {
         let last = request["messages"]
             .as_array()
             .unwrap()
-            .last()
-            .unwrap()
-            .clone();
+            .iter()
+            .rfind(|message| message["role"] == "tool" || is_user_prompt(message))
+            .unwrap();
         let text = |content: &Value| match content {
             Value::String(text) => text.clone(),
             Value::Array(parts) => parts

@@ -167,13 +167,15 @@ impl QueueState {
                 self.ending = true;
                 self.settle()
             }
-            EventKind::StopInterrupt(_) => {
+            EventKind::StopInterrupt(data) => {
                 for entry in &mut self.entries {
-                    if let EntryKind::Input { will_open, .. } = &mut entry.kind {
+                    if (data.scope == InterruptScope::Branch || entry.sequence <= event.sequence)
+                        && let EntryKind::Input { will_open, .. } = &mut entry.kind
+                    {
                         *will_open = false;
                     }
                 }
-                if matches!(self.turn, TurnSlot::Starting) {
+                if matches!(self.turn, TurnSlot::Starting) && !self.has_starting_driver() {
                     self.turn = TurnSlot::Idle;
                 }
                 self.settle()
@@ -296,7 +298,11 @@ impl QueueState {
             .collect()
     }
     fn end_turn(&mut self, turn: &str) -> Vec<Decision> {
-        self.turn = TurnSlot::Idle;
+        self.turn = if self.has_starting_driver() {
+            TurnSlot::Starting
+        } else {
+            TurnSlot::Idle
+        };
         let mut decisions = Vec::new();
         self.entries.retain(|entry| {
             let ended = matches!(&entry.kind, EntryKind::Handover { turn_id } if turn_id == turn);

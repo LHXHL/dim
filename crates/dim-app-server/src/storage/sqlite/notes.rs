@@ -1,4 +1,5 @@
 use super::*;
+use tokio::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(in crate::storage) struct UpgradeNote {
@@ -398,7 +399,7 @@ impl AssemblyProgress {
 
     pub(in crate::storage) async fn trailing_write(self: Arc<Self>, mut wake: Instant) {
         loop {
-            tokio::time::sleep_until(wake.into()).await;
+            tokio::time::sleep_until(wake).await;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.phase != AssemblyPhase::Active {
                 state.trailing = false;

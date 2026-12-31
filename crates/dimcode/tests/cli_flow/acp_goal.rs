@@ -113,6 +113,9 @@ impl Model {
                         return;
                     };
                     let data = if body["messages"].as_array().is_some_and(|m| m.len() == 2)
+                        && body["messages"][0]["content"]
+                            .as_str()
+                            .is_none_or(|text| !text.starts_with("You summarize a coding session"))
                         && title_request_input(&body).is_some()
                     {
                         model_frame(json!({"content":"Fixture title"}), json!("stop"))
@@ -126,6 +129,17 @@ impl Model {
                         };
                         data
                     };
+                    if data.starts_with('{') {
+                        http_reply(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &data,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
                     http_reply(
                         &mut stream,
                         "200 OK",
@@ -210,6 +224,11 @@ fn handshake_requires_both_declarations_and_the_plugin() {
     daemon.join().unwrap();
 }
 
+fn finish_goal(continuation: oneshot::Sender<String>) {
+    let arguments = json!({"status":"completed","summary":"all done"}).to_string();
+    continuation.send(model_frame(json!({"role":"assistant","tool_calls":[{"index":0,"id":"goal-update","type":"function","function":{"name":"goal_update","arguments":arguments}}]}),Value::Null)+&model_frame(json!({}),json!("tool_calls"))).unwrap();
+}
+
 #[test]
 fn one_prompt_owns_continuations_until_the_model_completes_the_goal() {
     let home = Home::new();
@@ -229,8 +248,7 @@ fn one_prompt_owns_continuations_until_the_model_completes_the_goal() {
         json!({"sessionId":id,"prompt":[{"type":"text","text":"more"}]}),
     );
     assert!(peer.response(5)["error"].is_object());
-    let arguments = json!({"status":"completed","summary":"all done"}).to_string();
-    continuation.send(model_frame(json!({"role":"assistant","tool_calls":[{"index":0,"id":"goal-update","type":"function","function":{"name":"goal_update","arguments":arguments}}]}),Value::Null)+&model_frame(json!({}),json!("tool_calls"))).unwrap();
+    finish_goal(continuation);
     answer(model.next("goal_update recorded"), "At Venus");
     expect_stop(&mut peer, 4, "end_turn");
     assert_eq!(
@@ -1695,6 +1713,27 @@ pub(super) fn native(
 
 #[test]
 fn revision_cancel_only_withdraws_the_original_goal() {
+    cancel_queued_original(QueuedSuccessor::Withdraw);
+}
+
+#[test]
+fn legacy_cancel_only_withdraws_the_original_goal() {
+    cancel_queued_original(QueuedSuccessor::Legacy);
+}
+
+#[test]
+fn cancelled_goal_leaves_its_successor_active_and_ready_to_run() {
+    cancel_queued_original(QueuedSuccessor::Run);
+}
+
+enum QueuedSuccessor {
+    Legacy,
+    Withdraw,
+    Run,
+}
+
+fn cancel_queued_original(successor: QueuedSuccessor) {
+    let legacy = matches!(successor, QueuedSuccessor::Legacy);
     let home = Home::new();
     let model = Model::new(&home);
     let mut a = real(&home, false);
@@ -1705,7 +1744,17 @@ fn revision_cancel_only_withdraws_the_original_goal() {
         json!({"sessionId":id,"prompt":[{"type":"text","text":"Other client"}]}),
     );
     let held = model.next("Other client");
-    let mut b = real(&home, true);
+    let proxy = Home::new();
+    let daemon = legacy.then(|| {
+        let listener = listen(&proxy);
+        let endpoint = home.0.join("rust/daemon.sock");
+        thread::spawn(move || goal_bridge(listener.accept().unwrap().0, &endpoint, true, None))
+    });
+    let mut b = if legacy {
+        peer_via_proxy(&home, &proxy)
+    } else {
+        real(&home, true)
+    };
     b.send(
         2,
         "session/load",
@@ -1746,16 +1795,40 @@ fn revision_cancel_only_withdraws_the_original_goal() {
         both[1..],
         "the newer goal must remain queued"
     );
-    native(
-        &model,
-        &mut c,
-        "session.input.withdraw",
-        &id,
-        json!({"inputId":both[1]}),
-    );
+    if !legacy {
+        let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+        assert_eq!(goal["goal"]["objective"], "Reach Pluto");
+        assert_eq!(goal["goal"]["status"]["kind"], "active", "{goal}");
+    }
+    if !matches!(successor, QueuedSuccessor::Run) {
+        native(
+            &model,
+            &mut c,
+            "session.input.withdraw",
+            &id,
+            json!({"inputId":both[1]}),
+        );
+    }
     answer(held, "Other reply");
     expect_stop(&mut a, 3, "end_turn");
+    if matches!(successor, QueuedSuccessor::Run) {
+        let next = model.next("Reach Pluto");
+        let turn = native(
+            &model,
+            &mut c,
+            "session.turn.get",
+            &id,
+            json!({"inputId":both[1]}),
+        );
+        assert_eq!(turn["turn"]["ended"], false, "{turn}");
+        finish_goal(next);
+        answer(model.next("goal_update recorded"), "At Pluto");
+        native(&model, &mut c, "session.idle", &id, json!({}));
+    }
     close(b);
+    if let Some(daemon) = daemon {
+        daemon.join().unwrap();
+    }
     close(a);
 }
 
@@ -1780,7 +1853,7 @@ pub(super) fn bridge(stream: UnixStream, endpoint: &std::path::Path) {
     });
 }
 
-pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+fn peer_via_proxy(home: &Home, proxy: &Home) -> Peer {
     let mut b = Peer::spawn(
         proxy
             .command()
@@ -1789,6 +1862,11 @@ pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
             .arg("acp"),
     );
     initialize(&mut b, true, true);
+    b
+}
+
+pub(super) fn load_via_proxy(home: &Home, proxy: &Home, id: &str) -> Peer {
+    let mut b = peer_via_proxy(home, proxy);
     b.send(
         2,
         "session/load",
@@ -1805,7 +1883,7 @@ fn recovered_goal_waits_for_a_buffered_continuation() {
 }
 
 #[test]
-fn recovered_goal_waits_for_a_buffered_resume_after_idle() {
+fn recovered_goal_ends_before_a_buffered_resume_finishes() {
     recover_with_newer_snapshot(true);
 }
 
@@ -1824,8 +1902,7 @@ fn recover_with_newer_snapshot(resume: bool) {
     let (forwarded, events) = mpsc::channel();
     let daemon = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
-        tx.send(stream.try_clone().unwrap()).unwrap();
-        bridge(stream, &endpoint);
+        goal_bridge(stream, &endpoint, false, Some(tx));
         let stream = listener.accept().unwrap().0;
         let mut server = UnixStream::connect(endpoint).unwrap();
         let mut client = stream.try_clone().unwrap();
@@ -1868,6 +1945,7 @@ fn recover_with_newer_snapshot(resume: bool) {
     wait_status(&mut b, 0, "active");
     rx.recv_timeout(PATIENCE)
         .unwrap()
+        .0
         .shutdown(Shutdown::Both)
         .unwrap();
     held.recv_timeout(PATIENCE).unwrap();
@@ -1896,6 +1974,9 @@ fn recover_with_newer_snapshot(resume: bool) {
     {}
     release.send(()).unwrap();
     wait_status(&mut b, 0, "paused");
+    if resume {
+        expect_stop(&mut b, 3, "end_turn");
+    }
     barrier(&mut b, 4);
     let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
     assert_eq!(turn["turn"]["ended"], false, "{turn}");
@@ -1903,7 +1984,9 @@ fn recover_with_newer_snapshot(resume: bool) {
     b.wait_update("second turn text before prompt reply", &|f| {
         f["params"]["update"]["content"]["text"] == "Second orbit"
     });
-    expect_stop(&mut b, 3, "end_turn");
+    if !resume {
+        expect_stop(&mut b, 3, "end_turn");
+    }
     close(b);
     daemon.join().unwrap();
     close(host);
@@ -1915,8 +1998,275 @@ fn revision_recovery_gap_does_not_claim_the_continuation_stopped() {
 }
 
 #[test]
-fn recovery_cannot_claim_a_replacement_goals_continuation() {
+fn recovery_reports_the_original_turn_before_the_replacement_continues() {
     recovery_gap(true);
+}
+
+pub(super) fn fail(request: oneshot::Sender<String>, message: &str) {
+    request
+        .send(json!({"error":{"type":"invalid_request_error","message":message}}).to_string())
+        .unwrap();
+}
+
+fn goal_bridge(
+    stream: UnixStream,
+    endpoint: &std::path::Path,
+    legacy: bool,
+    receipt: Option<mpsc::SyncSender<(UnixStream, u64)>>,
+) {
+    let mut server = UnixStream::connect(endpoint).unwrap();
+    let mut client = stream.try_clone().unwrap();
+    let replies = server.try_clone().unwrap();
+    let set = std::sync::Mutex::new(None);
+    thread::scope(|scope| {
+        let request = &set;
+        scope.spawn(move || {
+            for line in BufReader::new(replies).lines().map_while(Result::ok) {
+                let mut frame: Value = serde_json::from_str(&line).unwrap();
+                let line = if legacy
+                    && let Some(Value::Array(features)) = frame.pointer_mut("/result/features")
+                {
+                    features
+                        .retain(|f| f != "session.goal.get.run" && f != "session.goal.pause.run");
+                    frame.to_string()
+                } else {
+                    line
+                };
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                if let Some(tx) = &receipt
+                    && let Some(id) = frame["id"].as_u64()
+                    && Some(id) == *request.lock().unwrap()
+                {
+                    let sequence = frame["result"]["sequence"].as_u64().unwrap();
+                    tx.send((client.try_clone().unwrap(), sequence)).unwrap();
+                }
+            }
+            let _ = client.shutdown(Shutdown::Both);
+        });
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["method"] == "session.goal.set" {
+                *set.lock().unwrap() = frame["id"].as_u64();
+            }
+            if legacy && frame["method"] == "session.goal.get" {
+                assert!(frame["params"].get("run").is_none());
+            }
+            if writeln!(server, "{line}").is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(Shutdown::Both);
+    });
+}
+
+fn goal_proxy(
+    home: &Home,
+    proxy: &Home,
+    legacy: bool,
+) -> (
+    Receiver<(UnixStream, u64)>,
+    mpsc::SyncSender<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = listen(proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (go, ready) = mpsc::sync_channel(0);
+    let daemon = thread::spawn(move || {
+        goal_bridge(listener.accept().unwrap().0, &endpoint, legacy, Some(tx));
+        let stream = listener.accept().unwrap().0;
+        ready.recv_timeout(PATIENCE).unwrap();
+        if legacy {
+            goal_bridge(stream, &endpoint, true, None);
+        } else {
+            bridge(stream, &endpoint);
+        }
+    });
+    (rx, go, daemon)
+}
+
+#[test]
+fn legacy_recovery_cannot_stop_a_replacement_goals_continuation() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, false);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, true);
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let first = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    let (connection, original) = rx.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut b, 4);
+    connection.shutdown(Shutdown::Both).unwrap();
+    let replacement = native(
+        &model,
+        &mut c,
+        "session.goal.set",
+        &id,
+        json!({"objective":"Reach Pluto"}),
+    );
+    assert!(replacement["sequence"].as_u64().unwrap() > original);
+    answer(first, "At Venus");
+    answer(model.next("Reach Pluto"), "First orbit");
+    let continuation = model.next("continuation");
+    let before = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(before["turn"]["ended"], false);
+    go.send(()).unwrap();
+    b.wait_update("replacement", &|f| {
+        snapshot(f).is_some_and(|g| g["objective"] == "Reach Pluto")
+    });
+    cancel(&mut b, &id);
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    assert_eq!(
+        reply["result"]["_meta"]["dim"]["nativeCancellation"],
+        "unconfirmed"
+    );
+    let paused = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert_eq!(paused["goal"]["status"]["reason"], "user", "{paused}");
+    let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(running["turn"]["turnId"], before["turn"]["turnId"]);
+    assert_eq!(running["turn"]["ended"], false);
+    answer(continuation, "Still running");
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    let end = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(end["turn"]["turnId"], before["turn"]["turnId"]);
+    assert_eq!(end["turn"]["outcome"]["status"], "completed");
+    close(b);
+    daemon.join().unwrap();
+    close(host);
+}
+
+enum AfterGoal {
+    AppendNotes,
+    AppendAfterStop,
+    SuccessfulTurn,
+    FailedTurn,
+}
+
+fn recover_goal_outcome(after: AfterGoal) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, false);
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    let running = model.next("Reach Venus");
+    wait_status(&mut b, 0, "active");
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .0
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    let success = matches!(after, AfterGoal::FailedTurn);
+    if success {
+        native(&model, &mut c, "session.goal.pause", &id, json!({}));
+        answer(running, "At Venus");
+    } else if matches!(after, AfterGoal::AppendAfterStop) {
+        native(&model, &mut c, "session.stop", &id, json!({}));
+        drop(running);
+    } else {
+        fail(running, "Orbit refused");
+    }
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    wait_status(&mut host, 0, "paused");
+    let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+    assert_eq!(
+        turn["turn"]["outcome"]["status"],
+        match after {
+            AfterGoal::FailedTurn => "completed",
+            AfterGoal::AppendAfterStop => "cancelled",
+            _ => "failed",
+        },
+        "{turn}"
+    );
+    let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert_eq!(goal["goal"]["status"]["kind"], "paused", "{goal}");
+    match after {
+        AfterGoal::AppendNotes | AfterGoal::AppendAfterStop => {
+            for i in 0..18 {
+                native(
+                    &model,
+                    &mut c,
+                    "session.submit",
+                    &id,
+                    json!({"mode":"append","text":format!("Note {i}")}),
+                );
+            }
+        }
+        AfterGoal::SuccessfulTurn | AfterGoal::FailedTurn => {
+            host.send(
+                3,
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"Other turn"}]}),
+            );
+            let other = model.next("Other turn");
+            if success {
+                fail(other, "Other client error");
+                let reply = host.response(3);
+                assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+            } else {
+                answer(other, "All done");
+                expect_stop(&mut host, 3, "end_turn");
+            }
+        }
+    }
+    let page = native(
+        &model,
+        &mut c,
+        "session.history.display",
+        &id,
+        json!({"tail":true,"transcript":true,"entries":16,"limit":128}),
+    );
+    let in_page = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["sequence"] == turn["turn"]["sequence"]);
+    assert_eq!(
+        in_page,
+        matches!(after, AfterGoal::SuccessfulTurn | AfterGoal::FailedTurn)
+    );
+    go.send(()).unwrap();
+    let reply = response_within(&mut b, 3, PATIENCE);
+    close(b);
+    daemon.join().unwrap();
+    close(host);
+    if success {
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    } else if matches!(after, AfterGoal::AppendAfterStop) {
+        assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    } else {
+        assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+    }
+}
+
+#[test]
+fn recovered_goal_outcome_reports_failure_outside_replay() {
+    recover_goal_outcome(AfterGoal::AppendNotes);
+}
+
+#[test]
+fn recovered_goal_outcome_keeps_failure_across_another_clients_success() {
+    recover_goal_outcome(AfterGoal::SuccessfulTurn);
+}
+
+#[test]
+fn recovered_goal_outcome_ignores_another_clients_failure() {
+    recover_goal_outcome(AfterGoal::FailedTurn);
+}
+
+#[test]
+fn recovered_goal_outcome_reports_cancellation_outside_replay() {
+    recover_goal_outcome(AfterGoal::AppendAfterStop);
 }
 
 fn recovery_gap(replaced: bool) {
@@ -1926,18 +2276,7 @@ fn recovery_gap(replaced: bool) {
     let id = open(&mut host, &home);
     let mut c = observer(&home, &model, &id);
     let proxy = Home::new();
-    let listener = listen(&proxy);
-    let endpoint = home.0.join("rust/daemon.sock");
-    let (tx, rx) = mpsc::sync_channel(1);
-    let (go, ready) = mpsc::sync_channel(0);
-    let daemon = thread::spawn(move || {
-        let stream = listener.accept().unwrap().0;
-        tx.send(stream.try_clone().unwrap()).unwrap();
-        bridge(stream, &endpoint);
-        let stream = listener.accept().unwrap().0;
-        ready.recv_timeout(PATIENCE).unwrap();
-        bridge(stream, &endpoint);
-    });
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, false);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     let first = model.next("Reach Venus");
@@ -1956,6 +2295,7 @@ fn recovery_gap(replaced: bool) {
     }
     rx.recv_timeout(PATIENCE)
         .unwrap()
+        .0
         .shutdown(Shutdown::Both)
         .unwrap();
     let mut request = first;
@@ -1993,48 +2333,30 @@ fn recovery_gap(replaced: bool) {
     b.wait_update("recovered objective", &|f| {
         snapshot(f).is_some_and(|g| g["objective"] == "Orbit 9")
     });
-    let before = if replaced {
+    if replaced {
+        barrier(&mut b, 4);
         let recovered = native(&model, &mut c, "session.turn.get", &id, json!({}));
         assert_eq!(recovered["turn"]["turnId"], before["turn"]["turnId"]);
         answer(request, "First orbit");
-        answer(model.next("Reach Pluto"), "Pluto");
-        answer(model.next("Later"), "Later reply");
-        request = model.next("continuation");
-        native(
-            &model,
-            &mut c,
-            "session.goal.edit",
-            &id,
-            json!({"objective":"Running Pluto"}),
-        );
-        b.wait_update("replacement turn", &|f| {
-            snapshot(f).is_some_and(|g| g["objective"] == "Running Pluto")
-        });
+        request = model.next("Reach Pluto");
+        expect_stop(&mut b, 3, "end_turn");
         let running = native(&model, &mut c, "session.turn.get", &id, json!({}));
         assert_ne!(running["turn"]["turnId"], before["turn"]["turnId"]);
         assert_eq!(running["turn"]["ended"], false);
-        running
+        let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+        assert_eq!(goal["goal"]["status"]["kind"], "active");
+        native(&model, &mut c, "session.stop", &id, json!({}));
     } else {
-        before
-    };
-    cancel(&mut b, &id);
-    let result = response_within(&mut b, 3, PATIENCE);
-    assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
-    let after = native(&model, &mut c, "session.turn.get", &id, json!({}));
-    assert_eq!(after["turn"]["turnId"], before["turn"]["turnId"]);
-    assert_eq!(after["turn"]["ended"], false);
-    assert_eq!(
-        result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
-        "{result}"
-    );
-    if replaced {
-        let paused = native(&model, &mut c, "session.goal.get", &id, json!({}));
-        assert_eq!(paused["goal"]["status"]["reason"], "user", "{paused}");
         cancel(&mut b, &id);
-        native(&model, &mut c, "session.idle", &id, json!({}));
-        let stopped = native(&model, &mut c, "session.turn.get", &id, json!({}));
-        assert_eq!(stopped["turn"]["turnId"], before["turn"]["turnId"]);
-        assert_eq!(stopped["turn"]["ended"], true);
+        let result = response_within(&mut b, 3, PATIENCE);
+        assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+        let after = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(after["turn"]["turnId"], before["turn"]["turnId"]);
+        assert_eq!(after["turn"]["ended"], false);
+        assert_eq!(
+            result["result"]["_meta"]["dim"]["nativeCancellation"], "unconfirmed",
+            "{result}"
+        );
     }
     drop(request);
     close(b);
@@ -2659,6 +2981,130 @@ pub(super) fn steer(model: &Model, c: &mut dim_client::Client, id: &str, input: 
     result["steer"]["inputId"].clone()
 }
 
+fn apply_steered_goal(model: &Model, c: &mut dim_client::Client, id: &str) {
+    let queue = native(model, c, "session.input.pending", id, json!({}));
+    let input = queue["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mode"] == "queue")
+        .unwrap();
+    let new = steer(model, c, id, &input["inputId"]);
+    model._runtime.block_on(async {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let dim_client::Message::Notice { method, params } = c.next().await.unwrap()
+                    && method == "session.event"
+                    && params["event"]["name"] == "applied"
+                    && params["event"]["data"]["input_id"] == new
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("steered input applied");
+    });
+}
+
+fn manual_compaction(
+    home: &Home,
+    model: &Model,
+    peer: &mut Peer,
+    id: &str,
+) -> (dim_client::Client, oneshot::Sender<String>) {
+    for n in 3..6 {
+        peer.send(
+            n,
+            "session/prompt",
+            json!({"sessionId":id,
+            "prompt":[{"type":"text","text":"Some earlier work. ".repeat(40)}]}),
+        );
+        answer(model.next("Some earlier work"), "Finished");
+        expect_stop(peer, n, "end_turn");
+    }
+    let mut c = observer(home, model, id);
+    model
+        ._runtime
+        .block_on(c.send(
+            "session.context.compact",
+            json!({"sessionId":id,"branchId":"main"}),
+        ))
+        .unwrap();
+    (c, model.next("summarize a coding session"))
+}
+
+fn goal_during_compaction(stop_first: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut peer = real(&home, true);
+    let id = open(&mut peer, &home);
+    let (mut c, _summary) = manual_compaction(&home, &model, &mut peer, &id);
+    if stop_first {
+        native(&model, &mut c, "session.stop", &id, json!({}));
+    }
+    prompt(&mut peer, 6, &id, "set");
+    wait_status(&mut peer, 0, "active");
+    if stop_first {
+        fail(model.next("Reach Venus"), "failed after compaction");
+    } else {
+        apply_steered_goal(&model, &mut c, &id);
+        native(&model, &mut c, "session.stop", &id, json!({}));
+    }
+    let reply = response_within(&mut peer, 6, PATIENCE);
+    let code = if stop_first {
+        "turn_failed"
+    } else {
+        "goal_outcome_unknown"
+    };
+    assert_eq!(reply["error"]["data"]["code"], code, "{reply}");
+    close(peer);
+}
+
+#[test]
+fn compaction_stop_after_goal_release_frees_the_prompt_without_a_turn() {
+    goal_during_compaction(false);
+}
+
+#[test]
+fn compaction_stop_before_goal_release_keeps_the_next_turn_outcome() {
+    goal_during_compaction(true);
+}
+
+#[test]
+fn interrupted_steered_goal_releases_the_prompt_after_tool_wait() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, _) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let mut b = real(&home, true);
+    b.send(
+        2,
+        "session/load",
+        json!({"sessionId":id,"cwd":home.0,"mcpServers":[]}),
+    );
+    assert!(b.response(2)["error"].is_null());
+    prompt(&mut b, 3, &id, "set");
+    wait_status(&mut b, 0, "active");
+    apply_steered_goal(&model, &mut c, &id);
+    native(&model, &mut c, "session.stop", &id, json!({}));
+    expect_stop(&mut a, 3, "cancelled");
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(
+        reply["error"]["data"]["code"], "goal_outcome_unknown",
+        "{reply}"
+    );
+    b.send(
+        4,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[{"type":"text","text":"Next message"}]}),
+    );
+    answer(model.next("Next message"), "Accepted");
+    expect_stop(&mut b, 4, "end_turn");
+    close(b);
+    close(a);
+}
+
 fn race_withdrawal(reply_first: bool) {
     let home = Home::new();
     let model = Model::new(&home);
@@ -2745,13 +3191,16 @@ fn steered_goal_not_held_before_replacement_keeps_the_question_open() {
     race_withdrawal(true);
 }
 
-fn cancel_after_steer(reconnect: bool) {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let (mut a, id, question) = waiting_question(&home, &model);
-    let mut c = observer(&home, &model, &id);
-    let proxy = Home::new();
-    let listener = listen(&proxy);
+pub(super) fn disconnect_proxy(
+    home: &Home,
+    proxy: &Home,
+    reconnect: bool,
+) -> (
+    Receiver<UnixStream>,
+    mpsc::SyncSender<()>,
+    thread::JoinHandle<()>,
+) {
+    let listener = listen(proxy);
     let endpoint = home.0.join("rust/daemon.sock");
     let (tx, rx) = mpsc::sync_channel(1);
     let (go, ready) = mpsc::sync_channel(0);
@@ -2765,6 +3214,16 @@ fn cancel_after_steer(reconnect: bool) {
             bridge(stream, &endpoint);
         }
     });
+    (rx, go, daemon)
+}
+
+fn cancel_after_steer(reconnect: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut a, id, question) = waiting_question(&home, &model);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = disconnect_proxy(&home, &proxy, reconnect);
     let mut b = load_via_proxy(&home, &proxy, &id);
     prompt(&mut b, 3, &id, "set");
     wait_status(&mut b, 0, "active");
@@ -2867,4 +3326,241 @@ fn goal_control_resume_cleared_after_preread_returns_invalid_params() {
     );
     close(b);
     daemon.join().unwrap();
+}
+
+fn stop_model_server(model: &Model, mut client: dim_client::Client, server: OwnedChild) {
+    let _: Value = model
+        ._runtime
+        .block_on(client.typed("daemon.shutdown", json!({})))
+        .unwrap();
+    assert!(server.wait().status.success());
+}
+
+#[test]
+fn goal_run_turns_survive_a_daemon_restart_and_subsequent_changes() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let server = model_server(&home, &endpoint);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    assert!(
+        c.features()
+            .iter()
+            .any(|name| name == "session.goal.get.run")
+    );
+    assert!(
+        c.features()
+            .iter()
+            .any(|name| name == "session.goal.pause.run")
+    );
+    let mut runs = Vec::new();
+    let mut next = None;
+    for action in ["pause", "complete", "replace", "clear"] {
+        let run = next.take().unwrap_or_else(|| {
+            let (method, params) = if action == "complete" {
+                ("session.goal.resume", json!({}))
+            } else {
+                ("session.goal.set", json!({"objective":"Reach Venus"}))
+            };
+            native(&model, &mut c, method, &id, params)["sequence"].clone()
+        });
+        answer(model.next("Reach Venus"), "First orbit");
+        let continuation = model.next("continuation");
+        let turn = native(&model, &mut c, "session.turn.get", &id, json!({}));
+        assert_eq!(turn["turn"]["ended"], false);
+        runs.push((run, turn["turn"]["turnId"].clone()));
+        match action {
+            "complete" => {
+                finish_goal(continuation);
+                answer(model.next("goal_update recorded"), "At Venus");
+            }
+            "replace" => {
+                let changed = native(
+                    &model,
+                    &mut c,
+                    "session.goal.set",
+                    &id,
+                    json!({"objective":"Reach Venus again"}),
+                );
+                next = Some(changed["sequence"].clone());
+                answer(continuation, "Changed course");
+                continue;
+            }
+            _ => {
+                native(
+                    &model,
+                    &mut c,
+                    &format!("session.goal.{action}"),
+                    &id,
+                    json!({}),
+                );
+                answer(continuation, "Stopped");
+            }
+        }
+        native(&model, &mut c, "session.idle", &id, json!({}));
+    }
+    close(host);
+    stop_model_server(&model, c, server);
+    let _restarted = model_server(&home, &endpoint);
+    let mut c = observer(&home, &model, &id);
+    let plain = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    let legacy: dim_agent_types::GoalRead = serde_json::from_value(plain.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&plain).unwrap(),
+        serde_json::to_vec(&serde_json::to_value(legacy).unwrap()).unwrap()
+    );
+    assert!(plain["goal"].is_null());
+    for (run, turn_id) in runs {
+        let error = model
+            ._runtime
+            .block_on(c.rpc(
+                "session.goal.pause",
+                json!({"sessionId":id,"branchId":"main","run":run}),
+            ))
+            .unwrap_err();
+        assert_eq!(dim_client::app_error(&error), Some("goal_run_not_active"));
+        let read = native(&model, &mut c, "session.goal.get", &id, json!({"run":run}));
+        assert_eq!(
+            read["run"],
+            json!({"status":"stopped","turnId":turn_id}),
+            "{read}"
+        );
+        assert!(read["goal"].is_null());
+    }
+}
+
+#[test]
+fn recovered_goal_outcome_survives_daemon_restart_after_a_failed_continuation() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let server = model_server(&home, &endpoint);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let mut c = observer(&home, &model, &id);
+    let proxy = Home::new();
+    let (rx, go, daemon) = goal_proxy(&home, &proxy, false);
+    let mut b = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut b, 3, &id, "set");
+    answer(model.next("Reach Venus"), "First orbit");
+    let continuation = model.next("continuation");
+    wait_status(&mut b, 0, "active");
+    rx.recv_timeout(PATIENCE)
+        .unwrap()
+        .0
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    fail(continuation, "Orbit refused");
+    wait_status(&mut host, 0, "paused");
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    native(&model, &mut c, "session.goal.clear", &id, json!({}));
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    close(host);
+    stop_model_server(&model, c, server);
+    let _restarted = model_server(&home, &endpoint);
+    let mut c = observer(&home, &model, &id);
+    let goal = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert!(goal["goal"].is_null(), "{goal}");
+    go.send(()).unwrap();
+    let reply = response_within(&mut b, 3, PATIENCE);
+    assert_eq!(reply["error"]["data"]["code"], "turn_failed", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Orbit refused")
+    );
+    close(b);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn disarmed_goal_cancel_allows_the_successor_to_finish_after_compaction() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let (mut c, _summary) = manual_compaction(&home, &model, &mut host, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (held, reading) = mpsc::channel();
+    let (start, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let mut client = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let requests = BufReader::new(client.try_clone().unwrap());
+        let replies = BufReader::new(server.try_clone().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for line in requests.lines().map_while(Result::ok) {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    assert_ne!(frame["method"], "session.stop", "{frame}");
+                    if writeln!(server, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+            let mut pending = Vec::new();
+            let mut running = false;
+            let mut released = false;
+            for line in replies.lines().map_while(Result::ok) {
+                if resume.try_recv().is_ok() {
+                    released = true;
+                    for delayed in pending.drain(..) {
+                        writeln!(client, "{delayed}").unwrap();
+                    }
+                }
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let event = &frame["params"]["event"];
+                if !released && frame["result"].get("run").is_some() {
+                    pending.push(line);
+                    held.send(()).unwrap();
+                    continue;
+                }
+                if !released && running && frame["method"] == "session.event" {
+                    pending.push(line);
+                    continue;
+                }
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                if event["type"] == "turn" && event["name"] == "start" {
+                    running = true;
+                    start.send(()).unwrap();
+                }
+            }
+        });
+    });
+    let mut peer = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut peer, 3, &id, "set");
+    reading.recv_timeout(PATIENCE).unwrap();
+    apply_steered_goal(&model, &mut c, &id);
+    native(&model, &mut c, "session.stop", &id, json!({}));
+    native(
+        &model,
+        &mut c,
+        "session.goal.set",
+        &id,
+        json!({"objective":"Reach Pluto"}),
+    );
+    started.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut peer, 4);
+    cancel(&mut peer, &id);
+    expect_stop(&mut peer, 3, "cancelled");
+    release.send(()).unwrap();
+    barrier(&mut peer, 5);
+    finish_goal(model.next("Reach Pluto"));
+    answer(model.next("goal_update recorded"), "At Pluto");
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    let result = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert_eq!(result["goal"]["status"]["kind"], "completed", "{result}");
+    barrier(&mut peer, 6);
+    close(peer);
+    daemon.join().unwrap();
+    close(host);
 }

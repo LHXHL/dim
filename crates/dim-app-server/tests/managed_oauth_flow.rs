@@ -1296,7 +1296,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
                 assert_eq!(headers["originator"], "codex-tui");
                 assert_eq!(
                     headers["user-agent"],
-                    "codex-tui/0.170.0 (Ubuntu 22.4.0; x86_64) xterm-256color (codex-tui; 0.170.0) ai-sdk-provider-utils/5.0.53"
+                    "codex-tui/0.170.0 (Ubuntu 22.4.0; x86_64) xterm-256color (codex-tui; 0.170.0) ai-sdk-provider-utils/5.0.88"
                 );
                 for absent in ["x-title", "http-referer"] {
                     assert!(
@@ -1315,7 +1315,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
                 assert_eq!(
                     headers["user-agent"],
                     format!(
-                        "dim/{version} DimAgent/{version} ai-sdk-openai-compatible/3.0.62 ai-sdk-provider-utils/5.0.53"
+                        "dim/{version} DimAgent/{version} ai-sdk-openai-compatible/3.0.100 ai-sdk-provider-utils/5.0.88"
                     ),
                     "the managed Grok provider sends Dim's identity like any other provider"
                 );

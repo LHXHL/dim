@@ -224,14 +224,7 @@ impl ConfigurationPublisher {
                             timeline: self.lifecycle.identity().branch_id,
                             revision,
                         }),
-                        system: Some(GuideEntries::compose_for_tools(
-                            &self.guide,
-                            GuideComposeRequest {
-                                branch: self.lifecycle.identity().branch_id,
-                                base: Some(SystemPrompt::Text(system.clone())),
-                            },
-                            settings.tools.as_deref(),
-                        )),
+                        system: self.compose_system(&system, settings.tools.as_deref()),
                         settings: Box::new(settings),
                         system_source: Some(system),
                     })
@@ -322,6 +315,25 @@ impl ConfigurationPublisher {
         Ok(sequence)
     }
 
+    fn compose_system(
+        &self,
+        source: &str,
+        tools: Option<&[ToolDefinition]>,
+    ) -> Option<SystemPrompt> {
+        if crate::prompt::guide::is_off(&self.guide) {
+            (!source.is_empty()).then(|| SystemPrompt::Text(source.to_owned()))
+        } else {
+            Some(GuideEntries::compose_for_tools(
+                &self.guide,
+                GuideComposeRequest {
+                    branch: self.lifecycle.identity().branch_id,
+                    base: Some(SystemPrompt::Text(source.to_owned())),
+                },
+                tools,
+            ))
+        }
+    }
+
     fn rerendered(
         &self,
         before: &PromptSnapshot,
@@ -336,14 +348,7 @@ impl ConfigurationPublisher {
             },
             None => before.system.clone(),
         };
-        let system = Some(GuideEntries::compose_for_tools(
-            &self.guide,
-            GuideComposeRequest {
-                branch: self.lifecycle.identity().branch_id,
-                base: Some(SystemPrompt::Text(source.clone())),
-            },
-            tools,
-        ));
+        let system = self.compose_system(&source, tools);
         (system, Some(source))
     }
 }
@@ -970,6 +975,10 @@ impl ContextPreparationOwner {
     ) -> std::result::Result<(Arc<ModelRequest>, Option<Arc<AppendedBasis>>), HostError> {
         let projection = self.take_projection(&source);
         crate::context::policy::check_cancel(&cancel)?;
+        let ignored = crate::context::usage::IgnoredExtensions::new(
+            self.host.0.bookkeeping_extensions(),
+            &source.request,
+        );
         let request = self
             .host
             .0
@@ -1030,6 +1039,7 @@ impl ContextPreparationOwner {
                 &source,
                 projection,
                 exact_prefix.then_some(self.usage.as_ref()),
+                &ignored,
                 &self.appended,
                 cancel,
                 &cancelled,

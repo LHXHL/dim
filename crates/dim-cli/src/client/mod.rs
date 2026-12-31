@@ -2154,7 +2154,8 @@ mod hello_fallback_tests {
                 json!([
                     "session.mcp.identity",
                     "session.approval.tool",
-                    "session.approval.grant"
+                    "session.approval.grant",
+                    "session.approval.turn"
                 ])
             );
             let refused = json!({"jsonrpc":"2.0","id":first["id"],"error":{

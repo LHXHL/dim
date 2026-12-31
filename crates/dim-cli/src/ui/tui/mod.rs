@@ -46,8 +46,7 @@ use crate::ui::prompts::{
 };
 use crate::ui::providers_panel::ProvidersPanel;
 use crate::ui::queue_panel::QueuePanel;
-use crate::ui::render::fullscreen::Document;
-use crate::ui::render::fullscreen::MouseOutcome;
+use crate::ui::render::fullscreen::{BlockRows, Document, Layout, MouseOutcome, ToolOffsets};
 use crate::ui::render::markdown::FenceMachine;
 use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
 use crate::ui::render::panel::{clip, wrap, wrap_words};
@@ -81,9 +80,8 @@ use crate::ui::transcript::commit::CommitState;
 use crate::ui::transcript::reveal::Reveal;
 use crate::ui::transcript::stream::{StreamPlanner, TextBlock, render_open};
 use crate::ui::transcript::tool_group::{
-    Detail, State as GroupState, ToolGroup, action_at, body_disclosure_at, card_actions, card_rows,
-    disclosure_at, disclosure_rows, group_id, project_fullscreen_group, project_group,
-    render_group,
+    Detail, State as GroupState, ToolGroup, card_actions, group_id, lay_out_group,
+    project_fullscreen_group, project_group, render_group,
 };
 use crate::ui::update_drafts::{
     DraftSnapshot, LineDraftSnapshot, LineField, LineTitleSnapshot, PaletteLineStashSnapshot,
@@ -254,7 +252,7 @@ struct App {
     default_send_mode: SubmitMode,
     tool_choices: HashMap<(String, String), HashMap<String, bool>>,
     tool_gesture: u64,
-    tail_groups: Vec<(usize, ToolGroup)>,
+    tail_groups: Vec<(usize, ToolGroup, ToolOffsets)>,
     tail_thoughts: Vec<(std::ops::Range<usize>, String)>,
     notices: Vec<String>,
     expired_dim_plan_url: Option<String>,
@@ -606,12 +604,7 @@ impl App {
 
     fn scroll_overlay(&mut self, rows: isize) {
         let code = if rows > 0 { KeyCode::Down } else { KeyCode::Up };
-        for _ in 0..rows.unsigned_abs() {
-            let _ = self.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-                code,
-                Modifiers::NONE,
-            )));
-        }
+        self.handle(InputEvent::Key(KeyEvent::new(code, Modifiers::NONE)));
     }
 
     fn pick_overlay(&mut self, row: usize, id: &str) {
@@ -1427,6 +1420,22 @@ impl App {
     }
 }
 
+impl<'a> Layout<'a> {
+    fn new(cols: usize) -> Self {
+        Self { cols, tools: None }
+    }
+
+    fn offsets(self, group: &ToolGroup, p: &Palette) -> std::borrow::Cow<'a, ToolOffsets> {
+        match self.tools {
+            Some(offsets) => std::borrow::Cow::Borrowed(offsets),
+            None => {
+                let width = self.cols.saturating_sub(2 + MARGIN).max(1);
+                std::borrow::Cow::Owned(lay_out_group(group, width, p, RUNNING_MARK).1)
+            }
+        }
+    }
+}
+
 impl Document for App {
     fn overlay_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
         if !self.fullscreen {
@@ -1493,29 +1502,31 @@ impl Document for App {
     fn collapsible_body(
         &self,
         block: Option<usize>,
-        cols: usize,
+        layout: Layout<'_>,
         row: usize,
     ) -> Option<(String, usize)> {
-        if let Some(target) = self.thinking_body(block, cols, row) {
+        if let Some(target) = self.thinking_body(block, layout.cols, row) {
             return Some(target);
         }
-        let (group, node, header) = self.tool_body(block, row, cols)?;
+        let hit = self.tool_group_at(block, row, layout)?;
+        let (node, header) = hit.offsets.body_disclosure_at(hit.group, hit.row)?;
         Some((
             serde_json::to_string(&(
                 "tool",
                 self.tool_scope(),
                 self.member_target.as_ref(),
                 self.tool_gesture,
-                &group.id,
+                &hit.group.id,
                 node,
             ))
             .expect("tool body identity is JSON"),
-            header,
+            hit.start + header,
         ))
     }
 
-    fn disclosure(&self, block: Option<usize>, cols: usize, row: usize) -> Option<String> {
-        let (node, _) = self.tool_disclosure(block, row, cols)?;
+    fn disclosure(&self, block: Option<usize>, layout: Layout<'_>, row: usize) -> Option<String> {
+        let hit = self.tool_group_at(block, row, layout)?;
+        let (node, _) = hit.offsets.disclosure_at(hit.group, hit.row)?;
         if self.shows_member() {
             return Some(
                 serde_json::to_string(&(self.member_target.as_ref(), node))
@@ -1525,11 +1536,13 @@ impl Document for App {
         Some(serde_json::to_string(&(self.tool_scope(), node)).expect("tool identity is JSON"))
     }
 
-    fn tool_rows(&self, index: usize, cols: usize) -> Vec<usize> {
+    fn tool_rows(&self, index: usize, layout: Layout<'_>) -> Vec<usize> {
         let Block::ToolGroup(group) = &self.active_history()[index] else {
             return Vec::new();
         };
-        disclosure_rows(group, cols.saturating_sub(2 + MARGIN).max(1), &self.palette)
+        layout
+            .offsets(group, &self.palette)
+            .disclosure_rows(group)
             .into_iter()
             .map(|row| row + 1)
             .collect()
@@ -1557,23 +1570,24 @@ impl Document for App {
         }
     }
 
-    fn card_rows(&self, index: usize, cols: usize, card: &str) -> Option<(usize, usize)> {
+    fn card_rows(&self, index: usize, layout: Layout<'_>, card: &str) -> Option<(usize, usize)> {
         if self.shows_member() {
             return None;
         }
         let group = match &self.history[index] {
             Block::ToolGroup(group) => group,
             Block::Line { .. } | Block::LoadMore(_) => {
-                return Some((1, self.rows(index, cols).len()));
+                return Some((1, self.rows(index, layout.cols).len()));
             }
             _ => return None,
         };
-        let width = cols.saturating_sub(2 + MARGIN).max(1);
-        let (start, end) = card_rows(group, width, &self.palette, card)?;
+        let (start, end) = layout
+            .offsets(group, &self.palette)
+            .card_rows(group, card)?;
         Some((start + 1, end + 1))
     }
 
-    fn card_at(&self, index: usize, cols: usize, row: usize) -> Option<String> {
+    fn card_at(&self, index: usize, layout: Layout<'_>, row: usize) -> Option<String> {
         if self.shows_member() {
             return None;
         }
@@ -1583,8 +1597,10 @@ impl Document for App {
             Block::LoadMore(_) => return (row > 0).then(|| LOAD_MORE.to_owned()),
             _ => return None,
         };
-        let width = cols.saturating_sub(2 + MARGIN).max(1);
-        action_at(group, width, &self.palette, row.checked_sub(1)?).map(str::to_owned)
+        layout
+            .offsets(group, &self.palette)
+            .action_at(group, row.checked_sub(1)?)
+            .map(str::to_owned)
     }
 
     fn dropped(&self) -> usize {
@@ -1595,8 +1611,29 @@ impl Document for App {
         self.active_history().len()
     }
 
-    fn rows(&self, index: usize, cols: usize) -> Vec<String> {
-        raw_rows(&self.render_source(&self.active_history()[index], cols)).collect()
+    fn is_tool_group(&self, index: usize) -> bool {
+        matches!(self.active_history()[index], Block::ToolGroup(_))
+    }
+
+    fn layout(&self, index: usize, cols: usize) -> BlockRows {
+        let source = &self.active_history()[index];
+        if let Block::ToolGroup(group) = source {
+            let width = cols.saturating_sub(2 + MARGIN).max(1);
+            let (rows, offsets) = lay_out_group(
+                group,
+                width,
+                &self.palette,
+                PULSE_FRAMES[self.last_pulse as usize % PULSE_FRAMES.len()],
+            );
+            return BlockRows {
+                rows: raw_rows(&chunk(&rows)).collect(),
+                tools: Some(offsets),
+            };
+        }
+        BlockRows {
+            rows: self.rows(index, cols),
+            tools: None,
+        }
     }
 
     fn estimate(&self, index: usize, cols: usize) -> usize {

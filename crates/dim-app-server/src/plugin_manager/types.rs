@@ -102,31 +102,52 @@ pub(in crate::plugin_manager) fn python_package(id: &str) -> String {
     id.replace('-', "_")
 }
 
+pub(in crate::plugin_manager) fn dedicated_runtime_row(
+    name: &str,
+    code: &record::Code,
+) -> Option<String> {
+    match code.runtime {
+        record::CodeRuntime::Binary => {
+            Some(crate::plugin_manager::session_typescript::binary_plugin_row(name))
+        }
+        record::CodeRuntime::Node if code.isolated => {
+            Some(crate::plugin_manager::session_typescript::isolated_node_row(name))
+        }
+        record::CodeRuntime::Node | record::CodeRuntime::Python => None,
+    }
+}
+
 pub(in crate::plugin_manager) fn module(
     name: &str,
     id: &str,
     dir: &Path,
+    manifest_name: &str,
     code: &record::Code,
 ) -> String {
-    if code.entry.extension().and_then(|e| e.to_str()) != Some("py") {
-        let entry = code.entry.to_string_lossy();
-        if code.isolated {
-            return format!(
-                "{}:{entry}",
-                crate::plugin_manager::session_typescript::isolated_node_row(name)
-            );
+    match code.runtime {
+        record::CodeRuntime::Binary => format!(
+            "{}:{manifest_name}",
+            crate::plugin_manager::session_typescript::binary_plugin_row(name)
+        ),
+        record::CodeRuntime::Node => {
+            let entry = code.entry.to_string_lossy();
+            if code.isolated {
+                format!(
+                    "{}:{entry}",
+                    crate::plugin_manager::session_typescript::isolated_node_row(name)
+                )
+            } else {
+                entry.into_owned()
+            }
         }
-        return entry.into_owned();
+        record::CodeRuntime::Python => {
+            let relative = code.entry.trim_prefix(dir);
+            let module: Vec<_> = relative
+                .with_extension("")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            format!("py:{}.{}", python_package(id), module.join("."))
+        }
     }
-    let relative = code.entry.trim_prefix(dir);
-    let module: Vec<_> = relative
-        .with_extension("")
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    format!("py:{}.{}", python_package(id), module.join("."))
-}
-
-pub(in crate::plugin_manager) fn is_python(code: &record::Code) -> bool {
-    code.entry.extension().and_then(|e| e.to_str()) == Some("py")
 }

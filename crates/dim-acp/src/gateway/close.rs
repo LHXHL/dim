@@ -66,6 +66,8 @@ async fn owned_turn(
     let Some(turn) = state.turn.filter(|turn| !turn.ended) else {
         return Ok(None);
     };
+    #[cfg(feature = "testing")]
+    crate::lookup_gate::pause(&format!("ownership:{}", target.session_id)).await;
     let mut pending = Read::new(target.session_id, target.branch_id);
     let mut opening = HashSet::new();
     let mut model_turn = None;

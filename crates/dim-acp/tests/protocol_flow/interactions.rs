@@ -78,6 +78,21 @@ fn result(seq: u64, id: &str) -> Value {
 }
 
 impl Controls {
+    pub(super) async fn reject_answer(&self, call: &Value, code: &str) {
+        let message = format!("{code}-{}", uuid::Uuid::new_v4());
+        let (handled, release) = dim_acp::lookup_gate::install(format!("answer:{message}"));
+        self.frames
+            .send(json!({"jsonrpc":"2.0","id":call["id"],"error":{
+                "code":-32000,"message":message,"data":{"appError":code}
+            }}))
+            .unwrap();
+        timeout_at(self.deadline, handled)
+            .await
+            .expect("the gateway processes the rejected answer")
+            .unwrap();
+        release.send(()).unwrap();
+    }
+
     fn notice(&self, method: &str, params: Value) {
         self.frames
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
@@ -214,7 +229,12 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
             if v2 {
                 let _: agent_client_protocol::v2::schema::RequestPermissionRequest =
                     serde_json::from_value(p.clone()).unwrap();
-                assert_eq!(p["sessionId"], "session");
+                let expected_session = if member.is_some() {
+                    json!(["subagent", "session", "child"]).to_string()
+                } else {
+                    "session".to_owned()
+                };
+                assert_eq!(p["sessionId"], expected_session);
                 let description = p["description"].as_str().unwrap();
                 let target = params["env"].as_str().unwrap();
                 assert!(description.contains(target));
@@ -229,15 +249,18 @@ async fn approval_choices_and_native_decisions_match_across_versions() {
                 if member.is_some() {
                     assert!(description.contains("Check access"));
                     assert!(p["title"].as_str().unwrap().contains("reviewer"));
+                    assert!(p.get("subject").is_none(), "{p}");
+                } else {
+                    let subject = &p["subject"];
+                    let source = &params["source"];
+                    assert_ne!(source["call_id"], id);
+                    let tool_id =
+                        json!(["main", source["request_id"], source["call_id"]]).to_string();
+                    assert_eq!(subject["type"], "tool_call");
+                    assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
+                    assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
+                    assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
                 }
-                let subject = &p["subject"];
-                let source = &params["source"];
-                assert_ne!(source["call_id"], id);
-                let tool_id = json!(["main", source["request_id"], source["call_id"]]).to_string();
-                assert_eq!(subject["type"], "tool_call");
-                assert_eq!(subject["toolCall"]["toolCallId"], tool_id);
-                assert_eq!(subject["toolCall"]["rawInput"], params["call"]["input"]);
-                assert_eq!(subject["toolCall"]["name"], params["call"]["name"]);
             }
             h.respond(&frame, selected(choice)).await;
             if member.is_some() {
@@ -336,6 +359,54 @@ async fn session_forms_share_question_order_and_answer_rules() {
         );
         c.ok(&answer, json!({}));
         c.event("main", result(11, "ask"));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_v1_answers_reopen_only_pending_questions() {
+    for outcome in [
+        "answered_elsewhere",
+        "question_not_pending",
+        "operation_interrupted",
+        "session_closed",
+        "branch_ended",
+        "cancelling",
+    ] {
+        let (mut h, mut c) = client(false, json!({"form":{}})).await;
+        c.event("main", turn("turn", 9, None));
+        c.event("main", batch(10, json!([ask("ask")])));
+        let first = h.interaction(FORM).await;
+        h.respond(&first, accepted_form()).await;
+        let answer = c.call("session.question.respond").await;
+        assert_eq!(answer["params"]["callId"], "ask");
+        c.reject(&answer, "connection_busy");
+        let retry = h.interaction(FORM).await;
+        assert_ne!(retry["id"], first["id"]);
+        assert_eq!(retry["params"], first["params"]);
+        h.barrier(&mut c, 3).await;
+        h.respond(&retry, json!({"action":"decline"})).await;
+        let decline = c.call("session.question.respond").await;
+        assert_eq!(decline["params"]["callId"], "ask");
+        assert_eq!(decline["params"]["declined"], true);
+        assert!(decline["params"].get("answers").is_none());
+        match outcome {
+            "answered_elsewhere" => {
+                c.event("main", result(11, "ask"));
+                h.barrier(&mut c, 4).await;
+                c.reject_answer(&decline, "connection_busy").await;
+            }
+            "cancelling" => {
+                h.cancel().await;
+                let stop = c.call("session.stop").await;
+                c.reject_answer(&decline, "connection_busy").await;
+                h.barrier(&mut c, 4).await;
+                c.event("main", result(11, "ask"));
+                c.ok(&stop, json!({"stopped":true}));
+            }
+            code => c.reject_answer(&decline, code).await,
+        }
+        h.barrier(&mut c, 5).await;
         h.finish().await;
     }
 }
@@ -718,6 +789,250 @@ async fn unknown_outcomes_and_unoffered_options_never_authorize_a_call() {
     c.ok(&denial, json!({}));
     h.barrier(&mut c, 3).await;
     h.finish().await;
+}
+
+#[tokio::test]
+async fn rejected_v1_answer_during_failed_load_checks_buffered_results_before_reopening() {
+    for (code, settled) in [
+        ("connection_busy", false),
+        ("service_reloading", false),
+        ("connection_busy", true),
+    ] {
+        let (mut h, mut c) = client(false, json!({"form":{}})).await;
+        c.event("main", turn("turn", 9, None));
+        c.event("main", batch(10, json!([ask("ask")])));
+        let form = h.interaction(FORM).await;
+        h.respond(&form, accepted_form()).await;
+        let answer = c.call("session.question.respond").await;
+        h.request(
+            3,
+            "session/load",
+            json!({"sessionId":"session","cwd":"/tmp","mcpServers":[]}),
+        )
+        .await;
+        let attach = c.call("session.attach").await;
+        c.reject_answer(&answer, code).await;
+        if settled {
+            c.event("main", batch(11, json!([])));
+            c.event("main", result(12, "ask"));
+        }
+        h.barrier(&mut c, 4).await;
+        c.reject(&attach, "connection_busy");
+        assert_eq!(
+            h.answer(3).await["error"]["data"]["nativeAppError"],
+            "connection_busy"
+        );
+        if !settled {
+            let retry = h.interaction(FORM).await;
+            assert_ne!(retry["id"], form["id"]);
+            assert_eq!(retry["params"], form["params"]);
+        }
+        h.barrier(&mut c, 5).await;
+        h.finish().await;
+    }
+}
+
+fn file_approval() -> Value {
+    let mut file = approval("file", "read", json!({"path":"/outside/item"}));
+    file["grant"] = json!({"path":"/outside/item","kind":"file","mode":"read"});
+    file
+}
+
+fn assert_once_options(request: &Value) {
+    assert_eq!(
+        request["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["optionId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["allow_once", "reject_once"]
+    );
+}
+
+#[tokio::test]
+async fn v1_completing_and_stopping_other_turns_keep_both_requests_answerable() {
+    let (mut h, mut c) = client(false, json!({"form":{}})).await;
+    c.event("main", batch(10, json!([ask("ask")])));
+    let form = h.interaction(FORM).await;
+    let mut approval = file_approval();
+    approval.as_object_mut().unwrap().remove("source");
+    c.notice("approval.request", approval);
+    let permission = h.interaction(PERMISSION).await;
+
+    c.event("main", turn("first", 11, None));
+    c.event("main", turn("first", 12, Some("end_turn")));
+    h.barrier(&mut c, 3).await;
+
+    h.unkeyed(4, "second").await;
+    let submit = timeout_at(c.deadline, c.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submit["method"], "session.submit");
+    let event = input(&submit, "message", 13);
+    c.ok(&submit, json!({"event":event}));
+    c.event("main", event);
+    c.event("main", terminal("message", 14, "applied"));
+    c.event("main", turn("second", 15, None));
+    h.barrier(&mut c, 5).await;
+    h.cancel().await;
+    c.answer("session.stop", json!({"sequence":16})).await;
+    assert_eq!(h.answer(4).await["result"]["stopReason"], "cancelled");
+    c.event("main", turn("second", 16, Some("cancelled")));
+    h.barrier(&mut c, 6).await;
+
+    h.respond(&form, accepted_form()).await;
+    let answer = c.call("session.question.respond").await;
+    assert_eq!(answer["params"]["callId"], "ask");
+    c.ok(&answer, json!({}));
+    c.event("main", result(17, "ask"));
+    h.respond(&permission, selected("reject_once")).await;
+    let deny = c.call("approval.respond").await;
+    assert_eq!(deny["params"]["requestId"], "approval-file");
+    assert_eq!(deny["params"]["decision"], "deny");
+    c.ok(&deny, json!({}));
+    c.resolve("approval-file", "deny");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn rejected_v1_grant_during_cancellation_follows_the_turn_not_the_queued_message() {
+    for outcome in [
+        "failed_stop",
+        "withdrawn",
+        "stopped",
+        "stop_before_turn_end",
+    ] {
+        let (mut h, mut c) = client(false, json!({})).await;
+        let starting = outcome == "stop_before_turn_end";
+        if !starting {
+            c.event("main", turn("turn", 9, None));
+        }
+        h.unkeyed(3, "message").await;
+        let submit = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(submit["method"], "session.submit");
+        let event = input(&submit, "message", if starting { 9 } else { 10 });
+        c.ok(&submit, json!({"event":event}));
+        c.event("main", event);
+        if starting {
+            c.event("main", terminal("message", 10, "applied"));
+            c.event("main", turn("turn", 11, None));
+        } else if outcome != "withdrawn" {
+            c.event("main", terminal("message", 11, "consumed"));
+        }
+        c.notice("approval.request", file_approval());
+        let request = h.interaction(PERMISSION).await;
+        h.respond(&request, selected("allow_session")).await;
+        let answer = c.call("approval.respond").await;
+        assert_eq!(answer["params"]["grantScope"], "session");
+        h.cancel().await;
+        let cancel = if outcome == "withdrawn" {
+            let call = c.call("session.input.withdraw").await;
+            assert_eq!(call["params"]["inputId"], "message");
+            call
+        } else {
+            c.call("session.stop").await
+        };
+        c.reject_answer(&answer, "connection_busy").await;
+        h.barrier(&mut c, 4).await;
+        if matches!(outcome, "stopped" | "stop_before_turn_end") {
+            c.notice(
+                "approval.cancelled",
+                json!({"sessionId":"session","branchId":"main","requestId":"approval-file"}),
+            );
+        }
+        match outcome {
+            "withdrawn" => c.ok(&cancel, json!({"status":"deleted"})),
+            "failed_stop" => c.reject(&cancel, "connection_busy"),
+            "stop_before_turn_end" => c.ok(&cancel, json!({"sequence":12})),
+            _ => {
+                c.event("main", turn("turn", 12, Some("cancelled")));
+                c.ok(&cancel, json!({"sequence":12}));
+            }
+        }
+        assert_eq!(h.answer(3).await["result"]["stopReason"], "cancelled");
+        if matches!(outcome, "failed_stop" | "withdrawn") {
+            let retry = h.interaction(PERMISSION).await;
+            assert_ne!(retry["id"], request["id"]);
+            assert_once_options(&retry);
+            h.respond(&retry, selected("reject_once")).await;
+            let deny = c.call("approval.respond").await;
+            assert_eq!(deny["params"]["decision"], "deny");
+            assert!(deny["params"].get("grantScope").is_none());
+            c.ok(&deny, json!({}));
+        }
+        h.barrier(&mut c, 5).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_cleanup_for_an_ended_member_does_not_repeat_the_denial() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = client(v2, json!({})).await;
+        let member = approval(
+            "call",
+            "member_approval_allow",
+            json!({"approvalId":"route"}),
+        );
+        c.notice("approval.request", member);
+        c.answer(DETAIL, json!({"state":"ended"})).await;
+        let answer = c.call("approval.respond").await;
+        assert_eq!(answer["params"]["decision"], "deny");
+        c.reject_answer(&answer, "connection_busy").await;
+        h.barrier(&mut c, 3).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_approval_answers_require_a_fresh_choice_until_resolved() {
+    for v2 in [false, true] {
+        for choice in ["allow_once", "reject_once", "allow_session"] {
+            let (mut h, mut c) = client(v2, json!({})).await;
+            c.notice("approval.request", file_approval());
+            let mut request = h.interaction(PERMISSION).await;
+            for (id, option, code) in [
+                (3, choice, "connection_busy"),
+                (4, "reject_once", "connection_busy"),
+                (5, "allow_once", "service_reloading"),
+            ] {
+                h.respond(&request, selected(option)).await;
+                let answer = c.call("approval.respond").await;
+                assert_eq!(answer["params"]["requestId"], "approval-file");
+                let decision = if option == "reject_once" {
+                    "deny"
+                } else {
+                    "allow"
+                };
+                assert_eq!(answer["params"]["decision"], decision);
+                if option == "allow_session" {
+                    assert_eq!(answer["params"]["grantScope"], "session");
+                } else {
+                    assert!(answer["params"].get("grantScope").is_none());
+                }
+                c.reject(&answer, code);
+                let retry = h.interaction(PERMISSION).await;
+                assert_ne!(retry["id"], request["id"]);
+                assert_once_options(&retry);
+                h.barrier(&mut c, id).await;
+                request = retry;
+            }
+            h.respond(&request, selected("allow_once")).await;
+            let answer = c.call("approval.respond").await;
+            assert_eq!(answer["params"]["decision"], "allow");
+            assert!(answer["params"].get("grantScope").is_none());
+            c.resolve("approval-file", "deny");
+            h.barrier(&mut c, 6).await;
+            c.reject_answer(&answer, "connection_busy").await;
+            h.barrier(&mut c, 7).await;
+            h.finish().await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1409,6 +1724,11 @@ async fn v1_questions_remain_answerable_when_session_deletion_fails() {
 }
 
 async fn reissued_pair(h: &mut Harness, form: &Value, permission: &Value) -> (Value, Value) {
+    let warning = h.frame().await;
+    let update = &warning["params"]["update"];
+    assert_eq!(update["sessionUpdate"], "notice", "{warning}");
+    assert_eq!(update["severity"], "warning");
+    assert!(update["title"].as_str().unwrap().contains("confirm"));
     let first = h.frame().await;
     let second = h.frame().await;
     let (question, retry) = if first["method"] == FORM {
@@ -1486,6 +1806,9 @@ async fn disconnect_during_stop_reissues_permission_only_once_on_reconnect() {
     c.notice("approval.request", approval("call", "confirm", json!({})));
     c.directory("main").await;
     c.answer("session.history", page(10, json!([]))).await;
+    let stop = c.call("session.stop").await;
+    assert_eq!(stop["params"]["turnId"], "turn");
+    c.reject(&stop, "service_reloading");
     let retry = h.interaction(PERMISSION).await;
     assert_ne!(retry["id"], request["id"]);
     h.respond(&retry, selected("reject_once")).await;
@@ -1571,6 +1894,7 @@ async fn switch_while_stopping() -> (Harness, Controls, Value, Value, Value) {
     c.event("main", resume::changed("child", 11));
     c.switched("child").await;
     h.state("idle").await;
+    resume::reload_warning(&mut h).await;
     (h, c, stop, form, permission)
 }
 
@@ -1623,8 +1947,12 @@ async fn a_late_stop_error_leaves_settled_requests_on_the_previous_branch_closed
         c.event("main", result(13, "call"));
         c.event("main", turn("turn", 14, Some("cancelled")));
         assert!(updates_until_list(&mut h, &mut c).await.is_empty());
-        h.unkeyed(6, "next").await;
         c.reject(&stop, "connection_busy");
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        h.unkeyed(6, "next").await;
+        h.changed(6).await;
+        h.reload(&mut c, "child", 8).await;
+        h.unkeyed(6, "next").await;
         let submit = c.call("session.submit").await;
         assert_eq!(submit["params"]["branchId"], "child");
         assert!(updates_until_list(&mut h, &mut c).await.is_empty());
@@ -1899,4 +2227,286 @@ async fn recovery_other_branch_resolves_before_permission_is_sent() {
         first["id"], 90,
         "No subject was ever sent on this connection: {first}"
     );
+}
+
+fn turn_approval(id: &str) -> Value {
+    let mut params = approval(id, "shell", json!({"command":"echo hi"}));
+    params["source"] = json!({"kind":"turn","turn_id":"turn"});
+    params
+}
+
+#[tokio::test]
+async fn v1_turn_permission_keeps_the_same_payload_as_a_synthetic_tool() {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        method: String,
+        params: Box<serde_json::value::RawValue>,
+    }
+    let mut payloads = Vec::new();
+    for params in [
+        approval("external", "shell", json!({"command":"echo hi"})),
+        turn_approval("external"),
+    ] {
+        let (mut h, c) = client(false, json!({})).await;
+        c.notice("approval.request", params);
+        let mut line = String::new();
+        timeout_at(h.deadline, h.peer.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let request: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.method, PERMISSION);
+        let params: Value = serde_json::from_str(request.params.get()).unwrap();
+        assert_eq!(
+            params["toolCall"]["toolCallId"],
+            json!(["approval", "session", "main", "approval-external", ""]).to_string()
+        );
+        payloads.push(request.params);
+        h.finish().await;
+    }
+    assert_eq!(payloads[0].get().as_bytes(), payloads[1].get().as_bytes());
+}
+
+async fn waiting_turn_permissions() -> (Harness, Controls, Value, Value) {
+    let (mut h, c) = client(true, json!({})).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    c.notice("approval.request", turn_approval("first"));
+    let first = h.blocked(PERMISSION).await;
+    assert!(first["params"].get("subject").is_none(), "{first}");
+    c.notice("approval.request", turn_approval("second"));
+    let second = h.frame().await;
+    assert_eq!(second["method"], PERMISSION, "{second}");
+    (h, c, first, second)
+}
+
+#[tokio::test]
+async fn turn_permissions_wait_for_the_last_decision_and_withdraw_at_turn_end() {
+    for decision in ["allow", "deny", "end"] {
+        let (mut h, mut c, first, second) = waiting_turn_permissions().await;
+        c.resolve("approval-first", "allow");
+        h.withdrawn(&first).await;
+        assert!(updates_until_list(&mut h, &mut c).await.is_empty());
+        if decision == "end" {
+            c.event("main", turn("turn", 10, Some("done")));
+            h.withdrawn(&second).await;
+            h.state("idle").await;
+        } else {
+            c.resolve("approval-second", decision);
+            h.withdrawn(&second).await;
+            h.state("running").await;
+        }
+        h.barrier(&mut c, 5).await;
+        h.finish().await;
+    }
+}
+
+async fn resume_turn_permissions() -> (Harness, Controls, Value, Value) {
+    let (mut h, mut c, first, second) = waiting_turn_permissions().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":9,"origin":"acp"}))
+        .await;
+    let directory = c.call("session.branches").await;
+    c.resolve("approval-first", "deny");
+    h.withdrawn(&first).await;
+    (h, c, directory, second)
+}
+
+async fn finish_turn_permission_resume(
+    h: &mut Harness,
+    c: &mut Controls,
+    directory: Value,
+    state: &str,
+) {
+    c.ok(
+        &directory,
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":9,"state":"open"}]}),
+    );
+    h.state(state).await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3, "{reply}");
+    assert!(reply["result"].is_object(), "{reply}");
+    assert!(updates_until_list(h, c).await.is_empty());
+}
+
+#[tokio::test]
+async fn resume_turn_permissions_keeps_waiting_after_one_denial() {
+    let (mut h, mut c, directory, second) = resume_turn_permissions().await;
+    finish_turn_permission_resume(&mut h, &mut c, directory, "requires_action").await;
+    c.resolve("approval-second", "allow");
+    h.withdrawn(&second).await;
+    h.state("running").await;
+    h.barrier(&mut c, 5).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn resume_turn_permissions_reports_running_once_when_both_settle() {
+    let (mut h, mut c, directory, second) = resume_turn_permissions().await;
+    c.resolve("approval-second", "allow");
+    h.withdrawn(&second).await;
+    finish_turn_permission_resume(&mut h, &mut c, directory, "running").await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn refused_file_grant_waits_for_replay_and_survives_a_failed_resume() {
+    for outcome in ["complete", "failed", "cancelled", "settled"] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        let start = turn("turn", 9, None);
+        let call = batch(
+            10,
+            json!([{"id":"file","name":"read","input":{"path":"/outside/item"}}]),
+        );
+        c.event("main", start.clone());
+        c.event("main", call.clone());
+        h.state("running").await;
+        c.notice("approval.request", file_approval());
+        let first = h.blocked(PERMISSION).await;
+        h.respond(&first, selected("allow_session")).await;
+        let grant = c.call("approval.respond").await;
+        let read = resume::begin(&mut h, &mut c, 3).await;
+        c.reject_answer(&grant, "target changed").await;
+        if outcome == "settled" {
+            c.resolve("approval-file", "deny");
+        }
+        match outcome {
+            "failed" => c.reject(&read, "failed"),
+            "cancelled" => {
+                send(
+                    &mut h.writer,
+                    json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":3}}),
+                )
+                .await
+            }
+            _ => {
+                c.ok(&read, page(10, json!([start, call])));
+                c.directory("main").await;
+                h.tool_status("main", "file", "pending").await;
+                assert_eq!(
+                    h.frame().await["params"]["update"]["sessionUpdate"],
+                    "replay_complete"
+                );
+            }
+        }
+        let response = h.answer(3).await;
+        assert_eq!(
+            response["error"].is_object(),
+            matches!(outcome, "failed" | "cancelled"),
+            "{response}"
+        );
+        if outcome != "settled" {
+            let retry = h.interaction(PERMISSION).await;
+            assert_eq!(retry["params"]["subject"], first["params"]["subject"]);
+            assert_once_options(&retry);
+            h.respond(&retry, selected("reject_once")).await;
+            c.answer("approval.respond", json!({})).await;
+        }
+        h.barrier(&mut c, 4).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_stop_does_not_reopen_a_refused_grant_before_replay() {
+    for settled in [false, true] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        let start = turn("turn", 9, None);
+        let call = batch(
+            10,
+            json!([{"id":"file","name":"read","input":{"path":"/outside/item"}}]),
+        );
+        c.event("main", start.clone());
+        c.event("main", call.clone());
+        h.state("running").await;
+        c.notice("approval.request", file_approval());
+        let first = h.blocked(PERMISSION).await;
+        h.respond(&first, selected("allow_session")).await;
+        let grant = c.call("approval.respond").await;
+        let read = resume::begin(&mut h, &mut c, 3).await;
+        c.reject_answer(&grant, "target changed").await;
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        c.reject(&stop, "connection_busy");
+        h.barrier(&mut c, 5).await;
+        if settled {
+            c.resolve("approval-file", "deny");
+        }
+        c.ok(&read, page(10, json!([start, call])));
+        c.directory("main").await;
+        h.tool_status("main", "file", "pending").await;
+        assert_eq!(
+            h.frame().await["params"]["update"]["sessionUpdate"],
+            "replay_complete"
+        );
+        assert!(h.answer(3).await["result"].is_object());
+        if !settled {
+            let retry = h.interaction(PERMISSION).await;
+            assert_once_options(&retry);
+            h.respond(&retry, selected("reject_once")).await;
+            c.answer("approval.respond", json!({})).await;
+        }
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_stop_reopens_a_turn_approval_once_after_replay() {
+    for refused in [false, true] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        let start = turn("turn", 9, None);
+        c.event("main", start.clone());
+        h.state("running").await;
+        c.notice("approval.request", turn_approval("external"));
+        let first = h.blocked(PERMISSION).await;
+        let answer = if refused {
+            h.respond(&first, selected("allow_once")).await;
+            Some(c.call("approval.respond").await)
+        } else {
+            None
+        };
+        let read = resume::begin(&mut h, &mut c, 3).await;
+        if let Some(answer) = answer {
+            c.reject_answer(&answer, "connection_busy").await;
+        }
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        if !refused {
+            h.withdrawn(&first).await;
+        }
+        c.reject(&stop, "connection_busy");
+        h.barrier(&mut c, 5).await;
+        c.ok(&read, page(9, json!([start])));
+        c.directory("main").await;
+        assert_eq!(
+            h.frame().await["params"]["update"]["sessionUpdate"],
+            "replay_complete"
+        );
+        assert!(h.answer(3).await["result"].is_object());
+        let retry = h.frame().await;
+        assert_eq!(retry["method"], PERMISSION, "{retry}");
+        assert_ne!(retry["id"], first["id"]);
+        let params = &retry["params"];
+        assert!(params.get("subject").is_none(), "{params}");
+        assert!(!params["title"].as_str().unwrap().is_empty());
+        assert_eq!(params["title"], first["params"]["title"]);
+        let description = params["description"].as_str().unwrap();
+        assert!(description.contains("Needs review"), "{params}");
+        assert_eq!(description.contains("connection_busy"), refused);
+        assert_once_options(&retry);
+        h.respond(&retry, selected("reject_once")).await;
+        let denial = c.call("approval.respond").await;
+        assert_eq!(denial["params"]["requestId"], "approval-external");
+        c.ok(&denial, json!({}));
+        c.resolve("approval-external", "deny");
+        h.state("running").await;
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
 }

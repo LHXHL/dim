@@ -2,7 +2,7 @@ use crate::outbox::ClientRequest;
 use crate::projection::{approval_presentation, argument, presentation, tool_id};
 use agent_client_protocol::{Client, ConnectionTo, v1::schema as acp, v2::schema as v2};
 use dim_agent_types::{
-    ApprovalCallView, ApprovalToolMeta, BranchSource, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
+    ApprovalCallView, ApprovalSource, ApprovalToolMeta, MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_GET,
     MemberApprovalDetail, grant::SessionGrant,
 };
 use dim_client::question::{self, Answer, Call};
@@ -19,7 +19,7 @@ pub(crate) struct Approval {
     pub session_id: String,
     pub branch_id: String,
     pub request_id: String,
-    pub source: Option<BranchSource>,
+    pub source: Option<ApprovalSource>,
     pub call: ApprovalCallView,
     pub reason: String,
     #[serde(default)]
@@ -33,14 +33,21 @@ pub(crate) struct Approval {
 }
 
 impl Approval {
+    pub(crate) fn turn_permission(&self, branch: &str, turn: &str) -> bool {
+        self.branch_id == branch
+            && matches!(&self.source, Some(ApprovalSource::Turn { turn_id }) if turn_id == turn)
+    }
+
     pub(crate) fn source_tool(&self) -> Option<(&str, String)> {
         match self.source.as_ref()? {
-            BranchSource::Tool {
+            ApprovalSource::Tool {
                 turn_id,
                 request_id,
                 call_id,
             } => Some((turn_id, tool_id(&self.branch_id, request_id, call_id))),
-            BranchSource::Host { .. } | BranchSource::User { .. } => None,
+            ApprovalSource::Turn { .. }
+            | ApprovalSource::Host { .. }
+            | ApprovalSource::User { .. } => None,
         }
     }
 
@@ -108,7 +115,7 @@ pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
     let app = data["nativeAppError"].as_str();
     if matches!(
         app,
-        Some("session_closed" | "service_reloading" | "operation_interrupted" | "branch_ended")
+        Some("session_closed" | "operation_interrupted" | "branch_ended" | "question_not_pending")
     ) || (app == Some("session_grants_failed")
         && error.message != "Session grants storage is unavailable")
     {
@@ -124,6 +131,21 @@ pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
     )
 }
 
+pub(crate) async fn member_approval_detail(
+    rpc: &crate::rpc::Rpc,
+    approval: &Approval,
+) -> Result<MemberApprovalDetail, agent_client_protocol::Error> {
+    rpc.typed::<MemberApprovalDetail>(
+        MEMBER_APPROVAL_GET,
+        json!({
+            "sessionId": approval.session_id,
+            "branchId": approval.branch_id,
+            "requestId": approval.request_id,
+        }),
+    )
+    .await
+}
+
 pub(crate) async fn approval(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
@@ -133,25 +155,53 @@ pub(crate) async fn approval(
     grantable: bool,
     rpc: crate::rpc::Rpc,
 ) -> Option<Value> {
+    let target = approval.session_id.clone();
+    approval_with_detail(
+        cx, outbox, pending, &approval, target, true, None, cwd, grantable, rpc,
+    )
+    .await?
+    .ok()
+}
+
+pub(crate) struct MemberLookupFailure {
+    pub error: agent_client_protocol::Error,
+    pub previous: Option<Box<dim_agent_types::MemberApprovalDescriptorView>>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the single v1/v2 approval loop with an explicit target session"
+)]
+pub(crate) async fn approval_with_detail(
+    cx: ConnectionTo<Client>,
+    outbox: crate::outbox::Outbox,
+    pending: &ClientRequest,
+    approval: &Approval,
+    target_session: String,
+    include_subject: bool,
+    initial_detail: Option<Result<MemberApprovalDetail, agent_client_protocol::Error>>,
+    cwd: String,
+    grantable: bool,
+    rpc: crate::rpc::Rpc,
+) -> Option<Result<Value, MemberLookupFailure>> {
     let retry = approval.retry.clone();
     let args = |decision: &str, grant_scope: Option<&str>| {
         let mut params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
         if let Some(grant_scope) = grant_scope {
             params["grantScope"] = json!(grant_scope);
         }
-        params
+        Ok(params)
     };
     let member = approval.call.name == MEMBER_APPROVAL_ALLOW;
     let local = dim_client::is_verified_local_approval(
         approval.env.as_deref(),
         rpc.supports("session.create.envs"),
     );
-    let detail_params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id});
-    let mut detail = if member {
-        Some(
-            rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
-                .await,
-        )
+    let routed = initial_detail.is_some();
+    let mut detail = if let Some(initial) = initial_detail {
+        Some(initial)
+    } else if member {
+        Some(member_approval_detail(&rpc, approval).await)
     } else {
         None
     };
@@ -278,17 +328,14 @@ pub(crate) async fn approval(
                 ));
             }
             serde_json::to_value(
-                v2::RequestPermissionRequest::new(
-                    approval.session_id.as_str(),
-                    title,
-                    options!(v2),
-                )
-                .description(permission_description(fields))
-                .subject(
-                    approval
-                        .subject_tool()
-                        .map(|(_, call)| v2::RequestPermissionSubject::from(call)),
-                ),
+                v2::RequestPermissionRequest::new(target_session.as_str(), title, options!(v2))
+                    .description(permission_description(fields))
+                    .subject(
+                        include_subject
+                            .then(|| approval.subject_tool())
+                            .flatten()
+                            .map(|(_, call)| v2::RequestPermissionSubject::from(call)),
+                    ),
             )
         } else {
             let mut fields = acp::ToolCallUpdateFields::new()
@@ -361,12 +408,16 @@ pub(crate) async fn approval(
         if !member || decision.0 == "deny" {
             return Some(args(decision.0, decision.1));
         }
-        detail = Some(
-            rpc.typed::<MemberApprovalDetail>(MEMBER_APPROVAL_GET, detail_params.clone())
-                .await,
-        );
-        if matches!(detail, Some(Ok(MemberApprovalDetail::Pending { .. }))) {
-            return Some(args("allow", None));
+        match (member_approval_detail(&rpc, approval).await, detail) {
+            (Ok(MemberApprovalDetail::Pending { .. }), _) => return Some(args("allow", None)),
+            (Ok(MemberApprovalDetail::Ended), _) => return Some(args("deny", None)),
+            (Err(error), Some(Ok(MemberApprovalDetail::Pending { descriptor, .. }))) if routed => {
+                return Some(Err(MemberLookupFailure {
+                    error,
+                    previous: Some(descriptor),
+                }));
+            }
+            (Err(error), _) => detail = Some(Err(error)),
         }
     }
 }

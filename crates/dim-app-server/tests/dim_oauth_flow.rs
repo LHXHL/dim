@@ -403,6 +403,8 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         ("appendSystemPrompt", json!("unapproved text")),
         ("projectInstructions", json!("off")),
         ("userInstructions", json!("off")),
+        ("environmentContext", json!("off")),
+        ("inputGuide", json!("off")),
     ] {
         create[option] = value;
         let err = mobile

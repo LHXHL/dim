@@ -692,3 +692,15 @@ test("approval.request decodes optional grant and rejects malformed grant", () =
     grant: { path: "/outside/real-secret.txt", kind: "socket", mode: "write" },
   }))
 })
+
+test("turn approvals keep their request identity without a tool call", () => {
+  const request = {
+    sessionId: "session", branchId: "main", requestId: "approval",
+    call: { name: "shell", input: { command: "echo hi" } }, reason: "Run command",
+  }
+  const notice = readNotification("approval.request", {
+    ...request, source: { kind: "turn", turn_id: "turn" },
+  })
+  assert.deepEqual(notice, { method: "approval.request", request })
+  assert.equal(notice.request.callId, undefined)
+})

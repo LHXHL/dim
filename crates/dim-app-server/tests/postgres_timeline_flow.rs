@@ -1,3 +1,4 @@
+use crate::approval_sources;
 #[path = "fixtures/postgres_request.rs"]
 mod request_fixture;
 use dim_agent_runtime::{
@@ -7,9 +8,9 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalDecision, ApprovalRequestData, ApprovalRespondData,
-    BranchDefaultData, BranchSource, DeltaData, EventKind, ExtensionEvent, FinishReason,
-    InputConsumedData, InputMessageData, InputMode, ModelOutputEndData, ModelOutputOutcome,
-    ModelStartData, RecoverySnapshot, SessionForkedData,
+    ApprovalSource, BranchDefaultData, BranchSource, DeltaData, EventKind, ExtensionEvent,
+    FinishReason, InputConsumedData, InputMessageData, InputMode, ModelOutputEndData,
+    ModelOutputOutcome, ModelStartData, RecoverySnapshot, SessionForkedData,
 };
 use dim_app_server::storage::{
     PostgresStorage, PostgresTimelineStore, SqliteStorage, SqliteTimelineStore,
@@ -896,7 +897,7 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             None,
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: approval_id.into(),
-                source: BranchSource::Host {
+                source: ApprovalSource::Host {
                     operation_id: op_id.into(),
                 },
                 call: ApprovalCallData {
@@ -3429,7 +3430,13 @@ async fn postgres_upgrades_format_12_to_13_and_refuses_future_format() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn postgres_upgrades_format_13_to_14_and_refuses_future_format() {
+async fn postgres_upgrades_v13_and_v14_and_refuses_future_format() {
+    for from in [13, 14] {
+        check_approval_upgrade(from).await;
+    }
+}
+
+async fn check_approval_upgrade(from: i32) {
     let url_file = PathBuf::from(
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
     );
@@ -3437,7 +3444,7 @@ async fn postgres_upgrades_format_13_to_14_and_refuses_future_format() {
         .expect("read DIM_TEST_POSTGRES_URL_FILE")
         .trim()
         .to_owned();
-    let schema = format!("dim_v13_v14_{}", Uuid::new_v4().simple());
+    let schema = format!("dim_v{from}_approval_{}", Uuid::new_v4().simple());
     let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -3453,16 +3460,40 @@ async fn postgres_upgrades_format_13_to_14_and_refuses_future_format() {
 
     let first = PostgresStorage::open(&scoped).await.unwrap();
     let pg = PostgresTimelineStore::new(first.clone());
-    pg.create_session("v13-session", &SessionConfig::default())
+    pg.create_session("existing", &SessionConfig::default())
         .await
         .unwrap();
+    let main = TimelineKey {
+        session_id: "existing".into(),
+        branch_id: "main".into(),
+    };
+    let approval = |sequence, kind| StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: format!("approval-{sequence}"),
+            sequence,
+            create_at: sequence,
+            tags: None,
+            parent_call_id: None,
+            kind,
+        }),
+        batch_end: sequence,
+        trace: None,
+    };
+    publish(
+        pg.as_ref(),
+        &main,
+        &[approval(1, approval_sources::legacy())],
+    )
+    .await
+    .unwrap();
+    pg.shutdown().await.unwrap();
     drop(pg);
     drop(first);
 
     observer
         .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 13 WHERE singleton"),
-            &[],
+            &format!("UPDATE {schema}.dim_store_format SET version = $1 WHERE singleton"),
+            &[&from],
         )
         .await
         .unwrap();
@@ -3477,20 +3508,35 @@ async fn postgres_upgrades_format_13_to_14_and_refuses_future_format() {
         .unwrap()
         .get(0);
     assert!(
-        marker >= 14,
-        "the v13 upgrade must write at least v14: {marker}"
+        marker >= 15,
+        "the v{from} upgrade must write at least v15: {marker}"
     );
     assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
     let count: i64 = observer
         .query_one(
-            &format!("SELECT count(*) FROM {schema}.agent_sessions WHERE session_id='v13-session'"),
+            &format!("SELECT count(*) FROM {schema}.agent_sessions WHERE session_id='existing'"),
             &[],
         )
         .await
         .unwrap()
         .get(0);
     assert_eq!(count, 1);
-    drop(upgraded);
+    let pg = PostgresTimelineStore::new(upgraded);
+    publish(pg.as_ref(), &main, &[approval(2, approval_sources::turn())])
+        .await
+        .unwrap();
+    pg.shutdown().await.unwrap();
+    drop(pg);
+
+    let reopened = PostgresTimelineStore::new(PostgresStorage::open(&scoped).await.unwrap());
+    let rows = dim_agent_runtime::testing::store_records(reopened.as_ref(), &main, 1..=2)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event.kind, approval_sources::legacy());
+    assert_eq!(rows[1].event.kind, approval_sources::turn());
+    reopened.shutdown().await.unwrap();
+    drop(reopened);
 
     let future = dim_app_server::storage::postgres::FORMAT + 1;
     observer
@@ -3510,6 +3556,12 @@ async fn postgres_upgrades_format_13_to_14_and_refuses_future_format() {
         )),
         "{refused}"
     );
+    let untouched = observer.query_one(
+        &format!("SELECT version, (SELECT count(*) FROM {schema}.timeline_events) FROM {schema}.dim_store_format"),
+        &[],
+    ).await.unwrap();
+    assert_eq!(untouched.get::<_, i32>(0), future);
+    assert_eq!(untouched.get::<_, i64>(1), 2);
     observer
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await

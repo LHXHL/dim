@@ -3219,6 +3219,160 @@ async fn a_temporary_route_is_adopted_once_a_missed_snapshot_is_dispatched() {
     server.join().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_attach_keeps_the_cursor_before_a_move_during_retention() {
+    check_routed_attach(RouteMove::DuringRetention).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_attach_includes_a_move_before_the_directory_read() {
+    check_routed_attach(RouteMove::BeforeRead).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_attach_rolls_back_when_the_new_default_mismatches() {
+    check_routed_attach(RouteMove::Mismatch).await;
+}
+
+enum RouteMove {
+    DuringRetention,
+    BeforeRead,
+    Mismatch,
+}
+
+async fn check_routed_attach(timing: RouteMove) {
+    use dim_agent_capabilities::timeline_tree::TimelineTree;
+    use dim_agent_types::{BranchSource, ROOT_BRANCH_ID};
+    use dim_app_server::provider::{ProviderService, testing};
+
+    let store = Store::new();
+    let Served {
+        server,
+        agent,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        database: Some(store.database()),
+        home: Some(store.0.clone()),
+        ..Default::default()
+    })
+    .await;
+    super::process_typescript::select_model(&mut client).await;
+    let session = client_session_with(
+        &mut client,
+        &agent,
+        host_policy(),
+        store.0.clone(),
+        vec![json!("confirm"), json!("branch")],
+    )
+    .await;
+    let id = session.id();
+    session.idle(ROOT_BRANCH_ID).await.unwrap();
+    let child = super::default_branch::open_line(&mut client, id, ROOT_BRANCH_ID, "child").await;
+    session.idle(&child).await.unwrap();
+    super::default_branch::set_preset(&session, &child, "read-only").await;
+    let child_before = session.idle(&child).await.unwrap();
+    let root_before = session.idle(ROOT_BRANCH_ID).await.unwrap();
+    let model = &session.config().model;
+    let mut routed = Client::new_version(&server, false, 4).await;
+    let route = json!({
+        "providerId":model.provider_id,
+        "connection":{"apiFormat":"openai-compatible","baseUrl":"http://localhost/routed/v1"}
+    });
+    assert_ok(&routed.rpc("provider.routes.set", route).await);
+    let provider = server.service::<ProviderService>().unwrap();
+    let hold = match timing {
+        RouteMove::DuringRetention => testing::hold_before_startup_retain(&provider),
+        _ => testing::hold_after_route_configuration(&provider),
+    };
+    let mut attach = json!({"sessionId":id});
+    if matches!(timing, RouteMove::Mismatch) {
+        attach["expectedConfig"] = json!({"permissionPreset":"workspace-write"});
+    }
+    let req = routed.send("session.attach", attach).await;
+    guarded("route configured", hold.entered.notified()).await;
+    let configured = branch_events(&session, ROOT_BRANCH_ID, (root_before + 1)..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::ContextConfigured(data)
+                if data.settings.provider_id != model.provider_id)
+        })
+        .expect("the temporary model is published before retention");
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    tree.set_default(
+        child.clone(),
+        BranchSource::User {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let moved = branch_events(&session, ROOT_BRANCH_ID, (configured.sequence + 1)..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(&event.kind, EventKind::BranchDefault(data) if data.branch == child))
+        .unwrap();
+    guarded("default note", session.reached(&child, child_before + 1))
+        .await
+        .unwrap();
+    let child_head = session.idle(&child).await.unwrap();
+    hold.release.notify_one();
+    let reply = routed.response(req).await;
+    if matches!(timing, RouteMove::Mismatch) {
+        assert_eq!(
+            reply["error"]["data"]["appError"], "session_config_mismatch",
+            "{reply}"
+        );
+        let root = branch_events(&session, ROOT_BRANCH_ID, (moved.sequence + 1)..)
+            .await
+            .unwrap();
+        let restored = root
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextConfigured(data) => Some(&data.settings),
+                _ => None,
+            })
+            .expect("failed attachment restores the root model");
+        assert_eq!(restored.provider_id, model.provider_id);
+        assert_eq!(restored.model_id, model.model_id);
+        assert_eq!(restored.metadata, model.metadata);
+        assert_eq!(restored.config, model.config);
+        assert_eq!(restored.capability_snapshot, model.capability_snapshot);
+        assert_eq!(testing::startup_binding_counts(&provider), (0, 0));
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let retry = routed
+            .rpc(
+                "session.attach",
+                json!({"sessionId":id,"expectedConfig":{"permissionPreset":"read-only"}}),
+            )
+            .await;
+        assert_ok(&retry);
+        assert_eq!(retry["result"]["defaultBranch"]["branchId"], child);
+    } else {
+        assert_ok(&reply);
+        let result = &reply["result"];
+        let sequence = result["sequence"].as_u64().unwrap();
+        assert!(sequence >= configured.sequence);
+        let default = &result["defaultBranch"];
+        if matches!(timing, RouteMove::DuringRetention) {
+            assert!(sequence < moved.sequence, "{reply}");
+            assert_eq!(
+                default,
+                &json!({"branchId":ROOT_BRANCH_ID,"sequence":sequence})
+            );
+        } else {
+            assert!(sequence >= moved.sequence, "{reply}");
+            assert_eq!(default, &json!({"branchId":child,"sequence":child_head}));
+        }
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routed_model_update_restores_the_previous_model_on_disconnect() {
     let store = Store::new();

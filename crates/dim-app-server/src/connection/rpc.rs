@@ -14,6 +14,70 @@ pub(crate) struct RpcService {
     pub(crate) unloading: CancellationToken,
 }
 
+impl From<dim_agent_types::ModelConfiguration> for ModelConfigurationView {
+    fn from(configuration: dim_agent_types::ModelConfiguration) -> Self {
+        crate::agents::configured_selection(configuration).into()
+    }
+}
+
+impl From<dim_agent_types::ModelSelection> for ModelConfigurationView {
+    fn from(selection: dim_agent_types::ModelSelection) -> Self {
+        let metadata = selection.metadata.as_ref();
+        let startup = metadata.and_then(|metadata| metadata.startup.as_ref());
+        Self {
+            model: dim_agent_types::ModelId {
+                provider_id: selection.provider_id,
+                model_id: selection.model_id,
+            },
+            catalog_provider_id: crate::provider::scoped_routes::logical_provider(metadata)
+                .map(str::to_owned),
+            capability_snapshot: selection.capability_snapshot.map(Box::new),
+            model_preferences: crate::provider::adopted_selection_preferences(
+                selection.config.as_ref(),
+                metadata,
+            ),
+            auto_compact_window: startup.and_then(|startup| startup.auto_compact_window),
+            auto_compact_window_explicit: startup
+                .is_some_and(|startup| startup.auto_compact_window_explicit),
+        }
+    }
+}
+
+impl ModelConfigurationView {
+    pub(super) fn fill_from_catalog(&mut self, selection: dim_agent_types::ModelSelection) {
+        if self.capability_snapshot.is_none()
+            && selection.provider_id == self.model.provider_id
+            && selection.model_id == self.model.model_id
+        {
+            self.capability_snapshot = selection.capability_snapshot.map(Box::new);
+            if self.model_preferences.is_none() {
+                self.model_preferences = crate::provider::adopted_selection_preferences(
+                    selection.config.as_ref(),
+                    selection.metadata.as_ref(),
+                );
+            }
+        }
+    }
+}
+
+impl ModelPreviewResult {
+    fn selection(
+        agent_id: Option<String>,
+        view: ModelConfigurationView,
+        permission_policy: dim_agent_types::PermissionPolicy,
+        auto_compact_window_elevation: Option<crate::provider::AutoCompactWindowElevation>,
+    ) -> Self {
+        Self {
+            agent_id,
+            permission_policy,
+            model: view.model,
+            capability_snapshot: view.capability_snapshot,
+            model_preferences: view.model_preferences,
+            auto_compact_window_elevation,
+        }
+    }
+}
+
 impl Connection {
     async fn stop(
         self: &Arc<Self>,
@@ -1369,6 +1433,42 @@ impl RpcService {
         scope: &str,
     ) -> Result<Reply, RpcError> {
         let cwd = session_cwd(&params.cwd).await?;
+        if let Some(id) = params.session_id {
+            use crate::agents::PreviewModel;
+            let (agent, model, policy) = self
+                .index
+                .preview_configuration(&id, std::path::Path::new(&cwd))
+                .await
+                .map_err(RpcError::from_session_read)?;
+            let mut view = match model {
+                PreviewModel::Adopted(settings) => ModelConfigurationView::from(settings),
+                PreviewModel::Initial(initial) => {
+                    if initial.capability_snapshot.is_none()
+                        && let Some(provider) = self.ctx.get::<crate::provider::ProviderService>()
+                    {
+                        let mut view = ModelConfigurationView::from(initial.clone());
+                        view.fill_from_catalog(
+                            provider.adopt_capabilities(initial, &self.unloading).await,
+                        );
+                        view
+                    } else {
+                        ModelConfigurationView::from(initial)
+                    }
+                }
+            };
+            if let Some(logical) = view.catalog_provider_id.take() {
+                if let Some(snapshot) = &mut view.capability_snapshot {
+                    snapshot.target.provider_id = logical.clone();
+                }
+                view.model.provider_id = logical;
+            }
+            return Ok(Reply::ModelPreview(ModelPreviewResult::selection(
+                Some(agent),
+                view,
+                policy,
+                None,
+            )));
+        }
         let host = self
             .index
             .host(params.agent_id.as_deref())
@@ -1395,21 +1495,14 @@ impl RpcService {
         if let (Some(provider), Some(scope)) = (provider, scope) {
             provider.scoped_model(scope, &config.model)?;
         }
-        Ok(Reply::ModelPreview(ModelPreviewResult {
-            permission_policy: config.permission_policy,
-            capability_snapshot: config.model.capability_snapshot.map(Box::new),
-            model_preferences: crate::provider::adopted_selection_preferences(
-                config.model.config.as_ref(),
-                config.model.metadata.as_ref(),
-            ),
-            auto_compact_window_elevation: admission
+        Ok(Reply::ModelPreview(ModelPreviewResult::selection(
+            None,
+            config.model.into(),
+            config.permission_policy,
+            admission
                 .as_ref()
                 .and_then(|admission| admission.auto_compact_window_elevation.clone()),
-            model: dim_agent_types::ModelId {
-                provider_id: config.model.provider_id,
-                model_id: config.model.model_id,
-            },
-        }))
+        )))
     }
 
     pub(crate) async fn session_model(

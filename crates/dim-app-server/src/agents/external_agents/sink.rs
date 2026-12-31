@@ -20,7 +20,7 @@ use dim_agent_questions::{
 };
 use dim_agent_runtime::{AgentError, Names, StateCell, Timeline};
 use dim_agent_types::{
-    BranchSource, EventDraft, EventKind, FinishReason, ModelOutputEndData, ModelOutputOutcome,
+    ApprovalSource, EventDraft, EventKind, FinishReason, ModelOutputEndData, ModelOutputOutcome,
     ModelStartData, ModelUsageData, TextData, ThinkingData, ToolCall, ToolCallData, ToolCallResult,
     ToolCompletedData, ToolResult, ToolResultData, ToolUseData, ToolUseStartData, TurnEndData,
     TurnOutcome,
@@ -550,10 +550,8 @@ impl ExternalTurnSink {
         let cancel = turn.cancel.child_token();
         let prompt = PromptRequest {
             call: request.call,
-            source: BranchSource::Tool {
+            source: ApprovalSource::Turn {
                 turn_id: turn.turn_id.clone(),
-                request_id: turn.current_request_id(),
-                call_id: uuid::Uuid::new_v4().to_string(),
             },
             reason: request.reason,
             risk: None,
@@ -693,6 +691,7 @@ impl ExternalTurnSink {
                 .and_then(|value| value.as_object().cloned());
                 let tool_result = ToolResult {
                     structured_content: structured,
+                    is_error: reply.is_error,
                     ..ToolResult::text(reply.result_text)
                 };
                 append_question_tool_result(

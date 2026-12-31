@@ -23,7 +23,8 @@ const MANIFEST_FIELDS: [&str; 10] = [
     "hooks",
     "ui",
 ];
-const CODE_FIELDS: [&str; 6] = [
+const CODE_FIELDS: [&str; 7] = [
+    "runtime",
     "entry",
     "inject",
     "provides",
@@ -301,7 +302,7 @@ pub(crate) fn pinned_rutis_version() -> &'static str {
     VERSION.get_or_init(|| {
         let parsed: Value =
             serde_json::from_str(RUNTIME_PACKAGE_JSON).expect("runtime/package.json is valid");
-        parsed["devDependencies"]["@arcships/rutis"]
+        parsed["dependencies"]["@arcships/rutis"]
             .as_str()
             .expect("runtime/package.json pins @arcships/rutis")
             .to_owned()
@@ -1670,6 +1671,22 @@ fn validate_code(root: &Path, code: &SpannedValue, report: &mut CheckReport) {
             );
         }
     }
+    let explicit_runtime = match code.get("runtime") {
+        Some((_, value)) => match value.as_str() {
+            Some(runtime @ ("node" | "python" | "binary")) => Some(runtime),
+            _ => {
+                report.error(
+                    "invalid_manifest",
+                    "dim-plugin.json",
+                    value.pos,
+                    "Field \"code.runtime\" must be \"node\", \"python\", or \"binary\".",
+                    None,
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let mut entry_path = None;
     match code.get("entry") {
         Some((_, value)) => {
@@ -1687,18 +1704,77 @@ fn validate_code(root: &Path, code: &SpannedValue, report: &mut CheckReport) {
             None,
         ),
     }
-    if let Some((_, isolated)) = code.get("isolated")
-        && isolated.as_bool() == Some(true)
-        && let Some((_, resolved)) = &entry_path
-        && resolved.extension().and_then(|ext| ext.to_str()) == Some("py")
-    {
-        report.error(
-            "invalid_manifest",
-            "dim-plugin.json",
-            isolated.pos,
-            "Field \"code.isolated\" is supported only for JavaScript/TypeScript plugins.",
-            None,
-        );
+    let resolved_runtime = match (explicit_runtime, &entry_path) {
+        (Some(runtime), Some((_, resolved))) => {
+            let is_py = resolved.extension().and_then(|ext| ext.to_str()) == Some("py");
+            if runtime == "node" && is_py {
+                report.error(
+                    "invalid_manifest",
+                    "dim-plugin.json",
+                    code.get("entry").map_or(code.pos, |(_, v)| v.pos),
+                    "Field \"code.entry\" for a Node plugin cannot use a .py entry.",
+                    None,
+                );
+            } else if runtime == "python" && !is_py {
+                report.error(
+                    "invalid_manifest",
+                    "dim-plugin.json",
+                    code.get("entry").map_or(code.pos, |(_, v)| v.pos),
+                    "Field \"code.entry\" for a Python plugin must use a .py entry.",
+                    None,
+                );
+            } else if runtime == "binary" {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let executable = std::fs::metadata(resolved)
+                        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false);
+                    if !executable {
+                        report.error(
+                            "invalid_manifest",
+                            "dim-plugin.json",
+                            code.get("entry").map_or(code.pos, |(_, v)| v.pos),
+                            "Field \"code.entry\" for a binary plugin must be executable.",
+                            None,
+                        );
+                    }
+                }
+            }
+            Some(runtime)
+        }
+        (Some(runtime), None) => Some(runtime),
+        (None, Some((_, resolved))) => {
+            if resolved.extension().and_then(|ext| ext.to_str()) == Some("py") {
+                Some("python")
+            } else {
+                Some("node")
+            }
+        }
+        (None, None) => None,
+    };
+    if let Some((_, isolated)) = code.get("isolated") {
+        match (resolved_runtime, isolated.as_bool()) {
+            (Some("python"), Some(true)) => {
+                report.error(
+                    "invalid_manifest",
+                    "dim-plugin.json",
+                    isolated.pos,
+                    "Field \"code.isolated\" is supported only for JavaScript/TypeScript plugins.",
+                    None,
+                );
+            }
+            (Some("binary"), Some(false)) => {
+                report.error(
+                    "invalid_manifest",
+                    "dim-plugin.json",
+                    isolated.pos,
+                    "Field \"code.isolated\" cannot be false for binary plugins.",
+                    None,
+                );
+            }
+            _ => {}
+        }
     }
     if let Some((_, instance_names)) = code.get("instanceNames") {
         match instance_names.as_object() {
@@ -1768,7 +1844,8 @@ fn validate_code(root: &Path, code: &SpannedValue, report: &mut CheckReport) {
             ),
         }
     }
-    if let Some((rel, resolved)) = entry_path
+    if resolved_runtime != Some("binary")
+        && let Some((rel, resolved)) = entry_path
         && let Ok(source) = std::fs::read_to_string(&resolved)
         && source.contains("toolRegistry")
         && (source.contains("'run_js'") || source.contains("\"run_js\""))
@@ -2963,6 +3040,130 @@ mod tests {
             assert!(
                 !output.status.success(),
                 "{label} must fail when guard.ps1 is missing"
+            );
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_plugin_dir_validates_binary_runtime_entries() {
+        let root = temp_dir("binary-check");
+        let valid = root.join("valid");
+        std::fs::create_dir_all(valid.join("bin")).unwrap();
+        let binary = valid.join("bin/driver");
+        std::fs::write(&binary, [0x7f, b'E', b'L', b'F', 0xff, 0x00]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            valid.join("dim-plugin.json"),
+            json!({
+                "name": "valid-bin",
+                "version": "0.1.0",
+                "code": {
+                    "runtime": "binary",
+                    "entry": "bin/driver",
+                    "provides": {"externalAgent@demo": {"describe": "async"}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = check_plugin_dir(valid.to_str().unwrap());
+        assert!(report.ok, "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let bad_isolated = root.join("bad-isolated");
+        std::fs::create_dir_all(bad_isolated.join("bin")).unwrap();
+        let binary = bad_isolated.join("bin/driver");
+        std::fs::write(&binary, b"bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            bad_isolated.join("dim-plugin.json"),
+            json!({
+                "name": "bad-isolated",
+                "code": {
+                    "runtime": "binary",
+                    "entry": "bin/driver",
+                    "isolated": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = check_plugin_dir(bad_isolated.to_str().unwrap());
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|d| d.code == "invalid_manifest" && d.message.contains("code.isolated")),
+            "{:?}",
+            report.errors
+        );
+
+        let bad_runtime = root.join("bad-runtime");
+        std::fs::create_dir_all(&bad_runtime).unwrap();
+        std::fs::write(bad_runtime.join("index.js"), "").unwrap();
+        std::fs::write(
+            bad_runtime.join("dim-plugin.json"),
+            json!({
+                "name": "bad-runtime",
+                "code": {
+                    "runtime": "ruby",
+                    "entry": "index.js"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = check_plugin_dir(bad_runtime.to_str().unwrap());
+        assert!(!report.ok);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|d| d.code == "invalid_manifest" && d.message.contains("code.runtime")),
+            "{:?}",
+            report.errors
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = root.join("non-exec");
+            std::fs::create_dir_all(&non_exec).unwrap();
+            let file = non_exec.join("driver");
+            std::fs::write(&file, b"bin").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(
+                non_exec.join("dim-plugin.json"),
+                json!({
+                    "name": "non-exec",
+                    "code": {
+                        "runtime": "binary",
+                        "entry": "driver"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let report = check_plugin_dir(non_exec.to_str().unwrap());
+            assert!(!report.ok);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|d| d.code == "invalid_manifest" && d.message.contains("executable")),
+                "{:?}",
+                report.errors
             );
         }
 

@@ -143,25 +143,7 @@ pub(crate) async fn adopted_configuration(
     through: Option<u64>,
 ) -> Result<AdoptedConfiguration> {
     let reply = tree.read(id, configuration_query(through)).await?;
-    let QueryOutput::Rows { mut rows } = reply.result else {
-        unreachable!("configuration selects rows")
-    };
-    let configuration = match rows.pop() {
-        Some(row) => {
-            let [QueryValue::Value { value }] =
-                <[_; 1]>::try_from(row.values).expect("configuration field")
-            else {
-                return Err(AgentError::fault(
-                    "TimelineTree",
-                    "missing stored configuration field",
-                ));
-            };
-            let data: ContextConfiguredData = serde_json::from_value(value)
-                .map_err(|error| AgentError::fault("TimelineTree", error.to_string()))?;
-            Some((*data.settings).clone())
-        }
-        None => None,
-    };
+    let configuration = configuration_from(reply.result)?;
     Ok(AdoptedConfiguration {
         configuration,
         through: reply.through,
@@ -282,4 +264,105 @@ pub async fn submission(
         timeline: publishing.remove(&row.position.branch_id),
         row,
     }))
+}
+
+fn configuration_from(result: QueryOutput) -> Result<Option<ModelConfiguration>> {
+    let QueryOutput::Rows { mut rows } = result else {
+        unreachable!("configuration selects rows")
+    };
+    Ok(match rows.pop() {
+        Some(row) => {
+            let [QueryValue::Value { value }] =
+                <[_; 1]>::try_from(row.values).expect("configuration field")
+            else {
+                return Err(AgentError::fault(
+                    "TimelineTree",
+                    "missing stored configuration field",
+                ));
+            };
+            let data: ContextConfiguredData = serde_json::from_value(value)
+                .map_err(|error| AgentError::fault("TimelineTree", error.to_string()))?;
+            Some((*data.settings).clone())
+        }
+        None => None,
+    })
+}
+
+pub async fn published_configuration(
+    timeline: &Timeline,
+    initial: PermissionPolicy,
+) -> Result<(Option<ModelConfiguration>, PermissionPolicy)> {
+    let through = timeline.sequence();
+    let model = timeline.query(configuration_query(Some(through))).await?;
+    let permission = crate::permission::PermissionState::recover(
+        timeline,
+        through,
+        false,
+        crate::permission::PermissionState {
+            version: 0,
+            policy: initial,
+        },
+    )
+    .await?;
+    Ok((configuration_from(model.result)?, permission.policy))
+}
+
+pub async fn stored_configuration(
+    ctx: Ctx,
+    store: Arc<dyn TimelineStore>,
+    session_id: &str,
+    initial: PermissionPolicy,
+) -> Result<(Option<ModelConfiguration>, PermissionPolicy)> {
+    let branches = store.branches(session_id).await?;
+    if branches.is_empty() {
+        return Ok((None, initial));
+    }
+    let tree = lifecycle::StoredTree {
+        store: store.as_ref(),
+        session_id,
+    };
+    let paths = lifecycle::StoredPaths::new(&branches);
+    let mut branch_id = ROOT_BRANCH_ID.to_owned();
+    if branches.len() > 1
+        && let Some((id, _)) = tree.recorded_default(&branches).await?
+        && tree.restorable_default(&branches, &id).await?
+    {
+        let mut child = id.as_str();
+        let mut active = true;
+        for (parent, _) in paths.ancestors(&id)?.iter().rev() {
+            let head = |line: &str| {
+                branches
+                    .iter()
+                    .find(|b| b.info.id == line)
+                    .expect("validated path")
+                    .sequence
+            };
+            if tree
+                .child_terminal(parent, child, head(parent))
+                .await?
+                .is_some()
+                || tree.lifecycle(child, head(child)).await?.1.is_some()
+                || !tree.created(child, head(child)).await?
+            {
+                active = false;
+                break;
+            }
+            child = parent;
+        }
+        if active {
+            branch_id = id;
+        }
+    }
+    let ancestors = paths.ancestors(&branch_id)?;
+    let timeline = Timeline::restore(
+        ctx,
+        TimelineKey {
+            session_id: session_id.to_owned(),
+            branch_id,
+        },
+        ancestors,
+        store,
+    )
+    .await?;
+    published_configuration(&timeline, initial).await
 }

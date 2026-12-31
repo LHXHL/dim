@@ -357,6 +357,19 @@ impl Connection {
         stage: SubmissionRead,
         read: impl Future<Output = Result<T, E>>,
     ) -> Result<T, RpcError> {
+        #[cfg(feature = "testing")]
+        let read = async {
+            if matches!(stage, SubmissionRead::Search | SubmissionRead::Lookup)
+                && let Some(probe) = &rpc.config.submission_probe
+                && probe
+                    .hold_search
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                probe.searching.notify_one();
+                probe.resume.notified().await;
+            }
+            read.await
+        };
         let disconnected = tokio::select! {
             biased;
             _ = self.closed.cancelled() => true,
@@ -409,6 +422,10 @@ impl Connection {
                 .submission_read(rpc, SubmissionRead::Search, search)
                 .await?
             {
+                #[cfg(feature = "testing")]
+                if let Some(probe) = &rpc.config.submission_probe {
+                    probe.matched.notify_one();
+                }
                 let row = self
                     .submission_read(rpc, SubmissionRead::Matched, found.published())
                     .await?;
@@ -704,6 +721,10 @@ impl Connection {
             else {
                 return Ok(Reply::InputLookup(InputLookupResult::Unknown));
             };
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &rpc.config.submission_probe {
+                probe.matched.notify_one();
+            }
             let row = self
                 .submission_read(rpc, SubmissionRead::Lookup, found.published())
                 .await?;
@@ -1216,31 +1237,7 @@ impl Connection {
         Ok(Reply::ModelGet(ModelGetResult {
             branch_id: branch,
             through,
-            configuration: configuration.map(|settings| {
-                let model_preferences = crate::provider::adopted_selection_preferences(
-                    settings.config.as_ref(),
-                    settings.metadata.as_ref(),
-                );
-                let startup = settings
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.startup.as_ref());
-                ModelConfigurationView {
-                    model: dim_agent_types::ModelId {
-                        provider_id: settings.provider_id,
-                        model_id: settings.model_id,
-                    },
-                    catalog_provider_id: crate::provider::scoped_routes::logical_provider(
-                        settings.metadata.as_ref(),
-                    )
-                    .map(str::to_owned),
-                    capability_snapshot: settings.capability_snapshot.map(Box::new),
-                    model_preferences,
-                    auto_compact_window: startup.and_then(|startup| startup.auto_compact_window),
-                    auto_compact_window_explicit: startup
-                        .is_some_and(|startup| startup.auto_compact_window_explicit),
-                }
-            }),
+            configuration: configuration.map(ModelConfigurationView::from),
         }))
     }
 

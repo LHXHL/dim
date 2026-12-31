@@ -317,6 +317,7 @@ jobs:
     runs-on: ${{ matrix.platform == 'linux' && fromJSON('["self-hosted","linux","x64","dim-verify"]') || fromJSON('["self-hosted","macOS","ARM64"]') }}
     timeout-minutes: 75
     env:
+      DIM_TEST_DISABLE_SQLITE_FULLFSYNC: "1"
       CARGO_BUILD_JOBS: ${{ matrix.platform == 'linux' && '8' || '4' }}
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -522,6 +523,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 30
     env:
+      DIM_TEST_DISABLE_SQLITE_FULLFSYNC: "1"
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target

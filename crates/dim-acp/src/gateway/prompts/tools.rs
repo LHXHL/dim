@@ -16,15 +16,40 @@ pub(in crate::gateway) enum View<'a> {
 }
 
 #[derive(Clone)]
+enum Origin {
+    Approval,
+    Event(u64),
+}
+
+#[derive(Clone)]
+enum History {
+    Current,
+    Interrupted,
+    Superseded,
+    Ended(Status),
+    Unread(Option<Status>),
+}
+
+fn unfinished_status(outcome: &TurnOutcome) -> Status {
+    if matches!(outcome, TurnOutcome::Failed { .. }) {
+        Status::Failed
+    } else {
+        Status::Cancelled
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::gateway) struct Record {
     pub(in crate::gateway) call: Call,
     branch: String,
     turn: String,
     task: Option<String>,
-    sequence: u64,
-    delivered: u64,
+    pub(in crate::gateway) sequence: u64,
+    origin: Origin,
+    exited: bool,
     deferred: bool,
     before_history: Option<Box<Call>>,
+    history: History,
 }
 
 pub(in crate::gateway) fn terminal(call: &Call) -> bool {
@@ -37,11 +62,97 @@ pub(in crate::gateway) fn terminal(call: &Call) -> bool {
 #[derive(Default)]
 pub(in crate::gateway) struct Tools {
     replay: bool,
+    snapshot: bool,
+    exec_through: Option<u64>,
     preparing: Vec<(Arc<OnceLock<bool>>, Record)>,
     records: BTreeMap<String, Record>,
     finished: HashMap<String, Status>,
     finished_tasks: HashSet<(String, String)>,
     exits: HashMap<(String, String), (Status, ToolResult)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Interrupted {
+    calls: BTreeMap<String, Record>,
+    incomplete: bool,
+}
+
+impl Interrupted {
+    pub(in crate::gateway) fn retries_only(&mut self) {
+        self.calls
+            .retain(|_, r| matches!(r.history, History::Unread(_)));
+    }
+
+    pub(in crate::gateway) async fn lookup(
+        &mut self,
+        rpc: &Rpc,
+        id: &str,
+        branch: &str,
+        stop_at: u64,
+        through: Option<u64>,
+        turn_ids: bool,
+    ) -> Result<(), Error> {
+        self.calls.retain(|_, r| r.branch == branch);
+        let Some(after) = self
+            .calls
+            .values()
+            .map(|r| {
+                match r.origin {
+                    Origin::Event(at) => at,
+                    Origin::Approval => r.sequence,
+                }
+                .saturating_sub(1)
+            })
+            .min()
+            .filter(|&at| at < stop_at)
+        else {
+            return Ok(());
+        };
+        let Some(through) = through.filter(|&end| end >= stop_at) else {
+            self.incomplete = true;
+            return Ok(());
+        };
+        let mut tools = Tools {
+            records: std::mem::take(&mut self.calls),
+            ..Tools::default()
+        };
+        let result = resume::step(resume::scan(rpc, id, branch, after, through, |event| {
+            if event.sequence > stop_at {
+                return true;
+            }
+            if matches!(
+                event.content,
+                EventContent::ToolResult(_)
+                    | EventContent::ExecStarted(_)
+                    | EventContent::ExecEnded(_)
+            ) {
+                tools.event(
+                    branch,
+                    "",
+                    &event.content,
+                    event.sequence,
+                    View::Tracked(branch),
+                    &mut Vec::new(),
+                    turn_ids,
+                );
+            }
+            event.sequence == stop_at
+        }))
+        .await;
+        if let Err(error) = result {
+            if !degradable(&error) {
+                return Err(error);
+            }
+            self.incomplete = !resume::history_too_large(&error);
+            for r in tools.records.values_mut() {
+                if !terminal(&r.call) {
+                    r.task = None;
+                }
+            }
+        }
+        self.calls = tools.records;
+        Ok(())
+    }
 }
 
 fn describe(
@@ -276,10 +387,18 @@ fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {
 }
 
 impl Tools {
-    pub(in crate::gateway) fn approval(&mut self, token: &ClientRequest, approval: &Approval) {
+    pub(in crate::gateway) fn approval(
+        &mut self,
+        token: &ClientRequest,
+        approval: &Approval,
+        turn_ids: bool,
+    ) {
         self.sent_approvals();
-        if let Some((turn, call)) = approval.subject_tool() {
-            let mut record = Record::new(&approval.branch_id, turn, &call);
+        if let Some((turn, mut call)) = approval.subject_tool() {
+            if turn_ids && !turn.is_empty() {
+                call = call.meta(crate::lody::turn_meta_v2(turn));
+            }
+            let mut record = Record::new(&approval.branch_id, turn, &call, Origin::Approval);
             record.call = call;
             self.preparing.push((token.sent.clone(), record));
         }
@@ -294,23 +413,57 @@ impl Tools {
         }
     }
 
-    pub(in crate::gateway) fn calls(&mut self, finished: bool) -> Vec<Update> {
-        self.sent_approvals();
-        self.records
-            .values()
-            .filter(|r| terminal(&r.call) == finished)
-            .map(|r| Update::ToolCallUpdate(r.call.clone()))
-            .collect()
+    pub(super) fn interrupted(&self) -> Interrupted {
+        Interrupted {
+            calls: self
+                .records
+                .iter()
+                .filter(|(_, r)| {
+                    !matches!(r.history, History::Current) && r.task.is_none() && !terminal(&r.call)
+                })
+                .map(|(id, r)| (id.clone(), r.clone()))
+                .collect(),
+            incomplete: false,
+        }
     }
 
-    pub(in crate::gateway) fn background(&self) -> Vec<v2::BackgroundWork> {
+    pub(in crate::gateway) fn background(
+        &self,
+        branch: &str,
+        shown: &resume::Shown,
+    ) -> Vec<v2::BackgroundWork> {
         self.records
             .values()
-            .filter(|r| r.task.is_some() && !r.deferred && !terminal(&r.call))
+            .filter(|r| {
+                r.running_in_background()
+                    && (r.branch == branch || shown.card(&r.call.tool_call_id.0).is_some())
+            })
             .map(|r| {
                 v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
                     r.call.tool_call_id.clone(),
                 ))
+            })
+            .collect()
+    }
+
+    pub(in crate::gateway) fn missing_background(
+        &self,
+        shown: &resume::Shown,
+        list: &[v2::BackgroundWork],
+    ) -> Vec<Record> {
+        list.iter()
+            .filter_map(|item| {
+                let v2::BackgroundWork::ToolCall(t) = item else {
+                    return None;
+                };
+                let id = t.tool_call_id.0.as_ref();
+                if shown.card(id).is_some() {
+                    return None;
+                }
+                self.records
+                    .get(id)
+                    .filter(|r| r.running_in_background())
+                    .cloned()
             })
             .collect()
     }
@@ -324,7 +477,13 @@ impl Tools {
         self.records.values().cloned().collect()
     }
 
+    pub(in crate::gateway) fn begin_snapshot(&mut self) {
+        self.snapshot = true;
+    }
+
     pub(in crate::gateway) fn discard_snapshot_results(&mut self) {
+        self.snapshot = false;
+        self.exits.clear();
         let finished: Vec<_> = self
             .records
             .iter()
@@ -363,6 +522,7 @@ impl Tools {
 
     fn merge(&mut self, id: String, record: Record) -> &mut Record {
         let current = self.records.entry(id).or_insert_with(|| record.clone());
+        current.exited |= record.exited && current.sequence <= record.sequence;
         if !terminal(&current.call)
             && (record.sequence > current.sequence || terminal(&record.call))
         {
@@ -373,22 +533,58 @@ impl Tools {
         current
     }
 
-    pub(in crate::gateway) fn adopt(&mut self, snapshot: Self, updates: &mut Vec<Update>) {
-        self.sent_approvals();
-        updates.clear();
-        for (id, mut r) in snapshot.records {
-            if self.finished.contains_key(&id)
-                || self
-                    .records
-                    .get(&id)
-                    .map_or_else(|| terminal(&r.call), |current| terminal(&current.call))
-            {
+    pub(in crate::gateway) fn recover(&mut self, recovered: Interrupted) {
+        for (id, mut found) in recovered.calls {
+            if found.task.is_some() && !terminal(&found.call) {
+                self.match_exit(&mut found);
+            }
+            let Some(r) = self
+                .records
+                .get_mut(&id)
+                .filter(|r| r.task.is_none() && !terminal(&r.call))
+            else {
+                continue;
+            };
+            if terminal(&found.call) || found.task.is_some() {
+                r.before_history = None;
+                r.task = found.task;
+                r.call = found.call;
+                r.sequence = found.sequence;
                 continue;
             }
-            self.match_exit(&mut r);
-            let current = self.merge(id, r);
-            current.deferred = false;
-            updates.push(Update::ToolCallUpdate(current.call.clone()));
+            r.history = match (&r.history, recovered.incomplete) {
+                (History::Ended(status), true) => History::Unread(Some(status.clone())),
+                (History::Interrupted | History::Superseded, true) => History::Unread(None),
+                (History::Unread(end), false) => {
+                    end.clone().map_or(History::Interrupted, History::Ended)
+                }
+                _ => continue,
+            };
+        }
+    }
+
+    pub(in crate::gateway) fn adopt(&mut self, branch: &str, mut snapshot: Self) {
+        self.sent_approvals();
+        for (id, r) in &mut self.records {
+            if r.branch == branch && r.task.is_some() && !terminal(&r.call) {
+                snapshot.match_exit(r);
+                if snapshot.exec_through.is_some_and(|cut| r.sequence <= cut)
+                    && snapshot
+                        .records
+                        .get(id)
+                        .is_none_or(|read| read.exited || read.task.is_none())
+                {
+                    r.exited = true;
+                }
+            }
+        }
+        for (id, mut r) in snapshot.records {
+            if !self.finished.contains_key(&id)
+                && (!terminal(&r.call) || self.records.contains_key(&id))
+            {
+                self.match_exit(&mut r);
+                self.merge(id, r).deferred = false;
+            }
         }
     }
 
@@ -405,19 +601,48 @@ impl Tools {
         updates
     }
 
-    pub(in crate::gateway) fn covered(&self, id: &str, sequence: u64) -> bool {
-        self.finished.contains_key(id)
-            || self
-                .records
-                .get(id)
-                .is_some_and(|r| r.delivered >= sequence)
+    pub(in crate::gateway) fn first(
+        &self,
+        branch: &str,
+        patch: &mut Call,
+        shown: &resume::Shown,
+    ) -> bool {
+        let id = patch.tool_call_id.0.as_ref();
+        let Some(r) = self.records.get(id) else {
+            return !self.finished.contains_key(id);
+        };
+        if matches!(r.origin, Origin::Approval) {
+            return true;
+        }
+        if (r.branch != branch || r.exited) && !(terminal(patch) && shown.tools.contains_key(id)) {
+            return false;
+        }
+        let mut card = r.call.clone();
+        if !terminal(patch) {
+            card.content = Default::default();
+        }
+        if terminal(&card) && !terminal(patch) {
+            card.status = MaybeUndefined::Value(Status::InProgress);
+        }
+        card.apply_update(patch.clone());
+        *patch = card;
+        true
     }
 
-    pub(in crate::gateway) fn historical(&mut self, record: &mut Record, ancestor: bool) -> Call {
+    pub(in crate::gateway) fn historical(
+        &mut self,
+        record: &mut Record,
+        ancestor: bool,
+        turn_ids: bool,
+    ) -> Call {
         self.sent_approvals();
         let id = record.call.tool_call_id.0.as_ref();
         if let Some(status) = self.finished.get(id) {
-            return Call::new(id.to_owned()).status(status.clone());
+            let mut call = Call::new(id.to_owned()).status(status.clone());
+            if turn_ids && !record.turn.is_empty() {
+                call = call.meta(crate::lody::turn_meta_v2(&record.turn));
+            }
+            return call;
         }
         if ancestor && !self.records.contains_key(id) {
             return record.call.clone().status(Status::Completed);
@@ -440,39 +665,86 @@ impl Tools {
         true
     }
 
-    pub(in crate::gateway) fn delivered(&mut self, call: &Call, open: Option<Record>) {
-        let id = call.tool_call_id.to_string();
-        if let Some(r) = open.filter(|r| !terminal(&r.call)) {
-            if terminal(call) {
-                return;
-            }
-            let seq = r.sequence;
-            let current = self.merge(id, r);
-            current.delivered = current.delivered.max(seq);
-        } else if terminal(call) {
-            self.finish(id, call.status.value().unwrap().clone());
+    pub(in crate::gateway) fn observe(&mut self, call: &Call, open: Option<Record>) {
+        if terminal(call) {
+            self.finish(
+                call.tool_call_id.to_string(),
+                call.status.value().unwrap().clone(),
+            );
+        } else if let Some(record) = open {
+            self.merge(call.tool_call_id.to_string(), record);
         }
     }
 
-    pub(super) fn finish_foreground(
+    pub(super) fn disconnected(&mut self) {
+        self.sent_approvals();
+        for record in self.records.values_mut() {
+            if record.task.is_none()
+                && !terminal(&record.call)
+                && matches!(record.history, History::Current)
+            {
+                record.history = History::Interrupted;
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn reconcile(
         &mut self,
-        turn: Option<(&str, &str)>,
-        status: Status,
+        branch: &str,
+        turn: Option<&str>,
+        shown: &resume::Shown,
+        exit: resume::Exit,
+        turn_ids: bool,
     ) -> Vec<Update> {
         self.sent_approvals();
         let mut updates = Vec::new();
-        for r in self.records.values_mut() {
-            if terminal(&r.call)
-                || r.task.is_some()
-                || turn.is_some_and(|(b, t)| r.branch != b || r.turn != t)
-            {
+        for (id, r) in &mut self.records {
+            let current = r.branch == branch;
+            if exit == resume::Exit::Replay && (!current || matches!(r.history, History::Current)) {
                 continue;
             }
-            let call = r.before_history.take().map_or_else(
-                || Call::new(r.call.tool_call_id.clone()).status(status.clone()),
-                |call| *call,
-            );
-            updates.extend(r.change(call, self.replay));
+            let visible = shown.card(id);
+            if r.task.is_none() && !terminal(&r.call) {
+                let checked =
+                    current && matches!(exit, resume::Exit::Settled | resume::Exit::Replay);
+                let status = match &r.history {
+                    History::Unread(_) if exit != resume::Exit::Close => continue,
+                    _ if !checked && exit != resume::Exit::Close => None,
+                    History::Ended(status) | History::Unread(Some(status)) => Some(status.clone()),
+                    History::Superseded => Some(Status::Cancelled),
+                    _ if exit == resume::Exit::Close => Some(Status::Cancelled),
+                    History::Interrupted if turn != Some(&r.turn) => Some(Status::Cancelled),
+                    _ => None,
+                };
+                if let Some(status) = status {
+                    let patch = r.change(Call::new(id.clone()).status(status), false, turn_ids);
+                    if visible.is_none() && matches!(r.origin, Origin::Approval) {
+                        updates.extend(patch);
+                        continue;
+                    }
+                } else if checked {
+                    r.history = History::Current;
+                }
+            }
+            if r.deferred || (r.exited && !terminal(&r.call)) {
+                continue;
+            }
+            if !terminal(&r.call)
+                && (exit == resume::Exit::Live && (current || visible.is_some())
+                    || exit == resume::Exit::Switch && current && turn == Some(&r.turn))
+            {
+                updates.push(Update::ToolCallUpdate(r.call.clone()));
+            } else if let Some((_, last)) = visible {
+                let mut patch = r.call.clone();
+                omit_unchanged(&mut patch.status, &last.status);
+                if changed(&mut patch, last) {
+                    updates.push(Update::ToolCallUpdate(patch));
+                }
+            } else if (current && (!terminal(&r.call) || exit == resume::Exit::Close))
+                || terminal(&r.call) && shown.tools.contains_key(id)
+            {
+                updates.push(Update::ToolCallUpdate(r.call.clone()));
+            }
         }
         updates
     }
@@ -482,16 +754,33 @@ impl Tools {
         branch: &str,
         turn: &str,
         outcome: &TurnOutcome,
+        turn_ids: bool,
     ) -> Vec<Update> {
-        let updates = self.finish_foreground(
-            Some((branch, turn)),
-            if matches!(outcome, TurnOutcome::Failed { .. }) {
-                Status::Failed
-            } else {
-                Status::Cancelled
-            },
-        );
-        if !self.pending_exec(branch) {
+        self.sent_approvals();
+        let mut updates = Vec::new();
+        for r in self.records.values_mut() {
+            if terminal(&r.call) || r.task.is_some() || r.branch != branch || r.turn != turn {
+                continue;
+            }
+            match &mut r.history {
+                History::Current => {}
+                History::Interrupted | History::Superseded => {
+                    r.history = History::Ended(unfinished_status(outcome));
+                    continue;
+                }
+                History::Unread(end) => {
+                    *end = Some(unfinished_status(outcome));
+                    continue;
+                }
+                History::Ended(_) => continue,
+            }
+            let call = r.before_history.take().map_or_else(
+                || Call::new(r.call.tool_call_id.clone()).status(unfinished_status(outcome)),
+                |call| *call,
+            );
+            updates.extend(r.change(call, self.replay, turn_ids));
+        }
+        if !self.snapshot && !self.pending_exec(branch) {
             self.exits.retain(|(b, _), _| b != branch);
         }
         updates
@@ -503,7 +792,20 @@ impl Tools {
             .is_some_and(|r| r.call.raw_input.is_value())
     }
 
-    pub(in crate::gateway) fn sync(&mut self, branch: &str, tasks: &[PendingExec]) -> Vec<Update> {
+    pub(in crate::gateway) fn sync(
+        &mut self,
+        branch: &str,
+        tasks: &[PendingExec],
+        through: u64,
+        turn_ids: bool,
+    ) -> Vec<Update> {
+        if self.snapshot {
+            self.exec_through = Some(through);
+            let pending: HashSet<_> = tasks.iter().map(|t| &t.task_id).collect();
+            for r in self.records.values_mut() {
+                r.exited |= r.task.as_ref().is_some_and(|id| !pending.contains(id));
+            }
+        }
         let mut updates = Vec::new();
         for t in tasks {
             let id = tool_id(branch, &t.request_id, &t.call_id);
@@ -514,10 +816,12 @@ impl Tools {
             if !self.records.contains_key(&id) {
                 call = call.title(t.description.clone()).kind(ToolKind::Execute);
             }
-            let r = self
-                .records
-                .entry(id.clone())
-                .or_insert_with(|| Record::new(branch, &t.turn_id, &call));
+            if turn_ids && !t.turn_id.is_empty() {
+                call = call.meta(crate::lody::turn_meta_v2(&t.turn_id));
+            }
+            let r = self.records.entry(id.clone()).or_insert_with(|| {
+                Record::new(branch, &t.turn_id, &call, Origin::Event(t.sequence))
+            });
             if !terminal(&r.call) && r.task.is_none() {
                 r.task = Some(t.task_id.clone());
                 r.sequence = r.sequence.max(t.sequence);
@@ -528,6 +832,10 @@ impl Tools {
         updates
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit per-event projection inputs"
+    )]
     pub(in crate::gateway) fn event(
         &mut self,
         current: &str,
@@ -536,6 +844,7 @@ impl Tools {
         sequence: u64,
         view: View<'_>,
         images: &mut Vec<(String, ImageRead)>,
+        turn_ids: bool,
     ) -> Vec<Update> {
         self.sent_approvals();
         let mut updates = Vec::new();
@@ -578,7 +887,7 @@ impl Tools {
             let r = self
                 .records
                 .entry(key.clone())
-                .or_insert_with(|| Record::new(branch, turn, &patch));
+                .or_insert_with(|| Record::new(branch, turn, &patch, Origin::Event(sequence)));
             if terminal(&r.call) {
                 return;
             }
@@ -644,6 +953,9 @@ impl Tools {
                 };
                 let output = render(&result.content, diff, missing);
                 if terminal(&patch) && !output.files.is_empty() {
+                    if turn_ids && !r.turn.is_empty() {
+                        patch = patch.meta(crate::lody::turn_meta_v2(&r.turn));
+                    }
                     r.sequence = r.sequence.max(sequence);
                     r.before_history = None;
                     r.call.apply_update(patch.clone());
@@ -665,14 +977,28 @@ impl Tools {
                 r.before_history = None;
             }
             r.sequence = r.sequence.max(sequence);
-            if let Some(update) = r.change(patch, self.replay)
+            if let Some(update) = r.change(patch, self.replay, turn_ids)
                 && (!r.deferred || terminal(&r.call))
             {
                 updates.push(update);
             }
         };
         match event {
-            EventContent::TurnEnd(d) => return self.finish_turn(branch, &d.turn_id, &d.outcome),
+            EventContent::TurnStart(d) if matches!(view, View::Tracked(_) | View::Switching(_)) => {
+                for r in self.records.values_mut().filter(|r| {
+                    r.branch == branch
+                        && r.turn != d.turn_id
+                        && r.sequence < sequence
+                        && matches!(r.history, History::Interrupted)
+                        && r.task.is_none()
+                        && !terminal(&r.call)
+                }) {
+                    r.history = History::Superseded;
+                }
+            }
+            EventContent::TurnEnd(d) => {
+                return self.finish_turn(branch, &d.turn_id, &d.outcome, turn_ids);
+            }
             EventContent::ToolUseStart(d) => apply(
                 &d.turn_id,
                 describe(
@@ -730,7 +1056,7 @@ impl Tools {
                 };
                 if let Some((id, turn)) = ending {
                     apply(&turn, Call::new(id).status(status), Some(&d.result));
-                } else if self.pending_exec(branch) {
+                } else if self.snapshot || self.pending_exec(branch) {
                     let task = (branch.to_owned(), d.task_id.clone());
                     if !self.finished_tasks.contains(&task) {
                         self.exits.insert(task, (status, d.result.clone()));
@@ -744,25 +1070,31 @@ impl Tools {
 }
 
 impl Record {
+    fn running_in_background(&self) -> bool {
+        self.task.is_some() && !self.exited && !self.deferred && !terminal(&self.call)
+    }
+
     fn unlinked_exec(&self) -> bool {
         self.task.is_none()
             && !terminal(&self.call)
             && self.call.name.value().is_some_and(|n| n == "exec")
     }
 
-    fn new(branch: &str, turn: &str, call: &Call) -> Self {
+    fn new(branch: &str, turn: &str, call: &Call, origin: Origin) -> Self {
         Self {
             call: Call::new(call.tool_call_id.clone()),
             branch: branch.into(),
             turn: turn.into(),
             task: None,
             sequence: 0,
-            delivered: 0,
+            origin,
+            exited: false,
             deferred: false,
             before_history: None,
+            history: History::Current,
         }
     }
-    fn change(&mut self, mut patch: Call, replay: bool) -> Option<Update> {
+    fn change(&mut self, mut patch: Call, replay: bool, turn_ids: bool) -> Option<Update> {
         let current = &mut self.call;
         if patch.status.value() == Some(&Status::Pending) && current.status.is_value()
             || patch.status == current.status
@@ -771,18 +1103,30 @@ impl Record {
         }
         if replay {
             current.apply_update(patch);
+            if turn_ids && !self.turn.is_empty() && current.meta.is_undefined() {
+                current.meta = MaybeUndefined::Value(crate::lody::turn_meta_v2(&self.turn));
+            }
             return terminal(current).then(|| Update::ToolCallUpdate(current.clone()));
         }
-        omit_unchanged(&mut patch.name, &current.name);
-        omit_unchanged(&mut patch.title, &current.title);
-        omit_unchanged(&mut patch.kind, &current.kind);
-        omit_unchanged(&mut patch.locations, &current.locations);
-        omit_unchanged(&mut patch.raw_input, &current.raw_input);
-        omit_unchanged(&mut patch.content, &current.content);
-        if patch == Call::new(patch.tool_call_id.clone()) {
+        if !changed(&mut patch, current) {
             return None;
+        }
+        if turn_ids && !self.turn.is_empty() {
+            patch = patch.meta(crate::lody::turn_meta_v2(&self.turn));
         }
         current.apply_update(patch.clone());
         Some(Update::ToolCallUpdate(patch))
     }
+}
+
+fn changed(patch: &mut Call, current: &Call) -> bool {
+    omit_unchanged(&mut patch.name, &current.name);
+    omit_unchanged(&mut patch.title, &current.title);
+    omit_unchanged(&mut patch.kind, &current.kind);
+    omit_unchanged(&mut patch.locations, &current.locations);
+    omit_unchanged(&mut patch.raw_input, &current.raw_input);
+    omit_unchanged(&mut patch.content, &current.content);
+    let mut empty = Call::new(patch.tool_call_id.clone());
+    empty.meta = patch.meta.clone();
+    *patch != empty
 }
