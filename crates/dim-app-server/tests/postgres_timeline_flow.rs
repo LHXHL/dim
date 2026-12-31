@@ -3430,8 +3430,8 @@ async fn postgres_upgrades_format_12_to_13_and_refuses_future_format() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn postgres_upgrades_v13_and_v14_and_refuses_future_format() {
-    for from in [13, 14] {
+async fn postgres_upgrades_v13_through_v15_and_refuses_future_format() {
+    for from in [13, 14, 15] {
         check_approval_upgrade(from).await;
     }
 }
@@ -3508,8 +3508,8 @@ async fn check_approval_upgrade(from: i32) {
         .unwrap()
         .get(0);
     assert!(
-        marker >= 15,
-        "the v{from} upgrade must write at least v15: {marker}"
+        marker >= 16,
+        "the v{from} upgrade must write at least v16: {marker}"
     );
     assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
     let count: i64 = observer
