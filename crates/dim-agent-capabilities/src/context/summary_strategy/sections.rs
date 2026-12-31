@@ -173,10 +173,10 @@ fn in_fence(fence: &mut Option<(u8, usize)>, trimmed: &str) -> bool {
 const LISTS: [(usize, char, usize, f64); 3] =
     [(2, 'R', 16, 0.40), (3, 'P', 24, 0.25), (4, 'F', 12, 0.35)];
 
-fn withdrawal(text: &str) -> bool {
-    text.split_whitespace()
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("[DROPPED]"))
+fn withdrawal(text: &str) -> Option<&str> {
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    word.eq_ignore_ascii_case("[DROPPED]")
+        .then(|| rest.trim_start())
 }
 
 struct Item {
@@ -249,6 +249,7 @@ impl Layout {
             return Line::Continuation;
         }
         self.item = Some((indent, body));
+        in_fence(&mut self.fence, text);
         Line::Start { id, text }
     }
 }
@@ -258,26 +259,23 @@ fn items(body: &str, prefix: char) -> Vec<Item> {
     let mut layout = Layout::default();
     for line in body.lines() {
         let kind = layout.scan(line, Some(prefix));
-        let (id, mut text, dropped) = match kind {
+        let (id, text, notice) = match kind {
             Line::Start { id, text } => (id, text, withdrawal(text)),
             _ if result.is_empty() && line.trim().is_empty() => continue,
-            _ => (None, line, false),
+            _ => (None, line, None),
         };
         if result.is_empty() || matches!(kind, Line::Start { .. }) {
-            if dropped {
-                text = text["[DROPPED]".len()..].trim_start();
-            }
             result.push(Item {
                 id,
                 text: String::new(),
-                dropped,
+                dropped: notice.is_some(),
             });
         }
         let entry = result.last_mut().unwrap();
         if !entry.text.is_empty() {
             entry.text.push('\n');
         }
-        entry.text.push_str(text);
+        entry.text.push_str(notice.unwrap_or(text));
     }
     result.retain_mut(|item| {
         item.text.truncate(item.text.trim_end().len());
@@ -346,7 +344,7 @@ impl Sections {
                 };
                 let text = &item.text;
                 let sep = if text.starts_with(char::is_whitespace)
-                    || withdrawal(text)
+                    || withdrawal(text).is_some()
                     || in_fence(&mut None, text.lines().next().unwrap())
                 {
                     "\n"

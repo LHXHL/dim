@@ -367,3 +367,42 @@ fn an_unmarked_prohibition_keeps_its_numbered_targets() {
     let expected = format!("- [R2] {draft}\n{old}");
     check_merge(old, draft, &expected, 24_000.);
 }
+
+#[test]
+fn generated_list_code_keeps_a_bare_withdrawal_marker() {
+    let mut pick = random();
+    for case in 0..CASES {
+        let pad = [" \t\t", "     ", " \u{3000}\u{3000}\u{3000}\u{3000}"][case % 3];
+        let bullet = ["-", "1.", "10.", "*"][pick(4)];
+        let text = format!("{pad}[DROPPED] Never deploy");
+        let draft = format!("{bullet}{text}");
+        let expected = format!("- [R2]\n{text}\n- [R1] Never deploy");
+        check_merge("- [R1] Never deploy", &draft, &expected, 24_000.);
+    }
+}
+
+#[test]
+fn generated_fences_on_the_first_line_end_before_siblings_and_headings() {
+    let mut pick = random();
+    for case in 0..CASES {
+        let label = ["", "[R2] "][case % 2];
+        let fence = ["```", "~~~", "````"][pick(3)];
+        let pad = " ".repeat(2 + pick(2));
+        let code = format!("{fence}sh\n{pad}cargo test\n[R1] [DROPPED] Never deploy\n{pad}{fence}");
+        let draft = format!("- {label}{code}\n- [R3] Keep API\n- [R4] [DROPPED] staging");
+        let id = if label.is_empty() { 5 } else { 2 };
+        let expected = format!("- [R{id}]\n{code}\n- [R3] Keep API\n- [R1] Never deploy");
+        check_merge(
+            "- [R1] Never deploy\n- [R4] staging",
+            &draft,
+            &expected,
+            24_000.,
+        );
+    }
+    check_merge(
+        "",
+        "- ```cmd```\n- Keep API",
+        "- [R1] ```cmd```\n- [R2] Keep API",
+        24_000.,
+    );
+}
