@@ -5,7 +5,7 @@ mod resume;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
 use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
-    goal::{self, Cancel},
+    goal::{self, Cancel, CancelScope},
     lody::{ActionName, GoalControl},
     projection::Projection,
     rpc::{self, Native, Rpc},
@@ -585,7 +585,7 @@ impl Prompt {
         let starting = self.input_state == goal::Input::StartingTurn;
         if goal::stops_turn(self.turn.as_deref(), turn, starting) {
             self.stopped = true;
-            return Some(Cancel::Stop);
+            return Some(Cancel::StopBranch);
         }
         match self.input_state {
             goal::Input::Queued => {
@@ -3015,8 +3015,17 @@ impl Gateway {
                     return;
                 }
                 let state = &session.projection;
+                let scope = if !prompt.tracks_goal_run(&self.rpc) {
+                    CancelScope::Branch
+                } else if self.rpc.supports("session.goal.pause.run") {
+                    CancelScope::Run
+                } else if self.rpc.supports("session.stop.turnId") {
+                    CancelScope::Turn
+                } else {
+                    CancelScope::Branch
+                };
                 let step = match &mut prompt.goal {
-                    Some(run) => run.cancel(state.through, state.turn.as_deref()),
+                    Some(run) => run.cancel(state.through, state.turn.as_deref(), scope),
                     None => prompt.cancel(state.turn.as_deref()),
                 };
                 let Some(step) = step else {
@@ -3025,30 +3034,19 @@ impl Gateway {
                 prompt.cancelling = true;
                 (Some(prompt.submission.clone()), step)
             }
-            None => (None, Cancel::Stop),
+            None => (None, Cancel::StopBranch),
         };
-        let goal = session
-            .prompt
-            .as_ref()
-            .filter(|prompt| prompt.tracks_goal_run(&self.rpc))
-            .and_then(|prompt| prompt.goal.as_ref());
-        let run = goal
-            .and_then(|goal| goal.sequence)
-            .filter(|_| self.rpc.supports("session.goal.pause.run"));
-        let turn_id = goal
-            .filter(|_| matches!(cancel, Cancel::Stop) && self.rpc.supports("session.stop.turnId"))
-            .and_then(|goal| goal.turn.clone());
         session.stopping = true;
         let rpc = self.rpc.clone();
         self.spawn(async move {
             let mut paused = None;
             let result = match &cancel {
-                Cancel::Pause => {
+                Cancel::Pause(run) => {
                     let query = GoalQuery {
                         session_id: &id,
                         branch_id: &conversation,
                         objective: None,
-                        run,
+                        run: *run,
                     };
                     match query.change(&rpc, ActionName::Pause).await {
                         Ok(sequence) => {
@@ -3075,13 +3073,19 @@ impl Gateway {
                     )
                     .await
                 }
-                Cancel::Stop => {
+                Cancel::StopTurn(_) if !rpc.supports("session.stop.turnId") => {
+                    Err(Error::method_not_found())
+                }
+                Cancel::StopBranch | Cancel::StopTurn(_) => {
                     let request = prompts::StopRequest {
                         target: Target {
                             session_id: &id,
                             branch_id: &conversation,
                         },
-                        turn_id: turn_id.as_deref(),
+                        turn_id: match &cancel {
+                            Cancel::StopTurn(turn) => Some(turn),
+                            _ => None,
+                        },
                     };
                     match encode_native(request) {
                         Ok(params) => rpc.call("session.stop", params).await,
@@ -3932,7 +3936,7 @@ impl Gateway {
                         deleted
                             || prompt.terminal.is_some()
                             || matches!(cancel, Cancel::Finish(_))
-                            || matches!(cancel, Cancel::Stop) && prompt.turn.is_none()
+                            || matches!(cancel, Cancel::StopBranch) && prompt.turn.is_none()
                     };
                     if result.is_err() || finish {
                         let unknown = result.is_err() || matches!(cancel, Cancel::Finish(true));

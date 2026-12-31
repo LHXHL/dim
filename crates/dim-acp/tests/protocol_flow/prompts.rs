@@ -6092,3 +6092,109 @@ async fn v1_goal_cancel_waits_for_its_named_turn_even_if_stop_misses() {
         h.finish().await;
     }
 }
+
+async fn released_goal_during_compaction() -> (Harness, Controls, Value) {
+    let (mut h, mut c) = v1_goal_session(true, false).await;
+    c.event("main", compact_command(9));
+    c.event("main", compacting(10));
+    submit_goal(&mut h).await;
+    c.answer("session.goal.set", json!({"sequence":11})).await;
+    let get = c.call("session.goal.get").await;
+    assert_eq!(get["params"]["run"], 11);
+    let mut input = queued_goal();
+    input["sequence"] = json!(11);
+    c.event("main", input);
+    c.event("main", terminal("goal", 12, "applied"));
+    (h, c, get)
+}
+
+async fn check_cancelled_goal(h: &mut Harness, unconfirmed: bool) {
+    let reply = h.reply(3).await;
+    assert_eq!(reply["result"]["stopReason"], "cancelled", "{reply}");
+    assert_eq!(
+        reply["result"]["_meta"]["dim"]["nativeCancellation"],
+        if unconfirmed {
+            json!("unconfirmed")
+        } else {
+            Value::Null
+        }
+    );
+}
+
+async fn finish_cancelled_goal(mut h: Harness, mut c: Controls, get: Value) {
+    let refresh = c.call("session.goal.get").await;
+    assert!(refresh["params"].get("run").is_none());
+    c.ok(
+        &refresh,
+        json!({"branchId":"main","through":19,"goal":null}),
+    );
+    c.ok(&get, json!({"branchId":"main","through":19,"goal":null,"run":{"status":"stopped","turnId":null}}));
+    goal_still_pending(&mut h, &mut c, 8).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn v1_goal_cancel_after_disarmed_start_leaves_successor_running() {
+    let (mut h, mut c, get) = released_goal_during_compaction().await;
+    c.event("main", interrupt(13));
+    c.event("main", compacted(14, 10, "cancelled"));
+    let mut next = queued_goal();
+    next["id"] = json!("next");
+    next["sequence"] = json!(15);
+    c.event("main", next);
+    c.event("main", terminal("next", 16, "applied"));
+    c.event("main", turn("successor", 17, None));
+    goal_still_pending(&mut h, &mut c, 4).await;
+    h.cancel().await;
+    let pause = c.call("session.goal.pause").await;
+    assert_eq!(pause["params"]["run"], 11);
+    c.reject(&pause, "goal_run_not_active");
+    check_cancelled_goal(&mut h, true).await;
+    c.event("main", terminal("next", 18, "consumed"));
+    c.event("main", turn("successor", 19, Some("end_turn")));
+    finish_cancelled_goal(h, c, get).await;
+}
+
+#[tokio::test]
+async fn v1_goal_cancel_during_start_waits_for_consumption_or_disarm() {
+    for (event, delayed_pause) in [
+        ("consumed", false),
+        ("interrupt", false),
+        ("end", false),
+        ("deleted", false),
+        ("end", true),
+        ("deleted", true),
+    ] {
+        let (mut h, mut c, get) = released_goal_during_compaction().await;
+        goal_still_pending(&mut h, &mut c, 4).await;
+        h.cancel().await;
+        let pause = c.call("session.goal.pause").await;
+        assert_eq!(pause["params"]["run"], 11);
+        if !delayed_pause {
+            c.ok(&pause, json!({"sequence":12}));
+        }
+        goal_still_pending(&mut h, &mut c, 5).await;
+        match event {
+            "interrupt" => c.event("main", interrupt(13)),
+            "deleted" => c.event("main", terminal("goal", 13, "deleted")),
+            _ => {
+                c.event("main", compacted(13, 10, "completed"));
+                c.event("main", turn("mine", 14, None));
+                goal_still_pending(&mut h, &mut c, 6).await;
+                if event == "consumed" {
+                    c.event("main", terminal("goal", 15, "consumed"));
+                    let stop = c.call("session.stop").await;
+                    assert_eq!(stop["params"]["turnId"], "mine");
+                    c.ok(&stop, json!({"stopped":true}));
+                }
+                c.event("main", turn("mine", 16, Some("cancelled")));
+            }
+        }
+        if delayed_pause {
+            goal_still_pending(&mut h, &mut c, 7).await;
+            c.reject(&pause, "goal_run_not_active");
+        }
+        check_cancelled_goal(&mut h, event != "consumed").await;
+        finish_cancelled_goal(h, c, get).await;
+    }
+}

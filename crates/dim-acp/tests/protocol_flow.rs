@@ -327,11 +327,15 @@ async fn start_with(
             let mut hold_detach =
                 matches!(daemon, Daemon::HoldFirstDetach | Daemon::ToolLiveHoldDetach);
             let mut lines = read.lines();
+            let mut scoped = daemon == Daemon::GoalRuns(true);
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
+                        if scoped && frame["method"]=="session.stop" {
+                            assert!(frame["params"]["turnId"].is_string(), "{frame}");
+                        }
                         if frame["method"]=="provider.models.query" && matches!(daemon, Daemon::ResumeConfig | Daemon::Subagents) {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
@@ -397,6 +401,7 @@ async fn start_with(
                     frame=responses.recv()=>{
                         let Some(frame)=frame else{return};
                         if let Some(instance)=frame.as_str(){
+                            scoped = daemon == Daemon::GoalRuns(true) && instance != "legacy";
                             drop((lines,write));
                             (read,write)=greeted(daemon,instance,&listener,deadline).await;
                             lines=read.lines();

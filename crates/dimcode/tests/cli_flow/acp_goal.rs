@@ -3007,11 +3007,12 @@ fn apply_steered_goal(model: &Model, c: &mut dim_client::Client, id: &str) {
     });
 }
 
-fn goal_during_compaction(stop_first: bool) {
-    let home = Home::new();
-    let model = Model::new(&home);
-    let mut peer = real(&home, true);
-    let id = open(&mut peer, &home);
+fn manual_compaction(
+    home: &Home,
+    model: &Model,
+    peer: &mut Peer,
+    id: &str,
+) -> (dim_client::Client, oneshot::Sender<String>) {
     for n in 3..6 {
         peer.send(
             n,
@@ -3020,9 +3021,9 @@ fn goal_during_compaction(stop_first: bool) {
             "prompt":[{"type":"text","text":"Some earlier work. ".repeat(40)}]}),
         );
         answer(model.next("Some earlier work"), "Finished");
-        expect_stop(&mut peer, n, "end_turn");
+        expect_stop(peer, n, "end_turn");
     }
-    let mut c = observer(&home, &model, &id);
+    let mut c = observer(home, model, id);
     model
         ._runtime
         .block_on(c.send(
@@ -3030,7 +3031,15 @@ fn goal_during_compaction(stop_first: bool) {
             json!({"sessionId":id,"branchId":"main"}),
         ))
         .unwrap();
-    let _summary = model.next("summarize a coding session");
+    (c, model.next("summarize a coding session"))
+}
+
+fn goal_during_compaction(stop_first: bool) {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut peer = real(&home, true);
+    let id = open(&mut peer, &home);
+    let (mut c, _summary) = manual_compaction(&home, &model, &mut peer, &id);
     if stop_first {
         native(&model, &mut c, "session.stop", &id, json!({}));
     }
@@ -3452,4 +3461,93 @@ fn recovered_goal_outcome_survives_daemon_restart_after_a_failed_continuation() 
     );
     close(b);
     daemon.join().unwrap();
+}
+
+#[test]
+fn disarmed_goal_cancel_allows_the_successor_to_finish_after_compaction() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let mut host = real(&home, true);
+    let id = open(&mut host, &home);
+    let (mut c, _summary) = manual_compaction(&home, &model, &mut host, &id);
+    let proxy = Home::new();
+    let listener = listen(&proxy);
+    let endpoint = home.0.join("rust/daemon.sock");
+    let (held, reading) = mpsc::channel();
+    let (start, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let mut client = listener.accept().unwrap().0;
+        let mut server = UnixStream::connect(endpoint).unwrap();
+        let requests = BufReader::new(client.try_clone().unwrap());
+        let replies = BufReader::new(server.try_clone().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for line in requests.lines().map_while(Result::ok) {
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    assert_ne!(frame["method"], "session.stop", "{frame}");
+                    if writeln!(server, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+            let mut pending = Vec::new();
+            let mut running = false;
+            let mut released = false;
+            for line in replies.lines().map_while(Result::ok) {
+                if resume.try_recv().is_ok() {
+                    released = true;
+                    for delayed in pending.drain(..) {
+                        writeln!(client, "{delayed}").unwrap();
+                    }
+                }
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let event = &frame["params"]["event"];
+                if !released && frame["result"].get("run").is_some() {
+                    pending.push(line);
+                    held.send(()).unwrap();
+                    continue;
+                }
+                if !released && running && frame["method"] == "session.event" {
+                    pending.push(line);
+                    continue;
+                }
+                if writeln!(client, "{line}").is_err() {
+                    break;
+                }
+                if event["type"] == "turn" && event["name"] == "start" {
+                    running = true;
+                    start.send(()).unwrap();
+                }
+            }
+        });
+    });
+    let mut peer = load_via_proxy(&home, &proxy, &id);
+    prompt(&mut peer, 3, &id, "set");
+    reading.recv_timeout(PATIENCE).unwrap();
+    apply_steered_goal(&model, &mut c, &id);
+    native(&model, &mut c, "session.stop", &id, json!({}));
+    native(
+        &model,
+        &mut c,
+        "session.goal.set",
+        &id,
+        json!({"objective":"Reach Pluto"}),
+    );
+    started.recv_timeout(PATIENCE).unwrap();
+    barrier(&mut peer, 4);
+    cancel(&mut peer, &id);
+    expect_stop(&mut peer, 3, "cancelled");
+    release.send(()).unwrap();
+    barrier(&mut peer, 5);
+    finish_goal(model.next("Reach Pluto"));
+    answer(model.next("goal_update recorded"), "At Pluto");
+    native(&model, &mut c, "session.idle", &id, json!({}));
+    let result = native(&model, &mut c, "session.goal.get", &id, json!({}));
+    assert_eq!(result["goal"]["status"]["kind"], "completed", "{result}");
+    barrier(&mut peer, 6);
+    close(peer);
+    daemon.join().unwrap();
+    close(host);
 }
