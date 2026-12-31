@@ -1866,3 +1866,6 @@ async fn repair_never_turns_a_successful_primary_summary_into_a_failure() {
         }
     }
 }
+
+#[path = "path_recovery.rs"]
+mod path_recovery;

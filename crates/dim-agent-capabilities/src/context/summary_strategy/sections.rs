@@ -335,13 +335,27 @@ impl Sections {
                         removed.insert(old[pos].text.clone());
                     }
                 }
-                if index == 3 {
+                if index == 3 && !paths.is_empty() {
+                    let withdrawn_paths: HashSet<_> = removed
+                        .iter()
+                        .filter_map(|text| text.split_whitespace().next())
+                        .map(|word| {
+                            word.trim_start_matches('`')
+                                .trim_end_matches(['`', ':', ',', ';'])
+                        })
+                        .collect();
                     for path in paths.iter().rev() {
+                        if withdrawn_paths.contains(path.as_str()) {
+                            continue;
+                        }
                         if path.starts_with('[') {
                             body.push_str(&format!("- `{path}`\n"));
                         } else {
                             body.push_str(&format!("- {path}\n"));
                         }
+                    }
+                    if body.is_empty() {
+                        body.push_str("None.");
                     }
                 }
             }

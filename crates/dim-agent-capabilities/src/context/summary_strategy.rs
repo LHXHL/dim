@@ -18,7 +18,7 @@ use std::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn known_paths(input: &CompactionInput, cut: usize) -> Vec<String> {
+fn known_paths(input: &CompactionInput, from: usize, through: usize) -> Vec<String> {
     let mut paths = Vec::new();
     let mut record = |path: &'_ str| {
         if paths.len() < 24
@@ -30,14 +30,14 @@ fn known_paths(input: &CompactionInput, cut: usize) -> Vec<String> {
             paths.push(path.to_owned());
         }
     };
-    for (entry, effect) in input.tool_effects.iter().rev() {
-        if *entry <= cut
-            && let ToolEffect::FileWritten { path } = effect
-        {
+    let effects = &input.tool_effects;
+    let after = |n| effects.partition_point(|(entry, _)| *entry <= n);
+    for (_, effect) in effects[after(from)..after(through)].iter().rev() {
+        if let ToolEffect::FileWritten { path } = effect {
             record(path);
         }
     }
-    for entry in input.history[..cut].iter().rev() {
+    for entry in input.history[from..through].iter().rev() {
         let MessageContent::Parts(parts) = &entry.message.content else {
             continue;
         };
@@ -317,21 +317,8 @@ impl SummaryStrategy {
                 .join("\n\n")
         });
         stats.chunk_tokens = input.replan_chunk_tokens.get().copied();
-        let lines = pinned.iter().map(|message| render(message)).chain(
-            input.history[..cut.entry]
-                .iter()
-                .map(|entry| render(&entry.message)),
-        );
-        let mut rendered = Vec::new();
-        for (index, line) in lines.enumerate() {
-            if line.is_empty() {
-                stats.dropped += 1;
-                continue;
-            }
-            rendered.push((index, line));
-        }
         let summary = self
-            .fold(&input, summary, rendered, stats, cancel, &system)
+            .fold(&input, summary, &pinned, stats, cancel, &system)
             .await?;
         if let Some(tokens) = stats.chunk_tokens {
             let _ = input.replan_chunk_tokens.set(tokens);
@@ -407,13 +394,28 @@ impl SummaryStrategy {
         &self,
         input: &CompactionInput,
         mut summary: Option<String>,
-        rendered: Vec<(usize, String)>,
+        pinned: &[&Message],
         stats: &mut Stats,
         cancel: &CancellationToken,
         system: &str,
     ) -> Result<Option<String>, HostError> {
+        let cut = input.cut().expect("a selected cut").entry;
+        let lines = pinned.iter().map(|message| render(message)).chain(
+            input.history[..cut]
+                .iter()
+                .map(|entry| render(&entry.message)),
+        );
+        let mut rendered = Vec::new();
+        for (index, line) in lines.enumerate() {
+            if line.is_empty() {
+                stats.dropped += 1;
+                continue;
+            }
+            rendered.push((index, line));
+        }
+        let mut from = 0;
         let mut chunk = String::new();
-        let mut entries: Vec<(usize, usize)> = Vec::new();
+        let mut entries: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
         let mut bounds = Vec::new();
         let mut pos = 0;
         let can_expand = |sent: u64, chunks: u64| sent + 1 < chunks + SUMMARY_RETRY_LIMIT;
@@ -441,7 +443,7 @@ impl SummaryStrategy {
             let too_small = stats
                 .chunk_tokens
                 .is_some_and(|limit| budget - fixed < limit * MIN_TRANSCRIPT_SHARE);
-            let entry = || entries[entries.partition_point(|&(end, _)| end <= pos)].1;
+            let entry = || entries[entries.partition_point(|(range, _)| range.end <= pos)].1;
             let mut end = bounds.last().map_or(chunk.len(), |&(end, _)| end);
             let rest = &chunk[pos..end];
             if let Some(limit) = stats.chunk_tokens {
@@ -475,8 +477,9 @@ impl SummaryStrategy {
                         search_end = search_end.max(rest.len() * 2);
                         chunk.push_str("\n\n");
                     }
+                    let start = chunk.len();
                     chunk.push_str(&line);
-                    entries.push((chunk.len(), index + 1));
+                    entries.push((start..chunk.len(), index + 1));
                     continue;
                 }
             }
@@ -510,11 +513,18 @@ impl SummaryStrategy {
                                 return Err(HostError::failed("The summarizer returned no text"));
                             }
                             let last = end == chunk.len() && lines.peek().is_none();
-                            let paths = if last && current.needs_paths() {
-                                known_paths(input, input.cut().expect("a selected cut").entry)
+                            let through = if last {
+                                cut
+                            } else {
+                                let count = entries.partition_point(|(range, _)| range.start < end);
+                                entries[count - 1].1.saturating_sub(pinned.len())
+                            };
+                            let paths = if current.needs_paths() {
+                                known_paths(input, from, through)
                             } else {
                                 Vec::new()
                             };
+                            from = through;
                             current.carry(
                                 &Sections::parse(earlier.unwrap_or_default()),
                                 budget,
