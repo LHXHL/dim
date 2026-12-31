@@ -84,6 +84,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
         u64,
@@ -2516,6 +2517,9 @@ impl Gateway {
                         if session.configuring {
                             return reply.respond_with_error(busy());
                         }
+                        if let Some(idle) = session.stop_waiting_for_images() {
+                            session.send_update(&self.cx, &self.outbox, &id, idle)?;
+                        }
                         session.removal = Some(Removal::Requested);
                         session.v2.close(&session.projection);
                         for (queued, reply) in session.v2.after_fork.drain(..) {
@@ -3191,6 +3195,13 @@ impl Gateway {
         }
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
+            Work::ImageFailed(id, key, stop) => {
+                if !stop.is_cancelled()
+                    && let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+                {
+                    s.finish_image(&self.cx, &self.outbox, &id, &key)?;
+                }
+            }
             Work::LiveRead(id, token, snapshot, ack) => {
                 if self.current_live_read(&id, token) {
                     self.apply_tool_live(&id, snapshot)?;
@@ -5195,6 +5206,9 @@ impl Gateway {
                 reply.respond_with_error(rpc::unavailable())?;
             }
             if self.protocol == ProtocolVersion::V2 {
+                if let Some(idle) = session.stop_waiting_for_images() {
+                    session.send_update(&self.cx, &self.outbox, &id, idle)?;
+                }
                 for sent in session.v2.subagents.disconnected() {
                     session.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                 }
@@ -5634,6 +5648,9 @@ impl Gateway {
                     .select_branch(&change.branch, notice.event.sequence);
                 session.v2.switch_pending = true;
                 if session.removal.is_none() {
+                    if let Some(idle) = session.stop_waiting_for_images() {
+                        session.send_update(&self.cx, &self.outbox, &notice.session_id, idle)?;
+                    }
                     self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 }
             }

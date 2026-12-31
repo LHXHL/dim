@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "schedules/images.rs"]
+mod images;
+
 fn started(seq: u64) -> Value {
     json!({"sequence":seq,"create_at":1,"type":"exec","name":"started","data":{
         "turn_id":"turn","request_id":"request","call_id":"a",

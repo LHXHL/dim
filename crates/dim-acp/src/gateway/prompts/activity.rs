@@ -485,7 +485,12 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
 #[derive(Clone)]
 pub(in crate::gateway) enum ImageRead {
     User(UserInput),
-    Tool(Box<v2::ToolCallUpdate>, tools::Output),
+    Tool {
+        call: Box<v2::ToolCallUpdate>,
+        output: tools::Output,
+        deadline: tokio::time::Instant,
+        foreground: Option<String>,
+    },
 }
 
 impl ImageRead {
@@ -495,7 +500,12 @@ impl ImageRead {
                 let _ = load_images(rpc, id, &mut user, false).await;
                 Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
             }
-            Self::Tool(call, result) => tools::loaded_result(rpc, id, *call, result).await,
+            Self::Tool {
+                call,
+                output,
+                deadline,
+                ..
+            } => tools::loaded_result(rpc, id, *call, output, deadline).await,
         }
     }
 }
@@ -533,6 +543,12 @@ impl Session {
         Ok(())
     }
 
+    pub(in crate::gateway) fn stop_waiting_for_images(&mut self) -> Option<Update> {
+        self.images.waiting.take()?;
+        let reason = self.v2.activity.deferred.take();
+        self.snapshot(reason)
+    }
+
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
         let reason = match (self.v2.activity.deferred.take(), reason) {
             (Some(previous @ Reason::Error(_)), _) => previous,
@@ -541,7 +557,7 @@ impl Session {
             (Some(Reason::MaxTokens), Reason::EndTurn) => Reason::MaxTokens,
             (_, reason) => reason,
         };
-        if self.active_v2() {
+        if self.active_v2() || self.images.waiting.is_some() {
             self.v2.activity.deferred = Some(reason);
             None
         } else {
@@ -561,10 +577,11 @@ impl Session {
         self.v2.activity.ended_through = sequence;
         self.v2.activity.tools.clear();
         self.v2.activity.batches.clear();
-        self.v2.activity.requires_action = false;
+        let required_action = std::mem::take(&mut self.v2.activity.requires_action);
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
             && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
+        updates.extend(self.stop_waiting_for_images());
         if !self.active_v2() {
             self.projection.turn = Some(id.into());
             updates.extend(self.snapshot(None));
@@ -586,6 +603,17 @@ impl Session {
             outcome,
             self.turn_ids,
         ));
+        if self.images.has_foreground(id)
+            && !self.active_v2()
+            && self.v2.switching.is_none()
+            && self.config_delivery == resume::ConfigDelivery::Live
+            && self.removal.is_none()
+        {
+            self.images.waiting = Some(id.to_owned());
+            if required_action {
+                updates.extend(self.snapshot(None));
+            }
+        }
         updates.extend(self.settle_v2(reason));
         updates
     }
@@ -725,7 +753,7 @@ impl Session {
         background
     }
     pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
-        let running = self.active_v2();
+        let running = self.active_v2() || self.images.waiting.is_some();
         if let Some(reported) = &mut self.v2.close_report {
             if running || *reported != CloseReport::Running {
                 return None;
@@ -919,6 +947,14 @@ impl Session {
     ) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
+        if self.images.waiting.is_some()
+            && matches!(
+                event.content,
+                EventContent::TurnStart(_) | EventContent::CompactionStart(_)
+            )
+        {
+            updates.extend(self.stop_waiting_for_images());
+        }
         let mut settled = None;
         self.v2.track_tools(
             &self.projection.branch,

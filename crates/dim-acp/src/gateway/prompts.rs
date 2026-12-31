@@ -1473,7 +1473,9 @@ impl Session {
 impl Session {
     pub(super) fn closed_v2(&mut self, id: &str) -> Result<Vec<v2::SessionUpdate>, Error> {
         let announced = !self.v2.tools.release().is_empty();
-        let mut updates = self.reconcile_v2(resume::Exit::Close);
+        let mut updates = Vec::new();
+        updates.extend(self.stop_waiting_for_images());
+        updates.extend(self.reconcile_v2(resume::Exit::Close));
         let report = self.v2.close_report.take();
         let running = report
             .as_ref()
@@ -1503,7 +1505,7 @@ impl Session {
             .commands
             .front()
             .map(|local| self.v2.command_cancelled(local, closing));
-        std::mem::take(&mut self.images.connection).cancel();
+        self.images.connection.cancel();
         self.v2.lost();
         let reason = if command? {
             v2::StopReason::Cancelled
@@ -2420,6 +2422,9 @@ impl Gateway {
                             v.invalidate();
                             if v.switching.is_none() && s.removal.is_none() {
                                 if s.config_delivery == resume::ConfigDelivery::Live {
+                                    if let Some(idle) = s.stop_waiting_for_images() {
+                                        notify(s, idle)?;
+                                    }
                                     self.begin_switch(id.clone(), None);
                                 } else {
                                     v.switch_pending = true;
@@ -2454,6 +2459,9 @@ impl Gateway {
                                     .content(std::mem::take(&mut v.pending[i].blocks)),
                             )
                         });
+                        if let Some(idle) = s.stop_waiting_for_images() {
+                            notify(s, idle)?;
+                        }
                         let active = s.active_v2();
                         s.v2.commands.push_back(local);
                         let first = s.v2.commands.len() == 1;

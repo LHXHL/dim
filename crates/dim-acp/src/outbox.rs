@@ -10,6 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
+pub(crate) const SHARED_REPLAY_LIMIT: usize = super::FRAME_LIMIT - REPLAY_RESERVE;
 
 #[derive(Clone)]
 pub(crate) struct ClientRequest {
@@ -127,7 +128,7 @@ impl Outbox {
     }
     pub(crate) fn replay_fits(&self, size: usize) -> bool {
         let pending = self.pending.lock().unwrap().bytes;
-        pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE
+        pending == 0 || pending + size <= SHARED_REPLAY_LIMIT
     }
     pub(crate) async fn wait_for_room(&self, method: &str, params: &Value) -> Result<(), Error> {
         let size = serde_json::to_vec(params)
