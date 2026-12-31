@@ -119,7 +119,7 @@ pub(in crate::gateway) struct Activity {
     batches: HashSet<(String, String)>,
     requires_action: bool,
     model: LastModel,
-    deferred: Option<Reason>,
+    pub(in crate::gateway) deferred: Option<Reason>,
     ended_through: u64,
 }
 
@@ -549,19 +549,31 @@ impl Session {
         self.snapshot(reason)
     }
 
-    pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
-        let reason = match (self.v2.activity.deferred.take(), reason) {
+    pub(in crate::gateway) fn has_command_v2(&self) -> bool {
+        !self.v2.commands.is_empty()
+    }
+
+    pub(in crate::gateway) fn merge_reason(
+        previous: Option<Reason>,
+        next: Option<Reason>,
+    ) -> Option<Reason> {
+        let Some(reason) = next else { return previous };
+        Some(match (previous, reason) {
             (Some(previous @ Reason::Error(_)), _) => previous,
             (_, error @ Reason::Error(_)) => error,
             (Some(Reason::Cancelled), _) | (_, Reason::Cancelled) => Reason::Cancelled,
             (Some(Reason::MaxTokens), Reason::EndTurn) => Reason::MaxTokens,
             (_, reason) => reason,
-        };
+        })
+    }
+
+    pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
+        let reason = Self::merge_reason(self.v2.activity.deferred.take(), Some(reason));
         if self.active_v2() || self.images.waiting.is_some() {
-            self.v2.activity.deferred = Some(reason);
+            self.v2.activity.deferred = reason;
             None
         } else {
-            self.snapshot(Some(reason))
+            self.snapshot(reason)
         }
     }
 

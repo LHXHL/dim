@@ -41,7 +41,7 @@ fn update_entry(fullscreen: bool, package: Option<&str>) {
             .join(package)
             .join("bin/dimcode");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_dimcode"), &binary).unwrap();
+        install_dimcode(&binary);
         let npm = prefix.join("bin/npm");
         fs::create_dir_all(npm.parent().unwrap()).unwrap();
         fs::write(&npm, "#!/bin/sh\n: > \"$UPDATE_ATTEMPT\"\nexit 1\n").unwrap();

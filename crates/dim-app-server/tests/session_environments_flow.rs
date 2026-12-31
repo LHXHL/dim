@@ -423,7 +423,7 @@ impl Client {
             }
         })
         .await
-        .expect("rpc timed out")
+        .unwrap_or_else(|error| panic!("rpc timed out waiting for {method}: {error:?}"))
     }
 
     #[track_caller]
@@ -812,7 +812,7 @@ fn delegation_report(event: &dim_agent_types::AgentEvent) -> bool {
     ))
 }
 
-async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
+async fn submit(client: &mut Client, session_id: &str, text: &str) {
     let submitted = client
         .rpc(
             "session.submit",
@@ -820,6 +820,9 @@ async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
         )
         .await;
     assert!(submitted.get("error").is_none(), "{submitted}");
+}
+
+async fn idle(client: &mut Client, session_id: &str) {
     let idle = client
         .rpc(
             "session.idle",
@@ -827,6 +830,11 @@ async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
         )
         .await;
     assert!(idle.get("error").is_none(), "{idle}");
+}
+
+async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
+    submit(client, session_id, text).await;
+    idle(client, session_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9475,7 +9483,7 @@ async fn member_approval_after_target_detach_is_rejected_and_the_turn_continues_
         )
         .await;
     assert_environments(&remote_attached, &["local", "worker-a"], "worker-a");
-    run_turn(&mut client, &lead, "delegate the marker check").await;
+    submit(&mut client, &lead, "delegate the marker check").await;
     wait_for_member_approval(&server, &lead).await;
     tokio::time::timeout(WAIT_TIMEOUT, async {
         while !model.member_approval_waiting() {
@@ -9525,6 +9533,7 @@ async fn member_approval_after_target_detach_is_rejected_and_the_turn_continues_
         )
         .await;
     assert!(responded.get("error").is_none(), "{responded}");
+    idle(&mut client, &lead).await;
     wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
     let parent = tool_results(
         &chain_events(&live_session(&server, &lead), "main", ..)
@@ -15799,26 +15808,6 @@ mod background_disconnect {
             )
             .await;
         assert!(marked.get("error").is_none(), "{marked}");
-    }
-
-    async fn submit(client: &mut Client, session_id: &str, text: &str) {
-        let submitted = client
-            .rpc(
-                "session.submit",
-                json!({"sessionId": session_id, "branchId": "main", "text": text}),
-            )
-            .await;
-        assert!(submitted.get("error").is_none(), "{submitted}");
-    }
-
-    async fn idle(client: &mut Client, session_id: &str) {
-        let idle = client
-            .rpc(
-                "session.idle",
-                json!({"sessionId": session_id, "branchId": "main"}),
-            )
-            .await;
-        assert!(idle.get("error").is_none(), "{idle}");
     }
 
     async fn wait_offline(client: &mut Client, target: &str) {

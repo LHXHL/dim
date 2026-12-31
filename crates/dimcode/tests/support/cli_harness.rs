@@ -7,6 +7,8 @@
 #[path = "daemon.rs"]
 pub mod daemon_cleanup;
 
+use std::path::Path;
+
 pub use dim_agent_capabilities::file_storage::images::{MAX_BASE64_BYTES, MAX_EDGE, base64_len};
 pub use serde_json::{Value, json};
 pub use std::{
@@ -27,6 +29,37 @@ pub use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub fn install_dimcode(destination: &Path) {
+    let source = Path::new(env!("CARGO_BIN_EXE_dimcode"));
+    #[cfg(target_os = "macos")]
+    if Command::new("cp")
+        .arg("-c")
+        .arg(source)
+        .arg(destination)
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if fs::hard_link(source, destination).is_ok() {
+        return;
+    }
+    let output = Command::new("install")
+        .args(["-m", "700"])
+        .arg(source)
+        .arg(destination)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "install {source:?} at {destination:?} failed ({}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
 
 pub struct Home(pub PathBuf, pub Arc<AtomicBool>);
 impl Home {
