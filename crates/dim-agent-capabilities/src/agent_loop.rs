@@ -2498,7 +2498,7 @@ impl NativeAgentLoop {
                             turn.continued = true;
                             self.binding.release(&request.id);
                             self.next_model(turn, None, chain, event.sequence)?;
-                        } else if limit && turn.interrupted.is_none() {
+                        } else if limit {
                             self.end(
                                 turn,
                                 TurnOutcome::Completed {

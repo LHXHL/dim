@@ -2073,3 +2073,60 @@ async fn repeated_http_413_responses_exhaust_smaller_chunks_before_fallback() {
     }
     agent.close().await.unwrap();
 }
+
+struct LimitOnStop(Arc<tokio::sync::Notify>);
+
+impl ModelDriver for LimitOnStop {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let entered = self.0.clone();
+        Box::pin(async move {
+            let start = futures_util::stream::iter([
+                Ok(ModelChunk::MessageStart {
+                    message_id: "answer".into(),
+                }),
+                Ok(ModelChunk::Text("unfinished".into())),
+            ]);
+            Ok(Box::pin(start.chain(futures_util::stream::once(async move {
+                entered.notify_one();
+                cancel.cancelled().await;
+                Ok(ModelChunk::MessageStop {
+                    message_id: "answer".into(),
+                    reason: ModelStopReason::MaxTokens,
+                })
+            }))) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stop_wins_when_the_provider_reports_the_output_limit_during_shutdown() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (agent, session) = session_with(
+        Arc::new(LimitOnStop(entered.clone())),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    session
+        .submit("question".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, entered.notified())
+        .await
+        .unwrap();
+    session.stop("main", "user stop".into()).await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let turn = Turn::from(&events);
+    assert_eq!(turn.failures[0].kind, ModelFailureKind::OutputLimit);
+    assert_eq!(turn.ended, Some("cancelled"), "{turn:?}");
+    assert_eq!(turn.compactions, 0);
+    agent.close().await.unwrap();
+}
