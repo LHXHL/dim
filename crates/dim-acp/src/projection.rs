@@ -1262,7 +1262,9 @@ impl Projection {
         if self.closed_requests.contains(&id) {
             return None;
         }
-        let after_thinking = if self.tracked_request.as_ref() == Some(&id)
+        let overlapping = progress.text_part_id.is_some() && progress.thinking_part_id.is_some();
+        let after_thinking = if !overlapping
+            && self.tracked_request.as_ref() == Some(&id)
             && !agent.is_some_and(|id| id.starts_with("external:"))
         {
             match (progress.thinking_base_length, progress.thinking_delta) {

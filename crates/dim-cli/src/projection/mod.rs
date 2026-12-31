@@ -3367,6 +3367,33 @@ mod tests {
     }
 
     #[test]
+    fn first_text_delta_preserves_the_open_thought_and_its_start() {
+        let mut projection = Projection::default();
+        apply(&mut projection, &[model_start(1)]);
+        projection.progress(&part_progress("思考🚀", "p1", 2000));
+        let first = projection.snapshot().rows[0].row_id.clone();
+        let mut answer = delta_progress("", 3, 0, "p1", 2000);
+        answer.text_part_id = Some("answer".into());
+        answer.text = "a".into();
+        projection.progress(&answer);
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row_id, first);
+        assert_eq!(rows[0].text, "思考🚀");
+        assert_eq!(rows[0].elapsed_ms, None);
+        apply(
+            &mut projection,
+            &[model_end(
+                5,
+                serde_json::json!({
+                    "turn_id":"t1","request_id":"r1","status":"completed","finish_reason":"end_turn"
+                }),
+            )],
+        );
+        assert_eq!(projection.snapshot().rows[0].elapsed_ms, Some(3000));
+    }
+
+    #[test]
     fn reasoning_reconstructs_incremental_thinking_deltas_and_recovers_on_snapshot() {
         let mut projection = Projection::default();
         apply(

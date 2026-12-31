@@ -745,6 +745,9 @@ async fn a_text_delta_preserves_prior_thinking_progress() {
             .unwrap()
             .clone();
         assert_eq!(shown.thinking, "plan");
+        assert!(thought.thinking_part_id.is_some());
+        assert_eq!(shown.thinking_part_id, thought.thinking_part_id);
+        assert_eq!(shown.thinking_started_at, thought.thinking_started_at);
         assert_eq!(shown.thinking_offset, 0);
         send(
             &chunks,
@@ -816,6 +819,9 @@ async fn a_tool_start_preserves_prior_thinking_progress() {
             .unwrap()
             .clone();
         assert_eq!(shown.thinking, "plan");
+        assert!(thought.thinking_part_id.is_some());
+        assert_eq!(shown.thinking_part_id, thought.thinking_part_id);
+        assert_eq!(shown.thinking_started_at, thought.thinking_started_at);
         assert_eq!(shown.thinking_offset, 0);
         drop(chunks);
         session.stop("main", "done".into()).await.unwrap();

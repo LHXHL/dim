@@ -640,6 +640,19 @@ test("committed text does not hold back the same notice's thought", () => {
   assert.equal(thoughts[0].text, "weigh", "the same notice's thought is not held back by the text")
 })
 
+test("the first text delta keeps the open thought and its original start", () => {
+  const projection = new Projection()
+  const part = { sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", thinkingStartedAt: 1_002, textOffset: 0, thinkingOffset: 0 }
+  projection.progress({ ...part, text: "", thinking: "思考🚀" })
+  const first = projection.rows[0]
+  projection.progress({ ...part, textPartId: "answer", text: "a", thinking: "", thinkingDelta: "", thinkingBaseLength: 3 })
+  assert.deepEqual(projection.rows.filter((row) => row.kind === "thinking"), [first])
+  assert.equal(first.text, "思考🚀")
+  assert.equal(projection.rows[1].text, "a")
+  projection.apply(event(5, { kind: "model-end", requestId: "r1" }))
+  assert.equal(projection.rows[0].elapsedMs, 3)
+})
+
 test("thinking deltas reconstruct Unicode scalar continuations and reset on snapshot", () => {
   const projection = new Projection()
   projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "思考🚀", thinkingOffset: 0, thinkingStartedAt: 1_000 })

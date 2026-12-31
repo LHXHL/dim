@@ -128,6 +128,13 @@ impl Output {
                         Handoff::Tool(id) => progress.tools.retain(|tool| tool.call_id != id),
                     }
                 }
+                if progress.thinking_part_id.is_some()
+                    && !matches!(self.active_part, Some(ActivePart::Thinking { .. }))
+                    && progress.thinking.len() == self.handed_off(true)
+                {
+                    progress.thinking_part_id = None;
+                    progress.thinking_started_at = None;
+                }
                 change(progress);
             }
         });
@@ -162,8 +169,6 @@ impl Output {
                         Some(ActivePart::Text { id, .. }) => Some(id.clone()),
                         _ => None,
                     };
-                    progress.thinking_part_id = None;
-                    progress.thinking_started_at = None;
                     progress.text_part_id = part_id;
                     progress.text.truncate(earlier);
                     progress.text.push_str(tail);
@@ -268,8 +273,6 @@ impl Output {
         };
         self.show(|progress| {
             progress.text_part_id = part_id;
-            progress.thinking_part_id = None;
-            progress.thinking_started_at = None;
             progress.text.push_str(&delta);
         });
         self.text.push_str(&delta);
@@ -397,8 +400,6 @@ impl Output {
         });
         self.show(|progress| {
             progress.text_part_id = None;
-            progress.thinking_part_id = None;
-            progress.thinking_started_at = None;
             progress.tools.push(ToolProgress {
                 call_id,
                 name,

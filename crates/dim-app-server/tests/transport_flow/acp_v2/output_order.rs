@@ -154,3 +154,152 @@ async fn v1_streams_the_next_reply_after_a_tool_result() {
 async fn v2_streams_the_next_reply_after_a_tool_result() {
     delayed_thinking(2, true).await;
 }
+
+struct OpenThinking {
+    end_thinking: bool,
+    finish: Arc<Notify>,
+}
+
+impl ModelDriver for OpenThinking {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let finish = self.finish.clone();
+        let end_thinking = self.end_thinking;
+        Box::pin(async move {
+            let prefix = stream::iter([
+                Ok(ModelChunk::MessageStart {
+                    message_id: "m".into(),
+                }),
+                Ok(ModelChunk::Thinking("α".into())),
+                Ok(ModelChunk::Text("β".into())),
+            ]);
+            let rest = stream::once(async move {
+                tokio::select! {
+                    _ = finish.notified() => Ok(ModelChunk::Text("γ".into())),
+                    _ = cancel.cancelled() => Err(HostError::Cancelled("stopped".into())),
+                }
+            });
+            let mut stop = vec![Ok(ModelChunk::TextEnd)];
+            if end_thinking {
+                stop.push(Ok(ModelChunk::ThinkingEnd {
+                    thinking: "α".into(),
+                }));
+            }
+            stop.push(Ok(ModelChunk::MessageStop {
+                message_id: "m".into(),
+                reason: ModelStopReason::EndTurn,
+            }));
+            Ok(Box::pin(prefix.chain(rest).chain(stream::iter(stop))) as ModelStream)
+        })
+    }
+}
+
+async fn open_thinking(version: u8, end_thinking: bool) {
+    let store = crate::deletion::Store::new();
+    let finish = Arc::new(Notify::new());
+    let model = OpenThinking {
+        end_thinking,
+        finish: finish.clone(),
+    };
+    let (server, agent) =
+        launch_with_model(Arc::new(MockTools), Arc::new(model), store.config()).await;
+    let mut peer = Peer::connect(&server).await;
+    let opened = if version == 1 {
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+        peer.ok("session/new", json!({"cwd":store.0,"mcpServers":[]}))
+            .await
+    } else {
+        peer.initialize().await;
+        peer.ok("session/new", json!({"cwd":store.0})).await
+    };
+    let id = opened["sessionId"].as_str().unwrap();
+    let (received, release) = dim_acp::lookup_gate::install(format!("text-progress:{id}"));
+    let request = peer
+        .send(
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"go"}]}),
+        )
+        .await;
+    if version == 2 {
+        peer.accepted(request).await;
+    }
+    settled("text reached gateway", received).await.unwrap();
+    release.send(()).unwrap();
+    peer.ok("session/list", json!({})).await;
+    let output = |peer: &Peer| {
+        let mut chars = Vec::new();
+        for update in &peer.updates {
+            let thought = match update["sessionUpdate"].as_str() {
+                Some("agent_thought_chunk") => true,
+                Some("agent_message_chunk") => false,
+                _ => continue,
+            };
+            chars.extend(
+                update["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .map(|ch| (thought, ch)),
+            );
+        }
+        chars
+    };
+    let early = output(&peer);
+    finish.notify_one();
+    if version == 1 {
+        assert_eq!(
+            peer.reply(request).await["result"]["stopReason"],
+            "end_turn"
+        );
+    } else {
+        peer.ended(1).await;
+    }
+    let session = agent.get_session(id).unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let mut stored = Vec::new();
+    for event in events {
+        match &event.kind {
+            EventKind::Text(data) => stored.extend(data.delta.chars().map(|ch| (false, ch))),
+            EventKind::Thinking(data) => stored.extend(data.delta.chars().map(|ch| (true, ch))),
+            _ => {}
+        }
+    }
+    let mut expected = vec![(false, 'β'), (false, 'γ')];
+    if end_thinking {
+        expected.push((true, 'α'));
+    }
+    assert_eq!(stored, expected);
+    assert_eq!(output(&peer), stored);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(early, [(false, 'β')]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_streams_text_before_open_thinking_ends() {
+    open_thinking(1, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_streams_text_before_open_thinking_ends() {
+    open_thinking(2, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_streams_text_when_open_thinking_never_ends() {
+    open_thinking(1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_streams_text_when_open_thinking_never_ends() {
+    open_thinking(2, false).await;
+}

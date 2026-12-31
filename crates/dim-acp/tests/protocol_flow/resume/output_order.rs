@@ -213,9 +213,30 @@ async fn v1_reconnect_keeps_the_suffix_when_prior_text_is_outside_the_window() {
 }
 
 #[tokio::test]
+async fn a_new_thinking_part_does_not_release_text_ahead_of_the_previous_one() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        start_request(&c);
+        progress(&c, "b", 0, "a", 0, json!({"textPartId":"answer"}));
+        progress(&c, "b", 0, "ac", 0, json!({"thinkingPartId":"next"}));
+        assert!(chunks(&mut h, &c, 1).await.is_empty());
+        let stored = [
+            delta(11, "thinking", "a"),
+            delta(12, "text", "b"),
+            delta(13, "thinking", "c"),
+        ];
+        for event in &stored {
+            c.event("main", event.clone());
+        }
+        assert_eq!(chunks(&mut h, &c, 2).await, stored_order(&stored));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn seeded_text_and_thinking_schedules_match_stored_order() {
     for v2 in [false, true] {
-        for seed in 0..16_u32 {
+        for seed in 0..24_u32 {
             let mut state = seed;
             let mut pick = |n| {
                 state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -257,7 +278,20 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
                 };
                 stored.push(delta(11 + i as u64, name, &ch));
                 published += pick(stored.len() - published);
-                if pick(4) != 0 {
+                if seed >= 16 && i == 0 {
+                    let open = char::from_u32(0x4e01).unwrap().to_string();
+                    progress(&c, "", 0, &open, 0, json!({"thinkingPartId":"open"}));
+                    progress(
+                        &c,
+                        &text,
+                        0,
+                        &open,
+                        0,
+                        json!({"thinkingPartId":"open","textPartId":"answer"}),
+                    );
+                    actual.extend(chunks(&mut h, &c, 1).await);
+                    assert_eq!(actual, stored_order(&stored), "v2={v2} seed={seed}");
+                } else if pick(4) != 0 {
                     let offset = stored[..published]
                         .iter()
                         .filter(|e| e["name"] == "text")
@@ -279,7 +313,7 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
                 sent = end;
                 published = published.max(sent);
                 if disconnect && i == gap {
-                    actual.extend(chunks(&mut h, &c, 1).await);
+                    actual.extend(chunks(&mut h, &c, 2).await);
                     let head = 11 + i as u64;
                     if v2 {
                         let read = reconnect_read(&mut c, "fixture", head).await;
@@ -304,7 +338,7 @@ async fn seeded_text_and_thinking_schedules_match_stored_order() {
                 "main",
                 turn("t", 25, Some(if cancel { "cancelled" } else { "done" })),
             );
-            actual.extend(chunks(&mut h, &c, if v2 { 0 } else { 2 }).await);
+            actual.extend(chunks(&mut h, &c, if v2 { 0 } else { 3 }).await);
             assert_eq!(actual, stored_order(&stored), "v2={v2} seed={seed}");
             h.finish().await;
         }

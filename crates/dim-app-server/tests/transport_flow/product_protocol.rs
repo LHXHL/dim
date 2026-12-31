@@ -3285,6 +3285,20 @@ async fn model_progress_streams_thinking_deltas_by_default_and_snapshots_on_rese
         accumulated.len()
     );
 
+    let mut with_text = make(&accumulated, "p1", 0);
+    with_text.text_part_id = Some("answer".into());
+    with_text.text = "a".into();
+    set_progress_for_test(&cell, with_text);
+    let first_text = client.notice("session.model.progress").await;
+    let params = &first_text["params"];
+    assert_eq!(params["textPartId"], "answer");
+    assert_eq!(params["text"], "a");
+    assert_eq!(params["thinkingPartId"], "p1");
+    assert_eq!(params["thinkingStartedAt"], 1_700_000_000_500u64);
+    assert_eq!(params["thinking"], "");
+    assert_eq!(params["thinkingDelta"], "");
+    assert_eq!(params["thinkingBaseLength"], accumulated.chars().count());
+
     let mut late_client = Client::new_version(&server, false, 3).await;
     assert_ok(
         &late_client
@@ -3292,6 +3306,9 @@ async fn model_progress_streams_thinking_deltas_by_default_and_snapshots_on_rese
             .await,
     );
     let late_initial = late_client.notice("session.model.progress").await;
+    assert_eq!(late_initial["params"]["textPartId"], "answer");
+    assert_eq!(late_initial["params"]["text"], "a");
+    assert_eq!(late_initial["params"]["thinkingPartId"], "p1");
     assert_eq!(late_initial["params"]["thinking"], accumulated);
     assert!(late_initial["params"].get("thinkingDelta").is_none());
     assert!(late_initial["params"].get("thinkingBaseLength").is_none());
