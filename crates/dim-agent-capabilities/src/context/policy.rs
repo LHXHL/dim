@@ -2180,9 +2180,11 @@ impl<'a> Retention<'a> {
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
             let source = source_cost(pin);
-            let share = if reply && ids.is_empty() && pins.len() > 1 {
-                let previous = &pins[pins.len() - 2];
-                remaining - self.cost(&previous.message) - source_cost(previous)
+            let share = if reply
+                && ids.is_empty()
+                && let Some(user) = latest
+            {
+                remaining - self.cost(&user.message) - source_cost(user)
             } else {
                 remaining - source
             };

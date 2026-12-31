@@ -1310,3 +1310,47 @@ async fn the_latest_request_takes_the_last_space_before_the_tool_digest() {
     }));
     agent.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn the_latest_reply_survives_an_older_long_request_when_the_tail_holds_the_new_request() {
+    let script = Arc::new(Script::default());
+    let (agent, session) = effects_session(
+        script.clone(),
+        Context {
+            window: 32_000.,
+            output: 16_000.,
+            threshold: Some(11_000.),
+            replacement: Some(2_600.),
+            ..Context::default()
+        },
+    )
+    .await;
+    let reply = std::str::from_utf8(&[b'a'; 1_500]).unwrap();
+    turn(
+        &script,
+        &session,
+        &format!("start{}end", "x".repeat(10_000)),
+        vec![Step::Says(reply)],
+    )
+    .await;
+    turn(&script, &session, "continue", vec![Step::Says("ok")]).await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let first = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::InputMessage(_)))
+        .unwrap();
+    let sent = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => Some(&data.request.messages),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(text(sent.last().unwrap()), "continue");
+    assert!(text(&sent[1]).starts_with("start"));
+    assert!(text(&sent[1]).ends_with(&format!("end\n[input {}]", first.id)));
+    assert_eq!(sent[2].as_ref(), &Message::text(Role::Assistant, reply));
+    assert_eq!(sent[3].as_ref(), &handoff());
+    agent.close().await.unwrap();
+}
