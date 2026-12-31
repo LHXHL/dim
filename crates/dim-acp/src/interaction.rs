@@ -150,9 +150,15 @@ pub(crate) async fn approval(
 ) -> Option<Value> {
     let target = approval.session_id.clone();
     approval_with_detail(
-        cx, outbox, pending, approval, target, true, None, cwd, grantable, rpc,
+        cx, outbox, pending, &approval, target, true, None, cwd, grantable, rpc,
     )
-    .await
+    .await?
+    .ok()
+}
+
+pub(crate) struct MemberLookupFailure {
+    pub error: agent_client_protocol::Error,
+    pub previous: Option<Box<dim_agent_types::MemberApprovalDescriptorView>>,
 }
 
 #[allow(
@@ -163,31 +169,32 @@ pub(crate) async fn approval_with_detail(
     cx: ConnectionTo<Client>,
     outbox: crate::outbox::Outbox,
     pending: &ClientRequest,
-    approval: Approval,
+    approval: &Approval,
     target_session: String,
     include_subject: bool,
     initial_detail: Option<Result<MemberApprovalDetail, agent_client_protocol::Error>>,
     cwd: String,
     grantable: bool,
     rpc: crate::rpc::Rpc,
-) -> Option<Value> {
+) -> Option<Result<Value, MemberLookupFailure>> {
     let retry = approval.retry.clone();
     let args = |decision: &str, grant_scope: Option<&str>| {
         let mut params = json!({"sessionId":approval.session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":decision});
         if let Some(grant_scope) = grant_scope {
             params["grantScope"] = json!(grant_scope);
         }
-        params
+        Ok(params)
     };
     let member = approval.call.name == MEMBER_APPROVAL_ALLOW;
     let local = dim_client::is_verified_local_approval(
         approval.env.as_deref(),
         rpc.supports("session.create.envs"),
     );
+    let routed = initial_detail.is_some();
     let mut detail = if let Some(initial) = initial_detail {
         Some(initial)
     } else if member {
-        Some(member_approval_detail(&rpc, &approval).await)
+        Some(member_approval_detail(&rpc, approval).await)
     } else {
         None
     };
@@ -394,9 +401,16 @@ pub(crate) async fn approval_with_detail(
         if !member || decision.0 == "deny" {
             return Some(args(decision.0, decision.1));
         }
-        detail = Some(member_approval_detail(&rpc, &approval).await);
-        if matches!(detail, Some(Ok(MemberApprovalDetail::Pending { .. }))) {
-            return Some(args("allow", None));
+        match (member_approval_detail(&rpc, approval).await, detail) {
+            (Ok(MemberApprovalDetail::Pending { .. }), _) => return Some(args("allow", None)),
+            (Ok(MemberApprovalDetail::Ended), _) => return Some(args("deny", None)),
+            (Err(error), Some(Ok(MemberApprovalDetail::Pending { descriptor, .. }))) if routed => {
+                return Some(Err(MemberLookupFailure {
+                    error,
+                    previous: Some(descriptor),
+                }));
+            }
+            (Err(error), _) => detail = Some(Err(error)),
         }
     }
 }

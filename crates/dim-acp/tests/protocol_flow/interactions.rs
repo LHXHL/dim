@@ -2228,3 +2228,105 @@ async fn recovery_other_branch_resolves_before_permission_is_sent() {
         "No subject was ever sent on this connection: {first}"
     );
 }
+
+#[tokio::test]
+async fn refused_file_grant_waits_for_replay_and_survives_a_failed_resume() {
+    for outcome in ["complete", "failed", "cancelled", "settled"] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        let start = turn("turn", 9, None);
+        let call = batch(
+            10,
+            json!([{"id":"file","name":"read","input":{"path":"/outside/item"}}]),
+        );
+        c.event("main", start.clone());
+        c.event("main", call.clone());
+        h.state("running").await;
+        c.notice("approval.request", file_approval());
+        let first = h.blocked(PERMISSION).await;
+        h.respond(&first, selected("allow_session")).await;
+        let grant = c.call("approval.respond").await;
+        let read = resume::begin(&mut h, &mut c, 3).await;
+        c.reject_answer(&grant, "target changed").await;
+        if outcome == "settled" {
+            c.resolve("approval-file", "deny");
+        }
+        match outcome {
+            "failed" => c.reject(&read, "failed"),
+            "cancelled" => {
+                send(
+                    &mut h.writer,
+                    json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":3}}),
+                )
+                .await
+            }
+            _ => {
+                c.ok(&read, page(10, json!([start, call])));
+                c.directory("main").await;
+                h.tool_status("main", "file", "pending").await;
+                assert_eq!(
+                    h.frame().await["params"]["update"]["sessionUpdate"],
+                    "replay_complete"
+                );
+            }
+        }
+        let response = h.answer(3).await;
+        assert_eq!(
+            response["error"].is_object(),
+            matches!(outcome, "failed" | "cancelled"),
+            "{response}"
+        );
+        if outcome != "settled" {
+            let retry = h.interaction(PERMISSION).await;
+            assert_eq!(retry["params"]["subject"], first["params"]["subject"]);
+            assert_once_options(&retry);
+            h.respond(&retry, selected("reject_once")).await;
+            c.answer("approval.respond", json!({})).await;
+        }
+        h.barrier(&mut c, 4).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_stop_does_not_reopen_a_refused_grant_before_replay() {
+    for settled in [false, true] {
+        let (mut h, mut c) = client(true, json!({})).await;
+        let start = turn("turn", 9, None);
+        let call = batch(
+            10,
+            json!([{"id":"file","name":"read","input":{"path":"/outside/item"}}]),
+        );
+        c.event("main", start.clone());
+        c.event("main", call.clone());
+        h.state("running").await;
+        c.notice("approval.request", file_approval());
+        let first = h.blocked(PERMISSION).await;
+        h.respond(&first, selected("allow_session")).await;
+        let grant = c.call("approval.respond").await;
+        let read = resume::begin(&mut h, &mut c, 3).await;
+        c.reject_answer(&grant, "target changed").await;
+        h.cancel().await;
+        let stop = c.call("session.stop").await;
+        c.reject(&stop, "connection_busy");
+        h.barrier(&mut c, 5).await;
+        if settled {
+            c.resolve("approval-file", "deny");
+        }
+        c.ok(&read, page(10, json!([start, call])));
+        c.directory("main").await;
+        h.tool_status("main", "file", "pending").await;
+        assert_eq!(
+            h.frame().await["params"]["update"]["sessionUpdate"],
+            "replay_complete"
+        );
+        assert!(h.answer(3).await["result"].is_object());
+        if !settled {
+            let retry = h.interaction(PERMISSION).await;
+            assert_once_options(&retry);
+            h.respond(&retry, selected("reject_once")).await;
+            c.answer("approval.respond", json!({})).await;
+        }
+        h.barrier(&mut c, 6).await;
+        h.finish().await;
+    }
+}
