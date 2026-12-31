@@ -120,8 +120,10 @@ async fn only_goal_business_changes_save_state() {
 #[tokio::test]
 async fn graceful_unload_saves_one_pause_and_reload_preserves_it() {
     let env = Env::start_refusing().await;
-    env.set("ship it").await;
+    let set = env.set("ship it").await;
     let env = env.restore().await;
+    let stopped = env.goal("get", json!({"run":set.sequence})).await.unwrap();
+    assert_eq!(stopped["run"], json!({"status":"stopped","turnId":null}));
     let read = env.goal("get", json!({})).await.unwrap();
     assert_eq!(
         read["goal"]["status"],
@@ -653,4 +655,438 @@ async fn old_goal_text_does_not_restore_a_target_or_write_a_migration() {
     );
     assert_eq!(states(&env).await.len(), 1);
     env.close().await;
+}
+
+#[tokio::test]
+async fn run_reads_distinguish_queued_steered_replaced_and_cleared_goals() {
+    let env = Env::start().await;
+    let prior = env.turn_start("main", "prior");
+    let queued = env.set("queued").await;
+    let pause = env.goal("pause", json!({})).await.unwrap();
+    let run = |sequence| env.goal("get", json!({"run": sequence}));
+    assert_eq!(
+        run(queued.sequence).await.unwrap()["run"],
+        json!({"status":"stopped","turnId":null})
+    );
+    let resumed = env.goal("resume", json!({})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let trigger = env.wait_for("main", r#"op="resume""#).await;
+    assert_eq!(trigger.sequence, resumed);
+    let mut pending = trigger.id;
+    for text in ["edited", "steered"] {
+        let pair = env
+            .timeline("main")
+            .append_batch(vec![
+                user(text, InputMode::Steer).into(),
+                EventKind::InputDeleted(dim_agent_types::InputDeletedData { input_id: pending })
+                    .into(),
+            ])
+            .unwrap();
+        pending = pair[0].id.clone();
+    }
+    env.consume("main", &pending);
+    let edit = env
+        .goal("edit", json!({"objective":"changed"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        run(resumed).await.unwrap()["run"],
+        json!({"status":"active"})
+    );
+    let replacement = env.goal("set", json!({"objective":"new"})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let old = run(resumed).await.unwrap();
+    for suffix in [".0", "e0"] {
+        let number: serde_json::Value =
+            serde_json::from_str(&format!("{resumed}{suffix}")).unwrap();
+        assert_eq!(env.goal("get", json!({"run":number})).await.unwrap(), old);
+    }
+    let direct = env
+        .scope()
+        .line_call(dim_agent_runtime::LineCall::new(
+            "main",
+            "goalLine",
+            "readRun",
+            vec![resumed.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old, direct);
+    let typed: dim_agent_types::GoalRunRead = serde_json::from_value(direct).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), old);
+    assert_eq!(old["goal"]["objective"], "new");
+    assert_eq!(old["run"], json!({"status":"stopped","turnId":"prior"}));
+    env.end_turn("main", "prior", "completed");
+    env.turn_start("main", "new");
+    let new = env
+        .all_events("main")
+        .await
+        .into_iter()
+        .find(|e| e.sequence == replacement)
+        .unwrap();
+    env.consume("main", &new.id);
+    let clear = env.goal("clear", json!({})).await.unwrap();
+    let read = run(replacement).await.unwrap();
+    assert_eq!(read["run"], json!({"status":"stopped","turnId":"new"}));
+    assert_eq!(read["goal"], json!(null));
+    assert_eq!(run(resumed).await.unwrap()["run"], old["run"]);
+    for sequence in [
+        prior.sequence,
+        pause["sequence"].as_u64().unwrap(),
+        edit["sequence"].as_u64().unwrap(),
+        clear["sequence"].as_u64().unwrap(),
+        9007199254740991,
+    ] {
+        assert_eq!(run(sequence).await.unwrap().get("run"), Some(&json!(null)));
+    }
+    for invalid in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!(1.25),
+        json!("1"),
+        json!(9007199254740992u64),
+    ] {
+        let error = env.goal("pause", json!({"run":invalid})).await.unwrap_err();
+        assert_eq!(error.data.unwrap().app_error, "invalid_params");
+        let error = env.goal("get", json!({"run":invalid})).await.unwrap_err();
+        assert_eq!(error.data.unwrap().app_error, "invalid_params");
+    }
+    let stored = env.stored("main").await;
+    let stops = stored.iter().filter(|record| {
+        matches!(&record.event.kind, EventKind::Extension(data) if data.key()=="goal/run")
+    }).collect::<Vec<_>>();
+    assert_eq!(stops.len(), 3);
+    assert_eq!(stops[1].batch_end, replacement + 1);
+    assert_eq!(stops[1].event.sequence, replacement - 2);
+    env.close().await;
+}
+
+#[tokio::test]
+async fn run_without_a_stop_record_is_unknown_after_reload_even_after_another_run() {
+    for stopped in [true, false] {
+        let env = Env::start().await;
+        let mut seed = env.seed_new("legacy").await;
+        let mut legacy = input_message(
+            vec![raw(&texts::set("main", "legacy"), None, false)],
+            InputMode::Queue,
+        );
+        legacy.submission_id = Some("goal:legacy".into());
+        let earlier = seed.append("main", EventKind::InputMessage(legacy));
+        let input = seed.append("main", user("old trigger", InputMode::Queue));
+        seed.append("main", EventKind::Extension(ExtensionEvent::new("goal","state",json!({
+            "schema":"goal-state/v1","operation":"set","objective":"old","state":{"kind":"active"},
+            "judge":"model","input_id":input.id
+        })).unwrap()));
+        if stopped {
+            seed.append("main", state(None, json!({"kind":"none"})));
+        }
+        seed.finish().await;
+        let env = env.restore_seeded("legacy").await;
+        let earlier = env
+            .goal("get", json!({"run":earlier.sequence}))
+            .await
+            .unwrap();
+        assert_eq!(earlier["run"], json!({"status":"unknown"}));
+        let params = json!({"run": input.sequence});
+        let read = env.goal("get", params.clone()).await.unwrap();
+        assert_eq!(read["run"], json!({"status":"unknown"}));
+        if !stopped {
+            assert_eq!(read["goal"]["status"]["reason"], "interrupted_reload");
+        }
+        env.set("new").await;
+        assert_eq!(env.goal("get", params).await.unwrap()["run"], read["run"]);
+        env.close().await;
+    }
+}
+
+#[tokio::test]
+async fn run_stops_in_the_open_turn_before_it_ends() {
+    for action in ["pause", "stop", "complete"] {
+        let env = Env::start().await;
+        let trigger = env.set("first").await;
+        env.turn_start("main", "open");
+        env.consume("main", &trigger.id);
+        match action {
+            "pause" => {
+                env.goal("pause", json!({})).await.unwrap();
+            }
+            "stop" => {
+                env.interrupt("main");
+                env.wait_for("main", r#"reason="interrupted""#).await;
+            }
+            _ => {
+                env.tool("main", json!({"status":"completed","summary":"done"}))
+                    .await;
+            }
+        }
+        let read = env
+            .goal("get", json!({"run": trigger.sequence}))
+            .await
+            .unwrap();
+        assert_eq!(
+            read["run"],
+            json!({"status":"stopped","turnId":"open"}),
+            "{action}"
+        );
+        env.close().await;
+    }
+}
+
+async fn check_stopping_turn(turn: Option<&str>, scenario: impl AsyncFnOnce(&Env) -> u64) {
+    use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
+    let path = std::env::temp_dir().join(format!("goal-run-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = SqliteStorage::open(path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let env = Env::start_store(store.clone()).await;
+    let session = env.session_id().to_owned();
+    let sequence = scenario(&env).await;
+    let params = json!({"run":sequence});
+    let live = env.goal("get", params.clone()).await.unwrap();
+    env.close().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let db = SqliteStorage::open(path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    let env = Env::start_store(store.clone())
+        .await
+        .restore_seeded(&session)
+        .await;
+    let restored = env.goal("get", params).await.unwrap();
+    env.close().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+    let _ = std::fs::remove_file(path);
+    assert_eq!(restored["run"], live["run"]);
+    assert_eq!(live["run"], json!({"status":"stopped","turnId":turn}));
+}
+
+#[tokio::test]
+async fn run_queued_behind_another_goal_does_not_own_its_failure() {
+    check_stopping_turn(None, async |env| {
+        env.turn_start("main", "busy");
+        let first = env.set("A").await;
+        let second = env.goal("set", json!({"objective":"B"})).await.unwrap();
+        env.end_turn("main", "busy", "completed");
+        env.turn_start("main", "A");
+        env.consume("main", &first.id);
+        env.goal("pause", json!({})).await.unwrap();
+        env.end_turn("main", "A", "failed");
+        second["sequence"].as_u64().unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_queued_during_an_interrupted_turn_does_not_own_it() {
+    check_stopping_turn(None, async |env| {
+        env.turn_start("main", "busy");
+        let input = env.set("B").await;
+        env.interrupt("main");
+        env.end_turn("main", "busy", "cancelled");
+        env.wait_for("main", r#"reason="interrupted""#).await;
+        input.sequence
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_paused_during_another_clients_turn_keeps_its_success() {
+    check_stopping_turn(Some("first"), async |env| {
+        let first = env.set("A").await;
+        env.turn_start("main", "first");
+        env.consume("main", &first.id);
+        let other = env.emit("main", user("other", InputMode::Queue));
+        env.end_turn("main", "first", "completed");
+        env.turn_start("main", "other");
+        env.consume("main", &other.id);
+        env.goal("pause", json!({})).await.unwrap();
+        env.end_turn("main", "other", "failed");
+        first.sequence
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn run_counts_a_background_wakeup_only_when_it_stops_the_goal() {
+    for cause in ["failure", "completed", "interrupt", "pause"] {
+        let expected = if cause == "pause" { "first" } else { "wakeup" };
+        check_stopping_turn(Some(expected), async |env| {
+            let first = env.set("A").await;
+            env.turn_start("main", "first");
+            env.consume("main", &first.id);
+            env.exec_started("main", "first", "work");
+            env.end_turn("main", "first", "completed");
+            env.exec_ended("main", "work", "completed");
+            let wake = env.write_message(
+                "main",
+                vec![raw(
+                    "<dim-notification task=\"work\">background task finished</dim-notification>",
+                    None,
+                    false,
+                )],
+                InputMode::Queue,
+            );
+            env.turn_start("main", "wakeup");
+            env.consume("main", &wake.id);
+            match cause {
+                "completed" => {
+                    env.tool("main", json!({"status":"completed","summary":"done"}))
+                        .await;
+                    env.end_turn("main", "wakeup", "completed");
+                }
+                "failure" => {
+                    env.end_turn("main", "wakeup", "failed");
+                    env.wait_for("main", r#"reason="turn_failed""#).await;
+                }
+                "interrupt" => {
+                    env.interrupt("main");
+                    env.end_turn("main", "wakeup", "cancelled");
+                    env.wait_for("main", r#"reason="interrupted""#).await;
+                }
+                _ => {
+                    env.goal("pause", json!({})).await.unwrap();
+                    env.end_turn("main", "wakeup", "failed");
+                }
+            }
+            first.sequence
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn run_queued_during_a_report_does_not_own_the_reporting_turn() {
+    for status in ["completed", "blocked"] {
+        check_stopping_turn(None, async |env| {
+            let first = env.set("A").await;
+            env.turn_start("main", "first");
+            env.consume("main", &first.id);
+            let second = env.goal("set", json!({"objective":"B"})).await.unwrap();
+            env.tool("main", json!({"status":status,"summary":"report"}))
+                .await;
+            env.end_turn("main", "first", "completed");
+            second["sequence"].as_u64().unwrap()
+        })
+        .await;
+    }
+}
+
+async fn assert_inactive_pause(env: &Env, run: u64) {
+    let head = env.timeline("main").committed();
+    let error = env.goal("pause", json!({"run":run})).await.unwrap_err();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.data.unwrap().app_error, "goal_run_not_active");
+    assert_eq!(env.timeline("main").committed(), head);
+}
+
+#[tokio::test]
+async fn conditional_pause_only_writes_for_the_current_active_run() {
+    let env = Env::start().await;
+    let first = env.set("A").await.sequence;
+    let edit = env
+        .goal("edit", json!({"objective":"edited","run":null}))
+        .await
+        .unwrap();
+    assert_inactive_pause(&env, edit["sequence"].as_u64().unwrap()).await;
+    let number: serde_json::Value = serde_json::from_str(&format!("{first}e0")).unwrap();
+    let paused = env.goal("pause", json!({"run":number})).await.unwrap();
+    assert_eq!(
+        paused,
+        json!({"sequence":env.wait_for("main", r#"op="pause""#).await.sequence})
+    );
+    assert_inactive_pause(&env, first).await;
+    let resumed = env.goal("resume", json!({"run":0})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert_inactive_pause(&env, first).await;
+    env.goal("pause", json!({"run":resumed})).await.unwrap();
+    let next = env.goal("set", json!({"objective":"B"})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let last = env.goal("set", json!({"objective":"C"})).await.unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    assert_inactive_pause(&env, next).await;
+    env.goal("clear", json!({})).await.unwrap();
+    assert_inactive_pause(&env, last).await;
+    for status in ["completed", "blocked"] {
+        let start = env
+            .goal("set", json!({"objective":"report"}))
+            .await
+            .unwrap()["sequence"]
+            .as_u64()
+            .unwrap();
+        env.tool("main", json!({"status":status,"summary":"report"}))
+            .await;
+        assert_inactive_pause(&env, start).await;
+    }
+    env.goal("pause", json!({})).await.unwrap();
+    env.close().await;
+}
+
+#[tokio::test]
+async fn conditional_pause_rechecks_a_replacement_at_both_write_boundaries() {
+    use dim_goal::testing::{Stage, hold_stage};
+    for stage in [Stage::Change, Stage::Batch] {
+        let env = Env::start().await;
+        let a = env.set("A").await;
+        let timeline = env.timeline("main");
+        let head = timeline.committed();
+        env.dispatched("main", head).await;
+        let mut gate = hold_stage(env.session_id(), "main", stage, head, Some(head));
+        let source = Env::start().await;
+        let b = source.set("B").await;
+        let mut batch = vec![
+            EventKind::Extension(
+                ExtensionEvent::new(
+                    "goal",
+                    "run",
+                    json!({
+                        "schema":"goal-run/v1","input_id":a.id,"turn_id":null
+                    }),
+                )
+                .unwrap(),
+            )
+            .into(),
+        ];
+        batch.extend(
+            source
+                .stored("main")
+                .await
+                .into_iter()
+                .filter(|item| item.batch_end == b.sequence + 1)
+                .map(|item| {
+                    dim_agent_types::EventDraft::new(item.event.kind.clone())
+                        .with_id(item.event.id.clone())
+                }),
+        );
+        source.close().await;
+        let pause = env.goal("pause", json!({"run":a.sequence}));
+        let (result, end) = tokio::join!(pause, async {
+            assert_eq!(gate.arrived().await, head);
+            let end = timeline
+                .append_batch(batch)
+                .unwrap()
+                .last()
+                .unwrap()
+                .sequence;
+            env.dispatched("main", end).await;
+            gate.release();
+            end
+        });
+        assert_eq!(
+            result.unwrap_err().data.unwrap().app_error,
+            "goal_run_not_active"
+        );
+        assert_eq!(timeline.committed(), end);
+        let read = env.goal("get", json!({"run":end-1})).await.unwrap();
+        assert_eq!(read["goal"]["objective"], "B");
+        assert_eq!(read["run"]["status"], "active");
+        env.close().await;
+    }
 }

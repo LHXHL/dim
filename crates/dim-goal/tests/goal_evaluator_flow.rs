@@ -50,6 +50,10 @@ async fn completion_requested_with(env: &Env, limit: Option<u64>) -> (u64, Branc
         .await;
     env.turn_start("main", "work");
     env.consume("main", &continuation.id);
+    request_evaluation(env).await
+}
+
+async fn request_evaluation(env: &Env) -> (u64, BranchCreateData) {
     env.tool(
         "main",
         json!({"status": "completed", "summary": "all tests pass"}),
@@ -207,6 +211,12 @@ async fn pursuit_1_the_judge_is_recorded_kept_by_edit_and_a_completion_is_a_requ
     env.close().await;
 }
 
+async fn assert_evaluated_run(env: &Env) {
+    let sequence = env.wait_for("main", r#"op="set""#).await.sequence;
+    let read = env.goal("get", json!({"run":sequence})).await.unwrap();
+    assert_eq!(read["run"], json!({"status":"stopped","turnId":"work"}));
+}
+
 #[tokio::test]
 async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
     let env = Env::start().await;
@@ -261,6 +271,7 @@ async fn pursuit_2_7_10_a_conclusion_decides_once_from_its_own_evaluator() {
         "BLOCKED: a deploy key",
     );
     let blocked = env.wait_for("main", r#"status="blocked""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         blocked.text,
         texts::evaluated(
@@ -484,6 +495,17 @@ async fn pursuit_1_a_completion_request_creates_one_evaluator_and_continues_noth
 async fn pursuit_1_the_evaluator_done_completes_the_goal_by_the_evaluator() {
     let env = Env::start().await;
     let (evaluation, create) = completion_requested(&env).await;
+    let sequence = env.wait_for("main", r#"op="set""#).await.sequence;
+    for (branch, expected) in [
+        ("main", json!({"status":"active"})),
+        (&create.branch, json!(null)),
+    ] {
+        let read = env
+            .goal("get", json!({"branchId":branch,"run":sequence}))
+            .await
+            .unwrap();
+        assert_eq!(read.get("run"), Some(&expected));
+    }
     let conclusion_sequence = write_conclusion(
         &env,
         &create.branch,
@@ -492,6 +514,7 @@ async fn pursuit_1_the_evaluator_done_completes_the_goal_by_the_evaluator() {
         "DONE: all 3 tests pass",
     );
     let completed = env.wait_for("main", r#"status="completed""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         completed.text,
         texts::evaluated(
@@ -989,6 +1012,7 @@ async fn pursuit_13_e3_an_outside_end_before_the_conclusion_fails_the_evaluation
         }),
     );
     let pause = env.wait_for("main", r#"reason="evaluation_failed""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         pause.text,
         texts::evaluated_pause(
@@ -1152,6 +1176,7 @@ async fn pursuit_2_a_continue_conclusion_writes_one_continuation_or_pauses_at_th
         "CONTINUE:\n- still missing",
     );
     let pause = env.wait_for("main", r#"reason="limit""#).await;
+    assert_evaluated_run(&env).await;
     assert_eq!(
         pause.text,
         texts::evaluated_pause(
@@ -2688,4 +2713,105 @@ fn assert_decision_and_state(writes: &[Block], markers: &[&str], case: &str, fac
         last.marker.contains(needle),
         "{case}: the goal keeps the state decided at {fact}; writes: {markers:#?}"
     );
+}
+
+fn replace_with_steer(env: &Env, input_id: String) -> String {
+    env.timeline("main")
+        .append_batch(vec![
+            user("edited", InputMode::Steer).into(),
+            EventKind::InputDeleted(dim_agent_types::InputDeletedData { input_id }).into(),
+        ])
+        .unwrap()[0]
+        .id
+        .clone()
+}
+
+#[tokio::test]
+async fn evaluated_older_turn_only_counts_if_it_consumed_the_resumed_input() {
+    for consumed in [true, false] {
+        let env = Env::start().await;
+        env.goal("set", json!({"objective":"ship it","judge":"evaluator"}))
+            .await
+            .unwrap();
+        let first = env.wait_for("main", r#"op="set""#).await;
+        env.goal("pause", json!({})).await.unwrap();
+        env.turn_start("main", "work");
+        env.consume("main", &first.id);
+        env.goal("resume", json!({})).await.unwrap();
+        let resume = env.wait_for("main", r#"op="resume""#).await;
+        if consumed {
+            env.consume("main", &replace_with_steer(&env, resume.id));
+        } else {
+            env.delete("main", &resume);
+        }
+        let (evaluation, create) = request_evaluation(&env).await;
+        write_conclusion(&env, &create.branch, evaluation, "done", "DONE: shipped");
+        env.wait_for("main", r#"status="completed""#).await;
+        let read = env
+            .goal("get", json!({"run":resume.sequence}))
+            .await
+            .unwrap();
+        assert_eq!(
+            read["run"],
+            json!({"status":"stopped","turnId":consumed.then_some("work")})
+        );
+        env.close().await;
+    }
+}
+
+#[tokio::test]
+async fn replaced_continuation_does_not_claim_another_clients_turn() {
+    use dim_agent_types::{
+        CompactionTrigger, ContextCompactionData, ContextCompactionResult,
+        ContextCompactionStartData, InputAppliedData,
+    };
+    let env = Env::start().await;
+    let (evaluation, create) = completion_requested(&env).await;
+    let start = env.emit(
+        "main",
+        EventKind::ContextCompactionStart(ContextCompactionStartData {
+            turn_id: None,
+            request_id: None,
+            command: None,
+            through: evaluation,
+            trigger: CompactionTrigger::Manual,
+            strategy: "summary".into(),
+        }),
+    );
+    write_conclusion(
+        &env,
+        &create.branch,
+        evaluation,
+        "continue",
+        "CONTINUE: finish tests",
+    );
+    let continuation = wait_evaluated(&env, "main", evaluation).await;
+    let other = env.emit("main", user("other", InputMode::Steer));
+    env.emit(
+        "main",
+        EventKind::InputApplied(InputAppliedData {
+            input_id: other.id.clone(),
+            mode: Some(InputMode::Steer),
+        }),
+    );
+    env.emit(
+        "main",
+        EventKind::ContextCompaction(ContextCompactionData {
+            turn_id: None,
+            request_id: None,
+            command: None,
+            start: Some(start.sequence),
+            through: evaluation,
+            outcome: ContextCompactionResult::Cancelled {
+                reason: "cancelled".into(),
+            },
+        }),
+    );
+    env.turn_start("main", "other");
+    env.consume("main", &other.id);
+    env.consume("main", &replace_with_steer(&env, continuation.id));
+    env.goal("pause", json!({})).await.unwrap();
+    env.end_turn("main", "other", "failed");
+    assert_evaluated_run(&env).await;
+    env.close().await;
 }

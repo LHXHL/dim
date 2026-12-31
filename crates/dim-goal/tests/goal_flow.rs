@@ -10,6 +10,13 @@ const OBJECTIVE: &str = "ship it";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn goal_get_reads_its_committed_state_without_transcript_replay() {
     let mut fixture = Fixture::start().await;
+    assert!(
+        fixture
+            .client
+            .features()
+            .iter()
+            .any(|name| name == "session.goal.get.run")
+    );
     for (method, params, expected) in [
         ("pause", json!({}), None),
         (
@@ -162,7 +169,7 @@ async fn an_ended_line_reads_its_committed_goal_and_refuses_changes() {
         .await
         .unwrap();
     let child = created["branch"]["branchId"].as_str().unwrap().to_owned();
-    fixture
+    let set = fixture
         .client
         .rpc(
             "session.goal.set",
@@ -207,6 +214,16 @@ async fn an_ended_line_reads_its_committed_goal_and_refuses_changes() {
         "the ended line reads its committed goal"
     );
     assert_eq!(value["goal"]["status"]["kind"], json!("paused"));
+
+    let stopped = fixture
+        .client
+        .rpc(
+            "session.goal.get",
+            json!({"sessionId":id,"branchId":child,"run":set["sequence"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped["run"]["status"], "stopped");
 
     let error = fixture
         .client

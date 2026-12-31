@@ -2,17 +2,6 @@ use super::*;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TurnQuery<'a> {
-    session_id: &'a str,
-    branch_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    through: Option<u64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct Fork<'a> {
     session_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
