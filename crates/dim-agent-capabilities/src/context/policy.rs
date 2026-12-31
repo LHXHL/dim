@@ -2175,24 +2175,39 @@ impl<'a> Retention<'a> {
         remaining = remaining.max(minimum);
         let first_pin = messages.len() - 1;
         let pins = &self.pins[..self.pins.partition_point(|p| p.entry <= kept)];
+        let mut reply_floor = pins
+            .iter()
+            .rfind(|p| p.message.role == Role::Assistant)
+            .map_or(0., |p| self.cost(&self.excerpt(p, 0.)));
+        let mut requests_fit = true;
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
+            if reply {
+                reply_floor = 0.;
+            } else if !requests_fit {
+                continue;
+            }
             let source = source_cost(pin);
             let share = if reply
                 && ids.is_empty()
                 && let Some(user) = latest
             {
                 remaining - self.cost(&user.message) - source_cost(user)
+            } else if latest.is_none_or(|user| user.id != pin.id) && remaining >= reply_floor {
+                remaining - source - reply_floor
             } else {
                 remaining - source
             };
             let message = self.excerpt(pin, share);
             let cost = self.cost(&message);
             if cost > share {
-                if reply {
-                    continue;
+                if !reply {
+                    if reply_floor == 0. {
+                        break;
+                    }
+                    requests_fit = false;
                 }
-                break;
+                continue;
             }
             remaining -= cost;
             ids.push(pin.id.clone());

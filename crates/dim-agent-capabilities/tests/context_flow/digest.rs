@@ -1318,8 +1318,11 @@ async fn the_latest_request_takes_the_last_space_before_the_tool_digest() {
             _ => None,
         })
         .expect("the tool result exceeds the window");
-    let (segments, _, replacement) = parts(data);
+    let (segments, stored, replacement) = parts(data);
     assert_eq!(segments.unwrap().digest, 0);
+    assert!(
+        matches!(stored.unwrap().entries.as_slice(), [ToolEffect::CommandRun { command, .. }] if command == "build")
+    );
     assert!(replacement.iter().any(|m| {
         let excerpt = text(m);
         excerpt.contains("head")
@@ -1370,5 +1373,37 @@ async fn the_latest_reply_survives_an_older_long_request_when_the_tail_holds_the
     assert!(text(&sent[1]).ends_with(&format!("end\n[input {}]", first.id)));
     assert_eq!(sent[2].as_ref(), &Message::text(Role::Assistant, reply));
     assert_eq!(sent[3].as_ref(), &handoff());
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn consecutive_requests_leave_room_for_the_last_visible_reply() {
+    let script = Arc::new(Script::default());
+    let (agent, session) = effects_session(script.clone(), facts(32_000.)).await;
+    turn(
+        &script,
+        &session,
+        "migrate",
+        vec![Step::Says("migration complete")],
+    )
+    .await;
+    turn(
+        &script,
+        &session,
+        &format!("start{}end", "x".repeat(12_000)),
+        vec![Step::Says("")],
+    )
+    .await;
+    turn(&script, &session, "continue", vec![Step::Says("")]).await;
+    let (command, events) = compact_now(&session).await;
+    let (_, _, replacement) = parts(&completed(&events, command));
+    let projected = super::manual_compaction::projected(&session, "main").await;
+    assert!(projected.contains(&Message::text(Role::User, "continue")));
+    assert!(
+        replacement
+            .iter()
+            .any(|m| text(m).starts_with("start") && text(m).contains("end\n[input "))
+    );
+    assert!(replacement.contains(&Message::text(Role::Assistant, "migration complete")));
     agent.close().await.unwrap();
 }
