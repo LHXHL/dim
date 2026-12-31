@@ -371,6 +371,7 @@ pub fn run_with(
         config.startup_timeout = std::time::Duration::from_millis(timeout);
     }
     let mut sharing_helper = None;
+    let mut no_sharing = false;
     let mut threads = 2usize;
     let mut model_config = None;
     let mut mock_model = false;
@@ -418,6 +419,7 @@ pub fn run_with(
                     args.next().ok_or("--sharing-helper needs a path")?,
                 ))
             }
+            "--no-sharing" => no_sharing = true,
             "--database" => {
                 config.database_path = Some(PathBuf::from(
                     args.next().ok_or("--database requires a path")?,
@@ -563,7 +565,7 @@ pub fn run_with(
             }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--mcp-disable-local-stdio] [--mcp-max-inline-text-bytes BYTES] [--codemode-max-programs COUNT] [--codemode-max-programs-per-session COUNT] [--codemode-max-memory-bytes BYTES] [--codemode-max-total-memory-bytes BYTES] [--codemode-max-runtime-ms MS] [--codemode-max-calls COUNT] [--codemode-max-parallel-calls COUNT] [--codemode-max-code-bytes BYTES] [--codemode-max-output-bytes BYTES] [--codemode-max-single-result-bytes BYTES] [--go-plugins DIR] [--links FILE] [--bridge-config FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--no-sharing] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--mcp-disable-local-stdio] [--mcp-max-inline-text-bytes BYTES] [--codemode-max-programs COUNT] [--codemode-max-programs-per-session COUNT] [--codemode-max-memory-bytes BYTES] [--codemode-max-total-memory-bytes BYTES] [--codemode-max-runtime-ms MS] [--codemode-max-calls COUNT] [--codemode-max-parallel-calls COUNT] [--codemode-max-code-bytes BYTES] [--codemode-max-output-bytes BYTES] [--codemode-max-single-result-bytes BYTES] [--go-plugins DIR] [--links FILE] [--bridge-config FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
@@ -650,6 +652,9 @@ pub fn run_with(
     }
     if threads == 0 {
         return Err("--threads must be positive".into());
+    }
+    if no_sharing && sharing_helper.is_some() {
+        return Err("Cannot combine --no-sharing and --sharing-helper".into());
     }
     if mock_model && model_config.is_some() {
         return Err("Cannot combine --model-config and --mock-model".into());
@@ -830,7 +835,7 @@ pub fn run_with(
             collaboration::install(&mut builder);
         }
         let sharing_home = config.target_home.clone();
-        config.sharing_helper = sharing_helper.clone();
+        config.sharing_helper = (!no_sharing).then_some(sharing_helper.clone()).flatten();
         let server = serve(builder, config).await?;
         let endpoint = server
             .unix_path
@@ -838,22 +843,26 @@ pub fn run_with(
             .or_else(|| server.pipe_name.as_ref().map(PathBuf::from));
         let shutdown = server.shutdown_signal();
         let sharing_stop = tokio_util::sync::CancellationToken::new();
-        let helper = sharing_helper.or_else(|| {
-            std::env::current_exe().ok().map(|exe| {
-                exe.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX))
-            })
-        });
-        let sharing = helper
-            .filter(|path| path.is_file())
-            .zip(sharing_home.zip(endpoint))
-            .map(|(helper, (home, endpoint))| {
-                tokio::spawn(supervise_sharing(
-                    helper,
-                    home,
-                    endpoint,
-                    sharing_stop.clone(),
-                ))
+        let sharing = if no_sharing {
+            None
+        } else {
+            let helper = sharing_helper.or_else(|| {
+                std::env::current_exe().ok().map(|exe| {
+                    exe.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX))
+                })
             });
+            helper
+                .filter(|path| path.is_file())
+                .zip(sharing_home.zip(endpoint))
+                .map(|(helper, (home, endpoint))| {
+                    tokio::spawn(supervise_sharing(
+                        helper,
+                        home,
+                        endpoint,
+                        sharing_stop.clone(),
+                    ))
+                })
+        };
         println!(
             "{}",
             serde_json::json!({"unixPath": server.unix_path, "pipeName": server.pipe_name, "websocketAddress": server.websocket_address.map(|a| a.to_string())})
