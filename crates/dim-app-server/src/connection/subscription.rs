@@ -476,9 +476,9 @@ fn buffer_event(buffered: &mut Vec<Arc<SessionBroadcast>>, event: Arc<SessionBro
     buffered.push(event);
 }
 
-enum ForwardState {
-    Buffering(Vec<Arc<SessionBroadcast>>),
-    Live,
+struct ForwardState {
+    buffered: Option<Vec<Arc<SessionBroadcast>>>,
+    closed: bool,
 }
 
 struct Forward {
@@ -488,7 +488,6 @@ struct Forward {
     generation: u64,
     display: bool,
     tool_live: Option<Arc<ToolLiveQueue>>,
-    ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
@@ -503,9 +502,14 @@ impl Forward {
             return Ok(None);
         }
         let mut state = self.state.lock().await;
-        match &mut *state {
-            ForwardState::Buffering(buffered) => buffer_event(buffered, event),
-            ForwardState::Live => self.deliver(&event).await,
+        if state.closed {
+            return Ok(None);
+        }
+        state.closed = matches!(event.record, SessionBroadcastEvent::Closed);
+        if let Some(buffered) = &mut state.buffered {
+            buffer_event(buffered, event);
+        } else {
+            self.deliver(&event).await;
         }
         Ok(None)
     }
@@ -517,9 +521,7 @@ impl Forward {
                 connection.notify(&self.session_id, self.generation, notice);
             }
         }
-        if let ForwardState::Buffering(buffered) =
-            std::mem::replace(&mut *state, ForwardState::Live)
-        {
+        if let Some(buffered) = state.buffered.take() {
             for event in buffered {
                 if let SessionBroadcastEvent::Event { event, .. } = &event.record
                     && let EventKind::ApprovalRequest(data) = &event.kind
@@ -535,22 +537,19 @@ impl Forward {
     async fn deliver(&self, notice: &SessionBroadcast) {
         match &notice.record {
             SessionBroadcastEvent::Closed => {
-                self.ended.store(true, Ordering::Relaxed);
                 self.acknowledge(u64::MAX);
                 let _ = self.signals.send(Signal::Closed);
             }
             SessionBroadcastEvent::Notice(notice) => {
                 if is_tool_live_notice(notice) {
-                    if !self.ended.load(Ordering::Relaxed)
-                        && let Some(queue) = &self.tool_live
+                    if let Some(queue) = &self.tool_live
                         && let Some((branch_id, revision)) = tool_live_notice_fields(notice)
                     {
                         queue.push(branch_id, revision, notice.clone());
                     }
                     return;
                 }
-                if !self.ended.load(Ordering::Relaxed)
-                    && let Some(connection) = self.connection.upgrade()
+                if let Some(connection) = self.connection.upgrade()
                     && connection.protocol_version() >= 3
                 {
                     connection.notify(
@@ -569,9 +568,7 @@ impl Forward {
                 }
             }
             SessionBroadcastEvent::ApprovalResolved { branch_id, data } => {
-                if !self.ended.load(Ordering::Relaxed)
-                    && let Some(connection) = self.connection.upgrade()
-                {
+                if let Some(connection) = self.connection.upgrade() {
                     let version = connection.protocol_version();
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
@@ -1120,11 +1117,13 @@ impl Connection {
             generation,
             display: params.display,
             tool_live: tool_live_queue.clone(),
-            ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
-            state: tokio::sync::Mutex::new(ForwardState::Buffering(Vec::new())),
+            state: tokio::sync::Mutex::new(ForwardState {
+                buffered: Some(Vec::new()),
+                closed: false,
+            }),
         });
         #[cfg(feature = "testing")]
         if self.hub.take_attach_failure_before_registration() {
@@ -1136,7 +1135,8 @@ impl Connection {
             hold.release.notified().await;
         }
         let listener_forward = forward.clone();
-        let listener = host
+        let listener = self
+            .hub
             .ctx
             .listen::<SessionBroadcast>()
             .name(session_channel(&session_id))
@@ -1145,6 +1145,10 @@ impl Connection {
                 async move { forward.on_event(event).await }
             })
             .map_err(|_| RpcError::closed())?;
+        if session.is_closing() {
+            tokio::spawn(listener.dispose());
+            return Err(RpcError::closed());
+        }
         let (signal, active) = watch::channel(());
         let availability = if version >= 3 {
             let availability = Arc::new(super::mcp::Availability(signal));
@@ -1203,7 +1207,6 @@ impl Connection {
                 return Err(error);
             }
         };
-        let ended = session.is_closing();
         let tasks = TaskTracker::new();
         let attached_clients =
             self.hub.attached_clients(&session_id) + usize::from(!self.is_attached(&session_id));
@@ -1305,10 +1308,8 @@ impl Connection {
         let this = self.clone();
         let followed = session_id.clone();
         tasks.spawn(async move {
-            this.follow(
-                session, generation, cancel, watched, receiver, active, ended,
-            )
-            .await;
+            this.follow(session, generation, cancel, watched, receiver, active)
+                .await;
             let mut attachments = this.attachments.lock().expect("attachments");
             if attachments
                 .get(&followed)
@@ -1346,10 +1347,6 @@ impl Connection {
             .map_err(RpcError::from)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per part of the follow loop's state"
-    )]
     async fn follow(
         &self,
         session: Session,
@@ -1358,7 +1355,6 @@ impl Connection {
         watched: Arc<Mutex<HashSet<String>>>,
         mut signals: mpsc::UnboundedReceiver<Signal>,
         mut active: Option<watch::Receiver<()>>,
-        mut ended: bool,
     ) {
         #[cfg(feature = "testing")]
         if let Some(hold) = self.hub.take_follow_hold() {
@@ -1380,7 +1376,7 @@ impl Connection {
                             watches: &mut FuturesUnordered<StateChange>,
                             reported: &mut HashMap<String, BranchStatus>,
                             progress: &mut Option<Progress>| {
-            let Ok(line) = self.line(&session, &branch) else {
+            let Ok(line) = session.line(&branch) else {
                 if ended_head(&session, &branch).unwrap_or(None).is_some() {
                     let closed = BranchStatus {
                         closed: true,
@@ -1435,7 +1431,7 @@ impl Connection {
                 return;
             }
         }
-        while !ended {
+        loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -1448,7 +1444,7 @@ impl Connection {
                             return;
                         }
                     }
-                    Some(Signal::Closed) | None => ended = true,
+                    Some(Signal::Closed) | None => break,
                 },
                 changed = watches.next(), if !watches.is_empty() => {
                     let Some(Some((branch, receiver))) = changed else {
@@ -1558,9 +1554,9 @@ impl Connection {
                 .collect()
         };
         for branch in branches {
-            let status = self
-                .line(&session, &branch)
-                .and_then(|line| line.context().state().map_err(RpcError::from))
+            let status = session
+                .line(&branch)
+                .and_then(|line| line.context().state())
                 .unwrap_or(dim_agent_runtime::BranchStatus {
                     closed: true,
                     ..Default::default()
