@@ -3480,3 +3480,89 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_no_sharing_flag_advertised_validated_and_serves_cleanly() {
+    use std::process::Stdio;
+
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .arg("--help")
+        .output()
+        .expect("run dim-app-server --help");
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("--no-sharing"),
+        "expected --no-sharing in --help output: {help_stdout}"
+    );
+
+    let conflict = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--mock-model",
+            "--no-ws",
+            "--no-sharing",
+            "--sharing-helper",
+            "/nonexistent/dim-sharing",
+        ])
+        .output()
+        .expect("run conflicting flags");
+    assert!(!conflict.status.success());
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("--no-sharing") && conflict_stderr.contains("--sharing-helper"),
+        "expected conflict diagnostic: {conflict_stderr}"
+    );
+
+    let directory =
+        std::path::PathBuf::from("/tmp").join(format!("dim-no-sharing-{}", uuid::Uuid::new_v4()));
+    let socket = directory.join("ipc/server.sock");
+    let home = directory.join("home");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--mock-model",
+            "--unix",
+            socket.to_str().unwrap(),
+            "--no-ws",
+            "--no-sharing",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(line.contains("unixPath"), "{line}");
+
+    let mut client = Client {
+        transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &client
+            .rpc("hello", json!({"protocolVersion":1,"clientKind":"other"}))
+            .await,
+    );
+    assert_ok(&client.rpc("daemon.shutdown", json!({})).await);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
