@@ -9363,3 +9363,288 @@ async fn named_cancel_includes_released_input_if_the_old_turn_is_unverified() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn replay_and_cancel_show_a_released_prompt_once_per_replay() {
+    for in_history in [true, false] {
+        let (mut h, mut c) = open(false).await;
+        let start = turn("one", 9, None);
+        c.event("main", start.clone());
+        h.state("running").await;
+        h.unkeyed(3, "hello").await;
+        let msg = c.queued("held", 10).await;
+        h.barrier(&mut c, 4).await;
+        let read = begin(&mut h, &mut c, 5).await;
+        h.cancel().await;
+        let withdraw = c.stop_submission().await;
+        c.ok(&withdraw, stop_none());
+        c.answer(
+            "session.input_lookup",
+            accepted("main", msg.clone(), "released"),
+        )
+        .await;
+        let stop = c.call("session.stop").await;
+        assert_eq!(stop["params"]["turnId"], "one");
+        c.ok(&stop, stop_none());
+        let applied = terminal("held", 11, "applied");
+        let full = page(11, json!([start, msg, applied]));
+        c.ok(
+            &read,
+            if in_history {
+                full.clone()
+            } else {
+                page(10, json!([start, msg]))
+            },
+        );
+        c.directory("main").await;
+        let mut replayed = false;
+        let mut accepted = false;
+        let mut shown = Vec::new();
+        loop {
+            let frame = h.frame().await;
+            let update = &frame["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("user_message") => {
+                    assert_eq!(update["messageId"], "held");
+                    assert_eq!(update["content"][0]["text"], "hello");
+                    shown.push(replayed);
+                }
+                Some("replay_complete") => replayed = true,
+                _ if frame["id"] == 3 => {
+                    assert_eq!(frame["result"]["messageId"], "held");
+                    accepted = true;
+                }
+                _ if frame["id"] == 5 => {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    assert!(replayed);
+                    c.event("main", applied.clone());
+                    h.request(6, "session/list", json!({})).await;
+                    c.answer("session.list", json!([])).await;
+                }
+                _ if frame["id"] == 6 => break,
+                _ => {}
+            }
+        }
+        assert!(accepted);
+        assert_eq!(shown, [!in_history]);
+        let again = begin(&mut h, &mut c, 7).await;
+        c.ok(&again, full);
+        c.directory("main").await;
+        assert_eq!(update(&mut h, "user_message").await["messageId"], "held");
+        update(&mut h, "replay_complete").await;
+        assert!(h.answer(7).await["result"].is_object());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn turn_metadata_during_failed_resume_preserves_the_live_image_read() {
+    for cancel in [false, true] {
+        let (mut h, mut c) = start_with(Daemon::Script, true, 64 * 1024, String::new()).await;
+        h.initialize(
+            1,
+            json!({"protocolVersion":2,"info":{"name":"client","version":"1"},
+            "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}}),
+        )
+        .await;
+        let first = begin(&mut h, &mut c, 2).await;
+        c.ok(&first, page(0, json!([])));
+        c.directory("main").await;
+        h.answer(2).await;
+        c.event("main", image("photo", 1));
+        c.event("main", terminal("photo", 2, "applied"));
+        assert_eq!(
+            update(&mut h, "user_message").await["content"][0]["text"],
+            "[Loading image…]"
+        );
+        let read = c.call("attachment.read").await;
+        h.request(
+            3,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        let attach = c.call("session.attach").await;
+        c.event("main", turn("t", 3, None));
+        c.event("main", terminal("photo", 4, "consumed"));
+        h.barrier(&mut c, 4).await;
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&attach, "fixture_error");
+        }
+        assert!(h.answer(3).await["error"].is_object());
+        h.state("running").await;
+        let meta = update(&mut h, "user_message").await;
+        assert_eq!(meta["messageId"], "photo");
+        assert_eq!(meta["_meta"]["ai.lody/turn_id"], "t");
+        assert!(meta.get("content").is_none());
+        c.ok(&read, json!({"data":"YWJj","eof":false}));
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+        let loaded = update(&mut h, "user_message").await;
+        assert_eq!(loaded["messageId"], "photo");
+        assert_eq!(loaded["content"][0]["data"], "YWJj");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn aborted_replay_delivers_one_compaction_outcome() {
+    for cancel in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", compacting(10));
+        let start = update(&mut h, "compaction_update").await;
+        h.state("running").await;
+        let first = begin(&mut h, &mut c, 3).await;
+        let completed = compacted(11, 10, "completed");
+        c.event("main", completed.clone());
+        c.ok(&first, page(11, json!([compacting(10), completed])));
+        let verify = c.call("session.branches").await;
+        assert_eq!(update(&mut h, "compaction_update").await, start);
+        let end = update(&mut h, "compaction_update").await;
+        assert_eq!(end["compactionId"], start["compactionId"]);
+        assert_eq!(end["status"], "completed");
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&verify, "fixture_error");
+        }
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], if cancel { -32800 } else { -32001 });
+        assert_eq!(update(&mut h, "state_update").await["state"], "idle");
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 4);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn aborted_replay_compares_commands_after_the_branch_switch() {
+    let (mut h, mut c, cwd, models) = open_quota_session().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":cwd,"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    let attach = c.call("session.attach").await;
+    c.event("main", changed("child", 9));
+    c.event("main", configured_event(10, "plain", "beta"));
+    c.reject(&attach, "fixture_error");
+    let response = h.frame().await;
+    assert_eq!(response["id"], 3);
+    assert!(response["error"].is_object(), "{response}");
+    let child = json!({"branchId":"child","through":3,"configuration":{"model":{"providerId":"quota","modelId":"alpha"}}});
+    c.answer("session.model.get", child.clone()).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.answer("provider.models.query", models).await;
+    c.answer("account.providers", json!([{"providerId":"quota"}]))
+        .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":3,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(3, json!([]))).await;
+    c.answer("session.model.get", child).await;
+    c.answer("session.permission.get", policy("workspace-write"))
+        .await;
+    c.directory("child").await;
+    loop {
+        let frame = h.frame().await;
+        let u = &frame["params"]["update"];
+        assert_ne!(u["sessionUpdate"], "available_commands_update", "{u}");
+        if u["sessionUpdate"] == "notice" {
+            check_reload_warning(u);
+            break;
+        }
+    }
+    c.event("child", configured_event(4, "plain", "beta"));
+    update(&mut h, "config_option_update").await;
+    let changed = update(&mut h, "available_commands_update").await;
+    assert!(!command_names(&changed).contains(&"usage"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn partial_replay_restores_known_compactions() {
+    for cancel in [false, true] {
+        for status in ["completed", "failed", "cancelled", "in_progress"] {
+            let (mut h, mut c) = open(false).await;
+            c.event("main", compacting(9));
+            let start = update(&mut h, "compaction_update").await;
+            h.state("running").await;
+            let expected = if status == "in_progress" {
+                start.clone()
+            } else {
+                c.event("main", compacted(10, 9, status));
+                let end = update(&mut h, "compaction_update").await;
+                assert_eq!(end["status"], status);
+                h.state("idle").await;
+                end
+            };
+            let first = begin(&mut h, &mut c, 3).await;
+            let events = if status == "in_progress" {
+                json!([message("early", 1), terminal("early", 2, "applied")])
+            } else {
+                json!([compacting(9)])
+            };
+            c.ok(
+                &first,
+                json!({"through":10,"nextAfter":9,"done":false,"events":events}),
+            );
+            if status == "in_progress" {
+                update(&mut h, "user_message").await;
+            } else {
+                assert_eq!(update(&mut h, "compaction_update").await, start);
+            }
+            let tail = c.call("session.history").await;
+            if cancel {
+                h.cancel_request(3).await;
+            } else {
+                c.reject(&tail, "fixture_error");
+            }
+            assert!(h.answer(3).await["error"].is_object());
+            h.request(4, "session/list", json!({})).await;
+            c.answer("session.list", json!([])).await;
+            assert_eq!(update(&mut h, "compaction_update").await, expected);
+            assert_eq!(h.frame().await["id"], 4);
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_replay_keeps_the_compaction_error_for_a_cancelled_retry() {
+    let (mut h, mut c) = open(true).await;
+    let first = begin(&mut h, &mut c, 3).await;
+    c.ok(
+        &first,
+        page(10, json!([compacting(9), compacted(10, 9, "failed")])),
+    );
+    let verify = c.call("session.branches").await;
+    let start = update(&mut h, "compaction_update").await;
+    let failed = update(&mut h, "compaction_update").await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error"], "compaction failed");
+    c.reject(&verify, "fixture_error");
+    assert!(h.answer(3).await["error"].is_object());
+    let retry = begin(&mut h, &mut c, 4).await;
+    c.ok(
+        &retry,
+        json!({"through":10,"nextAfter":9,"done":false,"events":[compacting(9)]}),
+    );
+    assert_eq!(update(&mut h, "compaction_update").await, start);
+    c.call("session.history").await;
+    h.cancel_request(4).await;
+    assert!(h.answer(4).await["error"].is_object());
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(update(&mut h, "compaction_update").await, failed);
+    assert_eq!(h.frame().await["id"], 5);
+    h.finish().await;
+}

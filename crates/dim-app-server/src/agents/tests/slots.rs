@@ -170,6 +170,45 @@ async fn settle(index: &AgentIndex, marks: &mut Marks, loaded: usize) {
     .unwrap_or_else(|_| panic!("deadline: {loaded} Sessions loaded"));
 }
 
+#[tokio::test]
+async fn preview_preserves_idle_marks_and_never_announces_a_restore() {
+    use dim_agent_runtime::TimelineStore;
+
+    let store = Store::new();
+    let mut builder = builder();
+    builder.plugin(|_| Ok(Box::new(super::RefusesSessionRestored)));
+    let server = store.serve(builder).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    let cwd = store.0.canonicalize().unwrap();
+    let mut marks = Marks::new();
+    index.unload_idle(&mut marks).await;
+    let (slot, acquired) = &marks[&id];
+    let live = index.preview_configuration(&id, &cwd).await.unwrap();
+    assert_eq!(slot.acquired.load(Ordering::Acquire), *acquired);
+    assert_eq!(uses(&index, &id), Some(0));
+    settle(&index, &mut marks, 0).await;
+    let timeline = index.session_store().unwrap().timeline_store();
+    let before = timeline.branches(&id).await.unwrap();
+    let saved = index.preview_configuration(&id, &cwd).await.unwrap();
+    assert_eq!(live, saved);
+    assert_eq!(index.session_count(), 0);
+    assert_eq!(slots(&index), (0, 0));
+    assert_eq!(json!(before), json!(timeline.branches(&id).await.unwrap()));
+    assert!(
+        index
+            .acquire(&id)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("session-restored")
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slots_stay_bounded_by_loaded_sessions_and_kept_closes() {
     const N: usize = 12;
