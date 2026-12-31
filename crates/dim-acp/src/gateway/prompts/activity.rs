@@ -104,7 +104,6 @@ pub(in crate::gateway) enum InteractionChange<'a> {
 #[derive(Clone)]
 pub(super) struct ActiveCompaction {
     pub(super) manual: Option<u64>,
-    turn: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,9 +112,8 @@ pub(in crate::gateway) struct Activity {
     pub(in crate::gateway) config_through: u64,
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
-    pub(super) echoed: HashSet<String>,
     pub(super) user_messages: HashSet<String>,
-    pub(super) compacting: HashMap<u64, ActiveCompaction>,
+    pub(super) compacting: std::collections::BTreeMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
     batches: HashSet<(String, String)>,
@@ -163,20 +161,29 @@ fn text(value: String) -> Block {
 }
 
 fn compaction_update(
+    known: &mut std::collections::BTreeMap<String, v2::CompactionUpdate>,
     branch: &str,
     start: u64,
     status: v2::CompactionStatus,
     error: Option<String>,
     turn: Option<&str>,
-) -> Update {
-    let mut update = v2::CompactionUpdate::new(compaction_id(branch, start)).status(status);
+) -> Option<Update> {
+    let id = compaction_id(branch, start);
+    if known.get(&id).is_some_and(|old| {
+        old.status.value() != Some(&v2::CompactionStatus::InProgress)
+            || status == v2::CompactionStatus::InProgress
+    }) {
+        return None;
+    }
+    let mut update = v2::CompactionUpdate::new(id.clone()).status(status);
     if let Some(error) = error {
         update = update.error(error);
     }
     if let Some(turn) = turn {
         update = update.meta(crate::lody::turn_meta_v2(turn));
     }
-    Update::CompactionUpdate(update)
+    known.insert(id, update.clone());
+    Some(Update::CompactionUpdate(update))
 }
 
 fn chunk(id: String, delta: String, thought: bool, turn: Option<&str>) -> Option<Update> {
@@ -497,7 +504,7 @@ impl Session {
     pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, ImageRead)> {
         let input = image_input(event)?;
         let user = self.projection.inputs.get(input)?;
-        if self.v2.activity.echoed.contains(input)
+        if self.v2.delivery.shown.messages.contains(input)
             || self.v2.pending.iter().any(|p| {
                 p.input
                     .as_ref()
@@ -583,103 +590,53 @@ impl Session {
         updates
     }
 
-    pub(in crate::gateway) fn active_compactions(
-        &self,
-        through: Option<u64>,
-        ended: Option<&HashSet<String>>,
-    ) -> Vec<Update> {
-        let mut active: Vec<_> = self
-            .v2
+    pub(in crate::gateway) fn active_compactions(&self, through: Option<u64>) -> Vec<Update> {
+        self.v2
             .activity
             .compacting
-            .iter()
-            .filter(|&(&start, _)| through.is_none_or(|cut| start <= cut))
-            .map(|(&start, entry)| (start, entry.turn.as_deref()))
-            .collect();
-        active.sort_unstable_by_key(|(start, _)| *start);
-        active
-            .into_iter()
-            .filter(|&(start, _)| {
-                let id = compaction_id(&self.projection.branch, start);
-                !self.v2.compaction_ended.contains(&id)
-                    && !ended.is_some_and(|set| set.contains(&id))
+            .keys()
+            .copied()
+            .filter(|start| through.is_none_or(|cut| *start <= cut))
+            .filter_map(|start| {
+                self.v2
+                    .compactions
+                    .get(&compaction_id(&self.projection.branch, start))
             })
-            .map(|(start, turn)| {
-                compaction_update(
-                    &self.projection.branch,
-                    start,
-                    v2::CompactionStatus::InProgress,
-                    None,
-                    self.turn_ids.then_some(turn).flatten(),
-                )
-            })
+            .filter(|u| u.status.value() == Some(&v2::CompactionStatus::InProgress))
+            .cloned()
+            .map(Update::CompactionUpdate)
             .collect()
     }
 
-    pub(in crate::gateway) fn cancel_compaction(
-        &mut self,
-        start: u64,
-        reason: &str,
-        turn: Option<&str>,
-    ) -> Option<Update> {
-        let id = compaction_id(&self.projection.branch, start);
-        self.v2.compaction_ended.insert(id).then(|| {
-            compaction_update(
-                &self.projection.branch,
-                start,
-                v2::CompactionStatus::Cancelled,
-                Some(reason.into()),
-                self.turn_ids.then_some(turn).flatten(),
+    fn cancel_compaction(&self, start: u64, reason: &str) -> Option<Update> {
+        let active = self
+            .v2
+            .compactions
+            .get(&compaction_id(&self.projection.branch, start))?;
+        (active.status.value() == Some(&v2::CompactionStatus::InProgress)).then(|| {
+            Update::CompactionUpdate(
+                active
+                    .clone()
+                    .status(v2::CompactionStatus::Cancelled)
+                    .error(reason.to_owned()),
             )
         })
     }
 
     pub(in crate::gateway) fn cancel_active_compactions(&mut self, reason: &str) -> Vec<Update> {
-        let mut active: Vec<_> = self
-            .v2
-            .activity
-            .compacting
-            .drain()
-            .map(|(start, entry)| (start, entry.turn))
-            .collect();
-        active.sort_unstable_by_key(|(start, _)| *start);
-        active
-            .into_iter()
-            .filter_map(|(start, turn)| self.cancel_compaction(start, reason, turn.as_deref()))
+        std::mem::take(&mut self.v2.activity.compacting)
+            .into_keys()
+            .filter_map(|start| self.cancel_compaction(start, reason))
             .collect()
     }
 
-    pub(in crate::gateway) fn refresh_compactions(
-        &mut self,
-        incoming: &Activity,
-        updates: &mut Vec<Update>,
-    ) -> Vec<Update> {
-        let mut missing: Vec<_> = self
-            .v2
+    pub(in crate::gateway) fn refresh_compactions(&self, incoming: &Activity) -> Vec<Update> {
+        self.v2
             .activity
             .compacting
-            .iter()
-            .filter(|(start, _)| !incoming.compacting.contains_key(start))
-            .map(|(&start, entry)| (start, entry.turn.clone()))
-            .collect();
-        missing.sort_unstable_by_key(|(start, _)| *start);
-        updates.retain(|update| match update {
-            Update::CompactionUpdate(c) => {
-                let id = c.compaction_id.0.as_ref();
-                !self
-                    .v2
-                    .activity
-                    .compacting
-                    .keys()
-                    .any(|&start| compaction_id(&self.projection.branch, start) == id)
-            }
-            _ => true,
-        });
-        missing
-            .into_iter()
-            .filter_map(|(start, turn)| {
-                self.cancel_compaction(start, "Cancelled: default branch changed", turn.as_deref())
-            })
+            .keys()
+            .filter(|start| !incoming.compacting.contains_key(start))
+            .filter_map(|&start| self.cancel_compaction(start, "Cancelled: default branch changed"))
             .collect()
     }
 
@@ -692,22 +649,18 @@ impl Session {
         if activity.compacting.is_empty() {
             return Vec::new();
         }
-        let mut retired: Vec<_> = activity
+        let retired: Vec<_> = activity
             .compacting
-            .iter()
-            .filter(|&(&start, _)| start <= through)
-            .map(|(&start, entry)| (start, entry.turn.clone()))
+            .range(..=through)
+            .map(|(&start, _)| start)
             .collect();
         if retired.is_empty() {
             return Vec::new();
         }
-        retired.sort_unstable_by_key(|(start, _)| *start);
         activity.compacting.retain(|&start, _| start > through);
         let mut updates: Vec<_> = retired
             .into_iter()
-            .filter_map(|(start, turn)| {
-                self.cancel_compaction(start, "Cancelled: App Server restarted", turn.as_deref())
-            })
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: App Server restarted"))
             .collect();
         if self.v2.activity.compacting.is_empty() {
             updates.extend(self.settle_v2(Reason::Cancelled));
@@ -720,17 +673,10 @@ impl Session {
         let running =
             self.projection.turn.take().is_some() || !self.v2.activity.compacting.is_empty();
         let previous = std::mem::take(&mut self.v2.activity);
-        let mut active: Vec<_> = previous
+        let mut updates: Vec<_> = previous
             .compacting
-            .into_iter()
-            .map(|(start, entry)| (start, entry.turn))
-            .collect();
-        active.sort_unstable_by_key(|(start, _)| *start);
-        let mut updates: Vec<_> = active
-            .into_iter()
-            .filter_map(|(start, turn)| {
-                self.cancel_compaction(start, "Cancelled: default branch changed", turn.as_deref())
-            })
+            .into_keys()
+            .filter_map(|start| self.cancel_compaction(start, "Cancelled: default branch changed"))
             .collect();
         if previous.interrupted {
             updates.extend(self.settle_v2(Reason::Cancelled));
@@ -771,7 +717,10 @@ impl Session {
         self.snapshot(None)
     }
     fn background(&self) -> Vec<v2::BackgroundWork> {
-        let mut background = self.v2.tools.background();
+        let mut background = self
+            .v2
+            .tools
+            .background(&self.projection.branch, &self.v2.delivery.shown);
         background.extend(self.v2.subagents.background());
         background
     }
@@ -806,7 +755,19 @@ impl Session {
         view: tools::View<'_>,
         images: &mut Vec<(String, ImageRead)>,
     ) -> Vec<Update> {
-        let before = self.v2.tools.background();
+        let view = if self.v2.switching.is_some()
+            && matches!(
+                event.content,
+                EventContent::TurnStart(_) | EventContent::TurnEnd(_)
+            ) {
+            tools::View::Switching(match view {
+                tools::View::Current | tools::View::Recovering => &self.projection.branch,
+                tools::View::Switching(branch) | tools::View::Tracked(branch) => branch,
+            })
+        } else {
+            view
+        };
+        let before = self.background();
         let mut updates = self.v2.tools.event(
             &self.projection.branch,
             &self.cwd,
@@ -816,7 +777,7 @@ impl Session {
             images,
             self.turn_ids,
         );
-        if before != self.v2.tools.background() {
+        if before != self.background() {
             updates.extend(self.background_changed());
         }
         updates
@@ -910,7 +871,7 @@ impl Session {
             }
             EventContent::InputApplied(d) => {
                 let user = projection.inputs.remove(&d.input_id);
-                if activity.echoed.remove(&d.input_id) {
+                if self.v2.delivery.shown.messages.contains(&d.input_id) {
                     return updates;
                 }
                 let blocks = self
@@ -995,17 +956,11 @@ impl Session {
                 });
                 let fresh = activity
                     .compacting
-                    .insert(
-                        event.sequence,
-                        ActiveCompaction {
-                            manual,
-                            turn: data.turn_id.clone(),
-                        },
-                    )
+                    .insert(event.sequence, ActiveCompaction { manual })
                     .is_none();
-                let id = compaction_id(&projection.branch, event.sequence);
-                if fresh && !self.v2.compaction_ended.contains(&id) {
-                    updates.push(compaction_update(
+                if fresh {
+                    updates.extend(compaction_update(
+                        &mut self.v2.compactions,
                         &projection.branch,
                         event.sequence,
                         v2::CompactionStatus::InProgress,
@@ -1016,29 +971,27 @@ impl Session {
             }
             EventContent::Compaction(d) => {
                 let start = d.start.unwrap_or(event.sequence);
-                let id = compaction_id(&projection.branch, start);
-                if self.v2.compaction_ended.insert(id) {
-                    let (status, error) = match &d.outcome {
-                        ContextCompactionResult::Completed { .. }
-                        | ContextCompactionResult::Skipped { .. } => {
-                            (v2::CompactionStatus::Completed, None)
-                        }
-                        ContextCompactionResult::Failed { error, .. } => {
-                            (v2::CompactionStatus::Failed, Some(error.clone()))
-                        }
-                        ContextCompactionResult::Cancelled { reason } => (
-                            v2::CompactionStatus::Cancelled,
-                            Some(format!("Cancelled: {reason}")),
-                        ),
-                    };
-                    updates.push(compaction_update(
-                        &projection.branch,
-                        start,
-                        status,
-                        error,
-                        self.turn_ids.then_some(d.turn_id.as_deref()).flatten(),
-                    ));
-                }
+                let (status, error) = match &d.outcome {
+                    ContextCompactionResult::Completed { .. }
+                    | ContextCompactionResult::Skipped { .. } => {
+                        (v2::CompactionStatus::Completed, None)
+                    }
+                    ContextCompactionResult::Failed { error, .. } => {
+                        (v2::CompactionStatus::Failed, Some(error.clone()))
+                    }
+                    ContextCompactionResult::Cancelled { reason } => (
+                        v2::CompactionStatus::Cancelled,
+                        Some(format!("Cancelled: {reason}")),
+                    ),
+                };
+                updates.extend(compaction_update(
+                    &mut self.v2.compactions,
+                    &projection.branch,
+                    start,
+                    status,
+                    error,
+                    self.turn_ids.then_some(d.turn_id.as_deref()).flatten(),
+                ));
                 if !self.finish_compaction(d.start, d.command) {
                     return updates;
                 }
@@ -1050,20 +1003,18 @@ impl Session {
             }
             EventContent::CompactionSummary(d) => {
                 let start = d.start.unwrap_or(event.sequence);
-                let id = compaction_id(&projection.branch, start);
                 let turn = self
                     .turn_ids
                     .then_some(projection.turn.as_deref())
                     .flatten();
-                if self.v2.compaction_ended.insert(id) {
-                    updates.push(compaction_update(
-                        &projection.branch,
-                        start,
-                        v2::CompactionStatus::Completed,
-                        None,
-                        turn,
-                    ));
-                }
+                updates.extend(compaction_update(
+                    &mut self.v2.compactions,
+                    &projection.branch,
+                    start,
+                    v2::CompactionStatus::Completed,
+                    None,
+                    turn,
+                ));
                 settled = self
                     .finish_compaction(d.start, None)
                     .then_some(Reason::EndTurn);

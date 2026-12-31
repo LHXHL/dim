@@ -1157,6 +1157,7 @@ impl Connection {
                                             }
                                             if trusted {
                                                 features.push("session.model.preview");
+                                                features.push("session.model.preview.session");
                                             }
                                             if local && self.hub.config().product_home.is_some() {
                                                 features.push("account.plan.expiration");
@@ -2098,7 +2099,17 @@ impl Connection {
                         "Model startup preview requires a protected local connection",
                     ));
                 }
-                (None, None)
+                if p.session_id.is_some()
+                    && (p.agent_id.is_some()
+                        || p.model.is_some()
+                        || p.model_preferences.is_some()
+                        || p.startup.is_some())
+                {
+                    return Err(RpcError::invalid(
+                        "sessionId cannot be combined with creation options",
+                    ));
+                }
+                (p.session_id.as_ref(), None)
             }
             Call::AccountExpiration(_) if self.entry != Entry::Local => {
                 return Err(RpcError::app(

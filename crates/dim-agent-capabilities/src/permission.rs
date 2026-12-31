@@ -1828,13 +1828,41 @@ impl Permission {
         dispatched.await.map_err(|_| PermissionUpdateError::Closed)
     }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
-        let reply = self
-            .timeline
+        let through = self.timeline.committed();
+        let state =
+            PermissionState::recover(&self.timeline, through, true, self.state.get()).await?;
+        self.inner.lock().unwrap().written = state.version;
+        self.state.set(state);
+        Ok(through)
+    }
+    fn consume(&self, event: &AgentEvent) {
+        let EventKind::PermissionChanged(data) = &event.kind else {
+            return;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        self.state.set(PermissionState {
+            version: event.sequence,
+            policy: data.policy.clone(),
+        });
+        if let Some(waiter) = inner.waiters.remove(&event.id) {
+            let _ = waiter.send(event.sequence);
+        }
+    }
+}
+
+impl PermissionState {
+    pub(crate) async fn recover(
+        timeline: &Timeline,
+        through: u64,
+        include_publishing: bool,
+        mut state: Self,
+    ) -> dim_agent_runtime::Result<Self> {
+        let reply = timeline
             .query(TimelineQuery {
                 scope: TimelineQueryScope::Chain,
                 from: None,
-                through: Some(self.timeline.committed()),
-                include_publishing: true,
+                through: Some(through),
+                include_publishing,
                 query: QuerySpec {
                     filter: Some(QueryFilter::Compare {
                         left: QueryOperand::Field {
@@ -1865,7 +1893,6 @@ impl Permission {
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("permission recovery selects the latest policy and position")
         };
-        let mut state = self.state.get();
         if let Some(row) = rows.into_iter().next() {
             let Ok(
                 [
@@ -1886,28 +1913,13 @@ impl Permission {
             };
             state.policy = serde_json::from_value(policy)
                 .map_err(|error| AgentError::fault("Permission", error.to_string()))?;
-            if branch_id == self.timeline.branch_id() {
+            if branch_id == timeline.branch_id() {
                 state.version = sequence
                     .as_u64()
                     .expect("policy versions are unsigned sequences");
             }
         }
-        self.inner.lock().unwrap().written = state.version;
-        self.state.set(state);
-        Ok(reply.through)
-    }
-    fn consume(&self, event: &AgentEvent) {
-        let EventKind::PermissionChanged(data) = &event.kind else {
-            return;
-        };
-        let mut inner = self.inner.lock().unwrap();
-        self.state.set(PermissionState {
-            version: event.sequence,
-            policy: data.policy.clone(),
-        });
-        if let Some(waiter) = inner.waiters.remove(&event.id) {
-            let _ = waiter.send(event.sequence);
-        }
+        Ok(state)
     }
 }
 

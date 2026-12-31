@@ -1610,6 +1610,7 @@ async fn cancelled_promoted_submission_stays_deleted_after_server_restart() {
 }
 
 mod promotions;
+mod recovery;
 mod v1_image;
 use super::super::super::branch_context::{CompactionGate, launch_context_with_store};
 

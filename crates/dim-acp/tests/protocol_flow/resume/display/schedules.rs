@@ -1380,3 +1380,2003 @@ async fn discarded_compaction_stop_preserves_the_background_tool_on_disconnect()
     assert_eq!(updates[1]["background"], json!([]));
     h.finish().await;
 }
+
+#[tokio::test]
+async fn switch_back_waits_for_write_history_before_closing_the_turn() {
+    for (completed, ended, end_first) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        let write = step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+        );
+        c.event("main", write.clone());
+        let pending = update(&mut h, "tool_call_update").await;
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.answer("session.attach", json!({"sequence":12})).await;
+        c.directory("child").await;
+        let child = c.call("session.turn.get").await;
+        let end_sequence = if end_first { 13 } else { 14 };
+        let end = turn("turn", end_sequence, Some("done"));
+        let switch = changed("main", if end_first { 14 } else { 13 });
+        if end_first {
+            c.event("main", end.clone());
+        }
+        c.event("main", switch.clone());
+        let read = c.call("session.turn.get").await;
+        assert_eq!(read["params"]["branchId"], "main");
+        if !end_first {
+            c.event("main", end.clone());
+        }
+        let before = drain_updates(&mut h, &mut c).await;
+        assert!(
+            before
+                .iter()
+                .all(|u| u["toolCallId"] != pending["toolCallId"]),
+            "{before:?}"
+        );
+        let through = if ended { 14 } else { 13 };
+        c.ok(
+            &read,
+            json!({"branchId":"main","through":through,
+            "turn":{"sequence":if ended {end_sequence} else {9},"turnId":"turn","ended":ended}}),
+        );
+        let mut events = vec![write];
+        let hunks = "@@ -0,0 +1 @@\n+foreign\n";
+        if completed {
+            let mut done = result(11, json!("written"), false);
+            done["data"]["results"][0]["result"]["structuredContent"] = json!({
+                "fileChange":{"path":"/remote/note","operation":"add","hunks":hunks}
+            });
+            events.push(done);
+        }
+        events.push(changed("child", 12));
+        if ended {
+            c.answer("session.history", json!({"turnStart":9})).await;
+            events.push(end);
+        }
+        events.push(switch);
+        events.sort_by_key(|event| event["sequence"].as_u64().unwrap());
+        c.answer("session.history", page(through, json!(events)))
+            .await;
+        c.directory("main").await;
+        c.ok(&child, json!({"branchId":"child","through":0,"turn":null}));
+        c.directory("main").await;
+        let mut updates = updates_until(&mut h, |u| u["toolCallId"] == pending["toolCallId"]).await;
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        let ends: Vec<_> = updates
+            .iter()
+            .filter(|u| {
+                u["toolCallId"] == pending["toolCallId"]
+                    && matches!(
+                        u["status"].as_str(),
+                        Some("completed" | "cancelled" | "failed")
+                    )
+            })
+            .collect();
+        assert_eq!(ends.len(), 1, "{updates:?}");
+        if completed {
+            assert_eq!(ends[0]["status"], "completed");
+            let diff = &ends[0]["content"][1];
+            assert_eq!(diff["type"], "diff");
+            assert!(diff["patch"]["text"].as_str().unwrap().ends_with(hunks));
+        } else {
+            assert_eq!(ends[0]["status"], "cancelled");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn owning_history_survives_a_second_disconnect_and_a_third_branch() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.attach("child").await;
+    let child = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(
+        child.iter().any(|u| u["sessionUpdate"] == "notice"),
+        "{child:?}"
+    );
+    assert!(child.iter().all(|u| u["toolCallId"] != id), "{child:?}");
+    c.event("main", changed("main", 12));
+    let _read = c.call("session.turn.get").await;
+    c.event("main", turn("turn", 13, Some("done")));
+    let before = drain_updates(&mut h, &mut c).await;
+    assert!(before.iter().all(|u| u["toolCallId"] != id), "{before:?}");
+    c.frames.send(json!("replacement")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.attach("third").await;
+    c.event("third", turn("other", 9, None));
+    let third = updates_until(&mut h, |u| u["state"] == "running").await;
+    assert!(third.iter().all(|u| u["toolCallId"] != id), "{third:?}");
+    c.event("main", changed("main", 15));
+    let read = c.call("session.turn.get").await;
+    c.ok(
+        &read,
+        json!({"branchId":"main","through":15,
+        "turn":{"turnId":"turn","sequence":13,"ended":true}}),
+    );
+    c.answer("session.history", json!({"turnStart":9})).await;
+    let scan = lookup_page(&mut c, 15).await;
+    let before = drain_updates(&mut h, &mut c).await;
+    assert!(before.iter().all(|u| u["toolCallId"] != id), "{before:?}");
+    c.ok(
+        &scan,
+        page(
+            15,
+            json!([
+                command_call(),
+                turn("turn", 13, Some("done")),
+                changed("main", 15)
+            ]),
+        ),
+    );
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+    assert_eq!(cards.len(), 1, "{updates:?}");
+    assert_eq!(cards[0]["status"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn uninterrupted_turn_end_closes_the_tool_before_the_switch_finishes() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    c.event("main", changed("main", 12));
+    let _read = c.call("session.turn.get").await;
+    c.event("main", turn("turn", 13, Some("done")));
+    let updates = drain_updates(&mut h, &mut c).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["toolCallId"], id);
+    assert_eq!(updates[0]["status"], "cancelled");
+    h.finish().await;
+}
+
+async fn with_command_query() -> (Harness, Controls) {
+    let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
+    let first = begin(&mut h, &mut c, 2).await;
+    c.ok(&first, page(8, json!([])));
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":8,"tasks":[]}),
+    )
+    .await;
+    c.directory("main").await;
+    h.answer(2).await;
+    (h, c)
+}
+
+async fn detached_command(query: bool) -> (Harness, Controls, Value) {
+    let (mut h, c) = if query {
+        with_command_query().await
+    } else {
+        open(false).await
+    };
+    let id = open_command(&mut h, &c).await;
+    c.event("main", started(11));
+    c.event("main", result(12, json!("detached"), false));
+    c.event("main", turn("turn", 13, Some("done")));
+    assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
+    assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
+    (h, c, id)
+}
+
+async fn replay_child(query: bool) -> (Harness, Controls, Value) {
+    let (mut h, mut c, id) = detached_command(query).await;
+    c.event("main", changed("child", 14));
+    if query {
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"child","through":8,"turn":null}),
+        )
+        .await;
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"child","through":8,"tasks":[]}),
+        )
+        .await;
+        c.directory("child").await;
+        update(&mut h, "config_option_update").await;
+    } else {
+        c.switched("child").await;
+    }
+    reload_warning(&mut h).await;
+    c.event("child", turn("next", 9, None));
+    assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
+
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":14},
+            {"branchId":"child","state":"open","head":9,"parentBranchId":"main","branchPoint":8}
+        ]}),
+    )
+    .await;
+    c.answer("session.history", page(9, json!([]))).await;
+    let ancestor = c.call("session.history").await;
+    assert_eq!(ancestor["params"]["through"], 8);
+    c.ok(&ancestor, page(8, json!([])));
+    c.answer("session.history", page(9, json!([turn("next", 9, None)])))
+        .await;
+    if query {
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"child","through":9,"tasks":[]}),
+        )
+        .await;
+    }
+    c.directory("child").await;
+    update(&mut h, "replay_complete").await;
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    c.event("child", turn("next", 10, Some("done")));
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+
+    (h, c, id)
+}
+
+#[tokio::test]
+async fn child_replay_hides_later_parent_work_until_its_card_returns() {
+    let (mut h, mut c, id) = replay_child(false).await;
+    c.event("main", changed("main", 15));
+    let read = c.call("session.turn.get").await;
+    c.ok(
+        &read,
+        json!({"branchId":"main","through":15,"turn":{"turnId":"turn","sequence":13,"ended":true}}),
+    );
+    let scan = c.latest_turn_scan(&read, 15).await;
+    c.ok(
+        &scan,
+        page(15, json!([changed("child", 14), changed("main", 15)])),
+    );
+    c.directory("main").await;
+    let call = update(&mut h, "tool_call_update").await;
+    assert_eq!(call["toolCallId"], id);
+    assert_eq!(call["status"], "in_progress");
+    assert_eq!(call["rawInput"]["command"], "build");
+    assert_eq!(
+        update(&mut h, "state_update").await["background"][0]["toolCallId"],
+        id
+    );
+    reload_warning(&mut h).await;
+    c.event("main", ended(16, false));
+    check_outcome(
+        &drain_updates(&mut h, &mut c).await,
+        &id,
+        &[ended(16, false)],
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn return_to_parent_checks_history_for_an_exit_without_a_start() {
+    return_after_exit(false).await;
+}
+
+#[tokio::test]
+async fn return_to_parent_trusts_an_empty_pending_command_list() {
+    return_after_exit(true).await;
+}
+
+async fn return_after_exit(query: bool) {
+    let (mut h, mut c, id) = replay_child(query).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":18})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":18,
+        "turn":{"turnId":"second","sequence":17,"ended":true}}),
+    )
+    .await;
+    c.answer("session.history", json!({"turnStart":15})).await;
+    let mut events = Vec::new();
+    if !query {
+        events.push(ended(16, false));
+    }
+    events.extend([turn("second", 17, Some("done")), changed("main", 18)]);
+    c.answer("session.history", page(18, json!(events))).await;
+    if query {
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"main","through":18,"tasks":[]}),
+        )
+        .await;
+    }
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    c.event("main", turn("third", 19, None));
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    assert!(
+        updates.iter().any(|u| u["state"] == "running"),
+        "{updates:?}"
+    );
+    if query {
+        assert!(
+            updates
+                .iter()
+                .all(|u| u["toolCallId"] != id
+                    && u["background"].as_array().is_none_or(Vec::is_empty)),
+            "{updates:?}"
+        );
+    } else {
+        assert!(
+            updates
+                .iter()
+                .all(|u| u["background"].as_array().is_none_or(Vec::is_empty)),
+            "{updates:?}"
+        );
+        let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0]["name"], "exec");
+        assert_eq!(cards[0]["rawInput"]["command"], "build");
+        check_outcome(&updates, &id, &[ended(16, false)]);
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn aborted_replay_preserves_the_last_background_until_exit() {
+    for (partial, exits_during) in [(false, false), (true, false), (true, true)] {
+        for cancel in [false, true] {
+            let (mut h, mut c, id) = detached_command(false).await;
+            let request = if partial {
+                let first = begin(&mut h, &mut c, 3).await;
+                c.ok(
+                    &first,
+                    json!({"through":13,"nextAfter":2,"done":false,
+                    "events":[message("early",1),terminal("early",2,"applied")]}),
+                );
+                assert_eq!(update(&mut h, "user_message").await["messageId"], "early");
+                c.call("session.history").await
+            } else {
+                h.request(3, "session/resume", replay()).await;
+                c.call("session.attach").await
+            };
+            let exit = ended(14, false);
+            if exits_during {
+                c.event("main", exit.clone());
+                h.barrier(&mut c, 4).await;
+            }
+            if cancel {
+                h.cancel_request(3).await;
+            } else {
+                c.reject(&request, "fixture_error");
+            }
+            assert!(h.answer(3).await["error"].is_object());
+            if !exits_during {
+                let updates = drain_updates(&mut h, &mut c).await;
+                if partial {
+                    assert_eq!(updates.len(), 1, "{updates:?}");
+                    assert_eq!(updates[0]["toolCallId"], id);
+                    assert_eq!(updates[0]["status"], "in_progress");
+                    assert_eq!(updates[0]["rawInput"]["command"], "build");
+                } else {
+                    assert!(updates.is_empty(), "{updates:?}");
+                }
+                c.event("main", exit.clone());
+            }
+            let updates = drain_updates(&mut h, &mut c).await;
+            assert_eq!(updates.len(), 2, "{updates:?}");
+            check_outcome(&updates, &id, &[exit]);
+            assert_eq!(
+                updates.last().unwrap()["background"],
+                json!([]),
+                "{updates:?}"
+            );
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_replay_failure_respects_the_initial_background() {
+    for background in [true, false] {
+        let (mut h, mut c) = if background {
+            let (mut h, mut c) = initialized().await;
+            let first = begin(&mut h, &mut c, 2).await;
+            c.ok(
+                &first,
+                page(
+                    13,
+                    json!([
+                        turn("turn", 9, None),
+                        command_call(),
+                        started(11),
+                        result(12, json!("detached"), false),
+                        turn("turn", 13, Some("done"))
+                    ]),
+                ),
+            );
+            c.directory("main").await;
+            let card = update(&mut h, "tool_call_update").await;
+            update(&mut h, "replay_complete").await;
+            let idle = update(&mut h, "state_update").await;
+            assert_eq!(idle["background"][0]["toolCallId"], card["toolCallId"]);
+            assert_eq!(h.frame().await["id"], 2);
+            (h, c)
+        } else {
+            open(false).await
+        };
+        let first = begin(&mut h, &mut c, 3).await;
+        c.ok(
+            &first,
+            json!({"through":13,"nextAfter":2,"done":false,
+            "events":[message("early",1),terminal("early",2,"applied")]}),
+        );
+        assert_eq!(update(&mut h, "user_message").await["messageId"], "early");
+        let tail = c.call("session.history").await;
+        c.reject(&tail, "fixture_error");
+        assert!(h.answer(3).await["error"].is_object());
+        let updates = drain_updates(&mut h, &mut c).await;
+        if background {
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            assert_eq!(updates[0]["status"], "in_progress");
+            assert_eq!(
+                updates[0]["toolCallId"],
+                json!(["main", "request", "a"]).to_string()
+            );
+        } else {
+            assert!(updates.is_empty(), "{updates:?}");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn close_keeps_the_interrupted_turn_failure() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":12})).await;
+    c.directory("child").await;
+    let _blocked = c.call("session.turn.get").await;
+    let mut end = turn("turn", 13, Some("done"));
+    end["data"] = json!({"turn_id":"turn","status":"failed","error":"model failed"});
+    c.event("main", end);
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.closed","params":{"sessionId":"session"}}))
+        .unwrap();
+    let updates = drain_updates(&mut h, &mut c).await;
+    let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+    assert_eq!(cards.len(), 1, "{updates:?}");
+    assert_eq!(cards[0]["status"], "failed");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn empty_pending_snapshot_keeps_a_late_exit_linked() {
+    let (mut h, mut c, id) = detached_command(true).await;
+    c.event("main", changed("child", 14));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"child","through":8,"tasks":[]}),
+    )
+    .await;
+    c.directory("child").await;
+    update(&mut h, "config_option_update").await;
+    reload_warning(&mut h).await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":17})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":17,
+        "turn":{"sequence":17,"turnId":"next","ended":false}}),
+    )
+    .await;
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":17,"tasks":[]}),
+    )
+    .await;
+    c.directory("main").await;
+    assert_eq!(h.state("running").await["background"], json!([]));
+    assert!(h.answer(3).await["result"].is_object());
+    let exit = ended(15, true);
+    c.event("main", exit.clone());
+    let updates = drain_updates(&mut h, &mut c).await;
+    check_outcome(&updates, &id, &[exit]);
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    h.finish().await;
+}
+
+async fn lookup_page(c: &mut Controls, through: u64) -> Value {
+    let request = c.call("session.history").await;
+    if request["params"]["through"] != through {
+        c.frames.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+            "code":-32602,"message":"through is inside an atomic batch","data":{"appError":"invalid_params"}
+        }})).unwrap();
+    }
+    assert_eq!(request["params"]["through"], through, "{request}");
+    request
+}
+
+#[tokio::test]
+async fn cross_turn_recovery_scans_from_the_interrupted_write() {
+    for (completed, received_end, resume, oversized) in [
+        (true, None, false, false),
+        (true, Some("done"), false, false),
+        (false, None, false, false),
+        (false, Some("done"), false, false),
+        (false, None, true, false),
+        (true, None, true, false),
+        (true, Some("done"), true, false),
+        (false, Some("done"), true, false),
+        (true, Some("failed"), true, false),
+        (false, Some("failed"), true, false),
+        (false, None, false, true),
+    ] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        let write = step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+        );
+        c.event("main", write.clone());
+        let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.attach("child").await;
+        let initial = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+        assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+        if resume {
+            h.request(
+                3,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+            c.answer("session.attach", json!({"sequence":16})).await;
+            c.directory("main").await;
+        } else {
+            c.event("main", changed("main", 14));
+        }
+        let request = c.call("session.turn.get").await;
+        let mut end = turn("turn", 13, Some("done"));
+        if received_end == Some("failed") {
+            end["data"] = json!({"turn_id":"turn","status":"failed","error":"model failed"});
+        }
+        if received_end.is_some() {
+            c.event("main", end.clone());
+        }
+        c.ok(&request,json!({"branchId":"main","through":16,"turn":{"turnId":"next","sequence":15,"ended":false}}));
+        let retry = c.call("session.history").await;
+        assert_eq!(retry["params"]["after"], 15);
+        c.ok(&retry, page(16, json!([])));
+        let scan = lookup_page(&mut c, 16).await;
+        assert_eq!(scan["params"]["after"], 9);
+        let hunks = "@@ -0,0 +1 @@\n+saved\n";
+        let mut events = vec![write];
+        if completed {
+            let mut result = result(11, json!("saved"), false);
+            result["data"]["results"][0]["result"]["structuredContent"] = json!({
+                "fileChange":{"path":"/remote/note","operation":"add","hunks":hunks}});
+            events.push(result);
+        }
+        events.extend([
+            changed("child", 12),
+            end,
+            changed("main", 14),
+            turn("next", 15, None),
+        ]);
+        if oversized {
+            c.reject(&scan, "history_too_large");
+        } else {
+            c.ok(&scan, page(16, json!(events)));
+        }
+        c.directory("main").await;
+        let mut cards = Vec::new();
+        if resume {
+            loop {
+                let frame = h.frame().await;
+                if frame["id"] == 3 {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    break;
+                }
+                let update = &frame["params"]["update"];
+                if update["toolCallId"] == id {
+                    cards.push(update.clone());
+                }
+            }
+        } else {
+            cards.extend(
+                updates_until(&mut h, |u| u["toolCallId"] == id)
+                    .await
+                    .into_iter()
+                    .filter(|u| u["toolCallId"] == id),
+            );
+        }
+        cards.extend(
+            drain_updates(&mut h, &mut c)
+                .await
+                .into_iter()
+                .filter(|u| u["toolCallId"] == id),
+        );
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        if completed {
+            assert_eq!(cards[0]["status"], "completed");
+            assert!(
+                cards[0]["content"][1]["patch"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(hunks)
+            );
+        } else if received_end == Some("failed") {
+            assert_eq!(cards[0]["status"], "failed");
+        } else {
+            assert_eq!(cards[0]["status"], "cancelled");
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn partial_replay_recovers_complete_cards_after_a_live_handoff() {
+    for cancel in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        let id = open_command(&mut h, &c).await;
+        c.event("main", started(11));
+        h.state("running").await;
+        c.event(
+            "main",
+            step(
+                12,
+                "tool-call",
+                json!({"calls":[{"id":"b","name":"read","input":{"path":"notes"}}]}),
+            ),
+        );
+        let foreground = update(&mut h, "tool_call_update").await;
+        let first = begin(&mut h, &mut c, 3).await;
+        c.ok(
+            &first,
+            json!({"through":12,"nextAfter":2,"done":false,
+            "events":[message("early",1),terminal("early",2,"applied")]}),
+        );
+        update(&mut h, "user_message").await;
+        let tail = c.call("session.history").await;
+        c.event("main", result(13, json!("detached"), false));
+        h.barrier(&mut c, 4).await;
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&tail, "fixture_error");
+        }
+        assert!(h.answer(3).await["error"].is_object());
+        let updates = drain_updates(&mut h, &mut c).await;
+        let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+        assert_eq!(cards.len(), 1, "{updates:?}");
+        assert_eq!(cards[0]["status"], "in_progress");
+        assert_eq!(cards[0]["name"], "exec");
+        assert_eq!(cards[0]["rawInput"]["command"], "build");
+        assert_eq!(cards[0]["content"][0]["content"]["text"], "detached");
+        assert!(updates.contains(&foreground), "{updates:?}");
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn child_live_resume_and_late_exit_keep_hidden_parent_work_off_screen() {
+    for resume in [false, true] {
+        let (mut h, mut c, id) = replay_child(false).await;
+        if resume {
+            h.request(
+                4,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+            c.answer("session.attach", json!({})).await;
+            c.directory("child").await;
+            let state = update(&mut h, "state_update").await;
+            assert_eq!(state["background"], json!([]));
+            assert_eq!(h.frame().await["id"], 4);
+        }
+        c.event("main", result(15, json!("still detached"), false));
+        assert!(drain_updates(&mut h, &mut c).await.is_empty());
+        let exit = ended(16, true);
+        c.event("main", exit.clone());
+        c.event("main", exit.clone());
+        let updates = drain_updates(&mut h, &mut c).await;
+        check_outcome(&updates, &id, &[exit]);
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0]["name"], "exec");
+        assert_eq!(updates[0]["rawInput"]["command"], "build");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn owning_history_defers_a_missed_turn_boundary_through_child_replay_until_close() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.attach("child").await;
+    let initial = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+    c.event("main", turn("next", 15, None));
+    let updates = drain_updates(&mut h, &mut c).await;
+    assert!(updates.iter().all(|u| u["toolCallId"] != id), "{updates:?}");
+    h.reload(&mut c, "child", 8).await;
+    close_externally(&c);
+    let updates = drain_updates(&mut h, &mut c).await;
+    let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+    assert_eq!(cards.len(), 1, "{updates:?}");
+    assert_eq!(cards[0]["status"], "cancelled");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn hidden_foreground_result_delivers_only_the_complete_outcome() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    h.reload(&mut c, "child", 8).await;
+    c.event(
+        "main",
+        step(
+            12,
+            "tool-start",
+            json!({"call_event_id":"step-10","call_id":"a"}),
+        ),
+    );
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    let done = result(13, json!("built"), false);
+    c.event("main", done.clone());
+    c.event("main", done.clone());
+    let updates = drain_updates(&mut h, &mut c).await;
+    check_outcome(&updates, &id, &[done]);
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["name"], "exec");
+    assert_eq!(updates[0]["rawInput"]["command"], "build");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reconnect_defers_a_new_turn_until_the_target_history_arrives() {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    let write = step(
+        10,
+        "tool-call",
+        json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+    );
+    c.event("main", write.clone());
+    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":14})).await;
+    let tree = c.call("session.branches").await;
+    c.event("main", turn("next", 15, None));
+    c.ok(
+        &tree,
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":16,"state":"open"}]}),
+    );
+    recovered_write(&mut h, &mut c, &id, write, Recovery::Switch).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn ancestor_display_completion_does_not_finish_a_pending_command() {
+    let (mut h, mut c) = initialized_with(Daemon::CloseCommands).await;
+    let tree = json!({"defaultBranchId":"child","branches":[
+        {"branchId":"main","state":"open","head":14},
+        {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":13}
+    ]});
+    let empty = json!({"branchId":"child","through":8,"tasks":[]});
+    h.request(
+        2,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.exec.pending", empty.clone()).await;
+    c.answer("session.branches", tree.clone()).await;
+    h.state("idle").await;
+    assert!(h.answer(2).await["result"].is_object());
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":8})).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    let events = [
+        turn("turn", 9, None),
+        command_call(),
+        started(11),
+        result(12, json!("detached"), false),
+        turn("turn", 13, Some("done")),
+    ];
+    c.answer("session.history", page(13, json!(events))).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.exec.pending", empty).await;
+    c.answer("session.branches", tree).await;
+    let ancestor = update(&mut h, "tool_call_update").await;
+    let id = &ancestor["toolCallId"];
+    assert_eq!(ancestor["status"], "completed");
+    update(&mut h, "replay_complete").await;
+    assert_eq!(h.state("idle").await["background"], json!([]));
+    assert!(h.answer(3).await["result"].is_object());
+    c.event("main", changed("main", 15));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":15,"turn":{"turnId":"turn","sequence":13,"ended":true}}),
+    )
+    .await;
+    c.answer("session.history", json!({"turnStart":9})).await;
+    c.answer("session.history", page(15, json!(events[1..])))
+        .await;
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":15,
+        "tasks":[{"eventId":"exec","sequence":11,"startedAt":1,"taskId":"job",
+        "turnId":"turn","requestId":"request","callId":"a","description":"build"}]}),
+    )
+    .await;
+    c.directory("main").await;
+    let restored = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(
+        restored
+            .iter()
+            .any(|u| u["toolCallId"] == *id && u["status"] == "in_progress"),
+        "{restored:?}"
+    );
+    assert!(
+        restored
+            .iter()
+            .any(|u| u["background"][0]["toolCallId"] == *id),
+        "{restored:?}"
+    );
+    c.event("main", ended(16, true));
+    check_outcome(&drain_updates(&mut h, &mut c).await, id, &[ended(16, true)]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_replay_ignores_parent_progress_held_during_history() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", started(11));
+    assert_eq!(h.state("running").await["background"][0]["toolCallId"], id);
+    c.event("main", changed("child", 12));
+    c.switched("child").await;
+    assert_eq!(h.state("idle").await["background"][0]["toolCallId"], id);
+    reload_warning(&mut h).await;
+    h.request(3, "session/resume", replay()).await;
+    c.answer("session.attach", json!({})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"child","branches":[
+            {"branchId":"main","state":"open","head":12},
+            {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":8}
+        ]}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    c.answer("session.history", page(8, json!([]))).await;
+    let child = c.call("session.history").await;
+    c.event("main", result(13, json!("detached"), false));
+    c.ok(&child, page(8, json!([])));
+    c.directory("child").await;
+    update(&mut h, "replay_complete").await;
+    assert_eq!(
+        update(&mut h, "state_update").await["background"],
+        json!([])
+    );
+    assert_eq!(h.frame().await["id"], 3);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+async fn updates_until(h: &mut Harness, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut updates = Vec::new();
+    loop {
+        let frame = h.frame().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        updates.push(update.clone());
+        if done(update) {
+            return updates;
+        }
+    }
+}
+
+async fn interrupted_write(pair: bool) -> (Harness, Controls, Value, Value) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", turn("turn", 9, None));
+    h.state("running").await;
+    let mut write = step(
+        10,
+        "tool-call",
+        json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+    );
+    if pair {
+        write["data"]["calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"c","name":"write","input":{}}));
+    }
+    c.event("main", write.clone());
+    let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+    if pair {
+        assert_eq!(
+            update(&mut h, "tool_call_update").await["toolCallId"],
+            json!(["main", "request", "c"]).to_string()
+        );
+    }
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.attach("child").await;
+    let initial = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+    (h, c, id, write)
+}
+
+enum Recovery {
+    Switch,
+    Resume,
+    Reconnect,
+}
+
+async fn recovered_write(
+    h: &mut Harness,
+    c: &mut Controls,
+    id: &Value,
+    write: Value,
+    recovery: Recovery,
+) {
+    if matches!(recovery, Recovery::Switch) {
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":16,
+        "turn":{"turnId":"next","sequence":15,"ended":false}}),
+        )
+        .await;
+        c.answer("session.history", page(16, json!([]))).await;
+    }
+    let scan = lookup_page(c, 16).await;
+    assert_eq!(scan["params"]["after"], 9);
+    let hunks = "@@ -0,0 +1 @@\n+saved\n";
+    let mut saved = result(12, json!("saved"), false);
+    saved["data"]["results"][0]["result"]["structuredContent"] =
+        json!({"fileChange":{"path":"/remote/note","operation":"add","hunks":hunks}});
+    c.ok(
+        &scan,
+        page(
+            16,
+            json!([
+                write,
+                changed("child", 11),
+                saved,
+                changed("main", 13),
+                turn("turn", 14, Some("done")),
+                turn("next", 15, None)
+            ]),
+        ),
+    );
+    if matches!(recovery, Recovery::Switch) {
+        c.directory("main").await;
+    }
+    let mut updates = updates_until(h, |u| u["toolCallId"] == *id).await;
+    if matches!(recovery, Recovery::Resume) {
+        updates.extend(updates_until(h, |u| u["state"] == "running").await);
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 4, "{reply}");
+        assert!(reply["result"].is_object());
+    }
+    updates.extend(drain_updates(h, c).await);
+    let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == *id).collect();
+    assert_eq!(cards.len(), 1, "{updates:?}");
+    assert_eq!(cards[0]["status"], "completed");
+    assert!(
+        cards[0]["content"][1]["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(hunks)
+    );
+}
+
+#[tokio::test]
+async fn failed_resume_waits_for_the_pending_switch_before_settling_the_write() {
+    for cancel in [false, true] {
+        let (mut h, mut c, id, write) = interrupted_write(false).await;
+        h.request(
+            3,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":8})).await;
+        let tree = c.call("session.branches").await;
+        c.event("main", changed("main", 13));
+        c.event("main", turn("turn", 14, Some("done")));
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.ok(
+                &tree,
+                json!({"defaultBranchId":"child",
+                "branches":[{"branchId":"child","head":8,"state":"open"}]}),
+            );
+        }
+        assert!(h.answer(3).await["error"].is_object());
+        recovered_write(&mut h, &mut c, &id, write, Recovery::Switch).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn unavailable_older_history_releases_prompts_and_retries_on_resume() {
+    for resume in [true, false] {
+        let (mut h, mut c, id, write) = interrupted_write(false).await;
+        c.event("main", changed("main", 13));
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":16,
+        "turn":{"turnId":"next","sequence":15,"ended":false}}),
+        )
+        .await;
+        let retry = c.call("session.history").await;
+        assert_eq!(retry["params"]["after"], 15);
+        c.ok(&retry, page(16, json!([])));
+        let old = lookup_page(&mut c, 16).await;
+        assert_eq!(old["params"]["after"], 9);
+        h.unkeyed(3, "queued").await;
+        c.event("main", turn("next", 15, None));
+        c.reject(&old, "storage_failed");
+        c.directory("main").await;
+        let updates = updates_until(&mut h, |u| u["state"] == "running").await;
+        assert!(updates.iter().all(|u| u["toolCallId"] != id), "{updates:?}");
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 3, "{reply}");
+        assert_eq!(
+            reply["error"]["data"]["code"], "conversation_changed",
+            "{reply}"
+        );
+        assert!(
+            drain_updates(&mut h, &mut c)
+                .await
+                .iter()
+                .all(|u| u["toolCallId"] != id)
+        );
+        if resume {
+            h.request(
+                4,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+        } else {
+            c.frames.send(json!("again")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+        }
+        c.answer("session.attach", json!({"sequence":16})).await;
+        c.directory("main").await;
+        if !resume {
+            let gap = c.call("session.history").await;
+            assert_eq!(gap["params"]["after"], 16);
+            c.ok(&gap, page(16, json!([])));
+        }
+        recovered_write(
+            &mut h,
+            &mut c,
+            &id,
+            write,
+            if resume {
+                Recovery::Resume
+            } else {
+                Recovery::Reconnect
+            },
+        )
+        .await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn live_tool_image_sends_only_the_result_patch_for_a_visible_card() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event(
+        "main",
+        result(
+            11,
+            json!([{"type":"image",
+        "source":{"type":"file","fileId":"photo","mediaType":"image/png"}}]),
+            false,
+        ),
+    );
+    c.answer("attachment.read", json!({"data":"AQID","eof":false}))
+        .await;
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let patch = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        patch,
+        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed",
+        "content":[{"type":"content","content":{"type":"image","data":"AQID","mimeType":"image/png"}}]})
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn hidden_tool_image_restores_the_card_when_the_read_finishes() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    h.reload(&mut c, "child", 8).await;
+    c.event(
+        "main",
+        result(
+            12,
+            json!([{"type":"image",
+            "source":{"type":"file","fileId":"photo","mediaType":"image/png"}}]),
+            false,
+        ),
+    );
+    c.answer("attachment.read", json!({"data":"AQID","eof":false}))
+        .await;
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let card = update(&mut h, "tool_call_update").await;
+    assert_eq!(card["toolCallId"], id);
+    assert_eq!(card["name"], "exec");
+    assert_eq!(card["rawInput"]["command"], "build");
+    assert_eq!(card["status"], "completed");
+    assert_eq!(card["content"][0]["content"]["data"], "AQID");
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn partial_child_replay_restores_the_parent_before_held_state() {
+    for cancel in [false, true] {
+        let (mut h, mut c, id) = detached_command(false).await;
+        c.event("main", changed("child", 14));
+        c.switched("child").await;
+        reload_warning(&mut h).await;
+        h.request(3, "session/resume", replay()).await;
+        c.answer("session.attach", json!({})).await;
+        c.answer(
+            "session.branches",
+            json!({"defaultBranchId":"child","branches":[
+                {"branchId":"main","state":"open","head":14},
+                {"branchId":"child","state":"open","head":8,"parentBranchId":"main","branchPoint":8}
+            ]}),
+        )
+        .await;
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer(
+            "session.history",
+            json!({"through":8,"nextAfter":2,"done":false,
+            "events":[message("early",1),terminal("early",2,"applied")]}),
+        )
+        .await;
+        update(&mut h, "user_message").await;
+        let tail = c.call("session.history").await;
+        c.event("child", turn("next", 9, None));
+        h.barrier(&mut c, 4).await;
+        if cancel {
+            h.cancel_request(3).await;
+        } else {
+            c.reject(&tail, "storage_failed");
+        }
+        assert!(h.answer(3).await["error"].is_object());
+        let card = update(&mut h, "tool_call_update").await;
+        assert_eq!(card["toolCallId"], id);
+        assert_eq!(card["status"], "in_progress");
+        assert_eq!(card["rawInput"]["command"], "build");
+        let running = update(&mut h, "state_update").await;
+        assert_eq!(running["state"], "running");
+        assert_eq!(running["background"][0]["toolCallId"], id);
+        c.event("child", turn("next", 10, Some("done")));
+        let idle = update(&mut h, "state_update").await;
+        assert_eq!(idle["state"], "idle");
+        assert_eq!(idle["background"], running["background"]);
+        h.finish().await;
+    }
+}
+
+async fn switch_with_old_page(partial: bool) -> (Harness, Controls, Value) {
+    let (mut h, mut c, id, write) = interrupted_write(partial).await;
+    c.event("main", changed("main", 14));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":16,
+        "turn":{"turnId":"next","sequence":15,"ended":false}}),
+    )
+    .await;
+    c.answer("session.history", page(16, json!([]))).await;
+    if partial {
+        let first = lookup_page(&mut c, 16).await;
+        c.ok(
+            &first,
+            json!({"through":16,"nextAfter":12,"done":false,
+            "events":[write,result(11,json!("saved"),false),step(12,"tool-call",
+            json!({"calls":[{"id":"b","name":"read","input":{"path":"other"}}]}))]}),
+        );
+    }
+    let failed = lookup_page(&mut c, 16).await;
+    assert_eq!(failed["params"]["after"], if partial { 12 } else { 9 });
+    c.reject(&failed, "storage_failed");
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let cards: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
+        .collect();
+    assert_eq!(cards.len(), usize::from(partial), "{updates:?}");
+    if partial {
+        assert_eq!(cards[0]["toolCallId"], id);
+        assert_eq!(cards[0]["status"], "completed");
+        assert_eq!(cards[0]["content"][0]["content"]["text"], "saved");
+    }
+    (h, c, id)
+}
+
+#[tokio::test]
+async fn interrupted_lookup_keeps_only_known_outcomes_from_a_partial_page() {
+    let (mut h, mut c, _) = switch_with_old_page(true).await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":16})).await;
+    c.directory("main").await;
+    let scan = c.call("session.history").await;
+    assert_eq!(scan["params"]["after"], 9);
+    let mut done = result(13, json!("retried"), false);
+    done["data"]["results"][0]["call_id"] = json!("c");
+    c.ok(
+        &scan,
+        page(
+            16,
+            json!([
+                result(11, json!("saved"), false),
+                step(
+                    12,
+                    "tool-call",
+                    json!({"calls":[{"id":"b","name":"read","input":{"path":"other"}}]})
+                ),
+                done
+            ]),
+        ),
+    );
+    let card = update(&mut h, "tool_call_update").await;
+    assert_eq!(
+        card["toolCallId"],
+        json!(["main", "request", "c"]).to_string()
+    );
+    assert_eq!(card["status"], "completed");
+    assert_eq!(card["content"][0]["content"]["text"], "retried");
+    assert_eq!(update(&mut h, "state_update").await["state"], "running");
+    assert_eq!(h.frame().await["id"], 4);
+    assert!(drain_updates(&mut h, &mut c).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_lookup_preserves_live_resume_messages_and_turn_end() {
+    enum Lookup {
+        None,
+        Unavailable,
+        Recovered,
+    }
+    for end in [false, true] {
+        let mut baseline = None;
+        for lookup in [Lookup::None, Lookup::Unavailable, Lookup::Recovered] {
+            let retry = !matches!(lookup, Lookup::None);
+            let (mut h, mut c, id) = if retry {
+                switch_with_old_page(false).await
+            } else {
+                let (mut h, c) = open(false).await;
+                c.event("main", turn("next", 15, None));
+                h.state("running").await;
+                (h, c, Value::Null)
+            };
+            h.request(
+                4,
+                "session/resume",
+                json!({"sessionId":"session","cwd":"/tmp"}),
+            )
+            .await;
+            c.answer("session.attach", json!({"sequence":16})).await;
+            let tree = c.call("session.branches").await;
+            let messages = [
+                message("remote", 17),
+                terminal("remote", 18, "applied"),
+                terminal("remote", 19, "consumed"),
+            ];
+            for event in &messages {
+                c.event("main", event.clone());
+            }
+            if end {
+                c.event("main", turn("next", 20, Some("done")));
+            }
+            h.barrier(&mut c, 5).await;
+            c.ok(&tree,json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":19}]}));
+            if retry {
+                let old = c.call("session.history").await;
+                assert_eq!(old["params"]["after"], 9);
+                assert_eq!(old["params"]["through"], 16);
+                if matches!(lookup, Lookup::Unavailable) {
+                    c.reject(&old, "storage_failed");
+                } else {
+                    c.ok(&old, page(16, json!([result(11, json!("saved"), false)])));
+                }
+            }
+            let mut updates = Vec::new();
+            loop {
+                let frame = h.frame().await;
+                if frame["id"] == 4 {
+                    assert!(frame["result"].is_object(), "{frame}");
+                    break;
+                }
+                updates.push(frame["params"]["update"].clone());
+            }
+            if matches!(lookup, Lookup::Recovered) {
+                assert_eq!(
+                    updates
+                        .iter()
+                        .filter(|u| u["toolCallId"] == id && u["status"] == "completed")
+                        .count(),
+                    1,
+                    "{updates:?}"
+                );
+                updates.retain(|u| u["toolCallId"] != id);
+            }
+            assert_eq!(
+                updates
+                    .iter()
+                    .filter(|u| u["messageId"] == "remote" && u.get("content").is_some())
+                    .count(),
+                1,
+                "{updates:?}"
+            );
+            assert_eq!(
+                updates.last().unwrap()["state"],
+                if end { "idle" } else { "running" },
+                "{updates:?}"
+            );
+            if let Some(expected) = &baseline {
+                assert_eq!(&updates, expected);
+            } else {
+                baseline = Some(updates);
+            }
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_lookup_runs_after_the_last_reconnect_page() {
+    let (mut h, mut c, id) = switch_with_old_page(false).await;
+    c.frames.send(json!("again")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":18})).await;
+    c.directory("main").await;
+    let first = c.call("session.history").await;
+    assert_eq!(first["params"]["after"], 16);
+    c.ok(
+        &first,
+        json!({"through":18,"nextAfter":17,"done":false,"events":[message("new",17)]}),
+    );
+    let last = c.call("session.history").await;
+    assert_eq!(last["params"]["after"], 17);
+    assert_eq!(last["params"]["through"], 18);
+    c.ok(&last, page(18, json!([terminal("new", 18, "applied")])));
+    let old = lookup_page(&mut c, 18).await;
+    assert_eq!(old["params"]["after"], 9);
+    c.ok(&old, page(18, json!([result(11, json!("saved"), false)])));
+    let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let mut cards = updates.iter().filter(|u| u["toolCallId"] == id);
+    assert_eq!(cards.next().unwrap()["status"], "completed");
+    assert!(cards.next().is_none(), "{updates:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_lookup_drops_stale_results_during_live_resume() {
+    enum Race {
+        Terminal,
+        Switch,
+        Disconnect,
+    }
+    for race in [Race::Terminal, Race::Switch, Race::Disconnect] {
+        let (mut h, mut c, id) = switch_with_old_page(false).await;
+        h.request(
+            4,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":16})).await;
+        c.directory("main").await;
+        let old = lookup_page(&mut c, 16).await;
+        assert_eq!(old["params"]["after"], 9);
+        if matches!(race, Race::Disconnect) {
+            c.frames.send(json!("lost")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+        } else {
+            c.event(
+                "main",
+                if matches!(race, Race::Switch) {
+                    changed("child", 17)
+                } else {
+                    result(17, json!("live"), true)
+                },
+            );
+            h.barrier(&mut c, 5).await;
+            c.ok(&old, page(16, json!([result(11, json!("stale"), false)])));
+        }
+        let mut updates = Vec::new();
+        loop {
+            let frame = h.frame().await;
+            if frame["id"] == 4 {
+                assert_eq!(
+                    frame["result"].is_object(),
+                    matches!(race, Race::Terminal),
+                    "{frame}"
+                );
+                break;
+            }
+            updates.push(frame["params"]["update"].clone());
+        }
+        if !matches!(race, Race::Terminal) {
+            if matches!(race, Race::Switch) {
+                c.switched("child").await;
+            } else {
+                c.attach("child").await;
+            }
+            c.event("child", turn("child-turn", 9, None));
+            updates.extend(updates_until(&mut h, |u| u["state"] == "running").await);
+            assert!(updates.iter().all(|u| u["toolCallId"] != id), "{updates:?}");
+            c.event("main", result(18, json!("live"), true));
+            updates.extend(updates_until(&mut h, |u| u["toolCallId"] == id).await);
+        }
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        let cards: Vec<_> = updates.iter().filter(|u| u["toolCallId"] == id).collect();
+        assert_eq!(cards.len(), 1, "{updates:?}");
+        assert_eq!(cards[0]["status"], "failed", "{updates:?}");
+        assert_eq!(cards[0]["content"][0]["content"]["text"], "live");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_lookup_stops_inside_a_batch_on_live_resume() {
+    let (mut h, mut c, id) = switch_with_old_page(false).await;
+    h.request(
+        4,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":20})).await;
+    c.answer(
+        "session.branches",
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":20,"state":"open"}]}),
+    )
+    .await;
+    let old = lookup_page(&mut c, 20).await;
+    assert_eq!(old["params"]["after"], 9);
+    c.ok(
+        &old,
+        json!({"through":20,"nextAfter":19,"done":false,"events":[
+            turn("next",15,None),message("other",16),terminal("other",17,"applied"),
+            result(19,json!("past the delivered position"),false)
+        ]}),
+    );
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 4, "{reply}");
+    assert!(reply["result"].is_object());
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    assert!(
+        updates
+            .iter()
+            .all(|u| u["toolCallId"] != id || u["status"] != "completed"),
+        "{updates:?}"
+    );
+    h.finish().await;
+}
+
+enum AfterHandoff {
+    Exit,
+    NoQuery,
+    Empty,
+    Retry,
+    ExitDuringRetry,
+}
+
+async fn recover_handoff(outcome: AfterHandoff) {
+    let query = matches!(outcome, AfterHandoff::Exit | AfterHandoff::Empty);
+    let (mut h, mut c) = if query {
+        with_command_query().await
+    } else {
+        open(false).await
+    };
+    let id = open_command(&mut h, &c).await;
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":14})).await;
+    c.directory("child").await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"child","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    if query {
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"child","through":8,"tasks":[]}),
+        )
+        .await;
+    }
+    c.directory("child").await;
+    let initial = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+    assert!(initial.iter().all(|u| u["toolCallId"] != id), "{initial:?}");
+    c.event("main", changed("main", 17));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":17,
+        "turn":{"turnId":"new","sequence":15,"ended":false}}),
+    )
+    .await;
+    let mut current = vec![changed("main", 17)];
+    if matches!(outcome, AfterHandoff::Exit) {
+        current.insert(0, ended(16, false));
+    }
+    c.answer("session.history", page(17, json!(current))).await;
+    let mut batch = result(12, json!("detached"), false);
+    batch["data"]["results"][0]["result"]["structuredContent"] =
+        json!({"type":"running","taskId":"job"});
+    let first = lookup_page(&mut c, 17).await;
+    assert_eq!(first["params"]["after"], 9);
+    let events = json!([
+        command_call(),
+        started(11),
+        batch,
+        turn("turn", 13, Some("done")),
+        changed("child", 14),
+        turn("new", 15, None)
+    ]);
+    if matches!(outcome, AfterHandoff::Retry | AfterHandoff::ExitDuringRetry) {
+        let partial = &events.as_array().unwrap()[..3];
+        c.ok(
+            &first,
+            json!({"through":17,"nextAfter":12,"done":false,"events":partial}),
+        );
+        let rest = lookup_page(&mut c, 17).await;
+        c.reject(&rest, "storage_failed");
+    } else {
+        c.ok(&first, page(17, events.clone()));
+    }
+    if query {
+        c.answer(
+            "session.exec.pending",
+            json!({"branchId":"main","through":17,"tasks":[]}),
+        )
+        .await;
+    }
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    match outcome {
+        AfterHandoff::Exit => check_outcome(&updates, &id, &[ended(16, false)]),
+        AfterHandoff::NoQuery => {
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["toolCallId"] == id && u["status"] == "in_progress"),
+                "{updates:?}"
+            );
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["state"] == "running" && u["background"][0]["toolCallId"] == id),
+                "{updates:?}"
+            );
+        }
+        AfterHandoff::Empty | AfterHandoff::Retry | AfterHandoff::ExitDuringRetry => {
+            assert!(
+                updates.iter().all(|u| u["toolCallId"] != id
+                    && u["background"].as_array().is_none_or(Vec::is_empty)),
+                "{updates:?}"
+            );
+            if matches!(outcome, AfterHandoff::Retry | AfterHandoff::ExitDuringRetry) {
+                h.request(
+                    3,
+                    "session/resume",
+                    json!({"sessionId":"session","cwd":"/tmp"}),
+                )
+                .await;
+                c.answer("session.attach", json!({"sequence":17})).await;
+                c.directory("main").await;
+                let again = lookup_page(&mut c, 17).await;
+                assert_eq!(again["params"]["after"], 9);
+                if matches!(outcome, AfterHandoff::ExitDuringRetry) {
+                    c.event("main", ended(18, false));
+                    h.barrier(&mut c, 5).await;
+                }
+                c.ok(&again, page(17, events));
+                let retry = updates_until(&mut h, |u| u["state"] == "running").await;
+                if matches!(outcome, AfterHandoff::ExitDuringRetry) {
+                    check_outcome(&retry, &id, &[ended(18, false)]);
+                } else {
+                    assert_eq!(retry[0]["toolCallId"], id);
+                    assert_eq!(retry[0]["status"], "in_progress");
+                    assert_eq!(retry.last().unwrap()["background"][0]["toolCallId"], id);
+                }
+                assert!(h.answer(3).await["result"].is_object());
+            }
+        }
+    }
+    if !matches!(outcome, AfterHandoff::Exit | AfterHandoff::ExitDuringRetry) {
+        c.event("main", ended(18, false));
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        check_outcome(&updates, &id, &[ended(18, false)]);
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_matches_an_exit_in_the_new_turn() {
+    recover_handoff(AfterHandoff::Exit).await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_stays_running_without_a_pending_query() {
+    recover_handoff(AfterHandoff::NoQuery).await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_keeps_a_late_exit_after_an_empty_pending_query() {
+    recover_handoff(AfterHandoff::Empty).await;
+}
+
+#[tokio::test]
+async fn recovered_handoff_waits_for_a_complete_read_before_listing() {
+    recover_handoff(AfterHandoff::Retry).await;
+    recover_handoff(AfterHandoff::ExitDuringRetry).await;
+}
+
+async fn pending_card_before_held_turn(reconnect: bool) {
+    let (mut h, mut c) = if reconnect {
+        with_command_query().await
+    } else {
+        initialized_with(Daemon::CloseCommands).await
+    };
+    let branch = if reconnect {
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        "child"
+    } else {
+        h.request(
+            2,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        "main"
+    };
+    c.answer("session.attach", json!({"sequence":20})).await;
+    c.directory(branch).await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":branch,"through":20,"turn":{"turnId":"old","sequence":20,"ended":true}}),
+    )
+    .await;
+    c.answer("session.history", json!({"turnStart":15})).await;
+    c.answer(
+        "session.history",
+        page(20, json!([turn("old", 20, Some("done"))])),
+    )
+    .await;
+    c.answer("session.exec.pending", tasks(branch, 20)).await;
+    let verify = c.call("session.branches").await;
+    c.event(branch, turn("next", 21, None));
+    h.barrier(&mut c, 4).await;
+    c.ok(
+        &verify,
+        json!({"defaultBranchId":branch,"branches":[{"branchId":branch,"head":21,"state":"open"}]}),
+    );
+    let mut updates = updates_until(&mut h, |u| u["state"] == "running").await;
+    if !reconnect {
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 2, "{updates:?} {reply}");
+        assert!(reply["result"].is_object());
+        assert_eq!(updates.len(), 2, "{updates:?}");
+    }
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let id = json!([branch, "r", "c"]).to_string();
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["state"] == "running" && u["background"][0]["toolCallId"] == id),
+        "{updates:?}"
+    );
+    let mut cards = 0;
+    for u in &updates {
+        if u["toolCallId"] == id {
+            assert_eq!(u["status"], "in_progress");
+            cards += 1;
+        }
+        if let Some(list) = u["background"].as_array() {
+            assert_eq!(cards, 1, "{updates:?}");
+            assert_eq!(list[0]["toolCallId"], id, "{updates:?}");
+        }
+    }
+    assert_eq!(cards, 1, "{updates:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pending_card_precedes_held_state_on_first_attach() {
+    pending_card_before_held_turn(false).await;
+}
+
+#[tokio::test]
+async fn pending_card_precedes_held_state_on_reconnect() {
+    pending_card_before_held_turn(true).await;
+}
+
+#[tokio::test]
+async fn stale_attach_cursor_uses_the_directory_for_interrupted_calls() {
+    for attached in [json!({}), json!({"sequence":8})] {
+        let (mut h, mut c, id) = switch_with_old_page(false).await;
+        h.request(
+            4,
+            "session/resume",
+            json!({"sessionId":"session","cwd":"/tmp"}),
+        )
+        .await;
+        c.answer("session.attach", attached).await;
+        c.answer(
+            "session.branches",
+            json!({"defaultBranchId":"main","branches":[{"branchId":"main","head":18,"state":"open"}]}),
+        )
+        .await;
+        let read = lookup_page(&mut c, 18).await;
+        c.ok(&read, page(18, json!([result(11, json!("saved"), false)])));
+        let card = update(&mut h, "tool_call_update").await;
+        assert_eq!(card["toolCallId"], id);
+        assert_eq!(card["status"], "completed");
+        assert_eq!(card["content"][0]["content"]["text"], "saved");
+        assert!(h.answer(4).await["result"].is_object());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn owning_history_waits_for_main_after_a_buffered_end() {
+    for during_switch in [false, true] {
+        let (mut h, mut c) = open(false).await;
+        c.event("main", turn("turn", 9, None));
+        h.state("running").await;
+        let write = step(
+            10,
+            "tool-call",
+            json!({"calls":[{"id":"a","name":"write","input":{}}]}),
+        );
+        c.event("main", write.clone());
+        let id = update(&mut h, "tool_call_update").await["toolCallId"].clone();
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.answer("session.attach", json!({"sequence":12})).await;
+        c.directory("child").await;
+        let read = c.call("session.turn.get").await;
+        let end = turn("turn", 13, Some("done"));
+        if during_switch {
+            c.event("main", end.clone());
+        }
+        c.ok(&read, json!({"branchId":"child","through":8,"turn":null}));
+        c.answer("session.history", page(8, json!([]))).await;
+        c.directory("child").await;
+        let mut prior = updates_until(&mut h, |u| u["sessionUpdate"] == "notice").await;
+        if !during_switch {
+            c.event("main", end.clone());
+        }
+        prior.extend(drain_updates(&mut h, &mut c).await);
+        assert!(prior.iter().all(|u| u["toolCallId"] != id), "{prior:?}");
+        c.event("main", changed("main", 14));
+        c.answer(
+            "session.turn.get",
+            json!({"branchId":"main","through":14,
+                "turn":{"turnId":"turn","sequence":13,"ended":true}}),
+        )
+        .await;
+        c.answer("session.history", json!({"turnStart":9})).await;
+        let scan = lookup_page(&mut c, 14).await;
+        assert_eq!(scan["params"]["after"], 9);
+        assert!(
+            drain_updates(&mut h, &mut c)
+                .await
+                .iter()
+                .all(|u| u["toolCallId"] != id)
+        );
+        let mut saved = result(11, json!("saved"), false);
+        let hunks = "@@ -0,0 +1 @@\n+saved\n";
+        saved["data"]["results"][0]["result"]["structuredContent"] =
+            json!({"fileChange":{"path":"/remote/note","operation":"add","hunks":hunks}});
+        c.ok(
+            &scan,
+            page(
+                14,
+                json!([write, saved, changed("child", 12), end, changed("main", 14)]),
+            ),
+        );
+        c.directory("main").await;
+        let mut updates = updates_until(&mut h, |u| u["toolCallId"] == id).await;
+        updates.extend(drain_updates(&mut h, &mut c).await);
+        let mut cards = updates.iter().filter(|u| u["toolCallId"] == id);
+        let done = cards.next().unwrap();
+        assert_eq!(done["status"], "completed");
+        assert!(
+            done["content"][1]["patch"]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(hunks)
+        );
+        assert!(cards.next().is_none(), "{updates:?}");
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn owning_history_keeps_uninterrupted_off_branch_ends_immediate() {
+    let (mut h, mut c) = open(false).await;
+    let id = open_command(&mut h, &c).await;
+    c.event("main", changed("child", 11));
+    c.switched("child").await;
+    h.state("idle").await;
+    reload_warning(&mut h).await;
+    c.event("main", turn("turn", 12, Some("done")));
+    assert_eq!(
+        drain_updates(&mut h, &mut c).await,
+        [json!({
+            "sessionUpdate":"tool_call_update","toolCallId":id,"status":"cancelled"
+        })]
+    );
+    h.finish().await;
+}
+
+async fn refresh_compaction(after_replay: bool, outcome: Option<&str>) {
+    let (mut h, mut c) = open(false).await;
+    c.event("main", compacting(10));
+    let start = update(&mut h, "compaction_update").await;
+    h.state("running").await;
+    if after_replay {
+        let read = begin(&mut h, &mut c, 3).await;
+        c.event("main", changed("child", 11));
+        c.reject(&read, "fixture_error");
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 3, "{reply}");
+        assert!(reply["error"].is_object());
+    } else {
+        c.event("main", changed("child", 11));
+    }
+    let child = c.call("session.turn.get").await;
+    assert_eq!(child["params"]["branchId"], "child");
+    c.event(
+        "main",
+        json!({"sequence":12,"create_at":1,"id":"config",
+        "type":"context","name":"configured","data":{"provider_id":"test","model_id":"model"}}),
+    );
+    c.event("main", changed("main", 14));
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":14,"turn":null}),
+    )
+    .await;
+    let mut events = Vec::new();
+    if let Some(status) = outcome {
+        events.extend([compacting(10), compacted(13, 10, status)]);
+    }
+    events.push(changed("main", 14));
+    c.answer("session.history", page(14, json!(events))).await;
+    c.directory("main").await;
+    c.ok(&child, json!({"branchId":"child","through":0,"turn":null}));
+    c.directory("main").await;
+    let mut updates = updates_until(&mut h, |u| u["sessionUpdate"] == "compaction_update").await;
+    updates.extend(drain_updates(&mut h, &mut c).await);
+    let mut ends = updates
+        .iter()
+        .filter(|u| u["compactionId"] == start["compactionId"]);
+    let end = ends.next().unwrap();
+    assert_eq!(end["status"], outcome.unwrap_or("cancelled"), "{updates:?}");
+    if outcome == Some("failed") {
+        assert_eq!(end["error"], "compaction failed");
+    }
+    assert!(ends.next().is_none(), "{updates:?}");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn same_branch_refresh_prefers_a_recorded_compaction_outcome() {
+    for status in ["completed", "failed"] {
+        refresh_compaction(false, Some(status)).await;
+    }
+}
+
+#[tokio::test]
+async fn same_branch_refresh_cancels_a_missing_compaction() {
+    refresh_compaction(false, None).await;
+}
+
+#[tokio::test]
+async fn same_branch_refresh_after_failed_replay_uses_the_known_outcome() {
+    refresh_compaction(true, Some("completed")).await;
+}
+
+#[tokio::test]
+async fn same_branch_refresh_after_failed_replay_cancels_a_missing_compaction() {
+    refresh_compaction(true, None).await;
+}

@@ -1345,14 +1345,6 @@ impl Gateway {
             )
     }
 
-    fn update_v2(&self, id: &str, update: v2::SessionUpdate) -> Result<(), Error> {
-        self.outbox.notify(
-            &self.cx,
-            "session/update",
-            encode_native(v2::UpdateSessionNotification::new(id, update))?,
-        )
-    }
-
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
         let update = self.attach_update(id, update).await?;
         self.outbox.notify(
@@ -1683,21 +1675,26 @@ impl Gateway {
                         return reply.respond_with_error(Error::invalid_params());
                     }
                     let declared = self.declarations.model_capabilities;
-                    let active = if let Some(id) = args.session_id {
-                        let Some(Slot::Ready(session)) = self.sessions.get(id.0.as_ref()) else {
-                            return reply.respond_with_error(self.missing(id.to_string()));
-                        };
-                        Some((
-                            session.cwd.clone(),
-                            session.config.v2_options(),
-                            crate::lody::model_capabilities_v2(
-                                &session.config,
-                                session.agent_id.as_deref(),
-                                declared,
-                            ),
-                        ))
-                    } else {
-                        None
+                    let active = match args.session_id.as_ref() {
+                        Some(id) => match self.sessions.get(id.0.as_ref()) {
+                            Some(Slot::Ready(session)) => Some((
+                                session.cwd.clone(),
+                                session.config.v2_options(),
+                                crate::lody::model_capabilities_v2(
+                                    &session.config,
+                                    session.agent_id.as_deref(),
+                                    declared,
+                                ),
+                            )),
+                            None if rpc.supports("session.model.preview.session")
+                                && !self.resumes.contains_key(id.0.as_ref())
+                                && !self.closing.contains_key(id.0.as_ref()) =>
+                            {
+                                None
+                            }
+                            _ => return reply.respond_with_error(self.missing(id.to_string())),
+                        },
+                        None => None,
                     };
                     let admission = self.provider_route_admission.clone();
                     let agent = self.agent_id.clone();
@@ -1712,14 +1709,21 @@ impl Gateway {
                                 (options, meta)
                             } else {
                                 let _guard = admission.read().await;
-                                let (config, _) = Config::preview(
-                                    &rpc,
-                                    &cwd,
-                                    agent.as_deref(),
-                                    &managed,
-                                    Vec::new(),
-                                )
-                                .await?;
+                                let (config, agent) = if let Some(id) = args.session_id {
+                                    let (config, agent) =
+                                        Config::saved(&rpc, &cwd, id.0.as_ref()).await?;
+                                    (config, Some(agent))
+                                } else {
+                                    let (config, _) = Config::preview(
+                                        &rpc,
+                                        &cwd,
+                                        agent.as_deref(),
+                                        &managed,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    (config, agent)
+                                };
                                 let meta = crate::lody::model_capabilities_v2(
                                     &config,
                                     agent.as_deref(),
@@ -5038,7 +5042,7 @@ impl Gateway {
                     session.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                 }
                 if let Some(update) = session.disconnected_v2(session.removal.is_some()) {
-                    self.update_v2(&id, update)?;
+                    session.send_update(&self.cx, &self.outbox, &id, update)?;
                 }
             }
             session.stopping = false;
@@ -5046,7 +5050,7 @@ impl Gateway {
                 && session.removal.is_some()
                 && let Some(update) = session.reopen_v2()
             {
-                self.update_v2(&id, update)?;
+                session.send_update(&self.cx, &self.outbox, &id, update)?;
             }
             session.removal = None;
             session.configuring = false;
@@ -5920,6 +5924,7 @@ impl Gateway {
         if self.protocol == ProtocolVersion::V2 {
             if session.config_delivery != resume::ConfigDelivery::Live
                 || session.v2.switching.is_some()
+                || session.v2.switch_pending
             {
                 return Ok(());
             }
