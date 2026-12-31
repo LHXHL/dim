@@ -15,10 +15,6 @@ export type LoopOperationError =
   | { code: "reloading"; message: string }
   | { code: "commit"; message: string }
 
-export type ContextCompactData = {
-  focus?: string
-}
-
 export type LoopPhase = "idle" | "running" | "stopping"
 
 export type LoopSnapshot = {
@@ -5367,6 +5363,10 @@ export type ContextPrepareData = {
   prompt?: PromptReference
   recovery?: ProviderOutputBudgetFacts
   failure_chain?: FailureChain
+}
+
+export type ContextCompactData = {
+  focus?: string
 }
 
 export type CompactionTrigger = "threshold" | "provider_output_budget_exhausted" | "manual"

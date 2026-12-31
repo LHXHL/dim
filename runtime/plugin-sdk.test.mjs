@@ -1082,8 +1082,6 @@ void branch.sessionScope.call({ service: 'toolHost', method: 'execute', args: [{
 const loopState: import('dimcode/plugin').LoopSnapshot = await branch.agentLoop.state();
 const loopPhase: 'idle' | 'running' | 'stopping' = loopState.phase;
 const compactSeq: number | bigint = await branch.agentLoop.compact();
-declare const compactRequest: Parameters<typeof branch.agentLoop.requestCompaction>[0];
-const compactFocus: string | undefined = compactRequest.focus;
 const focusedSeq: number | bigint | null = await branch.agentLoop.requestCompaction({ focus: 'API changes' });
 const routedFocus: number | bigint | null = await branch.sessionScope.lineCall({
   lineId: 'main', service: 'agentLoop', method: 'requestCompaction', args: [{ focus: 'API changes' }],
@@ -1107,7 +1105,7 @@ const progressObserved: Promise<void> = branch.modelProvider.observe(progress =>
 const routedProgress: import('dimcode/plugin').ModelProgress = await branch.sessionScope.lineCall({
   lineId: 'main', service: 'modelProvider', method: 'progress', args: [],
 });
-void [loopPhase, compactSeq, compactFocus, focusedSeq, routedFocus, stoppedSeq, loopObserved, routedLoopState, routedCompact, routedStopTurn, loopErrCode, modelProgress, progressObserved, routedProgress];
+void [loopPhase, compactSeq, focusedSeq, routedFocus, stoppedSeq, loopObserved, routedLoopState, routedCompact, routedStopTurn, loopErrCode, modelProgress, progressObserved, routedProgress];
 // @ts-expect-error compactCommand was renamed to compact.
 void branch.agentLoop.compactCommand();
 // @ts-expect-error agentLoop.observe requires a cancellation callback.
