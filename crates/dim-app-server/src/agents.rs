@@ -56,7 +56,7 @@ use tokio_util::sync::CancellationToken;
 
 mod attention;
 mod configuration;
-pub(crate) use configuration::check_configuration;
+pub(crate) use configuration::{PreviewModel, check_configuration, configured_selection};
 mod fork;
 pub(crate) use fork::{
     cut_before_attachment_companion, in_field, interrupted_at, read_one, running_background_filter,
@@ -2195,12 +2195,10 @@ impl AgentIndex {
         self.acquire_checked(id, None).await
     }
 
-    pub(crate) async fn acquire_checked(
+    async fn require_owned_slot(
         &self,
         id: &str,
-        expected_cwd: Option<&std::path::Path>,
-    ) -> dim_agent_runtime::Result<SessionUse> {
-        let activity = Arc::new(self.hold_session_use().await?);
+    ) -> dim_agent_runtime::Result<(Arc<AgentHost>, Arc<SessionSlot>)> {
         if let Some(reason) = self.unavailable_session(id) {
             return Err(AgentError::Storage(reason));
         }
@@ -2214,6 +2212,15 @@ impl AgentIndex {
             }
             return Err(AgentError::Closed(id.into()));
         };
+        Ok((host, slot))
+    }
+    pub(crate) async fn acquire_checked(
+        &self,
+        id: &str,
+        expected_cwd: Option<&std::path::Path>,
+    ) -> dim_agent_runtime::Result<SessionUse> {
+        let activity = Arc::new(self.hold_session_use().await?);
+        let (host, slot) = self.require_owned_slot(id).await?;
         if self.stopping.is_cancelled() {
             return Err(AgentError::Reloading("process admission".into()));
         }
@@ -2562,7 +2569,10 @@ impl AgentIndex {
     }
 
     pub(crate) fn observe_thread_target(self: &Arc<Self>, id: &str) -> ThreadTargetGuard {
-        let slot = self.slot(id);
+        self.observe_slot(id, self.slot(id))
+    }
+
+    fn observe_slot(self: &Arc<Self>, id: &str, slot: Arc<SessionSlot>) -> ThreadTargetGuard {
         ThreadTargetGuard {
             index: self.clone(),
             id: id.to_owned(),

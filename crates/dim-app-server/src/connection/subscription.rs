@@ -981,16 +981,9 @@ impl Connection {
                 .get::<PromptSnapshot>()
                 .and_then(|snapshot| snapshot.configuration);
             let has_adopted_model = current.is_some();
-            let pre_adoption = current.map_or_else(
-                || session.config().model.clone(),
-                |model| dim_agent_types::ModelSelection {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
-                    capability_snapshot: model.capability_snapshot,
-                    config: model.config,
-                    metadata: model.metadata,
-                },
-            );
+            let pre_adoption = current
+                .map(crate::agents::configured_selection)
+                .unwrap_or_else(|| session.config().model.clone());
             if session.is_restored()
                 && pre_adoption
                     .metadata
@@ -1249,79 +1242,31 @@ impl Connection {
                 .ok()
                 .flatten()
                 .and_then(|snapshot| snapshot.configuration);
-            let compaction_window = match adopted
-                .as_ref()
-                .map(|configuration| &configuration.metadata)
-            {
-                Some(metadata) => metadata.as_ref(),
-                None => session.config().model.metadata.as_ref(),
-            }
-            .and_then(|metadata| metadata.startup.as_ref())
-            .map(|startup| {
-                (
-                    startup.auto_compact_window,
-                    startup.auto_compact_window_explicit,
-                )
-            });
-            let (model, mut model_preferences, mut capability_snapshot, catalog_provider_id) =
-                match adopted {
-                    Some(configuration) => (
-                        dim_agent_types::ModelId {
-                            provider_id: configuration.provider_id.clone(),
-                            model_id: configuration.model_id.clone(),
-                        },
-                        crate::provider::adopted_selection_preferences(
-                            configuration.config.as_ref(),
-                            configuration.metadata.as_ref(),
-                        ),
-                        configuration.capability_snapshot,
-                        crate::provider::scoped_routes::logical_provider(
-                            configuration.metadata.as_ref(),
-                        )
-                        .map(str::to_owned),
-                    ),
-                    None => (
-                        record_info.model.clone(),
-                        crate::provider::adopted_selection_preferences(
-                            session.config().model.config.as_ref(),
-                            session.config().model.metadata.as_ref(),
-                        ),
-                        session.config().model.capability_snapshot.clone(),
-                        crate::provider::scoped_routes::logical_provider(
-                            session.config().model.metadata.as_ref(),
-                        )
-                        .map(str::to_owned),
-                    ),
-                };
-            if capability_snapshot.is_none()
-                && let Some(selection) = catalog_model.as_ref().filter(|selection| {
-                    selection.provider_id == model.provider_id
-                        && selection.model_id == model.model_id
-                })
-            {
-                capability_snapshot = selection.capability_snapshot.clone();
-                if model_preferences.is_none() {
-                    model_preferences = crate::provider::adopted_selection_preferences(
-                        selection.config.as_ref(),
-                        selection.metadata.as_ref(),
-                    );
+            let mut view = match adopted {
+                Some(configuration) => ModelConfigurationView::from(configuration),
+                None => {
+                    let mut view = ModelConfigurationView::from(session.config().model.clone());
+                    view.model = record_info.model;
+                    view
                 }
+            };
+            if let Some(selection) = catalog_model {
+                view.fill_from_catalog(selection);
             }
             let record = SessionInfo {
                 attached_clients,
-                model,
+                model: view.model,
                 ..record_info
             };
             let reply = AttachResult {
                 session: record,
                 default_branch: record_default,
                 turn_id,
-                model_preferences,
-                capability_snapshot: capability_snapshot.map(Box::new),
-                catalog_provider_id,
-                auto_compact_window: compaction_window.and_then(|(window, _)| window),
-                auto_compact_window_explicit: compaction_window
-                    .is_some_and(|(_, explicit)| explicit),
+                model_preferences: view.model_preferences,
+                capability_snapshot: view.capability_snapshot,
+                catalog_provider_id: view.catalog_provider_id,
+                auto_compact_window: view.auto_compact_window,
+                auto_compact_window_explicit: view.auto_compact_window_explicit,
             };
             if self
                 .sender

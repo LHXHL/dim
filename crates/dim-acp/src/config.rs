@@ -448,6 +448,15 @@ impl Config {
         rpc.supports("provider.models.query") && rpc.supports("session.model.update")
     }
 
+    async fn preview_catalog(rpc: &Rpc) -> Result<Self, Error> {
+        let mut config = Self::default();
+        if Self::catalog_supported(rpc) {
+            config.catalog = true;
+            config.models = models(rpc).await?;
+        }
+        Ok(config)
+    }
+
     pub(crate) async fn preview(
         rpc: &Rpc,
         cwd: &str,
@@ -471,11 +480,7 @@ impl Config {
             #[serde(skip_serializing_if = "Option::is_none")]
             model: Option<&'a SelectedModel>,
         }
-        let mut config = Self::default();
-        if Self::catalog_supported(rpc) {
-            config.catalog = true;
-            config.models = models(rpc).await?;
-        }
+        let mut config = Self::preview_catalog(rpc).await?;
         let requested = options
             .iter()
             .find(|o| o.config_id.0.as_ref() == "model")
@@ -529,6 +534,48 @@ impl Config {
             }
         }
         Ok((config, initial))
+    }
+
+    pub(crate) async fn saved(
+        rpc: &Rpc,
+        cwd: &str,
+        session_id: &str,
+    ) -> Result<(Self, String), Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request<'a> {
+            cwd: &'a str,
+            session_id: &'a str,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Saved {
+            agent_id: String,
+            #[serde(flatten)]
+            selection: dim_client::wire::AdoptedModel,
+            permission_policy: PermissionPolicy,
+        }
+        let args = crate::gateway::encode_native(Request { cwd, session_id })?;
+        let saved: Saved = rpc
+            .typed("session.model.preview", args)
+            .await
+            .map_err(|error| {
+                match error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["nativeAppError"].as_str())
+                {
+                    Some("session_closed") => {
+                        v2::Error::session_not_found(session_id.to_owned()).into()
+                    }
+                    Some("session_invalid_input") => Error::invalid_params(),
+                    _ => error,
+                }
+            })?;
+        let mut config = Self::preview_catalog(rpc).await?;
+        config.model = Some(saved.selection.into());
+        config.preset = Self::mode_supported(rpc).then_some(saved.permission_policy.preset);
+        Ok((config, saved.agent_id))
     }
 
     pub(crate) async fn recover_model(
