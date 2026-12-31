@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "resume/display.rs"]
 mod display;
+#[path = "resume/output_order.rs"]
+mod output_order;
 #[path = "resume/questions.rs"]
 mod questions;
 #[path = "resume/subagents.rs"]

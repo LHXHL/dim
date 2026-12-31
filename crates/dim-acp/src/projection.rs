@@ -20,31 +20,13 @@ const CREATED_DIFF: &str = "--- /dev/null\n";
 struct TextCursor {
     committed: u64,
     emitted: u64,
-    pending: Option<(u64, String)>,
 }
 
 impl TextCursor {
     fn committed(&mut self, text: &str) -> String {
         let start = self.committed;
         self.committed += text.chars().count() as u64;
-        let mut output = self.append(start, text);
-        if let Some((start, text)) = self.pending.take() {
-            if start <= self.emitted {
-                output.push_str(&self.append(start, &text));
-            } else {
-                self.pending = Some((start, text));
-            }
-        }
-        output
-    }
-
-    fn progress(&mut self, start: u64, text: String) -> String {
-        if start > self.emitted {
-            self.pending = Some((start, text));
-            String::new()
-        } else {
-            self.append(start, &text)
-        }
+        self.append(start, text)
     }
 
     fn append(&mut self, start: u64, text: &str) -> String {
@@ -58,8 +40,22 @@ impl TextCursor {
     }
 }
 
+pub(crate) struct StreamedText {
+    request: String,
+    cursor: TextCursor,
+}
+
+struct TextPreview {
+    request: String,
+    start: u64,
+    text: String,
+    after_thinking: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Projection {
+    tracked_request: Option<String>,
+    preview: Option<TextPreview>,
     pub(crate) through: u64,
     pub(crate) branch: String,
     pub(crate) cwd: PathBuf,
@@ -663,6 +659,8 @@ impl Projection {
     }
 
     pub(crate) fn enter_branch(&mut self, branch: impl Into<String>) {
+        self.discard_preview();
+        self.tracked_request = None;
         self.branch = branch.into();
         self.turn = None;
         self.compactions.clear();
@@ -673,6 +671,8 @@ impl Projection {
         events: &[Event],
         turn: Option<&dim_client::wire::TurnBoundary>,
     ) {
+        self.discard_preview();
+        self.tracked_request = None;
         self.texts.clear();
         self.thoughts.clear();
         self.turn = turn
@@ -685,13 +685,14 @@ impl Projection {
     }
 
     pub(crate) fn active_output(&mut self, output: &dim_agent_types::ActiveOutput) {
+        self.tracked_request = Some(output.request_id.clone());
         for (cursors, count) in [
             (&mut self.texts, output.text_characters),
             (&mut self.thoughts, output.thinking_characters),
         ] {
             let cursor = cursors.entry(output.request_id.clone()).or_default();
             cursor.committed = count;
-            cursor.emitted = count;
+            cursor.emitted = cursor.emitted.max(count);
         }
     }
 
@@ -1142,10 +1143,10 @@ impl Projection {
                 }
             }
             EventContent::TurnEnd(_) => self.turn = None,
-            EventContent::ModelEnd(data) => {
-                self.close_output(data.request_id.clone());
-            }
             _ => {}
+        }
+        if let Some((id, text)) = self.advance_preview(&event.content) {
+            messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
         self.through = event.sequence;
         messages.updates
@@ -1159,6 +1160,18 @@ impl Projection {
         };
         cursors.entry(id.to_owned()).or_default().committed(delta)
     }
+
+    pub(crate) fn take_streamed_text(&mut self) -> Option<StreamedText> {
+        let request = self.tracked_request.take()?;
+        let cursor = self.texts.remove(&request)?;
+        (cursor.emitted > cursor.committed && !self.output_closed(&request))
+            .then_some(StreamedText { request, cursor })
+    }
+
+    pub(crate) fn restore_streamed_text(&mut self, text: StreamedText) {
+        self.texts.insert(text.request, text.cursor);
+    }
+
     pub(crate) fn replayed_text(&mut self, id: &str, thought: bool, characters: u64) {
         let cursors = if thought {
             &mut self.thoughts
@@ -1189,24 +1202,94 @@ impl Projection {
     pub(crate) fn output_closed(&self, id: &str) -> bool {
         self.closed_requests.contains(id)
     }
-    pub(crate) fn close_output(&mut self, id: String) {
-        self.closed_requests.insert(id);
+    pub(crate) fn discard_preview(&mut self) {
+        self.preview = None;
     }
-    pub(crate) fn progress_text(&mut self, progress: Progress) -> Option<(String, String)> {
+
+    pub(crate) fn advance_preview(&mut self, event: &EventContent) -> Option<(String, String)> {
+        match event {
+            EventContent::ModelStart(data) => {
+                self.tracked_request = Some(data.request_id.clone());
+            }
+            EventContent::ModelEnd(data) => {
+                self.closed_requests.insert(data.request_id.clone());
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.request == data.request_id)
+                {
+                    self.discard_preview();
+                }
+            }
+            EventContent::StopInterrupt | EventContent::TurnEnd(_) => self.discard_preview(),
+            EventContent::Text(data) | EventContent::Thinking(data)
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.request == data.request_id) =>
+            {
+                return self.ready_text();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn ready_text(&mut self) -> Option<(String, String)> {
+        let preview = self.preview.as_ref()?;
+        let received = self
+            .thoughts
+            .get(&preview.request)
+            .map_or(0, |cursor| cursor.committed);
+        let text = self.texts.entry(preview.request.clone()).or_default();
+        if preview.after_thinking > received || preview.start > text.emitted {
+            return None;
+        }
+        let preview = self.preview.take()?;
+        Some((preview.request, text.append(preview.start, &preview.text)))
+    }
+
+    pub(crate) fn progress_text(
+        &mut self,
+        progress: Progress,
+        agent: Option<&str>,
+    ) -> Option<(String, String)> {
+        if progress.text.is_empty() || progress.retry.is_some() {
+            self.discard_preview();
+            return None;
+        }
         let id = progress.request_id?;
         if self.closed_requests.contains(&id) {
             return None;
         }
-        let text = self
-            .texts
-            .entry(id.clone())
-            .or_default()
-            .progress(progress.text_offset, progress.text);
-        Some((id, text))
+        let after_thinking = if self.tracked_request.as_ref() == Some(&id)
+            && !agent.is_some_and(|id| id.starts_with("external:"))
+        {
+            match (progress.thinking_base_length, progress.thinking_delta) {
+                (Some(base), Some(delta)) => base.saturating_add(delta.chars().count() as u64),
+                _ => progress
+                    .thinking_offset
+                    .saturating_add(progress.thinking.chars().count() as u64),
+            }
+        } else {
+            0
+        };
+        self.preview = Some(TextPreview {
+            request: id,
+            start: progress.text_offset,
+            text: progress.text,
+            after_thinking,
+        });
+        self.ready_text()
     }
-    pub(crate) fn progress(&mut self, progress: Progress) -> Vec<acp::SessionUpdate> {
+
+    pub(crate) fn progress(
+        &mut self,
+        progress: Progress,
+        agent: Option<&str>,
+    ) -> Vec<acp::SessionUpdate> {
         let mut messages = Messages::new(self.turn.clone());
-        if let Some((id, text)) = self.progress_text(progress) {
+        if let Some((id, text)) = self.progress_text(progress, agent) {
             messages.chunk(acp::SessionUpdate::AgentMessageChunk, &id, text);
         }
         messages.updates
@@ -1416,7 +1499,7 @@ mod tests {
                 .collect()
         }
         let mut projection = Projection::new("main", "", false);
-        let failed = projection.progress(progress("request", &"f".repeat(10)));
+        let failed = projection.progress(progress("request", &"f".repeat(10)), None);
         assert!(
             thoughts(&failed).is_empty(),
             "an uncommitted attempt's thought is not sent: {failed:?}"
@@ -1436,10 +1519,10 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            thoughts(&projection.progress(delta)).is_empty(),
+            thoughts(&projection.progress(delta, None)).is_empty(),
             "an uncommitted thinking delta is not sent"
         );
-        let cleared = projection.progress(progress("request", ""));
+        let cleared = projection.progress(progress("request", ""), None);
         assert!(cleared.is_empty(), "the cleared snapshot is not forwarded");
         let committed = projection.event(&event(json!({
             "id": "thinking-1",

@@ -743,7 +743,9 @@ impl Session {
         updates
     }
     pub(in crate::gateway) fn progress_v2(&mut self, progress: Progress) -> Option<Update> {
-        let (id, delta) = self.projection.progress_text(progress)?;
+        let (id, delta) = self
+            .projection
+            .progress_text(progress, self.agent_id.as_deref())?;
         chunk(
             id,
             delta,
@@ -954,8 +956,10 @@ impl Session {
                 true,
                 turn_ids.then_some(d.turn_id.as_str()),
             )),
-            EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             _ => {}
+        }
+        if let Some((id, delta)) = projection.advance_preview(&event.content) {
+            updates.extend(chunk(id, delta, false, turn.filter(|_| turn_ids)));
         }
         updates
     }

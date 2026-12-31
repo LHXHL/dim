@@ -1,5 +1,6 @@
 mod compact_order;
 mod fork;
+mod output_order;
 mod stops;
 use super::*;
 use dim_agent_capabilities::host::{HostError, ModelConnection, ModelStream};

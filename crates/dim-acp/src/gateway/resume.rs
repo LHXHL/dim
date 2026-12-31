@@ -160,6 +160,9 @@ impl Pending {
                 | EventContent::InputDeleted(_)
                 | EventContent::Text(_)
                 | EventContent::Thinking(_)
+                | EventContent::ModelStart(_)
+                | EventContent::StopInterrupt
+                | EventContent::TurnEnd(_)
                 | EventContent::ModelEnd(_)
         ) {
             self.held.output.push_back(Output::Content(

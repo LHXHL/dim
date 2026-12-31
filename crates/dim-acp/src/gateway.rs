@@ -8,7 +8,7 @@ use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
     goal::{self, Cancel, CancelScope},
     lody::{ActionName, GoalControl},
-    projection::Projection,
+    projection::{Projection, StreamedText},
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
@@ -306,6 +306,17 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    fn continues(&self, previous: &Session) -> bool {
+        previous.projection.branch == self.branch
+            && previous
+                .chain
+                .as_ref()
+                .is_some_and(|loaded| loaded.0.chain == self.chain)
+            && self
+                .child_low
+                .is_none_or(|low| low <= previous.projection.through + 1)
+    }
+
     fn cursor_through(&self) -> u64 {
         self.chain.offset(self.chain.current()) + self.through
     }
@@ -316,16 +327,7 @@ fn delivered(previous: Option<&Session>, prepared: &Prepared, replay: bool) -> O
         return prepared.before;
     }
     let current = prepared.chain.current();
-    if let Some(previous) = previous.filter(|previous| {
-        previous.projection.branch == prepared.branch
-            && previous
-                .chain
-                .as_ref()
-                .is_some_and(|loaded| loaded.0.chain == prepared.chain)
-    }) && prepared
-        .child_low
-        .is_none_or(|low| low <= previous.projection.through + 1)
-    {
+    if let Some(previous) = previous.filter(|previous| prepared.continues(previous)) {
         return previous.before;
     }
     prepared.chain.encode(current, prepared.child_low)
@@ -3830,7 +3832,7 @@ impl Gateway {
                             }
                         }
                         if resume {
-                            self.catch_up(&id, segments.pop().unwrap()).await?;
+                            self.catch_up(&id, segments.pop().unwrap(), None).await?;
                         }
                         if gap && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.projection.turn = current_turn;
@@ -4392,6 +4394,11 @@ impl Gateway {
                         self.next_preparation += 1;
                         session.goal = goal::State::new(self.next_preparation);
                         session.grantable = prepared.grantable;
+                        let streamed = if prepared.continues(session) {
+                            session.projection.take_streamed_text()
+                        } else {
+                            None
+                        };
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -4505,7 +4512,7 @@ impl Gateway {
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                             }
                         }
-                        self.catch_up(&id, child).await?;
+                        self.catch_up(&id, child, streamed).await?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
@@ -4927,6 +4934,11 @@ impl Gateway {
             }
             "session.model.progress" => {
                 let progress: Progress = decode_native(params)?;
+                #[cfg(feature = "testing")]
+                if !progress.text.is_empty() {
+                    crate::lookup_gate::pause(&format!("text-progress:{}", progress.session_id))
+                        .await;
+                }
                 let id = progress.session_id.clone();
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                     if progress.branch_id != session.projection.branch {
@@ -4947,7 +4959,9 @@ impl Gateway {
                         }
                         return Ok(());
                     }
-                    let updates = session.projection.progress(progress);
+                    let updates = session
+                        .projection
+                        .progress(progress, session.agent_id.as_deref());
                     for update in updates {
                         self.update(&id, update).await?;
                     }
@@ -5198,6 +5212,7 @@ impl Gateway {
                     previous
                 }
             };
+            session.projection.discard_preview();
             if let Some(prompt) = &mut session.prompt {
                 prompt.cancel_uncertain |= prompt.cancelling;
                 prompt.cancelling = false;
@@ -5463,7 +5478,12 @@ impl Gateway {
         }
     }
 
-    async fn catch_up(&mut self, id: &str, child: SegmentHistory) -> Result<(), Error> {
+    async fn catch_up(
+        &mut self,
+        id: &str,
+        child: SegmentHistory,
+        streamed: Option<StreamedText>,
+    ) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
             unreachable!()
         };
@@ -5477,6 +5497,9 @@ impl Gateway {
             } else {
                 s.projection.track_input(&event);
             }
+        }
+        if let Some(text) = streamed {
+            s.projection.restore_streamed_text(text);
         }
         for event in events {
             if recovering {

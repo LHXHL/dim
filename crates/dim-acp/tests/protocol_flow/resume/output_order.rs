@@ -1,0 +1,334 @@
+use super::*;
+
+async fn session(v2: bool, agent: Option<&str>) -> (Harness, Controls) {
+    let (mut h, mut c) = if v2 {
+        initialized().await
+    } else {
+        let (mut h, c) = start(Daemon::Script).await;
+        h.initialize(1, json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+        (h, c)
+    };
+    let params = if v2 {
+        json!({"cwd":"/tmp"})
+    } else {
+        json!({"cwd":"/tmp","mcpServers":[]})
+    };
+    h.request(2, "session/new", params).await;
+    c.answer("session.create", json!({"sessionId":"session"}))
+        .await;
+    c.answer("session.attach", json!({"sequence":8,"agentId":agent}))
+        .await;
+    if v2 {
+        c.directory("main").await;
+        let read = c.call("session.history").await;
+        c.ok(&read, page(8, json!([])));
+        if read["params"]["after"].is_null() {
+            c.answer(
+                "session.turn.get",
+                json!({"branchId":"main","through":8,"turn":null,"output":null}),
+            )
+            .await;
+        }
+    } else {
+        v1_attach(&mut c, 8, false, &[]).await;
+    }
+    assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    (h, c)
+}
+
+fn start_request(c: &Controls) -> [Value; 2] {
+    let mut start = model_start("t", 10);
+    start["data"]["request_id"] = json!("r");
+    let events = [turn("t", 9, None), start];
+    for event in &events {
+        c.event("main", event.clone());
+    }
+    events
+}
+
+fn progress(
+    c: &Controls,
+    text: &str,
+    offset: usize,
+    thinking: &str,
+    published: usize,
+    extra: Value,
+) {
+    let mut params = json!({
+        "sessionId":"session","branchId":"main","requestId":"r",
+        "text":text,"textOffset":offset,"thinking":thinking,"thinkingOffset":published
+    });
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    c.frames
+        .send(json!({"jsonrpc":"2.0","method":"session.model.progress","params":params}))
+        .unwrap();
+}
+
+async fn chunks(h: &mut Harness, c: &Controls, revision: u64) -> Vec<(bool, char)> {
+    let title = format!("marker-{revision}");
+    if revision != 0 {
+        c.frames
+            .send(json!({"jsonrpc":"2.0","method":"session.notice","params":{
+                "sessionId":"session","source":"SessionStore","kind":"title",
+                "data":{"titleRevision":revision,"title":title}
+            }}))
+            .unwrap();
+    }
+    let mut output = Vec::new();
+    loop {
+        let frame = h.frame().await;
+        let u = &frame["params"]["update"];
+        let thinking = match u["sessionUpdate"].as_str() {
+            Some("state_update") if revision == 0 && u["state"] == "idle" => return output,
+            Some("session_info_update") if u["title"] == title => return output,
+            Some("agent_thought_chunk") => true,
+            Some("agent_message_chunk") => false,
+            _ => continue,
+        };
+        output.extend(
+            u["content"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .map(|ch| (thinking, ch)),
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_latest_preview_follows_received_thinking_across_offsets_and_deltas() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        start_request(&c);
+        progress(&c, "a", 0, "", 0, json!({}));
+        assert_eq!(chunks(&mut h, &c, 1).await, [(false, 'a')]);
+        progress(&c, "ab", 0, "思", 0, json!({}));
+        progress(
+            &c,
+            "abc",
+            0,
+            "",
+            1,
+            json!({"thinkingBaseLength":2,"thinkingDelta":"🌳"}),
+        );
+        c.event("main", delta(11, "text", "a"));
+        c.event("main", delta(12, "thinking", "思考"));
+        assert_eq!(chunks(&mut h, &c, 2).await, [(true, '思'), (true, '考')]);
+        c.event("main", delta(13, "thinking", "🌳"));
+        assert_eq!(
+            chunks(&mut h, &c, 3).await,
+            [(true, '🌳'), (false, 'b'), (false, 'c')]
+        );
+        progress(&c, "d", 3, "", 4, json!({}));
+        c.event("main", delta(14, "text", "bc"));
+        c.event("main", delta(15, "thinking", "🌙"));
+        assert_eq!(chunks(&mut h, &c, 4).await, [(true, '🌙'), (false, 'd')]);
+        c.event("main", delta(16, "text", "d"));
+        assert!(chunks(&mut h, &c, 5).await.is_empty());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn external_sessions_keep_streaming_before_the_final_batch() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, Some("external:fixture")).await;
+        start_request(&c);
+        progress(&c, "a", 0, "b", 0, json!({}));
+        assert_eq!(chunks(&mut h, &c, 1).await, [(false, 'a')]);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_preview_cannot_escape_when_thinking_arrives() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        start_request(&c);
+        progress(&c, "a", 0, "b", 0, json!({}));
+        c.event("main", interrupt(11));
+        c.event("main", delta(12, "thinking", "b"));
+        assert_eq!(chunks(&mut h, &c, 1).await, [(true, 'b')]);
+        c.event("main", delta(13, "text", "a"));
+        c.event("main", turn("t", 14, Some("cancelled")));
+        assert_eq!(chunks(&mut h, &c, 2).await, [(false, 'a')]);
+        h.finish().await;
+    }
+}
+
+fn stored_order(events: &[Value]) -> Vec<(bool, char)> {
+    events
+        .iter()
+        .flat_map(|event| {
+            let thought = event["name"] == "thinking";
+            event["data"]["delta"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .map(move |ch| (thought, ch))
+        })
+        .collect()
+}
+
+async fn reconnect_v1(c: &mut Controls, window: &[Value], texts: usize, thoughts: usize) {
+    let head = window.last().unwrap()["sequence"].as_u64().unwrap();
+    c.frames.send(json!("fixture")).unwrap();
+    c.answer("session.attach", json!({"sequence":head})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.history",
+        json!({"events":window,"through":head,"nextBefore":window[0]["sequence"],
+            "nextAfter":head,"done":window[0]["sequence"]==9}),
+    )
+    .await;
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"main","through":head,
+            "turn":{"turnId":"t","sequence":9,"ended":false},
+            "output":{"requestId":"r","textCharacters":texts,"thinkingCharacters":thoughts}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn v1_reconnect_keeps_the_suffix_when_prior_text_is_outside_the_window() {
+    let (mut h, mut c) = session(false, None).await;
+    start_request(&c);
+    c.event("main", delta(11, "text", "a"));
+    progress(&c, "bc", 1, "", 0, json!({}));
+    assert_eq!(
+        chunks(&mut h, &c, 1).await,
+        [(false, 'a'), (false, 'b'), (false, 'c')]
+    );
+    reconnect_v1(&mut c, &[delta(12, "text", "bcd")], 4, 0).await;
+    assert_eq!(chunks(&mut h, &c, 2).await, [(false, 'd')]);
+    progress(&c, "e", 4, "f", 0, json!({}));
+    c.event("main", delta(13, "thinking", "f"));
+    assert_eq!(chunks(&mut h, &c, 3).await, [(true, 'f'), (false, 'e')]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn seeded_text_and_thinking_schedules_match_stored_order() {
+    for v2 in [false, true] {
+        for seed in 0..16_u32 {
+            let mut state = seed;
+            let mut pick = |n| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 16) as usize % n
+            };
+            let (mut h, mut c) = session(v2, None).await;
+            let mut stored = start_request(&c).to_vec();
+            if seed & 1 != 0 {
+                progress(&c, "discard", 0, "x", 0, json!({}));
+                progress(
+                    &c,
+                    "",
+                    0,
+                    "",
+                    0,
+                    json!({"retry":{
+                        "attempt":2,"maxAttempts":3,"retryAtMs":1,"kind":"server_error"
+                    }}),
+                );
+            }
+            let cancel = seed & 2 != 0;
+            let disconnect = seed & 4 != 0;
+            let mut sent = stored.len();
+            let mut published = sent;
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let mut actual = Vec::new();
+            let parts = if cancel { 3 + pick(4) } else { 8 };
+            let gap = 1 + pick(parts - 1);
+            for i in 0..parts {
+                let thought = (i + seed as usize / 8) % 2 == 1;
+                let ch = char::from_u32(0x4e00 + i as u32).unwrap().to_string();
+                let name = if thought {
+                    thinking.push_str(&ch);
+                    "thinking"
+                } else {
+                    text.push_str(&ch);
+                    "text"
+                };
+                stored.push(delta(11 + i as u64, name, &ch));
+                published += pick(stored.len() - published);
+                if pick(4) != 0 {
+                    let offset = stored[..published]
+                        .iter()
+                        .filter(|e| e["name"] == "text")
+                        .count();
+                    let thoughts = published - 2 - offset;
+                    progress(
+                        &c,
+                        &text.chars().skip(offset).collect::<String>(),
+                        offset,
+                        &thinking.chars().skip(thoughts).collect::<String>(),
+                        thoughts,
+                        json!({}),
+                    );
+                }
+                let end = sent + pick(stored.len() - sent + 1);
+                for event in &stored[sent..end] {
+                    c.event("main", event.clone());
+                }
+                sent = end;
+                published = published.max(sent);
+                if disconnect && i == gap {
+                    actual.extend(chunks(&mut h, &c, 1).await);
+                    let head = 11 + i as u64;
+                    if v2 {
+                        let read = reconnect_read(&mut c, "fixture", head).await;
+                        c.ok(&read, page(head, json!(&stored[sent..])));
+                    } else {
+                        reconnect_v1(
+                            &mut c,
+                            &stored,
+                            text.chars().count(),
+                            thinking.chars().count(),
+                        )
+                        .await;
+                    }
+                    sent = stored.len();
+                    published = sent;
+                }
+            }
+            for event in &stored[sent..] {
+                c.event("main", event.clone());
+            }
+            c.event(
+                "main",
+                turn("t", 25, Some(if cancel { "cancelled" } else { "done" })),
+            );
+            actual.extend(chunks(&mut h, &c, if v2 { 0 } else { 2 }).await);
+            assert_eq!(actual, stored_order(&stored), "v2={v2} seed={seed}");
+            h.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_request_history_does_not_block_text_and_closed_requests_ignore_previews() {
+    for v2 in [false, true] {
+        let (mut h, c) = session(v2, None).await;
+        c.event("main", turn("t", 9, None));
+        progress(&c, "x", 0, "", 12, json!({}));
+        assert_eq!(chunks(&mut h, &c, 1).await, [(false, 'x')]);
+        c.event("main", delta(10, "text", "x"));
+        c.event(
+            "main",
+            json!({
+                "id":"end","sequence":11,"create_at":1,"type":"step","name":"model-output-end",
+                "data":{"turn_id":"t","request_id":"r","status":"completed",
+                    "finish_reason":"end_turn"}
+            }),
+        );
+        progress(&c, "xy", 0, "", 12, json!({}));
+        assert!(chunks(&mut h, &c, 2).await.is_empty());
+        h.finish().await;
+    }
+}
