@@ -364,6 +364,13 @@ fn real_daemon_profile_conflicts_preserve_the_running_daemon_and_endpoint() {
     }
 }
 
+fn is_user_prompt(message: &Value) -> bool {
+    message["role"] == "user"
+        && !message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<dim-state ") && text.ends_with("</dim-state>"))
+}
+
 #[test]
 #[ignore = "requires DIM_TEST_APP_SERVER pointing to the built production App Server"]
 fn configured_api_key_model_uses_production_tools_and_restores_the_same_session() {
@@ -433,13 +440,7 @@ fn configured_api_key_model_uses_production_tools_and_restores_the_same_session(
                     .as_array()
                     .unwrap()
                     .iter()
-                    .rev()
-                    .find(|message| {
-                        message["role"] == "user"
-                            && !message["content"].as_str().is_some_and(|text| {
-                                text.starts_with("<dim-state ") && text.ends_with("</dim-state>")
-                            })
-                    })
+                    .rfind(|message| is_user_prompt(message))
                     .unwrap()
             };
             if phase == 2 {
