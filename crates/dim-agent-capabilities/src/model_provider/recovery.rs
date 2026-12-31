@@ -132,6 +132,9 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 uuid::Uuid::new_v4().as_bytes()[0],
             );
             let delay = match action {
+                FailureAction::Stop if rejection != CredentialRejection::Unrelated => {
+                    break result.map_err(|error| state.preparation_error(error));
+                }
                 FailureAction::Stop => break result,
                 FailureAction::SettleCredentials => {
                     check_cancel(cancel)?;
@@ -143,9 +146,14 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     if let Err(error) = settled {
                         break Err(state.preparation_error(error));
                     }
-                    break result;
+                    break result.map_err(|error| state.preparation_error(error));
                 }
                 FailureAction::Retry(delay) => {
+                    if matches!(failure, Some((ModelFailureKind::MalformedResponse, _)))
+                        && request.metadata.as_ref().is_some_and(|meta| meta.handover)
+                    {
+                        break result;
+                    }
                     state.retrying();
                     delay
                 }

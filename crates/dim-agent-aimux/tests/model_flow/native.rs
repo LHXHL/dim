@@ -7114,11 +7114,62 @@ impl ResolveModelConnection for HandoverConnection {
     }
 }
 
+fn handover_input(mut request: ModelRequest) -> CompactionInput {
+    use dim_agent_capabilities::{context::model::window_facts, history::HistoryEntry};
+
+    let history = request
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(i, message)| HistoryEntry {
+            operator: message.role == Role::User,
+            web_search: None,
+            id: i.to_string(),
+            input_id: None,
+            message: message.clone(),
+            tool_context: message.role == Role::ToolResult,
+            baseline: Arc::from([]),
+            event_id: i.to_string(),
+            position: TimelinePosition {
+                branch_id: "main".into(),
+                sequence: i as u64 + 1,
+            },
+        })
+        .collect::<Vec<_>>();
+    request
+        .messages
+        .push(Arc::new(Message::text(Role::User, "temporary append")));
+    let request = Arc::new(request);
+    CompactionInput {
+        handover: Some((request.clone(), request.messages.len() - 1)),
+        replacement_limit: 4000.,
+        cuts: vec![CompactionCut {
+            retain_from: "end".into(),
+            entry: history.len(),
+            within_limit: true,
+        }],
+        history,
+        checkpoint: None,
+        model: window_facts(128000, 4096., &request),
+        request,
+        retain_limit: None,
+        trigger: CompactionTrigger::Manual,
+        estimated_input_tokens: 0.,
+        baseline_source: BaselineSource::FullEstimate,
+        baseline_prompt_tokens: None,
+        delta_tokens: None,
+        provider_budget: None,
+        prior: None,
+        tool_effects: vec![],
+        summary_prompt: Default::default(),
+        replan_chunk_tokens: Default::default(),
+    }
+}
+
 #[tokio::test]
-async fn handover_preserves_the_wire_prefix() {
+async fn handover_matches_the_wire_prefix_for_the_same_history_and_settings() {
     use ModelProtocol::*;
-    use dim_agent_capabilities::context::{model::window_facts, summary_strategy::SummaryStrategy};
-    use dim_agent_capabilities::history::HistoryEntry;
+    use dim_agent_capabilities::context::summary_strategy::SummaryStrategy;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let root = rutis::Ctx::root().unwrap();
     root.plugin(AimuxPlugin::default()).await.unwrap();
@@ -7197,25 +7248,6 @@ async fn handover_preserves_the_wire_prefix() {
                 }),
                 ..Default::default()
             });
-            let history = request
-                .messages
-                .iter()
-                .enumerate()
-                .map(|(i, message)| HistoryEntry {
-                    operator: message.role == Role::User,
-                    web_search: None,
-                    id: i.to_string(),
-                    input_id: None,
-                    message: message.clone(),
-                    tool_context: message.role == Role::ToolResult,
-                    baseline: Arc::from([]),
-                    event_id: i.to_string(),
-                    position: TimelinePosition {
-                        branch_id: "main".into(),
-                        sequence: i as u64 + 1,
-                    },
-                })
-                .collect::<Vec<_>>();
             let sent = server.received_requests().await.unwrap().len();
             if let Ok(mut stream) = host
                 .0
@@ -7235,34 +7267,7 @@ async fn handover_preserves_the_wire_prefix() {
                 )))),
                 Default::default(),
             );
-            request
-                .messages
-                .push(Arc::new(Message::text(Role::User, "temporary append")));
-            let request = Arc::new(request);
-            let input = CompactionInput {
-                handover: Some((request.clone(), request.messages.len() - 1)),
-                replacement_limit: 4000.,
-                cuts: vec![CompactionCut {
-                    retain_from: "end".into(),
-                    entry: history.len(),
-                    within_limit: true,
-                }],
-                history,
-                checkpoint: None,
-                model: window_facts(128000, 4096., &request),
-                request,
-                retain_limit: None,
-                trigger: CompactionTrigger::Manual,
-                estimated_input_tokens: 0.,
-                baseline_source: BaselineSource::FullEstimate,
-                baseline_prompt_tokens: None,
-                delta_tokens: None,
-                provider_budget: None,
-                prior: None,
-                tool_effects: vec![],
-                summary_prompt: Default::default(),
-                replan_chunk_tokens: Default::default(),
-            };
+            let input = handover_input(request);
             let result = strategy
                 .compact(input, CancellationToken::new())
                 .await
@@ -7324,5 +7329,80 @@ async fn handover_preserves_the_wire_prefix() {
             assert_eq!(summary, original, "{protocol:?} {model} {tail:?}");
         }
     }
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_requests_text_immediately_after_a_thinking_only_stop() {
+    use dim_agent_capabilities::context::summary_strategy::SummaryStrategy;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let server = MockServer::start().await;
+    let response = |delta| {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(
+                frame(delta, Value::Null) + &frame(json!({}), json!("stop")) + "data: [DONE]\n\n",
+            )
+    };
+    Mock::given(method("POST"))
+        .and(|request: &wiremock::Request| {
+            requested_text(&request.body_json().unwrap()).contains("summary text only")
+        })
+        .respond_with(response(json!({"content": "Done."})))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(response(
+            json!({"reasoning_content":"thinking", "content":""}),
+        ))
+        .mount(&server)
+        .await;
+    let connection = ModelConnection::Http(HttpModelConnection {
+        protocol: ModelProtocol::OpenaiCompatible,
+        base_url: server.uri(),
+        network: Default::default(),
+        headers: Default::default(),
+        bearer: None,
+        api_key: None,
+        preset: None,
+    });
+    let strategy = SummaryStrategy::new(
+        root.get::<ModelHost>().unwrap(),
+        Arc::new(ProviderConnectionResolver(Arc::new(HandoverConnection(
+            connection,
+        )))),
+        dim_agent_capabilities::context::summary_strategy::ProductSummaryStrategyConfig {
+            system_prompt: Some("Summarize the conversation.".into()),
+            ..Default::default()
+        },
+    );
+    let input = handover_input(ModelRequest::new(
+        "local",
+        "test-model",
+        vec![Message::text(Role::User, "question")],
+    ));
+    let result = strategy
+        .compact(input, CancellationToken::new())
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "{result:?}");
+    let first = requested_text(&requests[0].body_json().unwrap());
+    let second = requested_text(&requests[1].body_json().unwrap());
+    assert!(first.contains("Summarize the conversation."));
+    assert!(
+        second
+            .strip_prefix(&first)
+            .unwrap()
+            .contains("summary text only")
+    );
+    assert!(
+        matches!(result, StrategyOutcome::Completed { .. }),
+        "{result:?}"
+    );
     root.shutdown().await.unwrap();
 }

@@ -2377,3 +2377,187 @@ async fn handover_distinguishes_failed_refresh_from_an_unknown_driver_error() {
         agent.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn handover_respects_the_same_terminal_failures_as_direct_chunks() {
+    use CredentialRejection::*;
+    use HostErrorKind::*;
+    use ModelFailureKind::{AuthRejected, Network, NotFound, QuotaExhausted, RateLimited, Unknown};
+    use dim_agent_capabilities::context::{model::window_facts, summary_strategy::SummaryStrategy};
+
+    #[derive(Clone, Copy)]
+    struct Credentials(CredentialRejection, CredentialRejection);
+    impl ResolveModelConnection for Credentials {
+        fn resolve(
+            &self,
+            _: Arc<ModelRequest>,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ResolvedModelConnection> {
+            Box::pin(async {
+                Ok(ResolvedModelConnection {
+                    connection: ModelConnection::Local,
+                    failure_policy: None,
+                    recovery: Some(Arc::new(*self)),
+                })
+            })
+        }
+    }
+    impl RecoverModelConnection for Credentials {
+        fn rejection(&self, _: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
+            match phase {
+                CredentialRecoveryPhase::Initial => self.0,
+                CredentialRecoveryPhase::Recovered => self.1,
+            }
+        }
+        fn recover(&self, _: CancellationToken) -> HostFuture<'_, RecoveredModelConnection> {
+            Box::pin(async {
+                Ok(RecoveredModelConnection {
+                    connection: ModelConnection::Local,
+                    recovery: Arc::new(*self),
+                })
+            })
+        }
+        fn finish_rejected(&self, _: CancellationToken) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct Driver {
+        error: HostError,
+        calls: AtomicUsize,
+    }
+    impl ModelDriver for Driver {
+        fn invoke(
+            &self,
+            _: Arc<ModelRequest>,
+            _: ModelConnection,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(self.error.clone()) })
+        }
+    }
+
+    let request = Arc::new(ModelRequest::new(
+        "local",
+        "test",
+        vec![Message::text(Role::User, "seed")],
+    ));
+    let input = CompactionInput {
+        handover: None,
+        replacement_limit: 4000.,
+        history: vec![HistoryEntry {
+            operator: true,
+            web_search: None,
+            id: "seed".into(),
+            input_id: None,
+            message: request.messages[0].clone(),
+            tool_context: false,
+            baseline: Arc::from([]),
+            event_id: "seed".into(),
+            position: TimelinePosition {
+                branch_id: "main".into(),
+                sequence: 1,
+            },
+        }],
+        checkpoint: None,
+        model: window_facts(32000, 8000., &request),
+        request: request.clone(),
+        retain_limit: None,
+        cuts: vec![CompactionCut {
+            retain_from: "end".into(),
+            entry: 1,
+            within_limit: true,
+        }],
+        trigger: CompactionTrigger::Manual,
+        estimated_input_tokens: 0.,
+        baseline_source: BaselineSource::FullEstimate,
+        baseline_prompt_tokens: None,
+        delta_tokens: None,
+        provider_budget: None,
+        prior: None,
+        tool_effects: vec![],
+        summary_prompt: Default::default(),
+        replan_chunk_tokens: Default::default(),
+    };
+    let http = |status| Http {
+        status: Some(status),
+        code: None,
+    };
+    for (kind, classification, allow_chunks) in [
+        (http(401), AuthRejected, false),
+        (http(402), QuotaExhausted, false),
+        (http(403), AuthRejected, false),
+        (http(404), NotFound, false),
+        (http(408), Network, false),
+        (http(429), RateLimited, false),
+        (http(500), ServerError, false),
+        (http(503), ServerError, false),
+        (http(599), ServerError, false),
+        (Transport, Network, false),
+        (OwnerClosed, Unknown, false),
+        (NoAvailableModel, Unknown, false),
+        (http(400), ModelFailureKind::InvalidRequest, true),
+        (http(413), ModelFailureKind::InvalidRequest, true),
+        (Other, Unknown, true),
+    ] {
+        for model in [None, Some(classification)] {
+            for (rejection, after_refresh) in [
+                (Unrelated, Unrelated),
+                (Terminal, Terminal),
+                (Recoverable, Terminal),
+                (Recoverable, Recoverable),
+            ] {
+                let driver = Arc::new(Driver {
+                    error: HostError::Failed {
+                        kind: kind.clone(),
+                        message: "rejected".into(),
+                        budget: None,
+                        presentation: None,
+                        model: model.map(|kind| {
+                            Box::new(ModelFailureFacts {
+                                kind,
+                                retry_after: Some(Duration::ZERO),
+                                ..ModelFailureFacts::unknown(None)
+                            })
+                        }),
+                    },
+                    calls: AtomicUsize::new(0),
+                });
+                let strategy = SummaryStrategy::new(
+                    Arc::new(ModelHost(driver.clone())),
+                    Arc::new(ProviderConnectionResolver(Arc::new(Credentials(
+                        rejection,
+                        after_refresh,
+                    )))),
+                    Default::default(),
+                );
+
+                let case = format!("{kind:?} {model:?} {rejection:?} {after_refresh:?}");
+                let mut counts = vec![];
+                for handover in [None, Some((request.clone(), 1))] {
+                    let input = CompactionInput {
+                        handover,
+                        ..input.clone()
+                    };
+                    let result = strategy
+                        .compact(input, CancellationToken::new())
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(result, StrategyOutcome::Failed { .. }),
+                        "{case}: {result:?}"
+                    );
+                    counts.push(driver.calls.swap(0, Ordering::SeqCst));
+                }
+                let attempts = match rejection {
+                    Recoverable => 2,
+                    Unrelated if model.is_some_and(|kind| kind.retried()) => 8,
+                    _ => 1,
+                };
+                let extra = usize::from(allow_chunks && rejection == Unrelated);
+                assert_eq!(counts, [attempts, attempts + extra], "{case}");
+            }
+        }
+    }
+}

@@ -630,16 +630,19 @@ impl SummaryStrategy {
                     return Ok(Some(text));
                 }
                 Ok(Reply::CutOff | Reply::ImageUnavailable) => break,
-                Ok(_) if purpose == Purpose::Handover => {
-                    instruction.push_str("\nReply with summary text only. Write the handover in your final answer without calling tools.");
-                }
-                Ok(_) => break,
+                Ok(_) => {}
                 Err(error) if stats.budget.sent.load(Ordering::SeqCst) == sent => {
                     stats.calls = 0;
                     return Err(error);
                 }
-                Err(error) if can_use_chunks(&error, purpose) => break,
-                Err(error) => return Err(error),
+                Err(error) if !can_use_chunks(&error, purpose) => return Err(error),
+                Err(HostError::Failed {
+                    model: Some(model), ..
+                }) if model.kind == ModelFailureKind::MalformedResponse => {}
+                Err(_) => break,
+            }
+            if purpose == Purpose::Handover {
+                instruction.push_str("\nReply with summary text only. Write the handover in your final answer without calling tools.");
             }
         }
         Ok(None)
@@ -864,17 +867,14 @@ fn can_use_chunks(error: &HostError, purpose: Purpose) -> bool {
             | ModelFailureKind::ContextTooLong
             | ModelFailureKind::OutputLimit
             | ModelFailureKind::MalformedResponse
-            | ModelFailureKind::ContentFiltered
-            | ModelFailureKind::Unknown,
+            | ModelFailureKind::ContentFiltered,
         ) => true,
-        None => matches!(
+        Some(ModelFailureKind::Unknown) | None => !matches!(
             kind,
-            HostErrorKind::RequestTooLarge
-                | HostErrorKind::FileMissing
-                | HostErrorKind::Unsupported
-                | HostErrorKind::InvalidRequest
+            HostErrorKind::Transport
+                | HostErrorKind::OwnerClosed
                 | HostErrorKind::Http {
-                    status: Some(400 | 413),
+                    status: Some(401..=404 | 408 | 429 | 500..=599),
                     ..
                 }
         ),
