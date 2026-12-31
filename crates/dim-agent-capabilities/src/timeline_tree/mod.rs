@@ -244,6 +244,7 @@ struct TreeState {
     undelivered: BTreeMap<String, Undelivered>,
     default: String,
     default_from: Option<String>,
+    publishing_default: Option<(u64, DefaultMove)>,
     closing: bool,
     cleanup_errors: Vec<AgentError>,
     admitting: usize,
@@ -263,6 +264,8 @@ pub struct TimelineTree {
     close_started: AtomicBool,
     end_notify: tokio::sync::Notify,
     default_moved: watch::Sender<u64>,
+    #[cfg(feature = "testing")]
+    default_hold: Mutex<Option<testing::DefaultHold>>,
     retry: tokio::sync::Mutex<()>,
     operations: Arc<tokio::sync::Mutex<()>>,
     settling: TaskTracker,
@@ -298,14 +301,24 @@ pub struct ToolOpening {
 #[rutis::service]
 impl TimelineTree {
     pub fn directory(&self) -> BranchDirectory {
-        let (default, entries) = {
-            let state = self.state.lock().unwrap();
-            (state.default.clone(), Self::directory_records(&state))
+        let state = self.state.lock().unwrap();
+        let mut lines = Self::directory_records(&state);
+        let default = match &state.publishing_default {
+            Some((sequence, change))
+                if lines
+                    .iter()
+                    .any(|line| line.info.id == ROOT_BRANCH_ID && line.head >= *sequence) =>
+            {
+                change.to.clone()
+            }
+            _ => state.default.clone(),
         };
-        BranchDirectory {
-            default,
-            lines: self.complete_directory(entries),
-        }
+        drop(state);
+        lines.sort_by(|a, b| {
+            let order = |id: &str| id != ROOT_BRANCH_ID;
+            (order(&a.info.id), &a.info.id).cmp(&(order(&b.info.id), &b.info.id))
+        });
+        BranchDirectory { default, lines }
     }
     pub async fn resolve_existing(
         &self,

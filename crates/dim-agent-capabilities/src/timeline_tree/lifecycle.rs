@@ -7,6 +7,17 @@ struct SettledExec {
     signal: Option<String>,
 }
 
+struct DefaultPublication {
+    tree: Arc<TimelineTree>,
+    _operations: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for DefaultPublication {
+    fn drop(&mut self) {
+        self.tree.state.lock().unwrap().publishing_default = None;
+    }
+}
+
 pub(super) struct StoredTree<'a> {
     pub(super) store: &'a dyn TimelineStore,
     pub(super) session_id: &'a str,
@@ -585,6 +596,7 @@ impl TimelineTree {
                 undelivered: BTreeMap::new(),
                 default: ROOT_BRANCH_ID.into(),
                 default_from: None,
+                publishing_default: None,
                 closing: false,
                 cleanup_errors: Vec::new(),
                 admitting: 0,
@@ -601,6 +613,8 @@ impl TimelineTree {
             close_started: AtomicBool::new(false),
             end_notify: tokio::sync::Notify::new(),
             default_moved: watch::channel(0).0,
+            #[cfg(feature = "testing")]
+            default_hold: Mutex::default(),
             retry: tokio::sync::Mutex::new(()),
             operations: Arc::new(tokio::sync::Mutex::new(())),
             settling: TaskTracker::new(),
@@ -1575,8 +1589,8 @@ impl TimelineTree {
                 return Ok(current);
             }
         }
-        let (root, from) = {
-            let state = self.state.lock().unwrap();
+        let (timeline, sequence, change) = {
+            let mut state = self.state.lock().unwrap();
             if state.default == id {
                 return Err(AgentError::refused(
                     BranchRefusal::AlreadyDefault,
@@ -1590,21 +1604,36 @@ impl TimelineTree {
                 .get(ROOT_BRANCH_ID)
                 .and_then(|node| node.context.clone())
                 .ok_or_else(|| AgentError::UnknownBranch(ROOT_BRANCH_ID.into()))?;
-            let from = (state.default != ROOT_BRANCH_ID).then(|| state.default.clone());
-            (root, from)
+            let change = DefaultMove {
+                from: (state.default != ROOT_BRANCH_ID).then(|| state.default.clone()),
+                to: id.to_owned(),
+            };
+            let data = BranchDefaultData {
+                branch: change.to.clone(),
+                from: change.from.clone(),
+                source,
+            };
+            let timeline = root.timeline().clone();
+            let sequence = timeline
+                .append(EventKind::BranchDefault(data).into())?
+                .sequence;
+            state.publishing_default = Some((sequence, change.clone()));
+            (timeline, sequence, change)
         };
-        let data = BranchDefaultData {
-            branch: id.into(),
-            from: from.clone(),
-            source,
+        let publication = DefaultPublication {
+            tree: owner,
+            _operations: operations,
         };
-        let timeline = root.timeline().clone();
-        let event = timeline.append(EventKind::BranchDefault(data).into())?;
-        let branch = id.to_owned();
-        let wait = self.settle(operations, async move {
-            Self::published(&timeline, event.sequence).await?;
-            owner.apply_default(&branch, from);
-            Ok(branch)
+        let (answer, wait) = oneshot::channel();
+        self.settling.spawn(async move {
+            let result = Self::published(&timeline, sequence).await;
+            if result.is_ok() {
+                #[cfg(feature = "testing")]
+                testing::default_published(&publication.tree, sequence).await;
+                publication.tree.apply_default(&change.to, change.from);
+            }
+            drop(publication);
+            let _ = answer.send(result.map(|()| change.to));
         });
         drop(admitted);
         wait.await
@@ -1659,18 +1688,6 @@ impl TimelineTree {
             },
         );
         Ok(entry)
-    }
-    pub(super) fn settle<T: Send + 'static>(
-        &self,
-        operations: tokio::sync::OwnedMutexGuard<()>,
-        work: impl std::future::Future<Output = Result<T>> + Send + 'static,
-    ) -> oneshot::Receiver<Result<T>> {
-        let (answer, wait) = oneshot::channel();
-        self.settling.spawn(async move {
-            let _operations = operations;
-            let _ = answer.send(work.await);
-        });
-        wait
     }
     pub(super) fn admit(&self) -> Result<Admission<'_>> {
         let mut state = self.state.lock().unwrap();
@@ -2972,7 +2989,14 @@ impl StoredTree<'_> {
 
 impl TimelineTree {
     pub(super) fn default_from(&self) -> Option<String> {
-        self.state.lock().unwrap().default_from.clone()
+        let state = self.state.lock().unwrap();
+        if let Some((sequence, change)) = &state.publishing_default
+            && let Some(root) = state.nodes.get(ROOT_BRANCH_ID)?.context.as_ref()
+            && root.timeline().sequence() >= *sequence
+        {
+            return change.from.clone();
+        }
+        state.default_from.clone()
     }
     pub(super) fn recorded_default_from(&self) -> Option<String> {
         self.state.lock().unwrap().default_from.clone()
@@ -3022,12 +3046,14 @@ impl TimelineTree {
                 end_event: ended.end_event,
             });
         }
-        let node = state.nodes.get(id)?;
+        state.nodes.get(id).map(Self::node_record)
+    }
+    fn node_record(node: &Node) -> BranchDirectoryEntry {
         let end_event = node
             .context
             .as_ref()
             .and_then(|context| context.end_event());
-        Some(BranchDirectoryEntry {
+        BranchDirectoryEntry {
             info: node.info.clone(),
             head: node
                 .context
@@ -3039,28 +3065,14 @@ impl TimelineTree {
                 None => BranchDirectoryState::Open,
             },
             end_event,
-        })
+        }
     }
     pub(super) fn directory_records(state: &TreeState) -> Vec<BranchDirectoryEntry> {
         let mut entries: Vec<BranchDirectoryEntry> = state
             .nodes
             .values()
             .filter(|node| matches!(&*node.ready.borrow(), Some(Ok(_))))
-            .map(|node| {
-                let end_event = node
-                    .context
-                    .as_ref()
-                    .and_then(|context| context.end_event());
-                BranchDirectoryEntry {
-                    info: node.info.clone(),
-                    head: 0,
-                    state: match end_event {
-                        Some(_) => BranchDirectoryState::Ending,
-                        None => BranchDirectoryState::Open,
-                    },
-                    end_event,
-                }
-            })
+            .map(Self::node_record)
             .collect();
         for ended in state.ended.values() {
             entries.push(BranchDirectoryEntry {
@@ -3070,21 +3082,6 @@ impl TimelineTree {
                 end_event: ended.end_event,
             });
         }
-        entries
-    }
-    pub(super) fn complete_directory(
-        &self,
-        mut entries: Vec<BranchDirectoryEntry>,
-    ) -> Vec<BranchDirectoryEntry> {
-        for entry in &mut entries {
-            if entry.state != BranchDirectoryState::Ended {
-                entry.head = self.head(&entry.info.id).unwrap_or(0);
-            }
-        }
-        entries.sort_by(|a, b| {
-            let order = |id: &str| id != ROOT_BRANCH_ID;
-            (order(&a.info.id), &a.info.id).cmp(&(order(&b.info.id), &b.info.id))
-        });
         entries
     }
 }
