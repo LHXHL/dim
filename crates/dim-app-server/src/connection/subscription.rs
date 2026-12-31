@@ -476,9 +476,9 @@ fn buffer_event(buffered: &mut Vec<Arc<SessionBroadcast>>, event: Arc<SessionBro
     buffered.push(event);
 }
 
-enum ForwardState {
-    Buffering(Vec<Arc<SessionBroadcast>>),
-    Live,
+struct ForwardState {
+    buffered: Option<Vec<Arc<SessionBroadcast>>>,
+    closed: bool,
 }
 
 struct Forward {
@@ -488,38 +488,40 @@ struct Forward {
     generation: u64,
     display: bool,
     tool_live: Option<Arc<ToolLiveQueue>>,
-    ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
-    state: tokio::sync::Mutex<ForwardState>,
+    state: Mutex<ForwardState>,
 }
 impl Forward {
-    async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
+    fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
         if let SessionBroadcastEvent::Notice(notice) = &event.record
             && is_tool_live_notice(notice)
             && self.tool_live.is_none()
         {
             return Ok(None);
         }
-        let mut state = self.state.lock().await;
-        match &mut *state {
-            ForwardState::Buffering(buffered) => buffer_event(buffered, event),
-            ForwardState::Live => self.deliver(&event).await,
+        let mut state = self.state.lock().expect("subscription forward state");
+        if state.closed {
+            return Ok(None);
+        }
+        state.closed = matches!(event.record, SessionBroadcastEvent::Closed);
+        if let Some(buffered) = &mut state.buffered {
+            buffer_event(buffered, event);
+        } else {
+            self.deliver(&event);
         }
         Ok(None)
     }
 
-    async fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
-        let mut state = self.state.lock().await;
+    fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
+        let mut state = self.state.lock().expect("subscription forward state");
         if let Some(connection) = self.connection.upgrade() {
             for notice in pending {
                 connection.notify(&self.session_id, self.generation, notice);
             }
         }
-        if let ForwardState::Buffering(buffered) =
-            std::mem::replace(&mut *state, ForwardState::Live)
-        {
+        if let Some(buffered) = state.buffered.take() {
             for event in buffered {
                 if let SessionBroadcastEvent::Event { event, .. } = &event.record
                     && let EventKind::ApprovalRequest(data) = &event.kind
@@ -527,30 +529,27 @@ impl Forward {
                 {
                     continue;
                 }
-                self.deliver(&event).await;
+                self.deliver(&event);
             }
         }
     }
 
-    async fn deliver(&self, notice: &SessionBroadcast) {
+    fn deliver(&self, notice: &SessionBroadcast) {
         match &notice.record {
             SessionBroadcastEvent::Closed => {
-                self.ended.store(true, Ordering::Relaxed);
                 self.acknowledge(u64::MAX);
                 let _ = self.signals.send(Signal::Closed);
             }
             SessionBroadcastEvent::Notice(notice) => {
                 if is_tool_live_notice(notice) {
-                    if !self.ended.load(Ordering::Relaxed)
-                        && let Some(queue) = &self.tool_live
+                    if let Some(queue) = &self.tool_live
                         && let Some((branch_id, revision)) = tool_live_notice_fields(notice)
                     {
                         queue.push(branch_id, revision, notice.clone());
                     }
                     return;
                 }
-                if !self.ended.load(Ordering::Relaxed)
-                    && let Some(connection) = self.connection.upgrade()
+                if let Some(connection) = self.connection.upgrade()
                     && connection.protocol_version() >= 3
                 {
                     connection.notify(
@@ -569,9 +568,7 @@ impl Forward {
                 }
             }
             SessionBroadcastEvent::ApprovalResolved { branch_id, data } => {
-                if !self.ended.load(Ordering::Relaxed)
-                    && let Some(connection) = self.connection.upgrade()
-                {
+                if let Some(connection) = self.connection.upgrade() {
                     let version = connection.protocol_version();
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
@@ -1120,11 +1117,13 @@ impl Connection {
             generation,
             display: params.display,
             tool_live: tool_live_queue.clone(),
-            ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
-            state: tokio::sync::Mutex::new(ForwardState::Buffering(Vec::new())),
+            state: Mutex::new(ForwardState {
+                buffered: Some(Vec::new()),
+                closed: false,
+            }),
         });
         #[cfg(feature = "testing")]
         if self.hub.take_attach_failure_before_registration() {
@@ -1136,15 +1135,17 @@ impl Connection {
             hold.release.notified().await;
         }
         let listener_forward = forward.clone();
-        let listener = host
+        let listener = self
+            .hub
             .ctx
             .listen::<SessionBroadcast>()
             .name(session_channel(&session_id))
-            .on(move |event, _| {
-                let forward = listener_forward.clone();
-                async move { forward.on_event(event).await }
-            })
+            .on_sync(move |event, _| listener_forward.on_event(event))
             .map_err(|_| RpcError::closed())?;
+        if session.is_closing() {
+            tokio::spawn(listener.dispose());
+            return Err(RpcError::closed());
+        }
         let (signal, active) = watch::channel(());
         let availability = if version >= 3 {
             let availability = Arc::new(super::mcp::Availability(signal));
@@ -1170,7 +1171,18 @@ impl Connection {
         {
             record_info.title = Some(title);
         }
-        let pending = crate::permissions::approval::pending(rpc.index.as_ref(), &session_id).await;
+        #[cfg(feature = "testing")]
+        let publish_hold = self.hub.take_attach_publish_hold();
+        #[cfg(feature = "testing")]
+        if let Some(hold) = publish_hold.as_ref().filter(|h| !h.after_reply) {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
+        let mut pending =
+            crate::permissions::approval::pending(rpc.index.as_ref(), &session_id).await;
+        if session.is_closing() {
+            pending.clear();
+        }
         let mut pending_ids = HashSet::with_capacity(pending.len());
         let mut pending_notices = Vec::with_capacity(pending.len());
         for (branch_id, request) in pending {
@@ -1186,13 +1198,6 @@ impl Connection {
                 identities.as_ref(),
             ));
         }
-        #[cfg(feature = "testing")]
-        let publish_hold = self.hub.take_attach_publish_hold();
-        #[cfg(feature = "testing")]
-        if let Some(hold) = publish_hold.as_ref().filter(|h| !h.after_reply) {
-            hold.entered.notify_one();
-            hold.release.notified().await;
-        }
         let admitted = match self.hub.admit() {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -1203,7 +1208,6 @@ impl Connection {
                 return Err(error);
             }
         };
-        let ended = session.is_closing();
         let tasks = TaskTracker::new();
         let attached_clients =
             self.hub.attached_clients(&session_id) + usize::from(!self.is_attached(&session_id));
@@ -1278,7 +1282,7 @@ impl Connection {
             hold.entered.notify_one();
             hold.release.notified().await;
         }
-        forward.release(pending_notices, &pending_ids).await;
+        forward.release(pending_notices, &pending_ids);
         if let Some(queue) = tool_live_queue {
             let this = self.clone();
             let session_id = session_id.clone();
@@ -1305,10 +1309,8 @@ impl Connection {
         let this = self.clone();
         let followed = session_id.clone();
         tasks.spawn(async move {
-            this.follow(
-                session, generation, cancel, watched, receiver, active, ended,
-            )
-            .await;
+            this.follow(session, generation, cancel, watched, receiver, active)
+                .await;
             let mut attachments = this.attachments.lock().expect("attachments");
             if attachments
                 .get(&followed)
@@ -1346,10 +1348,6 @@ impl Connection {
             .map_err(RpcError::from)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per part of the follow loop's state"
-    )]
     async fn follow(
         &self,
         session: Session,
@@ -1358,7 +1356,6 @@ impl Connection {
         watched: Arc<Mutex<HashSet<String>>>,
         mut signals: mpsc::UnboundedReceiver<Signal>,
         mut active: Option<watch::Receiver<()>>,
-        mut ended: bool,
     ) {
         #[cfg(feature = "testing")]
         if let Some(hold) = self.hub.take_follow_hold() {
@@ -1380,7 +1377,7 @@ impl Connection {
                             watches: &mut FuturesUnordered<StateChange>,
                             reported: &mut HashMap<String, BranchStatus>,
                             progress: &mut Option<Progress>| {
-            let Ok(line) = self.line(&session, &branch) else {
+            let Ok(line) = session.line(&branch) else {
                 if ended_head(&session, &branch).unwrap_or(None).is_some() {
                     let closed = BranchStatus {
                         closed: true,
@@ -1435,7 +1432,7 @@ impl Connection {
                 return;
             }
         }
-        while !ended {
+        loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -1448,7 +1445,7 @@ impl Connection {
                             return;
                         }
                     }
-                    Some(Signal::Closed) | None => ended = true,
+                    Some(Signal::Closed) | None => break,
                 },
                 changed = watches.next(), if !watches.is_empty() => {
                     let Some(Some((branch, receiver))) = changed else {
@@ -1558,9 +1555,9 @@ impl Connection {
                 .collect()
         };
         for branch in branches {
-            let status = self
-                .line(&session, &branch)
-                .and_then(|line| line.context().state().map_err(RpcError::from))
+            let status = session
+                .line(&branch)
+                .and_then(|line| line.context().state())
                 .unwrap_or(dim_agent_runtime::BranchStatus {
                     closed: true,
                     ..Default::default()
