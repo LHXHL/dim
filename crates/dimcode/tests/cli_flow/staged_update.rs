@@ -1499,6 +1499,20 @@ mod recovery {
 mod tui_update {
     use super::*;
 
+    fn interrupt_shutdown(terminal: &mut Terminal, shutdown_asked: mpsc::Receiver<()>) {
+        terminal.wait_for("daemon.shutdown", |tail| match shutdown_asked.try_recv() {
+            Ok(()) => Some(0),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                panic!(
+                    "Daemon disconnected before daemon.shutdown: {}",
+                    strip_ansi(tail)
+                )
+            }
+        });
+        terminal.signal(libc::SIGINT);
+    }
+
     fn assert_tui_update_case(case: &'static str) {
         let Some(platform) = target_platform() else {
             return;
@@ -1655,8 +1669,7 @@ printf 'Updated launcher started\n'
         terminal.until_plain("Update now");
         terminal.write(b"\r");
         if case == "cancelled" {
-            shutdown_asked.recv_timeout(HANG_GUARD).unwrap();
-            terminal.signal(libc::SIGINT);
+            interrupt_shutdown(&mut terminal, shutdown_asked);
         }
         let status = terminal.wait();
         daemon.join().unwrap();
@@ -2039,8 +2052,7 @@ printf 'Updated launcher started\n'
             terminal.until_plain("Update now");
             terminal.write(b"\r");
             if case != "failed_rpc" {
-                shutdown_asked.recv_timeout(HANG_GUARD).unwrap();
-                terminal.signal(libc::SIGINT);
+                interrupt_shutdown(&mut terminal, shutdown_asked);
             }
             let status = terminal.wait();
             daemon.join().unwrap();
