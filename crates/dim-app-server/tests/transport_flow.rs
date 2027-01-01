@@ -318,6 +318,8 @@ mod attach_overlap;
 #[path = "transport_flow/attachments.rs"]
 mod attachments;
 
+#[path = "transport_flow/first_use.rs"]
+mod first_use;
 #[path = "transport_flow/fork.rs"]
 mod fork;
 

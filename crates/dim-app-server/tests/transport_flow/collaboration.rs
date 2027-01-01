@@ -10872,7 +10872,10 @@ fn stopped_by_recovery(reasons: &[String]) -> bool {
 }
 
 async fn stop_reasons_on(session: &Session, branch: &str) -> Vec<String> {
-    branch_events(session, branch, ..)
+    use dim_agent_capabilities::timeline_tree::{TimelineTree, TreeTestExt};
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let head = tree.line(branch.into()).unwrap().head;
+    tree.line_page(branch.into(), 0, head as usize, head)
         .await
         .unwrap()
         .iter()

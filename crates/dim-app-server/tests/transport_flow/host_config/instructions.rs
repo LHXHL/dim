@@ -581,7 +581,12 @@ async fn instruction_recovery(postgres: Option<PathBuf>) {
         use dim_agent_types::PromptScope;
         let line = json!({"sessionId":id,"branchId":branch});
         assert_ok(&client.rpc("session.idle", line.clone()).await);
-        let prompt = session.line(branch).unwrap().service::<Prompt>().unwrap();
+        let prompt = session
+            .ensure_line(branch)
+            .await
+            .unwrap()
+            .service::<Prompt>()
+            .unwrap();
         let reload = [PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS]
             .map(|source| PromptSourceTarget {
                 source: source.into(),
