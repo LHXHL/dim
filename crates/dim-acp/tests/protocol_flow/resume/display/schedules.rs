@@ -773,6 +773,7 @@ async fn complete_image(c: &mut Controls, image: &Value, data: &str) -> Value {
 async fn release_large_images(cancel: bool, size: usize, early: usize) {
     let (mut h, mut c) = held_images(3).await;
     let mut image = c.call("attachment.read").await;
+    images::add_other(&mut h, &mut c).await;
     let history = begin(&mut h, &mut c, 3).await;
     let data = "A".repeat(size);
     let mut events = Vec::new();
@@ -791,7 +792,16 @@ async fn release_large_images(cancel: bool, size: usize, early: usize) {
         &history,
         json!({"through":8,"events":events,"nextAfter":6,"done":false}),
     );
+    for n in 0..2 {
+        let old = update(&mut h, "user_message").await;
+        assert_eq!(old["messageId"], format!("old-{n}"));
+    }
     let next = c.call("session.history").await;
+    for seq in 9..12 {
+        images::other_event(&c, delta(seq, "text", &data));
+    }
+    c.frames.send(Value::Null).unwrap();
+    assert_eq!(c.next_method().await, "read");
     for _ in early..2 {
         ids.push(complete_image(&mut c, &image, &data).await);
         image = c.call("attachment.read").await;
@@ -801,9 +811,10 @@ async fn release_large_images(cancel: bool, size: usize, early: usize) {
     } else {
         c.reject(&next, "service_reloading");
     }
-    for n in 0..3 {
-        let old = update(&mut h, "user_message").await;
-        assert_eq!(old["messageId"], format!("old-{n}"));
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "old-2");
+    for _ in 9..12 {
+        let live = update(&mut h, "agent_message_chunk").await;
+        assert_eq!(live["content"]["text"].as_str().unwrap().len(), size);
     }
     let error = h.frame().await;
     assert_eq!(error["id"], 3);

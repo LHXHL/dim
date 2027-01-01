@@ -1313,3 +1313,73 @@ async fn a_live_member_advances_before_archived_output_drains() {
     assert_eq!(h.frame().await["id"], 3);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn replay_budget_is_independent_of_static_history() {
+    let (mut h, mut c) = client(true).await;
+    let mut old = message("old", 1);
+    old["data"]["user"]["content"][0]["text"] = Value::String("s".repeat(3 * 1024 * 1024));
+    archive(
+        &mut h,
+        &mut c,
+        first(2, json!([old, terminal("old", 2, "applied")])),
+    )
+    .await;
+    let saved = c.call(STATIC).await;
+    let page_request = begin(&mut h, &mut c, 4).await;
+    let mut current = message("current", 1);
+    current["data"]["user"]["content"][0]["text"] = Value::String("r".repeat(3 * 1024 * 1024));
+    c.ok(&page_request,json!({
+        "through":3,"nextAfter":2,"done":false,"events":[current, terminal("current", 2, "applied")]
+    }));
+    let next = c.call("session.history").await;
+    assert_eq!(next["params"]["after"], 2);
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "old");
+    assert_eq!(update(&mut h, "user_message").await["messageId"], "current");
+    finish_archive(&c, saved);
+    assert_eq!(h.frame().await["id"], 3);
+    c.ok(&next, page(3, json!([])));
+    c.directory("main").await;
+    update(&mut h, "replay_complete").await;
+    assert!(h.answer(4).await["result"].is_object());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replay_budget_keeps_live_images_ahead_of_new_static_pages() {
+    let (mut h, mut c) = live_client(true).await;
+    h.request(3, READ, json!({"sessionId":"archive"})).await;
+    let mut call = c.call(STATIC).await;
+    for n in 0..8 {
+        if n == 4 {
+            c.event("main", replay_budget::three_photos());
+            c.event("main", terminal("photo", 10, "applied"));
+            replay_budget::load_photos(&mut c).await;
+            c.frames.send(Value::Null).unwrap();
+            assert_eq!(c.next_method().await, "read");
+        }
+        if n >= 4 {
+            let old = update(&mut h, "user_message").await;
+            assert_eq!(old["messageId"], format!("old-{}", n - 4));
+        }
+        let id = format!("old-{n}");
+        let mut event = message(&id, 2 * n + 1);
+        event["data"]["user"]["content"][0]["text"] = Value::String("x".repeat(900 * 1024));
+        let mut p = first(17, json!([event, terminal(&id, 2 * n + 2, "applied")]));
+        p["done"] = json!(false);
+        p["nextAfter"] = json!(2 * n + 2);
+        c.ok(&call, p);
+        call = c.call(STATIC).await;
+        assert_eq!(call["params"]["after"], 2 * n + 2);
+    }
+    let placeholder = update(&mut h, "user_message").await;
+    assert_eq!(placeholder["content"][0]["text"], "[Loading image…]");
+    replay_budget::read_photos(&mut h, "session").await;
+    for n in 4..8 {
+        let old = update(&mut h, "user_message").await;
+        assert_eq!(old["messageId"], format!("old-{n}"));
+    }
+    finish_archive(&c, call);
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
