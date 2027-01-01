@@ -354,9 +354,10 @@ async fn a_provider_overflow_compacts_once_and_the_turn_continues() {
             "the recovered request fits: {records:?}"
         );
         let summaries = provider.summaries();
-        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        assert!(summaries[0].tokens > 30_000., "{summaries:?}");
         assert!(
-            summaries[0].tokens <= 30_000.,
+            summaries[1].tokens <= 30_000.,
             "the summary request fits too: {summaries:?}"
         );
 
@@ -428,11 +429,15 @@ async fn summary_overflow_during_provider_recovery_splits_before_the_single_rese
         assert_eq!(completed_compactions(&events), 1);
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0]["data"]["failure"]["kind"], "context_too_long");
-        let [rejected, first, pieces @ .., retry] = calls else {
+        let [rejected, handover, first, pieces @ .., retry] = calls else {
             panic!("missing recovery calls: {calls:?}")
         };
         assert_eq!(rejected.tag, "turn-2");
         assert!(!rejected.summarizer && rejected.tokens > provider.cap);
+        assert!(
+            handover.summarizer && handover.tokens > provider.cap,
+            "{calls:?}"
+        );
         assert!(first.summarizer && first.tokens > provider.cap, "{calls:?}");
         assert!(
             pieces.len() >= 2

@@ -1073,21 +1073,16 @@ impl NativeAgentLoop {
             Err(error) => return launch_error(error),
         };
         let tool_mode = self.binding.effective_mode();
-        let Some(request) = configured_request(
-            &crate::context::policy::PolicyContext::from_context(context.clone()),
-            &history,
-            tool_mode,
-        ) else {
+        let context = crate::context::policy::PolicyContext::from_context(context);
+        let Some(request) = configured_request(&context, &history, tool_mode) else {
             return failed("Context is not configured; adopt a model first".into());
         };
+        let handover_request = context.configuration().and_then(|configuration| {
+            self.preparation
+                .manual_handover_request(configuration, tool_mode, &request)
+        });
         let view = match policy
-            .view(
-                request,
-                crate::context::policy::PolicyContext::from_context(context),
-                history,
-                through,
-                Vec::new(),
-            )
+            .view(request, context, history, through, Vec::new())
             .await
         {
             Ok(view) => view,
@@ -1110,6 +1105,7 @@ impl NativeAgentLoop {
         policy
             .compact_step(
                 CompactionStep {
+                    handover_request,
                     turn_id: turn_id.clone(),
                     request_id: None,
                     command: Some(command),
@@ -2021,6 +2017,7 @@ impl NativeAgentLoop {
                         settings
                     }
                 };
+                owner.binding.record_projection(&request_id, tool_mode, owner.lifecycle.clone());
                 let metadata = settings.metadata.get_or_insert_default();
                 metadata.session_id = Some(owner.session_id.clone());
                 let web_search = entries

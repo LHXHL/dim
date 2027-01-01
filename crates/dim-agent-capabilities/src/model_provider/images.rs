@@ -16,7 +16,7 @@ enum Routed {
     Text(String),
 }
 
-pub(super) async fn adapt(
+pub(crate) async fn adapt(
     request: &Arc<ModelRequest>,
     files: Option<&SessionFiles>,
     destination: ImageDestination<'_>,

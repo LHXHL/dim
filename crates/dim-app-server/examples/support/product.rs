@@ -25,7 +25,8 @@ impl ModelDriver for Summarizing {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"));
         if !summarizer {
             return EchoModel.invoke(request, connection, cancel);

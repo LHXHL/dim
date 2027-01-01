@@ -38,19 +38,12 @@ async fn fold(
     writes: &[(usize, &str)],
     respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
 ) -> String {
-    let provider = Provider {
-        failures: Default::default(),
-        rejected_sizes: Default::default(),
-        requests: Default::default(),
-        respond: Box::new(respond),
-        waiting: Notify::new(),
-    };
-    let strategy = SummaryStrategy::new(
-        Arc::new(ModelHost(Arc::new(provider))),
-        Arc::new(ProviderConnectionResolver(Arc::new(Local))),
-        Default::default(),
-    );
-    let input = CompactionInput {
+    summarize_paths(path_input(old, messages, writes), respond).await
+}
+
+fn path_input(old: &str, messages: Vec<Message>, writes: &[(usize, &str)]) -> CompactionInput {
+    CompactionInput {
+        handover: None,
         replacement_limit: f64::INFINITY,
         cuts: vec![CompactionCut {
             entry: messages.len(),
@@ -104,7 +97,25 @@ async fn fold(
             .collect(),
         summary_prompt: Arc::default(),
         replan_chunk_tokens: Arc::default(),
+    }
+}
+
+async fn summarize_paths(
+    input: CompactionInput,
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+) -> String {
+    let provider = Provider {
+        failures: Default::default(),
+        rejected_sizes: Default::default(),
+        requests: Default::default(),
+        respond: Box::new(respond),
+        waiting: Notify::new(),
     };
+    let strategy = SummaryStrategy::new(
+        Arc::new(ModelHost(Arc::new(provider))),
+        Arc::new(ProviderConnectionResolver(Arc::new(Local))),
+        Default::default(),
+    );
     let result = strategy
         .compact(input, CancellationToken::new())
         .await
@@ -362,4 +373,125 @@ async fn a_repair_still_compares_the_complete_withdrawn_entry() {
     )
     .await;
     assert!(text.contains("[P2] src/a.rs"), "{text}");
+}
+
+fn history_across_cut() -> CompactionInput {
+    let mut input = path_input(
+        "## Key Paths\n- [P1] obsolete.rs",
+        vec![
+            read(&["obsolete.rs", "first.rs"]),
+            read(&["second.rs"]),
+            read(&["retained.rs"]),
+            Message::text(Role::User, "retained question"),
+        ],
+        &[
+            (1, "first-write.rs"),
+            (2, "second-write.rs"),
+            (3, "retained-write.rs"),
+        ],
+    );
+    input.cuts[0].entry = 2;
+    input.cuts[0].retain_from = "2".into();
+    input
+}
+
+fn handover_across_cut() -> CompactionInput {
+    let mut input = history_across_cut();
+    input.model = Arc::new(Context {
+        window: 32_000.,
+        output: 1_000.,
+        ..Default::default()
+    });
+    let request = Arc::make_mut(&mut input.request);
+    request.messages = input
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .replacement
+        .iter()
+        .cloned()
+        .map(Arc::new)
+        .collect();
+    request
+        .messages
+        .extend(input.history.iter().map(|entry| entry.message.clone()));
+    input.handover = Some((input.request.clone(), input.request.messages.len()));
+    input
+}
+
+fn check_recovered_paths(text: &str) {
+    assert!(
+        !text.contains("retained") && !text.contains("obsolete.rs"),
+        "{text}"
+    );
+    for path in ["first.rs", "first-write.rs", "second.rs", "second-write.rs"] {
+        assert_eq!(text.matches(path).count(), 1, "{text}");
+    }
+}
+
+fn summarize_chunk(n: usize, request: &str) -> Reply {
+    let body = piece(request);
+    match n {
+        0 => {
+            assert!(
+                body.contains("pinned") && body.contains("first.rs"),
+                "{body}"
+            );
+            assert!(!body.contains("second.rs"));
+            draft("", "P1")
+        }
+        1 => {
+            let earlier = request.split_once("<transcript>").unwrap().0;
+            assert!(
+                earlier.contains("first.rs") && earlier.contains("first-write.rs"),
+                "{earlier}"
+            );
+            assert!(
+                !earlier.contains("second") && !earlier.contains("obsolete.rs"),
+                "{earlier}"
+            );
+            assert!(
+                body.contains("second.rs") && !body.contains("first.rs"),
+                "{body}"
+            );
+            draft("", "None.")
+        }
+        _ => panic!("unexpected chunk"),
+    }
+}
+
+#[tokio::test]
+async fn chunks_exclude_pinned_offsets_previous_reads_and_retained_entries() {
+    let text = summarize_paths(history_across_cut(), summarize_chunk).await;
+    check_recovered_paths(&text);
+}
+
+#[tokio::test]
+async fn handover_sees_retained_messages_but_recovers_paths_only_before_the_cut() {
+    let text = summarize_paths(handover_across_cut(), |n, request| {
+        assert_eq!(n, 0);
+        assert!(request.contains("retained question") && request.contains("## Withdrawn"));
+        draft("", "P1")
+    })
+    .await;
+    check_recovered_paths(&text);
+}
+
+#[tokio::test]
+async fn rejected_handover_restarts_path_recovery_with_the_first_chunk() {
+    let text = summarize_paths(handover_across_cut(), |n, request| match n {
+        0 => {
+            assert!(request.contains("retained question"));
+            Reject(InvalidRequest)
+        }
+        1 => {
+            let body = piece(request);
+            assert!(body.contains("first.rs") && body.contains("second.rs"));
+            assert!(!body.contains("retained.rs"));
+            CutOff
+        }
+        _ => summarize_chunk(n - 2, request),
+    })
+    .await;
+    check_recovered_paths(&text);
 }
