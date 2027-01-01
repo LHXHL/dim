@@ -3086,3 +3086,281 @@ pub(super) async fn verify_reopen(
     peer.finish().await;
     assert!(try_directory_write(server, client, id, "write", &extra.join("reopened")).await);
 }
+
+async fn directory_pair() -> (tempfile::TempDir, RunningServer, Client, String) {
+    let temp = tempfile::Builder::new()
+        .prefix("dirs-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["main", "slow", "healthy", "other"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let (server, mut client) = directory_server(&root).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":root.join("main"),
+                "permissionPolicy":{"preset":"workspace-write","allowedTools":["exec"]},
+                "additionalDirectories":[root.join("slow"),root.join("healthy")]
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    (temp, server, client, id)
+}
+
+async fn with_frozen_directory_clock<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::pause();
+    let start = std::time::Instant::now();
+    let result = tokio::select! {
+        result = work => result,
+        () = async {
+            while start.elapsed() < FLOW_GUARD {
+                tokio::task::yield_now().await;
+            }
+        } => panic!("directory operation stalled while the clock was paused"),
+    };
+    tokio::time::resume();
+    result
+}
+
+#[tokio::test]
+async fn live_directories_skip_a_stalled_root_until_it_recovers() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    use dim_app_server::permissions::session_grants::testing::hold;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let root = temp.path().canonicalize().unwrap();
+    let slow = root.join("slow");
+    let healthy = root.join("healthy");
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    let mut gate = hold(&format!("read:{}", slow.display()));
+    let mut first = std::pin::pin!(grants.additional_directories());
+    tokio::select! {
+        _ = &mut gate.validating => {}
+        result = &mut first => panic!("read missed the gate: {result:?}"),
+    }
+    let (first, concurrent) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(first, grants.additional_directories())
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, std::slice::from_ref(&healthy));
+    assert_eq!(concurrent, first);
+    with_frozen_directory_clock(async {
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            grants.additional_directories().await,
+            std::slice::from_ref(&healthy)
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    })
+    .await;
+    let main = root.join("main");
+    assert!(try_directory_write(&server, &mut client, &id, "write", &healthy.join("good")).await);
+    assert!(try_directory_write(&server, &mut client, &id, "write", &main.join("local")).await);
+    let read = json!({"path":main.join("local")});
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id, "branchId":"main","text":format!("tool:read {read}")
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0].result),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(&result.content, dim_agent_types::ToolContent::Text(text) if text.contains("data")),
+        "{result:?}"
+    );
+    assert!(!try_directory_write(&server, &mut client, &id, "write", &slow.join("blocked")).await);
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    if backend["result"]["available"] == true {
+        assert!(
+            try_directory_write(&server, &mut client, &id, "exec", &main.join("command")).await
+        );
+    }
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !grants.additional_directories().await.contains(&slow) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(try_directory_write(&server, &mut client, &id, "write", &slow.join("restored")).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_directories_check_the_committed_list_before_admission() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    use dim_app_server::permissions::session_grants::testing::hold;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let root = temp.path().canonicalize().unwrap();
+    let slow = root.join("slow");
+    let other = root.join("other");
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    with_frozen_directory_clock(async {
+        for (path, next) in [(&slow, vec![other.clone()]), (&other, vec![])] {
+            let mut gate = hold(&format!("read:{}", path.display()));
+            let mut read = std::pin::pin!(grants.additional_directories());
+            tokio::select! {
+                _ = &mut gate.validating => {}
+                result = &mut read => panic!("read missed the gate: {result:?}"),
+            }
+            assert_ok(
+                &client
+                    .rpc(
+                        "session.additional_directories.set",
+                        json!({"sessionId":id,"directories":next}),
+                    )
+                    .await,
+            );
+            assert_eq!(grants.additional_directories().await, next);
+            drop(gate);
+            assert_eq!(read.await, next);
+        }
+    })
+    .await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_directories_timeout_keeps_only_verified_unchanged_entries() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    use dim_app_server::permissions::session_grants::testing::hold;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let root = temp.path().canonicalize().unwrap();
+    let slow = root.join("slow");
+    let healthy = root.join("healthy");
+    let other = root.join("other");
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    let mut gate = hold(&format!("read:{}", slow.display()));
+    let mut read = std::pin::pin!(grants.additional_directories());
+    tokio::select! {
+        _ = &mut gate.validating => {}
+        result = &mut read => panic!("read missed the gate: {result:?}"),
+    }
+    assert_ok(
+        &client
+            .rpc(
+                "session.additional_directories.set",
+                json!({"sessionId":id,"directories":[healthy,other]}),
+            )
+            .await,
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), read)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&healthy)
+    );
+    assert_eq!(grants.additional_directories().await, [healthy, other]);
+    drop(gate);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_directories_clear_does_not_change_an_admitted_command() {
+    use dim_agent_capabilities::shell::session::{CallContext, ShellCommandRequest, ShellSession};
+    use std::io::Write;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    if backend["result"]["available"] == true {
+        let root = temp.path().canonicalize().unwrap();
+        let gate = root.join("main/gate");
+        let started = root.join("main/started");
+        let target = root.join("slow/allowed");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gate)
+            .unwrap();
+        let session = server.agent().unwrap().get_session(&id).unwrap();
+        let shell = session
+            .line("main")
+            .unwrap()
+            .service::<ShellSession>()
+            .unwrap();
+        let mut running = std::pin::pin!(shell.run_command(ShellCommandRequest {
+            command: format!(
+                "printf started > '{}' && read value < '{}' && printf %s \"$value\" > '{}'",
+                started.display(),
+                gate.display(),
+                target.display()
+            ),
+            title: None,
+            context: CallContext {
+                turn_id: "running".into(),
+                request_id: "running".into(),
+                call_id: "running".into()
+            },
+            timeout_ms: 15_000,
+            run_in_background: false,
+            env: None,
+            expected_cwd: None,
+        }));
+        tokio::select! {
+            result = &mut running => panic!("command ended before clear: {result:?}"),
+            () = async {
+                while !tokio::fs::try_exists(&started).await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_ok(
+            &client
+                .rpc(
+                    "session.additional_directories.set",
+                    json!({"sessionId":id,"directories":[]}),
+                )
+                .await,
+        );
+        writeln!(pipe, "data").unwrap();
+        let result = running.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target).as_deref().ok(),
+            Some("data"),
+            "{result:?}"
+        );
+        assert!(
+            !try_directory_write(&server, &mut client, &id, "exec", &root.join("slow/next")).await
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -22,8 +22,14 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -38,10 +44,69 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
+const READ_LIMIT: Duration = Duration::from_secs(2);
+
+type Directory = (PathBuf, PathBuf);
+
+#[derive(Clone)]
+struct DirectoryCheck {
+    deadline: Instant,
+    result: watch::Receiver<bool>,
+}
+
 #[derive(Default)]
 pub(crate) struct AdditionalDirectories {
-    pub(crate) roots: Mutex<Vec<(PathBuf, PathBuf)>>,
+    pub(crate) roots: Mutex<Vec<Directory>>,
+    checking: Mutex<HashMap<Directory, DirectoryCheck>>,
     replacements: tokio::sync::Mutex<()>,
+}
+
+impl AdditionalDirectories {
+    async fn check(
+        self: &Arc<Self>,
+        entry: &Directory,
+        protected: &Arc<SensitiveDenylist>,
+        files: &Arc<FileStorage>,
+        deadline: Instant,
+    ) -> bool {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let mut check = self
+            .checking
+            .lock()
+            .unwrap()
+            .entry(entry.clone())
+            .or_insert_with(|| {
+                let (tx, result) = watch::channel(false);
+                let owner = Arc::downgrade(self);
+                let entry = entry.clone();
+                let protected = protected.clone();
+                let files = files.clone();
+                tokio::spawn(async move {
+                    #[cfg(feature = "testing")]
+                    if let Some(gate) = testing::arrive(&format!("read:{}", entry.0.display())) {
+                        gate.pause().await;
+                    }
+                    let valid = StoreGrants::resolve(&entry.0, &protected, &files)
+                        .await
+                        .is_ok_and(|now| now == entry.1);
+                    if let Some(owner) = owner.upgrade() {
+                        owner.checking.lock().unwrap().remove(&entry);
+                    }
+                    let _ = tx.send(valid && Instant::now() < deadline);
+                });
+                DirectoryCheck { deadline, result }
+            })
+            .clone();
+        if Instant::now() >= check.deadline {
+            return false;
+        }
+        matches!(
+            timeout_at(check.deadline.min(deadline), check.result.changed()).await,
+            Ok(Ok(()))
+        ) && *check.result.borrow()
+    }
 }
 
 fn directory_check_failed(_: tokio::task::JoinError) -> RpcError {
@@ -57,7 +122,7 @@ pub(crate) async fn validate_directories(
     external: bool,
     cwd: PathBuf,
     paths: Vec<PathBuf>,
-) -> Result<Vec<(PathBuf, PathBuf)>, RpcError> {
+) -> Result<Vec<Directory>, RpcError> {
     if external {
         return Err(RpcError::invalid(
             "External agent Sessions do not support additional directories",
@@ -198,7 +263,7 @@ impl StoreGrants {
         reply(crate::protocol::Empty {})
     }
 
-    async fn replace(&self, next: Vec<(PathBuf, PathBuf)>) -> bool {
+    async fn replace(&self, next: Vec<Directory>) -> bool {
         let removed = {
             let mut current = self.additional.roots.lock().unwrap();
             if current
@@ -226,23 +291,35 @@ impl StoreGrants {
 impl ReadSessionGrants for StoreGrants {
     fn additional_directories(&self) -> BoxFuture<'_, Vec<PathBuf>> {
         Box::pin(async move {
-            let entries = self.additional.roots.lock().unwrap().clone();
+            let mut entries = self.additional.roots.lock().unwrap().clone();
             if entries.is_empty() || self.local_cwd().is_none() {
                 return Vec::new();
             }
-            let Some((protected, files)) = self.policy().await else {
+            let deadline = Instant::now() + READ_LIMIT;
+            let Ok(Some((protected, files))) = timeout_at(deadline, self.policy()).await else {
                 return Vec::new();
             };
-            let mut roots = Vec::new();
-            for (path, root) in entries {
-                if Self::resolve(&path, &protected, &files)
-                    .await
-                    .is_ok_and(|now| now == root)
-                {
-                    roots.push(root);
+            let protected = Arc::new(protected);
+            loop {
+                let checked = futures_util::future::join_all(
+                    entries
+                        .iter()
+                        .map(|entry| self.additional.check(entry, &protected, &files, deadline)),
+                )
+                .await;
+                let current = self.additional.roots.lock().unwrap();
+                let unchanged = *current == entries;
+                if !unchanged && !current.is_empty() && Instant::now() < deadline {
+                    entries.clone_from(&current);
+                    continue;
                 }
+                return entries
+                    .into_iter()
+                    .zip(checked)
+                    .filter(|(entry, valid)| *valid && (unchanged || current.contains(entry)))
+                    .map(|((_, root), _)| root)
+                    .collect();
             }
-            roots
         })
     }
 
