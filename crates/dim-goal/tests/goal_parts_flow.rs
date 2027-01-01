@@ -119,6 +119,108 @@ async fn the_goal_update_tool_writes_its_report_and_refuses_bad_arguments() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_pause_survives_repeated_blocked_reports_in_the_running_turn() {
+    let env = Env::start().await;
+    let set = env.set("ship it").await;
+    env.turn_start("main", "turn");
+    env.consume("main", &set.id);
+    env.goal("pause", json!({})).await.unwrap();
+    let paused = env.timeline("main").committed();
+    for summary in ["need a key", "still waiting"] {
+        let result = env
+            .tool("main", json!({"status": "blocked", "summary": summary}))
+            .await;
+        assert_eq!(
+            env.goal("get", json!({})).await.unwrap()["goal"]["status"],
+            json!({"kind": "paused", "reason": "user"})
+        );
+        assert_eq!(env.timeline("main").committed(), paused);
+        assert_eq!(result.is_error, None);
+        assert_eq!(
+            tool_text(&result),
+            "The user paused the goal. This blocked report did not change its status."
+        );
+    }
+    let end = env.end_turn("main", "turn", "completed");
+    env.dispatched("main", end.sequence).await;
+    assert_eq!(
+        env.goal("get", json!({})).await.unwrap()["goal"]["status"],
+        json!({"kind": "paused", "reason": "user"})
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_user_pause_wins_in_both_write_orders_with_a_blocked_report() {
+    use dim_goal::testing::{HeldStage, Stage, hold_stage};
+
+    async fn second<T>(mut batch: HeldStage, head: u64, call: impl Future<Output = T>) -> T {
+        assert_eq!(batch.arrived().await, head);
+        let mut call = std::pin::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        batch.release();
+        call.await
+    }
+
+    for pause_first in [true, false] {
+        let env = Env::start().await;
+        env.set("ship it").await;
+        let head = env.timeline("main").committed();
+        let batch = hold_stage(env.session_id(), "main", Stage::Batch, head, Some(head));
+        let pause = env.goal("pause", json!({}));
+        let report = env.tool("main", json!({"status":"blocked","summary":"need a key"}));
+        let (pause, report) = if pause_first {
+            tokio::join!(pause, second(batch, head, report))
+        } else {
+            tokio::join!(second(batch, head, pause), report)
+        };
+        pause.unwrap();
+        assert_eq!(report.is_error, None);
+        let read = env.goal("get", json!({})).await.unwrap();
+        assert_eq!(
+            read["goal"]["status"],
+            json!({"kind":"paused","reason":"user"})
+        );
+        let writes = env.writes("main").await;
+        assert_eq!(
+            writes
+                .iter()
+                .any(|block| block.marker.contains(r#"op="blocked""#)),
+            !pause_first
+        );
+        env.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_pause_allows_completion_and_does_not_follow_a_replacement_goal() {
+    let env = Env::start().await;
+    env.set("first").await;
+    env.goal("pause", json!({})).await.unwrap();
+    let result = env
+        .tool("main", json!({"status":"completed","summary":"done"}))
+        .await;
+    assert_eq!(result.is_error, None);
+    assert_eq!(tool_text(&result), "goal_update recorded: completed.");
+    let read = env.goal("get", json!({})).await.unwrap();
+    assert_eq!(read["goal"]["status"]["kind"], "completed");
+
+    env.goal("pause", json!({})).await.unwrap();
+    env.goal("set", json!({"objective":"second"}))
+        .await
+        .unwrap();
+    let result = env
+        .tool("main", json!({"status":"blocked","summary":"need a key"}))
+        .await;
+    assert_eq!(result.is_error, None);
+    assert_eq!(tool_text(&result), "goal_update recorded: blocked.");
+    let read = env.goal("get", json!({})).await.unwrap();
+    assert_eq!(read["goal"]["objective"], "second");
+    assert_eq!(read["goal"]["status"]["kind"], "blocked");
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_guide_entry_and_the_tool_declaration_are_the_shipped_texts() {
     let env = Env::start().await;
     let guide = env.guide("main");
