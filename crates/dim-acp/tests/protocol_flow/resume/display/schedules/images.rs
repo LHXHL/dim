@@ -394,7 +394,7 @@ async fn a_tool_result_that_needs_the_whole_queue_precedes_idle() {
     }
 }
 
-async fn add_other(h: &mut Harness, c: &mut Controls) {
+pub(super) async fn add_other(h: &mut Harness, c: &mut Controls) {
     h.request(3, "session/new", json!({"cwd":"/tmp"})).await;
     c.answer("session.create", json!({"sessionId":"other"}))
         .await;
@@ -402,7 +402,7 @@ async fn add_other(h: &mut Harness, c: &mut Controls) {
     assert_eq!(h.reply(3).await["result"]["sessionId"], "other");
 }
 
-fn other_event(c: &Controls, event: Value) {
+pub(super) fn other_event(c: &Controls, event: Value) {
     c.frames
         .send(json!({"jsonrpc":"2.0","method":"session.event","params":{
             "sessionId":"other","branchId":"main","event":event
