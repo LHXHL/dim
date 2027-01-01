@@ -468,6 +468,66 @@ pub(crate) enum ThreadTargetLifecycle {
     Deleted,
 }
 
+pub(crate) struct SessionRead {
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    target: ThreadTargetGuard,
+    pub session: Option<Session>,
+}
+
+impl SessionRead {
+    pub async fn history_path(&self) -> dim_agent_runtime::Result<crate::protocol::HistoryPath> {
+        let index = &self.target.index;
+        let id = &self.target.id;
+        let stored;
+        let (config, path) = if let Some(session) = &self.session {
+            let directory = session_tree::directory(session)?;
+            let default = &directory.default;
+            let head = directory
+                .lines
+                .iter()
+                .find(|line| &line.info.id == default)
+                .ok_or_else(|| AgentError::UnknownBranch(default.clone()))?
+                .head;
+            (
+                session.config(),
+                fork::branch_chain(&directory, default, head)?,
+            )
+        } else {
+            let store = index
+                .session_store()
+                .ok_or_else(|| AgentError::Closed(id.clone()))?;
+            stored = store
+                .session_config(id)
+                .await?
+                .ok_or_else(|| AgentError::Closed(id.clone()))?;
+            let path = dim_agent_capabilities::timeline_tree::read::stored_default_chain(
+                store.timeline_store().as_ref(),
+                id,
+            )
+            .await?;
+            (&stored, path)
+        };
+        let member = index.member_environment(id, config).await?;
+        let inherited = member
+            .as_ref()
+            .map(|member| crate::environment::session::inherited_from_state(config, &member.state));
+        Ok(crate::protocol::HistoryPath {
+            cwd: effective_attach_cwd(config, inherited.as_ref())
+                .unwrap_or(&config.cwd)
+                .to_owned(),
+            default_branch_id: path
+                .last()
+                .ok_or_else(|| AgentError::Closed(id.clone()))?
+                .0
+                .clone(),
+            chain: path
+                .into_iter()
+                .map(|(branch_id, through)| crate::protocol::HistorySegment { branch_id, through })
+                .collect(),
+        })
+    }
+}
+
 pub(crate) struct ThreadTargetGuard {
     index: Arc<AgentIndex>,
     id: String,
@@ -2221,6 +2281,27 @@ impl AgentIndex {
         };
         Ok((host, slot))
     }
+    pub(crate) async fn read_session(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> dim_agent_runtime::Result<SessionRead> {
+        let (_, slot) = self.require_owned_slot(id).await?;
+        let gate = slot.gate.clone().lock_owned().await;
+        let target = self.observe_slot(id, slot);
+        let session = match target.lifecycle() {
+            ThreadTargetLifecycle::Closed | ThreadTargetLifecycle::Deleted => {
+                return Err(AgentError::Closed(id.into()));
+            }
+            ThreadTargetLifecycle::Live(session) => Some(session),
+            ThreadTargetLifecycle::Unloaded => None,
+        };
+        Ok(SessionRead {
+            _gate: gate,
+            target,
+            session,
+        })
+    }
+
     pub(crate) async fn acquire_checked(
         &self,
         id: &str,

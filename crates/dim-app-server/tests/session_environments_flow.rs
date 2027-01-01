@@ -430,22 +430,24 @@ impl Client {
     fn next_notice(&mut self, predicate: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
         let caller = std::panic::Location::caller();
         async move {
-            if let Some(pos) = self.notices.iter().position(&predicate) {
-                return self.notices.remove(pos);
+            tokio::time::timeout(WAIT_TIMEOUT, self.read_notice(predicate))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for notice requested at {caller}"))
+        }
+    }
+
+    async fn read_notice(&mut self, predicate: impl Fn(&Value) -> bool) -> Value {
+        if let Some(pos) = self.notices.iter().position(&predicate) {
+            return self.notices.remove(pos);
+        }
+        loop {
+            let mut line = String::new();
+            assert_ne!(self.stream.read_line(&mut line).await.unwrap(), 0);
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if predicate(&message) {
+                return message;
             }
-            tokio::time::timeout(WAIT_TIMEOUT, async move {
-                loop {
-                    let mut line = String::new();
-                    assert_ne!(self.stream.read_line(&mut line).await.unwrap(), 0);
-                    let message: Value = serde_json::from_str(&line).unwrap();
-                    if predicate(&message) {
-                        return message;
-                    }
-                    self.notices.push(message);
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for notice requested at {caller}"))
+            self.notices.push(message);
         }
     }
 }
@@ -904,15 +906,25 @@ async fn file_change_batches_remain_readable_live_in_history_and_on_export() {
         let mut watch = Client::connect(&server).await;
         let attached = watch.rpc("session.attach", json!({"sessionId":id})).await;
         assert!(attached.get("error").is_none(), "{attached}");
-        let (_, notice) = tokio::join!(
-            run_turn(&mut client, id, "rename variables"),
-            watch.next_notice(|msg| {
+        let notice = {
+            let turn = run_turn(&mut client, id, "rename variables");
+            let result = watch.read_notice(|msg| {
                 let event = &msg["params"]["event"];
                 event["name"] == "tool-result"
                     && event["data"]["results"][0]["result"]["structuredContent"]["diff"]
                         .is_string()
-            }),
-        );
+            });
+            tokio::pin!(turn, result);
+            tokio::select! {
+                () = &mut turn => tokio::time::timeout(WAIT_TIMEOUT, result)
+                    .await
+                    .expect("edit result notice missing after the turn became idle"),
+                notice = &mut result => {
+                    turn.await;
+                    notice
+                }
+            }
+        };
         drop(watch);
         let live = &notice["params"]["event"];
         let results = live["data"]["results"].as_array().unwrap();

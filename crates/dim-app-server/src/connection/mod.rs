@@ -85,6 +85,11 @@ const MAX_CANCELLED_SUBMISSIONS: usize = 1024;
 
 const SUMMARY_READ_ATTEMPTS: usize = 2;
 
+enum SessionAnswer {
+    Accepted(Accepted, SessionUse),
+    Stored(Value),
+}
+
 fn rpc_line(
     index: &crate::agents::AgentIndex,
     session: &str,
@@ -1150,6 +1155,7 @@ impl Connection {
                                                     "session.create.envs",
                                                     crate::protocol::SESSION_ENV_ON_DEMAND_FEATURE,
                                                     "session.history.display",
+                                                    "session.history.static",
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
                                                     dim_agent_types::APPROVAL_TOOL_FEATURE,
@@ -1599,14 +1605,27 @@ impl Connection {
                 })));
         }
     }
+    async fn static_read<T>(
+        &self,
+        rpc: &RpcService,
+        read: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
+        tokio::select! {
+            biased;
+            result = read => result,
+            _ = self.closed.cancelled() => Err(RpcError::interrupted()),
+            _ = rpc.unloading.cancelled() => Err(RpcError::reloading()),
+        }
+    }
+
     async fn session_method(
         &self,
         rpc: &RpcService,
         method: String,
-        params: Value,
+        mut params: Value,
         site: CallSite,
         progress: impl Fn(Value) + Send + Sync + 'static,
-    ) -> Result<(Accepted, SessionUse), RpcError> {
+    ) -> Result<SessionAnswer, RpcError> {
         if method == dim_agent_types::TOOL_LIVE_FEATURE && !self.tool_live() {
             return Err(RpcError::unknown_method());
         }
@@ -1621,6 +1640,32 @@ impl Connection {
         self.authorize(rpc, &session_id)?;
         if method == dim_agent_types::TOOL_LIVE_FEATURE {
             self.wait_for_replay(&session_id).await?;
+        }
+        if method == "attachment.read" && rpc.index.has_session_store() {
+            let read = async {
+                use dim_agent_attachments::read_attachment;
+                use dim_agent_capabilities::host::SessionFiles;
+                use dim_agent_runtime::{PartScope, has_part};
+                let held = rpc.index.read_session(&session_id).await?;
+                if held.session.is_some() {
+                    return Ok(None);
+                }
+                rpc.authorize_stored_version(self, &session_id).await?;
+                if !has_part(&self.hub.parts, PartScope::Session, "Attachments") {
+                    return Err(RpcError::unknown_method());
+                }
+                let files = rpc
+                    .ctx
+                    .get::<SessionFiles>()
+                    .ok_or_else(RpcError::reloading)?;
+                let cancel = rpc.unloading.child_token();
+                read_attachment(&files, &session_id, params.take(), cancel)
+                    .await
+                    .map(Some)
+            };
+            if let Some(value) = self.static_read(rpc, read).await? {
+                return Ok(SessionAnswer::Stored(value));
+            }
         }
         let usage = rpc.index.acquire(&session_id).await?;
         if rpc.stopping.is_cancelled() {
@@ -1647,7 +1692,7 @@ impl Connection {
             rpc.unloading.clone(),
             progress,
         )?;
-        Ok((accepted, usage))
+        Ok(SessionAnswer::Accepted(accepted, usage))
     }
     pub(crate) fn require_bound_access(
         &self,
@@ -1988,6 +2033,7 @@ impl Connection {
                 call,
                 Call::InputLookup(_)
                     | Call::History(_)
+                    | Call::HistoryStatic(_)
                     | Call::HistoryDisplay(..)
                     | Call::HistoryDetail(_)
                     | Call::Branches(_)
@@ -2056,6 +2102,7 @@ impl Connection {
             Call::History(p) | Call::HistoryDisplay(p, ..) => {
                 (Some(&p.session_id), Some(&p.branch_id))
             }
+            Call::HistoryStatic(p) => (Some(&p.session_id), None),
             Call::HistoryDetail(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::Keys(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::Stop(p) => {

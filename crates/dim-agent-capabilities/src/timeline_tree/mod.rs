@@ -71,6 +71,14 @@ enum Opening {
     Resume,
 }
 
+type OwedMove = (DefaultMove, Option<oneshot::Sender<u64>>);
+#[derive(Clone)]
+struct MoveWriter {
+    scope: Arc<SessionScope>,
+    branch: Arc<BranchLifecycle>,
+    session: Arc<dim_agent_runtime::SessionLifecycle>,
+    stop: CancellationToken,
+}
 struct Node {
     info: TimelineInfo,
     opening_idle_notice: IdleNotice,
@@ -79,7 +87,8 @@ struct Node {
     turn_end: watch::Sender<u64>,
     replacement: Option<InputMessageData>,
     started: bool,
-    owed: VecDeque<DefaultMove>,
+    owed: VecDeque<OwedMove>,
+    writer: Option<MoveWriter>,
 }
 enum ChildTerminal {
     Ended(u64),

@@ -56,8 +56,20 @@ pub async fn input_replacements(
     branch: &str,
     deleted: u64,
 ) -> Result<HashMap<u64, String>> {
-    let head = tree.line(branch.into())?.head;
-    let end = tree.page_end(branch.into(), 0, deleted, head).await?;
+    history_replacements(
+        crate::timeline_tree::read::HistorySource::Live(tree),
+        branch,
+        deleted,
+    )
+    .await
+}
+
+pub async fn history_replacements(
+    source: crate::timeline_tree::read::HistorySource<'_>,
+    branch: &str,
+    deleted: u64,
+) -> Result<HashMap<u64, String>> {
+    let end = source.batch_end_at(branch, deleted).await?;
     let rank = end - deleted + 1;
     let mut messages = query(deleted, &["input/message"], &["id", "position.sequence"]);
     messages.query.order_by.push(dim_agent_runtime::QueryOrder {
@@ -65,7 +77,7 @@ pub async fn input_replacements(
         direction: dim_agent_runtime::TimelineQueryDirection::Descending,
     });
     messages.page.as_mut().unwrap().limit = NonZeroU64::new(rank).unwrap();
-    let QueryOutput::Rows { rows } = tree.read(branch.into(), messages).await?.result else {
+    let QueryOutput::Rows { rows } = source.read(branch, messages).await?.result else {
         unreachable!("input identities")
     };
     if rows.len() as u64 != rank {
@@ -74,12 +86,7 @@ pub async fn input_replacements(
     let mut links = HashMap::with_capacity(rows.len());
     for (sequence, row) in (deleted..=end).zip(rows.into_iter().rev()) {
         let [id, position] = row.values.try_into().expect("input identity and position");
-        if sequence == deleted
-            && tree
-                .page_end(branch.into(), 0, decode(position)?, end)
-                .await?
-                != end
-        {
+        if sequence == deleted && source.batch_end_at(branch, decode(position)?).await? != end {
             return Ok(HashMap::new());
         }
         links.insert(sequence, decode(id)?);

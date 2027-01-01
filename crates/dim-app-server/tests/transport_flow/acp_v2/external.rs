@@ -175,3 +175,108 @@ async fn external_turn_permission_has_no_tool_subject() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_followups_wait_for_release_and_can_be_withdrawn() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local_version(&server, &[APPROVAL_TURN_FEATURE], 3).await;
+    let state = MockDriverState::new("mock", MockTurnBehavior::RequestApproval);
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.ok(
+        "initialize",
+        json!({"protocolVersion":2,"info":{"name":"test","version":"1"},
+        "capabilities":{"_meta":{"ai.lody/fork_at_turn":{"version":1}}}}),
+    )
+    .await;
+    peer.ok("session/resume", json!({"sessionId":id,"cwd":dir.path()}))
+        .await;
+    peer.updates.clear();
+    let prompt = |text: &str| json!({"sessionId":id,"prompt":[{"type":"text","text":text}]});
+    peer.ok("session/prompt", prompt("open")).await;
+    let first = permission(&mut peer).await;
+    let mut queued = Vec::new();
+    for text in ["withdraw", "follow"] {
+        let request = peer.send("session/prompt", prompt(text)).await;
+        let input = client
+            .next_notice(|frame| {
+                let event = &frame["params"]["event"];
+                frame["method"] == "session.event"
+                    && event["type"] == "input"
+                    && event["name"] == "message"
+                    && event["data"]["user"]["content"][0]["text"] == text
+            })
+            .await;
+        let event = &input["params"]["event"];
+        assert_eq!(event["data"]["mode"], "queue");
+        queued.push((request, event["id"].clone()));
+    }
+    peer.ok("session/list", json!({})).await;
+    let [(withdraw, deleted), (follow, mid)] = queued.try_into().unwrap();
+    assert!(
+        peer.updates
+            .iter()
+            .all(|u| u["messageId"] != deleted && u["messageId"] != mid)
+    );
+    peer.notify("$/cancel_request", json!({"requestId":withdraw}))
+        .await;
+    assert_eq!(peer.reply(withdraw).await["error"]["code"], -32800);
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+    let allow = json!({"outcome":{"outcome":"selected","optionId":"allow_once"}});
+    peer.answer_interaction(&first, allow.clone()).await;
+    assert_eq!(peer.reply(follow).await["result"]["messageId"], mid);
+    assert_eq!(peer.states().last(), Some(&"idle"));
+    let second = permission(&mut peer).await;
+    peer.answer_interaction(&second, allow).await;
+    while peer
+        .states()
+        .iter()
+        .filter(|&&state| state == "idle")
+        .count()
+        < 2
+    {
+        let frame = peer.read().await;
+        peer.update(frame);
+    }
+    let index = |field: &str, value: &Value| {
+        peer.updates
+            .iter()
+            .position(|u| u[field] == *value)
+            .unwrap()
+    };
+    assert!(index("sessionUpdate", &json!("agent_message_chunk")) < index("messageId", &mid));
+    assert!(index("state", &json!("idle")) < index("messageId", &mid));
+    assert!(peer.updates.iter().all(|u| u["messageId"] != deleted));
+    let messages = |peer: &Peer| {
+        peer.updates
+            .iter()
+            .filter(|u| u["messageId"] == mid)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let live = messages(&peer);
+    assert_eq!(live.len(), 2);
+    assert!(live[0].get("_meta").is_none());
+    assert!(live[1].get("content").is_none());
+    assert_eq!(
+        live[1]["_meta"]["ai.lody/turn_id"],
+        state.recorded_turns.lock().unwrap()[1].turn_id
+    );
+    peer.updates.clear();
+    peer.ok(
+        "session/resume",
+        json!({"sessionId":id,"cwd":dir.path(),"replayFrom":{"type":"start"}}),
+    )
+    .await;
+    assert_eq!(messages(&peer), live);
+    assert!(peer.updates.iter().all(|u| u["messageId"] != deleted));
+    peer.finish().await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -1463,6 +1463,7 @@ export type ModelProgress = {
   thinkingStartedAt?: number | bigint | null
   text: string
   textOffset: number | bigint
+  textAfterSequence?: number | bigint | null
   thinking: string
   thinkingOffset: number | bigint
   tools: ToolProgress[]

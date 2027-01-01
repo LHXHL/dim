@@ -233,7 +233,7 @@ test("member approvals preserve the original action and retire by branch and rou
 test("model progress reads the open thinking block's producer start", () => {
   assert.deepEqual(readNotification("session.model.progress", {
     sessionId: "s", branchId: "main", requestId: "r1",
-    text: "", textOffset: 0, thinking: "weigh", thinkingOffset: 0, thinkingStartedAt: 1_002,
+    text: "", textOffset: 0, textAfterSequence: 1, thinking: "weigh", thinkingOffset: 0, thinkingStartedAt: 1_002,
   }), {
     method: "session.model.progress",
     progress: { sessionId: "s", branchId: "main", requestId: "r1", text: "", textOffset: 0, thinking: "weigh", thinkingOffset: 0, thinkingStartedAt: 1_002 },

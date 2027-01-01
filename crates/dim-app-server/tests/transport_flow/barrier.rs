@@ -10,11 +10,43 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Gate {
+    kind: &'static str,
     entered: Notify,
     open: std::sync::Mutex<bool>,
     opened: std::sync::Condvar,
     blocked: std::sync::atomic::AtomicBool,
 }
+pub(super) struct BroadcastHold(Arc<Gate>);
+
+impl BroadcastHold {
+    pub(super) fn new(kind: &'static str) -> Self {
+        Self(Arc::new(Gate {
+            kind,
+            ..Gate::default()
+        }))
+    }
+
+    pub(super) fn install(&self, builder: &mut AgentBuilder) {
+        let plugin_gate = self.0.clone();
+        builder.require_feature(
+            Feature::new("test.delay-session-broadcast")
+                .session("test.delay-session-broadcast", move |names| {
+                    Ok(Box::new(DelayPlugin::new(names, plugin_gate.clone())?))
+                }),
+        );
+    }
+
+    pub(super) async fn entered(&self) {
+        self.0.entered.notified().await;
+    }
+}
+
+impl Drop for BroadcastHold {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl Gate {
     fn release(&self) {
         *self.open.lock().unwrap() = true;
@@ -25,7 +57,7 @@ struct Delay(Arc<Gate>);
 impl Delay {
     fn hold(&self, record: &SessionBroadcastEvent) {
         let block = matches!(record, SessionBroadcastEvent::Event { event, .. }
-            if matches!(event.kind, dim_agent_types::EventKind::Text(_)))
+            if event.kind.key() == self.0.kind)
             && !self.0.blocked.swap(true, Ordering::SeqCst);
         if block {
             self.0.entered.notify_one();
@@ -76,19 +108,13 @@ impl rutis::host::DynPlugin for DelayPlugin {
     }
 }
 
-async fn setup(ws: bool) -> (RunningServer, Client, String, Arc<Gate>) {
-    let gate = Arc::new(Gate::default());
+async fn setup(ws: bool) -> (RunningServer, Client, String, BroadcastHold) {
+    let gate = BroadcastHold::new("step/text");
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
-    let plugin_gate = gate.clone();
-    builder.require_feature(
-        Feature::new("test.delay-session-broadcast")
-            .session("test.delay-session-broadcast", move |names| {
-                Ok(Box::new(DelayPlugin::new(names, plugin_gate.clone())?))
-            }),
-    );
+    gate.install(&mut builder);
     let socket_dir = private_temp_dir("dim-barrier-");
     let server = serve(
         builder,
@@ -117,7 +143,7 @@ async fn setup(ws: bool) -> (RunningServer, Client, String, Arc<Gate>) {
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+    tokio::time::timeout(Duration::from_secs(5), gate.entered())
         .await
         .unwrap();
     server
@@ -141,7 +167,7 @@ async fn execution_does_not_reply_ahead_of_delayed_broadcasts() {
                 .await;
             let early =
                 tokio::time::timeout(Duration::from_millis(100), client.response(request)).await;
-            gate.release();
+            drop(gate);
             assert!(
                 early.is_err(),
                 "execution reply overtook the blocked text: {early:?}"
@@ -173,9 +199,6 @@ async fn replacing_a_subscription_invalidates_its_pending_delivery() {
                 .await;
             let early =
                 tokio::time::timeout(Duration::from_millis(100), client.response(request)).await;
-            if early.is_ok() {
-                gate.release();
-            }
             assert!(early.is_err(), "idle must still await delivery");
             let replace = client.send(replacement, json!({"sessionId":sid})).await;
             let mut replies = HashMap::new();
@@ -185,7 +208,7 @@ async fn replacing_a_subscription_invalidates_its_pending_delivery() {
                     replies.insert(id, value);
                 }
             }
-            gate.release();
+            drop(gate);
             assert_ok(&replies[&replace]);
             assert_eq!(
                 replies[&request]["error"]["data"]["appError"],
@@ -210,7 +233,7 @@ async fn rpc_reload_releases_delivery_waits_without_releasing_the_broadcast_gate
                 .is_err()
         );
         let reload = tokio::time::timeout(Duration::from_secs(5), server.restart("Rpc")).await;
-        gate.release();
+        drop(gate);
         reload
             .expect("delivery wait must not hold RPC unload")
             .unwrap();
@@ -246,7 +269,7 @@ async fn execution_cutoff_stays_fixed_while_new_input_advances_the_timeline() {
     session.idle("main").await.unwrap();
     let second = session.sequence("main").unwrap();
     assert!(second > first);
-    gate.release();
+    drop(gate);
     let reply = client.response(request).await;
     assert_ok(&reply);
     assert_eq!(reply["result"]["sequence"], first);
@@ -276,7 +299,7 @@ async fn delivery_is_subscription_local_and_concurrent_waiters_complete() {
             .await
             .is_err()
     );
-    gate.release();
+    drop(gate);
     let cutoff = server
         .agent()
         .unwrap()

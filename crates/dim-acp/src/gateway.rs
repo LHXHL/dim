@@ -8,7 +8,7 @@ use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
     goal::{self, Cancel, CancelScope},
     lody::{ActionName, GoalControl},
-    projection::Projection,
+    projection::{Projection, StreamedText},
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
@@ -84,6 +84,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
         u64,
@@ -116,6 +117,10 @@ pub(crate) enum Work {
         result: Result<Vec<crate::auth::Method>, Error>,
     },
     Authenticated {
+        reply: Responder,
+        provider: String,
+    },
+    LoggedOut {
         reply: Responder,
         providers: Vec<String>,
         result: Result<Value, Error>,
@@ -305,6 +310,17 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    fn continues(&self, previous: &Session) -> bool {
+        previous.projection.branch == self.branch
+            && previous
+                .chain
+                .as_ref()
+                .is_some_and(|loaded| loaded.0.chain == self.chain)
+            && self
+                .child_low
+                .is_none_or(|low| low <= previous.projection.through + 1)
+    }
+
     fn cursor_through(&self) -> u64 {
         self.chain.offset(self.chain.current()) + self.through
     }
@@ -315,16 +331,7 @@ fn delivered(previous: Option<&Session>, prepared: &Prepared, replay: bool) -> O
         return prepared.before;
     }
     let current = prepared.chain.current();
-    if let Some(previous) = previous.filter(|previous| {
-        previous.projection.branch == prepared.branch
-            && previous
-                .chain
-                .as_ref()
-                .is_some_and(|loaded| loaded.0.chain == prepared.chain)
-    }) && prepared
-        .child_low
-        .is_none_or(|low| low <= previous.projection.through + 1)
-    {
+    if let Some(previous) = previous.filter(|previous| prepared.continues(previous)) {
         return previous.before;
     }
     prepared.chain.encode(current, prepared.child_low)
@@ -1636,7 +1643,7 @@ impl Gateway {
             };
         }
         if request.method == "initialize" {
-            let terminal = if v2 {
+            let (terminal, url) = if v2 {
                 let init = read!(v2::InitializeRequest);
                 self.declarations =
                     crate::lody::Declarations::read_v2(init.capabilities.meta.as_ref());
@@ -1644,13 +1651,14 @@ impl Gateway {
                 if !missing.is_empty() {
                     return reply.respond_with_error(rpc::missing_features(&missing));
                 }
-                self.form = init
-                    .capabilities
-                    .elicitation
-                    .is_some_and(|support| support.form.is_some());
-                init.capabilities
-                    .auth
-                    .is_some_and(|auth| auth.terminal.is_some())
+                let elicitation = init.capabilities.elicitation.as_ref();
+                self.form = elicitation.is_some_and(|support| support.form.is_some());
+                (
+                    init.capabilities
+                        .auth
+                        .is_some_and(|auth| auth.terminal.is_some()),
+                    elicitation.is_some_and(|support| support.supports_url()),
+                )
             } else {
                 if self.initialized || self.initializing {
                     return reply.respond_with_error(Error::invalid_request());
@@ -1685,7 +1693,14 @@ impl Gateway {
                         "App Server lacks required ACP session methods",
                     ));
                 }
-                crate::protocol::terminal_auth(&initialize.client_capabilities)
+                (
+                    crate::protocol::terminal_auth(&initialize.client_capabilities),
+                    initialize
+                        .client_capabilities
+                        .elicitation
+                        .as_ref()
+                        .is_some_and(|support| support.supports_url()),
+                )
             };
             self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
@@ -1695,7 +1710,7 @@ impl Gateway {
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
-                    crate::auth::discover(&rpc, login.as_ref(), terminal, v2)
+                    crate::auth::discover(&rpc, login.as_ref(), terminal, url, v2)
                 );
                 Work::Initialized {
                     reply,
@@ -1902,72 +1917,73 @@ impl Gateway {
             "authenticate" | "auth/login" | "auth/logout"
                 if v2 || request.method == "authenticate" =>
             {
-                let (method, providers) = if request.method == "auth/logout" {
+                if request.method == "auth/logout" {
                     let _ = read!(v2::LogoutAuthRequest);
                     if !self.authenticating.is_empty() {
                         return reply.respond_with_error(busy());
                     }
                     self.authenticating.extend(self.managed());
-                    (None, self.authenticating.iter().cloned().collect())
+                    let providers: Vec<_> = self.authenticating.iter().cloned().collect();
+                    self.spawn(async move {
+                        let result = async {
+                            for provider in &providers {
+                                rpc.call("account.logout", json!({"providerId":provider}))
+                                    .await?;
+                            }
+                            encode_native(v2::LogoutAuthResponse::new())
+                        }
+                        .await;
+                        Work::LoggedOut {
+                            reply,
+                            providers,
+                            result,
+                        }
+                    });
+                    return Ok(());
+                }
+                let id = if v2 {
+                    read!(v2::LoginAuthRequest).method_id.to_string()
                 } else {
-                    let id = if v2 {
-                        read!(v2::LoginAuthRequest).method_id.to_string()
-                    } else {
-                        read!(acp::AuthenticateRequest).method_id.to_string()
-                    };
-                    let Some(method) = self
-                        .auth_methods
-                        .iter()
-                        .find(|m| m.id == id && m.terminal.is_none())
-                        .cloned()
-                    else {
-                        return reply.respond_with_error(Error::invalid_params());
-                    };
-                    if !self.authenticating.insert(method.provider.clone()) {
-                        return reply.respond_with_error(busy());
-                    }
-                    let providers = vec![method.provider.clone()];
-                    (Some(method), providers)
+                    read!(acp::AuthenticateRequest).method_id.to_string()
                 };
+                let Some(method) = self
+                    .auth_methods
+                    .iter()
+                    .find(|m| m.id == id && m.terminal.is_none())
+                    .cloned()
+                else {
+                    return reply.respond_with_error(Error::invalid_params());
+                };
+                if !self.authenticating.insert(method.provider.clone()) {
+                    return reply.respond_with_error(busy());
+                }
                 let login = self.login.clone().expect("advertised login has a host");
-                let cancel = reply.cancellation();
+                let cx = self.cx.clone();
                 let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
-                let generation = self.rpc.generation();
+                let generation = rpc.generation();
+                let tasks = self.tasks.clone();
                 self.tasks.spawn(async move {
-                    let result = async {
-                        if let Some(method) = method {
-                            let result =
-                                crate::auth::authenticate(rpc, login, method, cancel, stop).await;
-                            if !v2 {
-                                result?;
-                                return encode_native(acp::AuthenticateResponse::new());
-                            }
-                            result.map_err(|error| {
-                                if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED
-                                {
-                                    error
-                                } else {
-                                    v2::Error::auth_required().into()
-                                }
-                            })?;
-                            return encode_native(v2::LoginAuthResponse::new());
-                        }
-                        for provider in &providers {
-                            rpc.call("account.logout", json!({"providerId":provider}))
-                                .await?;
-                        }
-                        encode_native(v2::LogoutAuthResponse::new())
+                    let pending = crate::auth::SignIn {
+                        rpc: &rpc,
+                        method: &method,
+                        reply: &reply,
+                        generation,
+                        stop: &stop,
+                        tasks: &tasks,
                     }
+                    .authenticate(&login, &cx)
                     .await;
                     let work = Work::Authenticated {
                         reply,
-                        providers,
-                        result,
+                        provider: method.provider,
                     };
                     let _ = incoming
                         .send(Incoming::Work(generation, Box::new(work)))
                         .await;
+                    if let Some(attempt) = pending {
+                        rpc.cancel_login(attempt).await;
+                    }
                 });
             }
             "session/new" => {
@@ -2515,6 +2531,9 @@ impl Gateway {
                     if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                         if session.configuring {
                             return reply.respond_with_error(busy());
+                        }
+                        if let Some(idle) = session.stop_waiting_for_images() {
+                            session.send_update(&self.cx, &self.outbox, &id, idle)?;
                         }
                         session.removal = Some(Removal::Requested);
                         session.v2.close(&session.projection);
@@ -3149,7 +3168,7 @@ impl Gateway {
     }
 
     async fn work(&mut self, generation: u64, work: Work) -> Result<(), Error> {
-        if let Work::Authenticated { providers, .. } = &work {
+        if let Work::LoggedOut { providers, .. } = &work {
             self.authenticating.retain(|id| !providers.contains(id));
         }
         if generation != self.rpc.generation() {
@@ -3173,7 +3192,8 @@ impl Gateway {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Authenticated { reply, .. }
+                Work::Authenticated { .. } => {}
+                Work::LoggedOut { reply, .. }
                 | Work::Goal(_, _, reply, _)
                 | Work::Providers { reply, .. }
                 | Work::Response { reply, .. }
@@ -3191,6 +3211,13 @@ impl Gateway {
         }
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
+            Work::ImageFailed(id, key, stop) => {
+                if !stop.is_cancelled()
+                    && let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+                {
+                    s.finish_image(&self.cx, &self.outbox, &id, &key)?;
+                }
+            }
             Work::LiveRead(id, token, snapshot, ack) => {
                 if self.current_live_read(&id, token) {
                     self.apply_tool_live(&id, snapshot)?;
@@ -3389,7 +3416,11 @@ impl Gateway {
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Authenticated { reply, result, .. } => reply.respond_with_result(result)?,
+            Work::Authenticated { reply, provider } => {
+                self.authenticating.remove(&provider);
+                reply.flush_decision()?;
+            }
+            Work::LoggedOut { reply, result, .. } => reply.respond_with_result(result)?,
             Work::Created {
                 reply,
                 cwd,
@@ -3819,7 +3850,7 @@ impl Gateway {
                             }
                         }
                         if resume {
-                            self.catch_up(&id, segments.pop().unwrap()).await?;
+                            self.catch_up(&id, segments.pop().unwrap(), None).await?;
                         }
                         if gap && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.projection.turn = current_turn;
@@ -4381,6 +4412,11 @@ impl Gateway {
                         self.next_preparation += 1;
                         session.goal = goal::State::new(self.next_preparation);
                         session.grantable = prepared.grantable;
+                        let streamed = if prepared.continues(session) {
+                            session.projection.take_streamed_text()
+                        } else {
+                            None
+                        };
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -4494,7 +4530,7 @@ impl Gateway {
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                             }
                         }
-                        self.catch_up(&id, child).await?;
+                        self.catch_up(&id, child, streamed).await?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
@@ -4916,6 +4952,19 @@ impl Gateway {
             }
             "session.model.progress" => {
                 let progress: Progress = decode_native(params)?;
+                #[cfg(feature = "testing")]
+                if !progress.text.is_empty() {
+                    if crate::lookup_gate::pause(&format!(
+                        "omit-text-progress:{}",
+                        progress.session_id
+                    ))
+                    .await
+                    {
+                        return Ok(());
+                    }
+                    crate::lookup_gate::pause(&format!("text-progress:{}", progress.session_id))
+                        .await;
+                }
                 let id = progress.session_id.clone();
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                     if progress.branch_id != session.projection.branch {
@@ -5187,6 +5236,7 @@ impl Gateway {
                     previous
                 }
             };
+            session.projection.discard_preview();
             if let Some(prompt) = &mut session.prompt {
                 prompt.cancel_uncertain |= prompt.cancelling;
                 prompt.cancelling = false;
@@ -5195,6 +5245,9 @@ impl Gateway {
                 reply.respond_with_error(rpc::unavailable())?;
             }
             if self.protocol == ProtocolVersion::V2 {
+                if let Some(idle) = session.stop_waiting_for_images() {
+                    session.send_update(&self.cx, &self.outbox, &id, idle)?;
+                }
                 for sent in session.v2.subagents.disconnected() {
                     session.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                 }
@@ -5449,7 +5502,12 @@ impl Gateway {
         }
     }
 
-    async fn catch_up(&mut self, id: &str, child: SegmentHistory) -> Result<(), Error> {
+    async fn catch_up(
+        &mut self,
+        id: &str,
+        child: SegmentHistory,
+        streamed: Option<StreamedText>,
+    ) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
             unreachable!()
         };
@@ -5463,6 +5521,9 @@ impl Gateway {
             } else {
                 s.projection.track_input(&event);
             }
+        }
+        if let Some(text) = streamed {
+            s.projection.restore_streamed_text(text);
         }
         for event in events {
             if recovering {
@@ -5634,6 +5695,9 @@ impl Gateway {
                     .select_branch(&change.branch, notice.event.sequence);
                 session.v2.switch_pending = true;
                 if session.removal.is_none() {
+                    if let Some(idle) = session.stop_waiting_for_images() {
+                        session.send_update(&self.cx, &self.outbox, &notice.session_id, idle)?;
+                    }
                     self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 }
             }
@@ -5827,7 +5891,7 @@ impl Gateway {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
         );
         if self.protocol == ProtocolVersion::V2 {
-            let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
+            let mut images = session.live_images(&notice.event, session.projection.turn.as_deref());
             let updates = session.project_v2(&notice.event, &mut images);
             let subagents = session.subagent_updates(&notice.session_id, None, &notice.event);
             let state = session.interaction_update(

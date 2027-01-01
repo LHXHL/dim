@@ -36,6 +36,7 @@ enum Delivery {
         tx: mpsc::Sender<Native>,
         live: LiveQueue,
     },
+    Draining,
     Closed,
 }
 
@@ -81,6 +82,15 @@ pub(crate) struct NativeReceiver {
     generation: Option<u64>,
     wake: Arc<Notify>,
     prefer_reliable: bool,
+}
+
+impl Drop for NativeReceiver {
+    fn drop(&mut self) {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if matches!(state.delivery, Delivery::Active { .. }) {
+            state.delivery = Delivery::Draining;
+        }
+    }
 }
 
 impl NativeReceiver {
@@ -184,7 +194,7 @@ impl Delivery {
     fn send(&self, event: Native) -> bool {
         match self {
             Self::Active { tx, .. } => tx.try_send(event).is_ok(),
-            Self::Waiting(_) => true,
+            Self::Waiting(_) | Self::Draining => true,
             Self::Closed => false,
         }
     }
@@ -201,6 +211,7 @@ struct Call {
     generation: u64,
     method: &'static str,
     params: Value,
+    sent: Option<oneshot::Sender<()>>,
     reply: oneshot::Sender<Result<Value, Error>>,
 }
 
@@ -210,6 +221,7 @@ pub(crate) struct Rpc {
     state: Arc<RwLock<State>>,
 }
 struct State {
+    changed: CancellationToken,
     generation: u64,
     ready: bool,
     features: Vec<String>,
@@ -271,6 +283,7 @@ impl Rpc {
     ) -> (Self, oneshot::Receiver<()>) {
         let (failure, failed) = oneshot::channel();
         let state = Arc::new(RwLock::new(State {
+            changed: CancellationToken::new(),
             delivery: Delivery::Waiting(failure),
             generation: 0,
             ready: true,
@@ -337,18 +350,79 @@ impl Rpc {
             }
             state.generation
         };
+        self.request(generation, method, params, None)
+            .await?
+            .await
+            .map_err(|_| unavailable())?
+    }
+
+    async fn request(
+        &self,
+        generation: u64,
+        method: &'static str,
+        params: Value,
+        sent: Option<oneshot::Sender<()>>,
+    ) -> Result<oneshot::Receiver<Result<Value, Error>>, Error> {
         let (reply, result) = oneshot::channel();
         self.calls
             .send(Call {
                 generation,
                 method,
                 params,
+                sent,
                 reply,
             })
             .await
             .map_err(|_| unavailable())?;
-        result.await.map_err(|_| unavailable())?
+        Ok(result)
     }
+    pub(crate) async fn disconnected(&self, generation: u64) {
+        let changed = {
+            let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            if !state.ready || state.generation != generation {
+                return;
+            }
+            state.changed.clone()
+        };
+        changed.cancelled().await;
+    }
+
+    pub(crate) async fn cancel_login(&self, attempt: Value) {
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (generation, ready, changed) = {
+                    let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+                    if matches!(state.delivery, Delivery::Closed) {
+                        return;
+                    }
+                    (state.generation, state.ready, state.changed.clone())
+                };
+                if !ready {
+                    changed.cancelled().await;
+                    continue;
+                }
+                let (sent, dispatched) = oneshot::channel();
+                let Ok(reply) = self
+                    .request(
+                        generation,
+                        "account.login.cancel",
+                        attempt.clone(),
+                        Some(sent),
+                    )
+                    .await
+                else {
+                    return;
+                };
+                let _ = dispatched.await;
+                match tokio::time::timeout(Duration::from_secs(2), reply).await {
+                    Ok(Err(_)) => continue,
+                    Ok(Ok(_)) | Err(_) => return,
+                }
+            }
+        })
+        .await;
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.state
             .read()
@@ -386,11 +460,10 @@ impl Drop for Driver {
         let delivery = {
             let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
             state.ready = false;
+            state.changed.cancel();
             std::mem::replace(&mut state.delivery, Delivery::Closed)
         };
-        for (_, call) in self.pending.drain() {
-            let _ = call.reply.send(Err(unavailable()));
-        }
+        self.pending.clear();
         if let Delivery::Waiting(failure) = delivery {
             let _ = failure.send(());
         } else {
@@ -417,8 +490,8 @@ async fn drive(
                 () = stop.cancelled() => break 'connection,
                 call = calls.recv(), if pending.len() < 128 => {
                     let Some(call) = call else { break 'connection };
-                    if call.generation != state.read().unwrap().generation {
-                        let _ = call.reply.send(Err(unavailable()));
+                    if call.generation != state.read().unwrap().generation
+                        || call.sent.as_ref().is_some_and(oneshot::Sender::is_closed) {
                         continue;
                     }
                     let detach = track(&mut attached, &call);
@@ -432,14 +505,18 @@ async fn drive(
                         sent = client.send(call.method, call.params) => sent,
                     };
                     match sent {
-                        Ok(id) => { pending.insert(id, PendingCall { reply: call.reply, detach }); }
-                        Err(error) => {
-                            let oversized = error
-                                .downcast_ref::<dim_client::RequestTooLarge>()
-                                .is_some();
-                            let _ = call.reply.send(Err(send_error(error)));
-                            if !oversized { break; }
+                        Ok(id) => {
+                            pending.insert(id, PendingCall { reply: call.reply, detach });
+                            if let Some(sent) = call.sent {
+                                let _ = sent.send(());
+                            }
                         }
+                        Err(error) if error.is::<dim_client::RequestTooLarge>() => {
+                            let _ = call.reply.send(Err(Error::new(
+                                -32602, "App Server request exceeds the 16 MiB frame limit",
+                            ).data(json!({"code":"request_too_large"}))));
+                        }
+                        Err(_) => break,
                     }
                 }
                 message = client.next() => match message {
@@ -465,13 +542,12 @@ async fn drive(
             let mut state = state.write().unwrap();
             state.ready = false;
             state.generation += 1;
+            std::mem::take(&mut state.changed).cancel();
             if let Some(live) = state.delivery.live() {
                 live.order.clear();
                 live.latest.clear();
             }
-            for (_, call) in pending.drain() {
-                let _ = call.reply.send(Err(unavailable()));
-            }
+            pending.clear();
             if !state.delivery.send(Native::Lost) {
                 break;
             }
@@ -501,6 +577,7 @@ async fn drive(
                     usable = true;
                     let mut state = state.write().unwrap();
                     state.ready = true;
+                    std::mem::take(&mut state.changed).cancel();
                     state.features = client.features().to_vec();
                     let same_instance = client.instance_id() == instance;
                     if !same_instance && matches!(state.delivery, Delivery::Waiting(_)) {
@@ -514,8 +591,7 @@ async fn drive(
                     break;
                 }
                 call = calls.recv() => {
-                    let Some(call) = call else { break 'connection };
-                    let _ = call.reply.send(Err(unavailable()));
+                    if call.is_none() { break 'connection; }
                 }
             }
         }
@@ -540,18 +616,6 @@ fn track(attached: &mut HashSet<String>, call: &Call) -> Option<String> {
         }
         "session.detach" => Some(attached.take(id).unwrap_or_else(|| id.to_owned())),
         _ => None,
-    }
-}
-
-fn send_error(error: dim_client::Error) -> Error {
-    if error
-        .downcast_ref::<dim_client::RequestTooLarge>()
-        .is_some()
-    {
-        Error::new(-32602, "App Server request exceeds the 16 MiB frame limit")
-            .data(json!({"code":"request_too_large"}))
-    } else {
-        boundary(error)
     }
 }
 

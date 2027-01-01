@@ -313,14 +313,32 @@ pub async fn stored_configuration(
     session_id: &str,
     initial: PermissionPolicy,
 ) -> Result<(Option<ModelConfiguration>, PermissionPolicy)> {
+    let mut ancestors = stored_default_chain(store.as_ref(), session_id).await?;
+    let Some((branch_id, _)) = ancestors.pop() else {
+        return Ok((None, initial));
+    };
+    let timeline = Timeline::restore(
+        ctx,
+        TimelineKey {
+            session_id: session_id.to_owned(),
+            branch_id,
+        },
+        ancestors,
+        store,
+    )
+    .await?;
+    published_configuration(&timeline, initial).await
+}
+
+pub async fn stored_default_chain(
+    store: &dyn TimelineStore,
+    session_id: &str,
+) -> Result<Vec<(String, u64)>> {
     let branches = store.branches(session_id).await?;
     if branches.is_empty() {
-        return Ok((None, initial));
+        return Ok(Vec::new());
     }
-    let tree = lifecycle::StoredTree {
-        store: store.as_ref(),
-        session_id,
-    };
+    let tree = lifecycle::StoredTree { store, session_id };
     let paths = lifecycle::StoredPaths::new(&branches);
     let mut branch_id = ROOT_BRANCH_ID.to_owned();
     if branches.len() > 1
@@ -353,16 +371,58 @@ pub async fn stored_configuration(
             branch_id = id;
         }
     }
-    let ancestors = paths.ancestors(&branch_id)?;
-    let timeline = Timeline::restore(
-        ctx,
-        TimelineKey {
-            session_id: session_id.to_owned(),
-            branch_id,
-        },
-        ancestors,
-        store,
-    )
-    .await?;
-    published_configuration(&timeline, initial).await
+    let mut chain = paths.ancestors(&branch_id)?;
+    let head = branches
+        .iter()
+        .find(|b| b.info.id == branch_id)
+        .ok_or_else(|| AgentError::Storage("missing default branch".into()))?
+        .sequence;
+    chain.push((branch_id, head));
+    Ok(chain)
+}
+
+pub async fn stored_history(
+    ctx: Ctx,
+    key: TimelineKey,
+    store: Arc<dyn TimelineStore>,
+) -> Result<Timeline> {
+    let ancestors = if key.branch_id == ROOT_BRANCH_ID {
+        Vec::new()
+    } else {
+        let branches = store.branches(&key.session_id).await?;
+        lifecycle::StoredPaths::new(&branches).ancestors(&key.branch_id)?
+    };
+    Timeline::restore(ctx, key, ancestors, store).await
+}
+
+#[derive(Clone, Copy)]
+pub enum HistorySource<'a> {
+    Live(&'a TimelineTree),
+    Stored(&'a Timeline),
+}
+
+impl HistorySource<'_> {
+    pub async fn read(self, branch: &str, query: TimelineQuery) -> Result<TimelineQueryReply> {
+        match self {
+            Self::Live(tree) => tree.read(branch.into(), query).await,
+            Self::Stored(timeline) => timeline.query(query).await,
+        }
+    }
+
+    pub async fn batch_end(self, branch: &str, sequence: u64) -> Result<()> {
+        match self {
+            Self::Live(tree) => tree.batch_end(branch.into(), sequence).await,
+            Self::Stored(timeline) => timeline.batch_end(sequence).await,
+        }
+    }
+
+    pub(crate) async fn batch_end_at(self, branch: &str, sequence: u64) -> Result<u64> {
+        match self {
+            Self::Live(tree) => {
+                let head = tree.line(branch.into())?.head;
+                tree.page_end(branch.into(), 0, sequence, head).await
+            }
+            Self::Stored(timeline) => timeline.batch_end_at(sequence).await,
+        }
+    }
 }

@@ -18,14 +18,14 @@ Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-prima
 | Document | Scope | Status |
 | --- | --- | --- |
 | [documentation-and-governance.md](documentation-and-governance.md) | Code-primary boundary, orthogonal `docs/`, living decision lifecycle (028) | Accepted |
-| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers, pluggable blob storage (030, 037 and 038 Proposed, 031, 036 and 039 Accepted) | Accepted (030, 037, 038 Proposed) |
+| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers, pluggable blob storage (030, 037 and 038 Proposed, 031, 036, 039 and 040 Accepted) | Accepted (030, 037, 038 Proposed) |
 | [plugin-model-and-routing.md](plugin-model-and-routing.md) | Language-neutral plugin model, PluginManager vs runtime ownership, Session MCP/settings, by-ID cross-scope access | Accepted |
 | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, default-on write-isolated sandbox, file facts/session+workspace grants/outputs, direct-human grant widening, web-fetch address policy, tool consolidation (032 Proposed) | Accepted (032 Proposed) |
 | [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
 | [context-usage.md](context-usage.md) | Dedicated branch capability for incremental effective context usage | Accepted |
 | [daemon-hot-update.md](daemon-hot-update.md) | Drained daemon shutdown, Unix staged lock split, sequential handover, bounded interactive reconnect, instance-aware recovery (029) | Accepted |
 
-## Decision Ledger (001–038)
+## Decision Ledger (001–040)
 
 One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and Decision `028`. Under `#2670` / `#2673` (2026-12-08), maintainer `@eric8810` explicitly confirmed and promoted all remaining active decisions from formerly `Proposed` ADRs to **Accepted** (retaining prior supersessions).
 
@@ -70,6 +70,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 037 | Pluggable payload blob storage and additive `blob:` output references | New | **Proposed** | Pending maintainer (`#3265`) | [harness-and-events.md](harness-and-events.md) §11 |
 | 038 | In-place Session Skill selection updates and store format markers (`SQLite v74` / `PostgreSQL v14`) | New | **Proposed** | Pending maintainer (`#3223`) | [harness-and-events.md](harness-and-events.md) §12 |
 | 039 | Turn-scoped approvals and store format markers (`SQLite v75` / `PostgreSQL v15`) | New | **Accepted** | `@yyhhyyyyyy` | [harness-and-events.md](harness-and-events.md) §13 |
+| 040 | Reading Session history without opening a Session | New | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §14 |
 
 ## Revision and Supersession Log
 
@@ -90,3 +91,4 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 2026-12-26 | [#3147](https://github.com/arcships/dim/issues/3147), PR [#3220](https://github.com/arcships/dim/pull/3220) | `@eric8810` | Adopted Decision 036 ([harness-and-events.md](harness-and-events.md) §10): an existing Session may turn a project or user instruction source from `off` back to `auto` in place, effective at the next turn start; native SQLite advances to `v73` and PostgreSQL to `v13` as format-marker upgrades with no table layout change, older builds reject the newer markers up front, and returning to an older build requires a backup taken before the upgrade. |
 | 2026-12-27 | [#3291](https://github.com/arcships/dim/issues/3291), PR [#3294](https://github.com/arcships/dim/pull/3294) | `@eric8810` | Revised [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §3 (superseding the per-command/process-tree-owned `TMPDIR` / `%TEMP%` clause from `#2651`): sandboxed agent commands and persistent shells in the same Session share one lazily created per-Session private temporary directory (`TMPDIR` on Unix with `0700` permissions; `%TEMP%` / `%TMP%` on Windows) deleted on Session close or daemon shutdown (with startup sweep for crashed instances and cross-Session isolation), while Linux `/tmp` remains a private per-command temporary filesystem and non-Session sandboxed launches keep per-command cleanup; updated [permissions-sandbox-and-worktrees.md](../requirements/permissions-sandbox-and-worktrees.md) §2.2 accordingly. |
 | 2026-12-31 | [#3527](https://github.com/arcships/dim/issues/3527), PR [#3577](https://github.com/arcships/dim/pull/3577) | `@yyhhyyyyyy` | Adopted Decision 039 ([harness-and-events.md](harness-and-events.md) §13): an approval that an external driver requests before any tool call exists records its turn as the source instead of a made-up call ID; native SQLite advances to `v75` and PostgreSQL to `v15` as format-marker upgrades with no table layout change, older builds reject the newer markers up front, and returning to an older build requires a backup taken before the upgrade; approval hook payloads include `tool_use_id` only for actual tool calls, and scripts match requests by `approval_id`. |
+| 2026-12-31 | [#3632](https://github.com/arcships/dim/issues/3632#issuecomment-8259464270) | `@eric8810` | Adopted Decision 040 ([harness-and-events.md](harness-and-events.md) §14) for static Session history. |

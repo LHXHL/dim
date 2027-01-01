@@ -21,7 +21,116 @@ async fn states(env: &Env) -> Vec<serde_json::Value> {
 }
 
 fn state(objective: Option<&str>, status: serde_json::Value) -> EventKind {
-    EventKind::Extension(ExtensionEvent::new("goal","state",json!({"schema":"goal-state/v1","operation":if objective.is_some(){"set"}else{"clear"},"objective":objective,"state":status,"judge":"model","input_id":null})).unwrap())
+    saved_state(
+        if objective.is_some() { "set" } else { "clear" },
+        objective,
+        status,
+    )
+}
+
+fn paused(reason: &str) -> EventKind {
+    saved_state(
+        "pause",
+        Some("ship it"),
+        json!({"kind":"paused","text":reason}),
+    )
+}
+
+fn saved_state(operation: &str, objective: Option<&str>, status: serde_json::Value) -> EventKind {
+    EventKind::Extension(
+        ExtensionEvent::new(
+            "goal",
+            "state",
+            json!({
+                "schema":"goal-state/v1",
+                "operation":operation,
+                "objective":objective,
+                "state":status,
+                "judge":"model",
+                "input_id":null
+            }),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn restoring_a_blocked_report_recorded_after_a_user_pause_keeps_it_blocked() {
+    let env = Env::start().await;
+    let mut seed = env.seed_new("past-report").await;
+    seed.append("main", paused("user"));
+    seed.append(
+        "main",
+        saved_state(
+            "blocked",
+            Some("ship it"),
+            json!({"kind":"blocked","text":"need a key"}),
+        ),
+    );
+    seed.finish().await;
+    let env = env.restore_seeded("past-report").await;
+    let read = env.goal("get", json!({})).await.unwrap();
+    assert_eq!(read["goal"]["status"]["kind"], "blocked");
+    assert_eq!(states(&env).await.len(), 2);
+    env.close().await;
+}
+
+#[tokio::test]
+async fn blocked_reports_still_apply_after_automatic_pauses() {
+    for reason in [
+        "limit",
+        "no_progress",
+        "interrupted",
+        "turn_failed",
+        "evaluation_failed",
+        "interrupted_unload",
+        "interrupted_reload",
+    ] {
+        let env = Env::start().await;
+        let mut seed = env.seed_new(reason).await;
+        seed.append("main", paused(reason));
+        seed.finish().await;
+        let env = env.restore_seeded(reason).await;
+        let read = env.goal("get", json!({})).await.unwrap();
+        assert_eq!(
+            read["goal"]["status"],
+            json!({"kind":"paused","reason":reason})
+        );
+        let result = env
+            .tool("main", json!({"status":"blocked","summary":"need a key"}))
+            .await;
+        assert_eq!(result.is_error, None, "{reason}");
+        let read = env.goal("get", json!({})).await.unwrap();
+        assert_eq!(read["goal"]["status"]["kind"], "blocked", "{reason}");
+        env.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_report_rechecks_a_user_pause_before_commit() {
+    use dim_goal::testing::{Stage, hold_stage};
+
+    let env = Env::start().await;
+    env.set("ship it").await;
+    let timeline = env.timeline("main");
+    let head = timeline.committed();
+    let mut gate = hold_stage(env.session_id(), "main", Stage::Batch, head, Some(head));
+    let report = env.tool("main", json!({"status":"blocked","summary":"need a key"}));
+    let (result, pause) = tokio::join!(report, async {
+        assert_eq!(gate.arrived().await, head);
+        let pause = env.emit("main", paused("user"));
+        env.dispatched("main", pause.sequence).await;
+        gate.release();
+        pause
+    });
+    assert_eq!(result.is_error, None);
+    assert_eq!(timeline.committed(), pause.sequence);
+    let read = env.goal("get", json!({})).await.unwrap();
+    assert_eq!(
+        read["goal"]["status"],
+        json!({"kind":"paused","reason":"user"})
+    );
+    env.close().await;
 }
 
 #[tokio::test]
