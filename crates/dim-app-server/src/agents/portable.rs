@@ -147,6 +147,12 @@ async fn export_from_loaded(
     if matches!(ended_head(session, &branch_id), Ok(Some(_))) {
         return Err(LoadedExportError::FallbackToStore);
     }
+    if matches!(session.line(&branch_id), Err(AgentError::Reloading(_))) {
+        session
+            .ensure_line(&branch_id)
+            .await
+            .map_err(|error| LoadedExportError::Rpc(error.into()))?;
+    }
     let line = match index.line(&params.session_id, &branch_id) {
         Ok(line) => line,
         Err(AgentError::Closed(_) | AgentError::BranchEnded(_) | AgentError::UnknownBranch(_)) => {

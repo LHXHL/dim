@@ -1,5 +1,13 @@
 use super::*;
 
+pub fn unstarted_head(tree: &TimelineTree, id: &str) -> Option<u64> {
+    let state = tree.state.lock().unwrap();
+    match state.nodes.get(id)?.phase {
+        Phase::Stored(head) => Some(head),
+        _ => None,
+    }
+}
+
 pub(crate) fn configuration_query(through: Option<u64>) -> TimelineQuery {
     TimelineQuery {
         scope: TimelineQueryScope::Chain,

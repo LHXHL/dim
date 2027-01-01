@@ -63,6 +63,9 @@ pub(crate) async fn pending(
     };
     let mut pending = Vec::new();
     for entry in lines(&session).unwrap_or_default() {
+        if session.line(&entry.id).is_err() {
+            continue;
+        }
         let Ok(Some(reply)) = routed
             .scope()
             .line_call(LineCall::new(

@@ -368,7 +368,8 @@ impl Collaboration {
             InputFate::Pending => {}
         }
         match session
-            .line(line)
+            .ensure_line(line)
+            .await
             .and_then(|owner| {
                 owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
             })?
@@ -3558,7 +3559,8 @@ impl CollaborationSession {
             InputFate::Pending => {}
         }
         match session
-            .line(&line)
+            .ensure_line(&line)
+            .await
             .and_then(|owner| {
                 owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
             })?

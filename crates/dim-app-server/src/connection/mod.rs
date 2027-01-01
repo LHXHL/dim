@@ -1505,6 +1505,9 @@ impl Connection {
             .into_iter()
             .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
         {
+            if matches!(session.line(&branch.id), Err(AgentError::Reloading(_))) {
+                continue;
+            }
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
             let dispatched = line.dispatch();
             let publication = line.publication();
@@ -1695,7 +1698,9 @@ impl Connection {
         if rpc.stopping.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        if self.hub.is_draining()
+        let mutating = crate::methods::session_is_mutating(&usage.session, &method);
+        if mutating
+            && self.hub.is_draining()
             && !matches!(
                 method.as_str(),
                 "session.question.respond"
@@ -1703,9 +1708,14 @@ impl Connection {
                     | "shell.stop"
                     | "session.input.withdraw"
             )
-            && crate::methods::session_is_mutating(&usage.session, &method)
         {
             return Err(daemon_draining_error());
+        }
+        if mutating
+            && let Some(branch) = params.get("branchId").and_then(Value::as_str)
+            && matches!(usage.session.line(branch), Err(AgentError::Reloading(_)))
+        {
+            usage.session.ensure_line(branch).await?;
         }
         let accepted = crate::methods::session_call(
             &rpc.loader,
@@ -2603,10 +2613,7 @@ impl Connection {
                 Reply::BasePrompt(host_config::base_prompt_refresh(session).await?)
             }
             Call::PermissionGet(p) => {
-                let state = session
-                    .line(&p.branch_id)
-                    .map(|owner| owner.get::<PermissionState>())?
-                    .ok_or_else(RpcError::reloading)?;
+                let state = PermissionState::read(session, &p.branch_id).await?;
                 Reply::Permission(PermissionResult {
                     version: state.version,
                     policy: state.policy,
@@ -2614,7 +2621,8 @@ impl Connection {
             }
             Call::PermissionUpdate(p) => {
                 let version = session
-                    .line(&p.branch_id)
+                    .ensure_line(&p.branch_id)
+                    .await
                     .and_then(|owner| owner.service::<Permission>())?
                     .update(p.expected_version, p.policy.clone())
                     .await
@@ -2635,10 +2643,11 @@ impl Connection {
             Call::ExecStop(p) => {
                 if p.all {
                     let targets = match p.branch_id {
-                        Some(branch_id) => {
-                            let _ = session.line(&branch_id)?;
-                            vec![branch_id]
-                        }
+                        Some(branch_id) => match session.line(&branch_id) {
+                            Ok(_) => vec![branch_id],
+                            Err(AgentError::Reloading(_)) => vec![],
+                            Err(error) => return Err(error.into()),
+                        },
                         None => crate::agents::session_tree::directory(session)?
                             .lines
                             .into_iter()
@@ -2650,6 +2659,9 @@ impl Connection {
                     };
                     let mut pending = Vec::new();
                     for branch_id in targets {
+                        if matches!(session.line(&branch_id), Err(AgentError::Reloading(_))) {
+                            continue;
+                        }
                         let line = match rpc_line(rpc.index.as_ref(), session.id(), &branch_id) {
                             Ok(line) => line,
                             Err(error)
@@ -2714,7 +2726,8 @@ impl Connection {
                         None => self.unnamed_branch(session).map_err(RpcError::from)?,
                     };
                     let exec = session
-                        .line(&branch_id)
+                        .ensure_line(&branch_id)
+                        .await
                         .and_then(|owner| owner.service::<BackgroundExec>())?;
                     let result = exec.stop(task_id).await.map_err(map_exec_stop_error)?;
                     Reply::ExecEnded(result)
@@ -2722,7 +2735,8 @@ impl Connection {
             }
             Call::SessionSkills(p) => {
                 let skills = session
-                    .line(&p.branch_id)
+                    .ensure_line(&p.branch_id)
+                    .await
                     .and_then(|owner| owner.service::<SkillsBranch>())?
                     .list()
                     .map_err(skills_face_error)?;
@@ -2747,6 +2761,7 @@ impl Connection {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
+                session.ensure_line(&branch).await?;
                 if let Some(driver) = usage.host.driver.as_ref() {
                     if p.startup.is_some() || p.expected_model.is_some() || p.require_expired_route
                     {

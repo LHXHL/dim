@@ -20,6 +20,9 @@ pub(super) fn block_row(key: &str, reply: TimelineQueryReply) -> Option<(String,
         unreachable!("branch block fields")
     };
     let row = rows.first()?;
+    Some(block_fields(key, &row.values))
+}
+pub(super) fn block_fields(key: &str, fields: &[QueryValue]) -> (String, String, bool) {
     let [
         QueryValue::Value {
             value: serde_json::Value::String(id),
@@ -27,7 +30,7 @@ pub(super) fn block_row(key: &str, reply: TimelineQueryReply) -> Option<(String,
         QueryValue::Elements { values: keys },
         QueryValue::Elements { values: texts },
         QueryValue::Elements { values: retires },
-    ] = row.values.as_slice()
+    ] = fields
     else {
         unreachable!("branch block projections")
     };
@@ -42,7 +45,7 @@ pub(super) fn block_row(key: &str, reply: TimelineQueryReply) -> Option<(String,
             else {
                 unreachable!("raw block text")
             };
-            return Some((
+            return (
                 id.clone(),
                 text.clone(),
                 matches!(
@@ -51,7 +54,7 @@ pub(super) fn block_row(key: &str, reply: TimelineQueryReply) -> Option<(String,
                         value: serde_json::Value::Bool(true)
                     }
                 ),
-            ));
+            );
         }
     }
     unreachable!("selected branch block")

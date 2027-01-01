@@ -224,7 +224,11 @@ async fn read_goal(
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
     match tree.line(id.clone()) {
-        Ok(entry) if entry.state == dim_agent_runtime::BranchDirectoryState::Open => {
+        Ok(entry)
+            if entry.state == dim_agent_runtime::BranchDirectoryState::Open
+                && dim_agent_runtime::line_selection(identity, &id)
+                    == dim_agent_runtime::LineSelection::Live =>
+        {
             let (method, args) = match run {
                 Some(sequence) => ("readRun", vec![sequence.into()]),
                 None => ("read", vec![]),
