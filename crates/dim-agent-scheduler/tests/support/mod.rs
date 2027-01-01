@@ -107,15 +107,19 @@ impl ModelDriver for Script {
 
 pub fn home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir_all(home.path().join("scheduler")).unwrap();
+    prepare_home(home.path());
     home
+}
+
+pub fn prepare_home(path: &Path) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(path.join("scheduler")).unwrap();
 }
 
 pub use dim_agent_scheduler::testing::*;
 
 pub async fn start(home: &Path, model: Arc<Script>) -> RunningServer {
-    start_impl(home, model, SessionConfig::default(), None).await
+    start_with(home, model, SessionConfig::default()).await
 }
 
 pub async fn start_held(
@@ -123,7 +127,15 @@ pub async fn start_held(
     model: Arc<Script>,
     hold: Arc<dim_app_server::PublicationHold>,
 ) -> RunningServer {
-    start_impl(home, model, SessionConfig::default(), Some(hold)).await
+    start_configured(
+        home,
+        model,
+        ServerConfig {
+            publication_hold: Some(hold),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 static HOLDS: Mutex<Vec<(std::path::PathBuf, Arc<dim_agent_scheduler::testing::Holds>)>> =
@@ -141,26 +153,32 @@ pub fn holds(home: &Path) -> Arc<dim_agent_scheduler::testing::Holds> {
 }
 
 pub async fn start_with(home: &Path, model: Arc<Script>, defaults: SessionConfig) -> RunningServer {
-    start_impl(home, model, defaults, None).await
+    start_configured(
+        home,
+        model,
+        ServerConfig {
+            session_defaults: defaults,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
-async fn start_impl(
+pub async fn start_configured(
     home: &Path,
     model: Arc<Script>,
-    defaults: SessionConfig,
-    publication_hold: Option<Arc<dim_app_server::PublicationHold>>,
+    config: ServerConfig,
 ) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
-    serve_scheduler(home, builder, defaults, publication_hold).await
+    serve_scheduler(home, builder, config).await
 }
 
 pub async fn serve_scheduler(
     home: &Path,
     mut builder: AgentBuilder,
-    defaults: SessionConfig,
-    publication_hold: Option<Arc<dim_app_server::PublicationHold>>,
+    config: ServerConfig,
 ) -> RunningServer {
     let holds = Arc::new(dim_agent_scheduler::testing::Holds::default());
     HOLDS.lock().unwrap().push((home.to_owned(), holds.clone()));
@@ -180,10 +198,8 @@ pub async fn serve_scheduler(
             startup_timeout: Duration::from_secs(60),
             database_path: Some(home.join("dimcode.sqlite")),
             product_home: Some(home.to_owned()),
-            session_defaults: defaults,
             unix_path: Some(home.join("native.sock")),
-            publication_hold,
-            ..Default::default()
+            ..config
         },
     )
     .await
@@ -324,27 +340,110 @@ pub async fn settled(client: &mut Client, job_id: &str, run_id: &str) -> Value {
     .await
 }
 
+pub fn stored_records(home: &Path, kind: &str) -> Vec<Value> {
+    let db = rusqlite::Connection::open(home.join("dimcode.sqlite")).unwrap();
+    db.prepare(
+        "SELECT body FROM plugin_records WHERE store='scheduler' AND key GLOB ?1 ORDER BY rowid",
+    )
+    .unwrap()
+    .query_map([format!("{kind}[/#]*")], |row| row.get::<_, String>(0))
+    .unwrap()
+    .map(|body| {
+        let mut value: Value = serde_json::from_str(&body.unwrap()).unwrap();
+        if kind == "loop" {
+            value["record"].take()
+        } else {
+            value
+        }
+    })
+    .collect()
+}
+
 pub fn stored_runs(home: &Path) -> Vec<Value> {
-    let envelope: Value =
-        serde_json::from_slice(&std::fs::read(home.join("scheduler/runs.json")).unwrap()).unwrap();
-    let inner: Value = serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap();
-    inner["runs"].as_array().unwrap().clone()
+    stored_records(home, "run")
 }
 
 pub fn edit_runs(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
-    let path = home.join("scheduler/runs.json");
-    let mut inner: Value = match std::fs::read(&path) {
-        Ok(bytes) => {
-            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-            serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap()
+    edit_records(home, "run", change)
+}
+
+pub fn edit_records(home: &Path, kind: &str, change: impl FnOnce(&mut Vec<Value>)) {
+    let mut db = rusqlite::Connection::open(home.join("dimcode.sqlite")).unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut rows = stored_records(home, kind);
+    change(&mut rows);
+    let updated = tx
+        .execute(
+            "UPDATE plugin_records SET revision=revision+1 WHERE store='scheduler' AND key=''",
+            [],
+        )
+        .unwrap();
+    if updated == 0 {
+        let text = json!({"version":1,format!("{kind}s"):rows}).to_string();
+        std::fs::write(
+            home.join(format!("scheduler/{kind}s.json")),
+            json!({"version":1,"text":text}).to_string(),
+        )
+        .unwrap();
+        return;
+    }
+    tx.execute(
+        "DELETE FROM plugin_records WHERE store='scheduler' AND key GLOB ?1",
+        [format!("{kind}[/#]*")],
+    )
+    .unwrap();
+    let mut windows = std::collections::BTreeMap::new();
+    for row in rows {
+        if kind == "run" && row["window"] != "manual" {
+            let job = row["job_id"].as_str().unwrap().to_owned();
+            let at = row["window"].as_str().unwrap().to_owned();
+            let last = windows.entry(job).or_insert(String::new());
+            if at > *last {
+                *last = at;
+            }
         }
-        Err(_) => json!({"version": 1, "runs": []}),
-    };
-    change(inner["runs"].as_array_mut().unwrap());
-    let text = serde_json::to_string(&inner).unwrap();
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&json!({"version": 1, "text": text})).unwrap(),
+        let key = dim_agent_capabilities::file_storage::plugin_records::record_key(
+            kind,
+            row[format!("{kind}_id")].as_str().unwrap(),
+        );
+        let body = if kind == "loop" {
+            json!({"record":row,"claim":null})
+        } else {
+            row
+        };
+        tx.execute("INSERT INTO plugin_records SELECT store,?1,revision,?2 FROM plugin_records WHERE store='scheduler' AND key=''",[key,body.to_string()]).unwrap();
+    }
+    for (job, at) in windows {
+        let key = dim_agent_capabilities::file_storage::plugin_records::record_key("window", &job);
+        tx.execute("INSERT OR REPLACE INTO plugin_records SELECT store,?1,revision,?2 FROM plugin_records WHERE store='scheduler' AND key=''",[key,json!({"job":job,"at":at}).to_string()]).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+pub async fn refresh(server: &RunningServer) {
+    dim_agent_scheduler::testing::refresh(
+        &server
+            .service::<dim_agent_scheduler::ScheduleJobs>()
+            .unwrap(),
+    )
+    .await;
+}
+pub fn legacy_jobs(home: &Path, document: Value) {
+    let db = rusqlite::Connection::open(home.join("dimcode.sqlite")).unwrap();
+    db.execute("DELETE FROM plugin_records WHERE store='scheduler'", [])
+        .unwrap();
+    db.execute(
+        "UPDATE settings_documents SET document=?1 WHERE source='user/schedule'",
+        [document.to_string()],
     )
     .unwrap();
 }
+
+pub const STORED_JOBS:&str="WITH jobs AS (SELECT revision,body FROM plugin_records WHERE store='scheduler' AND key GLOB 'job[/#]*' ORDER BY rowid),
+ config AS (SELECT revision,body FROM plugin_records WHERE store='scheduler' AND key='config')
+ SELECT max(config.revision,coalesce((SELECT max(revision) FROM jobs),0)),
+ json_patch(json_object('jobs',json((SELECT json_group_array(json(body)) FROM jobs)),'max_concurrent_runs',json_extract(config.body,'$.max_concurrent_runs')),
+ CASE WHEN EXISTS (SELECT 1 FROM jobs WHERE json_extract(body,'$.target.model') IS NOT NULL OR json_extract(body,'$.target.reasoning_effort') IS NOT NULL) THEN '{\"format_version\":2}' ELSE '{}' END),
+ (SELECT json_group_array(json_array(key,revision,body) ORDER BY key) FROM plugin_records WHERE store='scheduler' AND (key='config' OR key GLOB 'job[/#]*')) FROM config";

@@ -1,5 +1,9 @@
+import { existsSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import { definePlugin } from '@arcships/rutis'
-import type { PluginFiles, ScheduleJobs, SchedulerErrorThrown } from '../../npm/plugin.js'
+import type { ScheduleJobs, SchedulerErrorThrown } from '../../npm/plugin.js'
 
 function expectError(error: unknown, code: SchedulerErrorThrown['code']): void {
   const failure = error as Partial<SchedulerErrorThrown>
@@ -15,11 +19,10 @@ function expectError(error: unknown, code: SchedulerErrorThrown['code']): void {
 
 export default definePlugin({
   name: 'ScheduleJobsFixture',
-  inject: ['scheduleJobs', 'pluginFiles'],
+  inject: ['scheduleJobs'],
   provides: {},
-  async apply(ctx) {
+  async apply(ctx, { directory }: { directory: string }) {
     const jobs = ctx.use<ScheduleJobs>('scheduleJobs')
-    const files = ctx.use<PluginFiles>('pluginFiles')
     const never = () => new Promise<void>(() => {})
     const caller = { sessionId: 'ts-session', branchId: 'main' }
 
@@ -71,15 +74,15 @@ export default definePlugin({
       expectError(error, 'schedule_not_found')
     }
 
-    await files.withLock({ name: 'scheduler/runs.json' }, async () => {
-      try {
-        await jobs.list({}, () => Promise.resolve())
-        throw new Error('expected cancelled')
-      } catch (error) {
-        expectError(error, 'cancelled')
-      }
-      return { value: null }
-    })
+    await writeFile(join(directory, 'ready'), '')
+    while (!existsSync(join(directory, 'locked'))) await setTimeout(10)
+    try {
+      await jobs.list({}, () => Promise.resolve())
+      throw new Error('expected cancelled')
+    } catch (error) {
+      expectError(error, 'cancelled')
+    }
+    await writeFile(join(directory, 'cancelled'), '')
 
     const removed = await jobs.delete({ jobId })
     if (removed.job_id !== jobId) {

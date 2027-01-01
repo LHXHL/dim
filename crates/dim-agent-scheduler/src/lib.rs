@@ -5,6 +5,7 @@ mod loops;
 mod methods;
 mod runs;
 mod session;
+mod storage;
 
 #[cfg(feature = "testing")]
 pub mod testing;
