@@ -404,6 +404,9 @@ async fn replay_fixes_every_cut_before_one_members_continuation_stalls() {
     }
     let lost = c.call("session.history.static").await;
     assert_eq!(lost["params"]["sessionId"], "m");
+    let pending = c.call("session.history.static").await;
+    assert_eq!(pending["params"]["sessionId"], "n");
+    assert_eq!(pending["params"]["through"], 2);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(16)).await;
     let child = child_session_id("n");
@@ -414,6 +417,10 @@ async fn replay_fixes_every_cut_before_one_members_continuation_stalls() {
             .any(|f| f["sessionId"] == child && f["update"]["sessionUpdate"] == "replay_complete")
     );
     tokio::time::resume();
+    c.ok(
+        &pending,
+        page(2, json!([mail(2, "queue", "session", "old tail")])),
+    );
     let tail = c.call("session.history.static").await;
     assert_eq!(tail["params"]["sessionId"], "n");
     assert_eq!(tail["params"]["through"], 2);

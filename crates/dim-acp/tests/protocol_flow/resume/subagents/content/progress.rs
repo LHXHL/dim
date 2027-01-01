@@ -126,46 +126,89 @@ async fn ready_members_finish_before_an_unresponsive_head_times_out() {
         };
         let child = child_session_id(ready["params"]["sessionId"].as_str().unwrap());
         let slow = child_session_id(stalled["params"]["sessionId"].as_str().unwrap());
-        c.ok(
-            &ready,
-            member_page(1, json!([mail(1, "queue", "session", "ready")])),
-        );
-        tokio::time::pause();
-        let mut body = false;
-        loop {
-            let f = h.frame().await;
+        finish_ready_member(&mut h, &c, &ready, &child, &slow).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_continuation_does_not_block_another_members_history() {
+    let (mut h, mut c) = team(2).await;
+    for id in ["worker-0", "worker-1"] {
+        c.answer("session.catalog", ownership(id)).await;
+    }
+    let a = c.call("session.history.static").await;
+    let b = c.call("session.history.static").await;
+    assert_eq!(a["params"]["sessionId"], "worker-0");
+    assert_eq!(b["params"]["sessionId"], "worker-1");
+    c.ok(
+        &b,
+        boundaries::prefix(member_page(2, json!([turn("t", 1, None)])), 1),
+    );
+    let tail = c.call("session.history.static").await;
+    assert_eq!(tail["params"]["sessionId"], "worker-1");
+    assert_eq!(tail["params"]["after"], 1);
+    finish_ready_member(
+        &mut h,
+        &c,
+        &a,
+        &child_session_id("worker-0"),
+        &child_session_id("worker-1"),
+    )
+    .await;
+    h.finish().await;
+}
+
+async fn finish_ready_member(h: &mut Harness, c: &Controls, head: &Value, ready: &str, slow: &str) {
+    c.ok(
+        head,
+        member_page(1, json!([mail(1, "queue", "session", "ready")])),
+    );
+    tokio::time::pause();
+    let mut body = false;
+    loop {
+        let f = h.frame().await;
+        let id = &f["params"]["sessionId"];
+        assert_ne!(id, slow);
+        if id == ready {
             let u = &f["params"]["update"];
-            if f["params"]["sessionId"] == child {
-                if u["sessionUpdate"] == "replay_complete" {
-                    assert!(body);
-                    break;
-                }
-                assert_eq!(u["content"][0]["text"], "ready");
-                body = true;
-            } else {
-                assert_ne!(f["params"]["sessionId"], slow);
-            }
-        }
-        tokio::time::advance(Duration::from_secs(16)).await;
-        let mut marked = false;
-        for f in resume_updates(&mut h, 2).await {
-            let u = &f["update"];
-            assert_ne!(u["sessionUpdate"], "notice");
-            if f["sessionId"] == slow && u["sessionUpdate"] == "replay_complete" {
-                assert!(!marked);
-                marked = true;
-            }
-        }
-        assert!(marked);
-        tokio::time::resume();
-        loop {
-            let f = h.frame().await;
-            if f["params"]["update"]["sessionUpdate"] == "notice" {
-                assert_eq!(f["params"]["sessionId"], slow);
+            if u["sessionUpdate"] == "replay_complete" {
+                assert!(body);
                 break;
             }
+            assert!(!body);
+            assert_eq!(u["content"][0]["text"], "ready");
+            body = true;
         }
-        h.finish().await;
+    }
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let mut marker = false;
+    for f in resume_updates(h, 2).await {
+        let kind = &f["update"]["sessionUpdate"];
+        assert_ne!(kind, "notice");
+        if f["sessionId"] == slow {
+            if !marker {
+                assert_eq!(kind, "replay_complete");
+                marker = true;
+            } else {
+                assert_eq!(kind, "state_update");
+            }
+        }
+        if f["sessionId"] == ready {
+            assert_eq!(kind, "state_update");
+        }
+    }
+    assert!(marker);
+    tokio::time::resume();
+    loop {
+        let f = h.frame().await;
+        let u = &f["params"]["update"];
+        if u["sessionUpdate"] == "notice" {
+            assert_eq!(f["params"]["sessionId"], slow);
+            assert_eq!(u["severity"], "warning");
+            break;
+        }
+        assert_ne!(u["sessionUpdate"], "session_message");
     }
 }
 
@@ -224,6 +267,79 @@ async fn head_reads_keep_progressing_while_a_member_needs_more_pages() {
         }
     }
     assert_eq!(marked, 9);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn four_stalled_bodies_leave_the_fifth_head_ready_until_the_shared_deadline() {
+    let (mut h, mut c) = team(5).await;
+    let mut heads = Vec::new();
+    let fifth = loop {
+        let req = timeout_at(c.deadline, c.native.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if req["method"] == "session.catalog" {
+            c.ok(
+                &req,
+                ownership(req["params"]["sessionIds"][0].as_str().unwrap()),
+            );
+            continue;
+        }
+        assert_eq!(req["method"], "session.history.static");
+        assert_eq!(req["params"]["limit"], 1);
+        if heads.len() == 4 {
+            break req;
+        }
+        heads.push(req);
+        if heads.len() == 4 {
+            for head in &heads {
+                c.ok(
+                    head,
+                    boundaries::prefix(
+                        member_page(2, json!([mail(1, "queue", "session", "first")])),
+                        1,
+                    ),
+                );
+            }
+        }
+    };
+    let mut sending = std::collections::HashSet::new();
+    while sending.len() < 4 {
+        let f = h.frame().await;
+        if f["params"]["update"]["sessionUpdate"] == "session_message" {
+            assert!(sending.insert(f["params"]["sessionId"].clone()));
+        }
+    }
+    let waiting = child_session_id(fifth["params"]["sessionId"].as_str().unwrap());
+    assert!(!sending.contains(&json!(waiting)));
+    c.ok(
+        &fifth,
+        member_page(1, json!([mail(1, "queue", "session", "waiting")])),
+    );
+    for _ in 0..4 {
+        let tail = c.call("session.history.static").await;
+        assert_eq!(tail["params"]["after"], 1);
+    }
+    tokio::time::pause();
+    let mut marked = std::collections::HashSet::new();
+    for f in resume_updates(&mut h, 2).await {
+        if f["sessionId"] != "session" {
+            match f["update"]["sessionUpdate"].as_str().unwrap() {
+                "replay_complete" => assert!(marked.insert(f["sessionId"].clone())),
+                "state_update" => assert!(marked.contains(&f["sessionId"])),
+                _ => panic!("{f}"),
+            }
+        }
+    }
+    assert_eq!(marked.len(), 5);
+    tokio::time::resume();
+    while !marked.is_empty() {
+        let f = h.frame().await;
+        if f["params"]["update"]["sessionUpdate"] == "notice" {
+            assert!(marked.remove(&f["params"]["sessionId"]));
+        }
+    }
     h.finish().await;
 }
 

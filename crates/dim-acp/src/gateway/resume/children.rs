@@ -700,23 +700,6 @@ pub(super) struct Resume {
     pub(super) stop: CancellationToken,
 }
 
-impl Reader {
-    async fn scan_until(
-        &mut self,
-        rpc: &Rpc,
-        pass: Pass<'_>,
-        stop: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<bool, Error> {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => Ok(false),
-            () = sleep_until(deadline) => Ok(false),
-            result = self.scan(rpc,pass) => result.map(|()|true),
-        }
-    }
-}
-
 impl Resume {
     pub(super) async fn cold(
         self,
@@ -768,27 +751,22 @@ impl Publisher {
                 })
                 .collect();
         readers.sort_by_key(|r| order.get(&r.child).copied().unwrap_or(usize::MAX));
-        let count = readers.len();
-        let (tx, mut ready) = tokio::sync::mpsc::unbounded_channel();
-        let start = futures_util::future::try_join_all(readers.into_iter().map(|mut reader| {
-            let tx = &tx;
+        let slots = tokio::sync::Semaphore::new(4);
+        futures_util::future::try_join_all(readers.into_iter().map(|mut reader| {
+            let slots = &slots;
             let stop = &stop;
             async move {
-                reader
-                    .scan_until(rpc, Pass::Head(self.generation), stop, deadline)
-                    .await?;
-                let _ = tx.send(reader);
-                Ok::<_, Error>(())
-            }
-        }));
-        let deliver = async {
-            for _ in 0..count {
-                let mut reader = ready.recv().await.ok_or_else(Error::internal_error)?;
-                if !reader
-                    .scan_until(rpc, Pass::Replay(self), &stop, deadline)
-                    .await?
-                    && !reader.stopped
-                {
+                let finished = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => false,
+                    () = sleep_until(deadline) => false,
+                    result = async {
+                        reader.scan(rpc, Pass::Head(self.generation)).await?;
+                        let _slot = slots.acquire().await.unwrap();
+                        reader.scan(rpc, Pass::Replay(self)).await
+                    } => { result?; true }
+                };
+                if !finished && !reader.stopped {
                     reader.silent = true;
                     reader.queue.push_front(Update::Notice(v2::Notice::new(
                         v2::NoticeSeverity::Warning,
@@ -800,11 +778,10 @@ impl Publisher {
                     Update::ReplayComplete(v2::ReplayComplete::new()),
                 )?;
                 marker.handoff = Some(reader);
-                self.send(root, marker, None).await?;
+                self.send(root, marker, None).await
             }
-            Ok(())
-        };
-        tokio::try_join!(start, deliver)?;
+        }))
+        .await?;
         Ok(())
     }
 }
