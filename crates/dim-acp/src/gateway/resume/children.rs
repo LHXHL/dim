@@ -281,7 +281,6 @@ impl Reader {
 
     fn enter(&mut self, branch: &str) {
         self.view.projection.enter_branch(branch);
-        self.view.projection.inputs.clear();
         self.view.v2 = Default::default();
         self.mail.clear();
         self.path.push(Ancestor {

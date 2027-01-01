@@ -87,9 +87,13 @@ async fn with_default_sibling(server: &RunningServer, native: &mut Client, lead:
 }
 
 async fn submit_off_branch(native: &mut Client, lead: &str) -> (Value, Value, Value) {
+    submit_member(native, lead, &["agent", "danger"]).await
+}
+
+async fn submit_member(native: &mut Client, lead: &str, tools: &[&str]) -> (Value, Value, Value) {
     let work = json!({"action":"request","title":"Off branch","profile":{
             "name":"off-branch-worker","description":"work",
-            "systemPrompt":"work","tools":["agent","danger"]},
+            "systemPrompt":"work","tools":tools},
         "prompt":"tool:danger {\"command\":\"cargo check\"}"});
     assert_ok(
         &native
@@ -532,4 +536,150 @@ async fn recover_result(reconnect: bool) {
     drop(session);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inherited_member_append_is_delivered_once_live_and_on_replay() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let home = temp_dir("dim-acp-inherited-");
+        let cwd = home.path().canonicalize().unwrap();
+        let (server, mut native, lead) =
+            subagent_server(&home, Arc::new(AtomicUsize::new(0)), |_| {}).await;
+        assert_ok(
+            &native
+                .rpc("session.attach", json!({"sessionId":lead}))
+                .await,
+        );
+        let mut live = Peer::connect(&server).await;
+        live.initialize().await;
+        live.ok("session/resume", json!({"sessionId":lead,"cwd":cwd}))
+            .await;
+        let (mut work, _, descriptor) =
+            submit_member(&mut native, &lead, &["agent", "danger", "branch"]).await;
+        let member = &descriptor["member"];
+        let id = member["sessionId"].as_str().unwrap();
+        let child = json!(["subagent", lead, id]).to_string();
+        let (approval, _) = permission(&mut live, &child).await;
+        assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+        let submit = async |native: &mut Client, mode: &str, text: &str| {
+            let r = native
+                .rpc(
+                    "session.submit",
+                    json!({
+                        "sessionId":id,"branchId":"main","mode":mode,"text":text
+                    }),
+                )
+                .await;
+            assert_ok(&r);
+            r["result"]["event"].clone()
+        };
+        let withdrawn = submit(&mut native, "queue", "withdrawn").await;
+        let deleted = native
+            .rpc(
+                "session.input.withdraw",
+                json!({
+                    "sessionId":id,"branchId":"main","inputId":withdrawn["id"]
+                }),
+            )
+            .await;
+        assert_eq!(deleted["result"]["status"], "deleted", "{deleted}");
+        approve(&mut live, approval, &child).await;
+        let idle = async |native: &mut Client, session: &str, branch: &str| {
+            assert_ok(
+                &native
+                    .rpc(
+                        "session.idle",
+                        json!({"sessionId":session,"branchId":branch}),
+                    )
+                    .await,
+            );
+        };
+        idle(&mut native, &lead, "main").await;
+        assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
+        let note = submit(&mut native, "append", "carry this note").await;
+        idle(&mut native, id, "main").await;
+        let replay = json!({"sessionId":lead,"cwd":cwd,"replayFrom":{"type":"start"}});
+        let mut shown = Peer::connect(&server).await;
+        shown.initialize().await;
+        let request = shown.send("session/resume", replay.clone()).await;
+        let before = read_through_reply(&mut shown, request, Some(&child)).await;
+        let queued = submit(&mut native, "queue", "old branch only").await;
+        idle(&mut native, id, "main").await;
+        let opened = native.rpc("session.branch_create",json!({
+            "sessionId":id,"parentBranchId":"main","at":queued["sequence"],"prompt":"continue"
+        })).await;
+        assert_ok(&opened);
+        let side = opened["result"]["branch"]["branchId"].as_str().unwrap();
+        idle(&mut native, id, side).await;
+        assert_ok(
+            &native
+                .rpc(
+                    "session.branch_set_default",
+                    json!({"sessionId":id,"branchId":side}),
+                )
+                .await,
+        );
+        work.as_object_mut().unwrap().remove("profile");
+        work["agentId"] = member["agentId"].clone();
+        work["sessionId"] = json!(id);
+        work["prompt"] = json!("finish on this branch");
+        assert_ok(&native.rpc("session.submit",json!({
+            "sessionId":lead,"branchId":"main","text":format!("tool:agent {work}"),"mode":"queue"
+        })).await);
+        idle(&mut native, &lead, "main").await;
+        let through_idle = async |peer: &mut Peer| {
+            let mut updates = Vec::new();
+            let mut mirrored = false;
+            let mut reported = false;
+            let mut parent_idle = false;
+            while !mirrored || !parent_idle {
+                let frame = peer.read().await;
+                assert_eq!(frame["method"], "session/update", "{frame}");
+                let params = &frame["params"];
+                let u = &params["update"];
+                if params["sessionId"] == lead {
+                    mirrored |= u["sessionId"] == child && u["state"]["state"] == "idle";
+                    reported |= u["sessionUpdate"] == "agent_message_chunk"
+                        && u["content"]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("Echo: finish on this branch"));
+                    parent_idle |= reported && u["state"] == "idle" && u["background"] == json!([]);
+                }
+                updates.push(params.clone());
+            }
+            updates
+        };
+        let unseen = through_idle(&mut live).await;
+        let seen = through_idle(&mut shown).await;
+        let request = live.send("session/resume", replay).await;
+        let replayed = read_through_reply(&mut live, request, Some(&child)).await;
+        for (label, frames, count) in [
+            ("before", before, 1),
+            ("live", unseen, 1),
+            ("shown", seen, 0),
+            ("replay", replayed, 1),
+        ] {
+            let mut found = 0;
+            for f in frames.iter().filter(|f| f["sessionId"] == child) {
+                let u = &f["update"];
+                assert_ne!(u["sessionUpdate"], "notice", "{label} {u}");
+                if u["sessionUpdate"] == "user_message" {
+                    assert_ne!(u["messageId"], withdrawn["id"]);
+                    assert_ne!(u["messageId"], queued["id"]);
+                    if u["messageId"] == note["id"] {
+                        assert_eq!(u["content"][0]["text"], "carry this note");
+                        found += 1;
+                    }
+                }
+            }
+            assert_eq!(found, count, "{label}");
+        }
+        shown.finish().await;
+        live.finish().await;
+        drop(native);
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
