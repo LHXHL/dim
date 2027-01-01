@@ -80,10 +80,9 @@ async fn duplicate_live_delivery_and_result_after_replay_and_reconnect() {
                 c.answer("session.attach", json!({"sequence":cut})).await;
                 c.answer("session.branches", tree_with_default(cut, 8, "main"))
                     .await;
+                mark_history_end("session");
                 c.answer("session.history", page(cut, json!([]))).await;
-                while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update"
-                {
-                }
+                while !history_complete(&h.frame().await) {}
             } else {
                 h.request(3, "session/resume", replay()).await;
                 c.answer("session.attach", json!({"sequence":cut})).await;
@@ -191,8 +190,9 @@ async fn same_sibling_after_disconnect() {
     c.answer("session.attach", json!({"sequence":8})).await;
     c.answer("session.branches", tree_with_default(8, 11, "main"))
         .await;
+    mark_history_end("session");
     c.answer("session.history", page(8, json!([]))).await;
-    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    while !history_complete(&h.frame().await) {}
     c.event("other", requested_at(member_request("x", 12, "X"), 20));
     c.event("other", requested_at(collab_delivered_ok(13, "x", "m"), 21));
     let mut request = member_approval_request("p", "route", "t", "call");
@@ -344,8 +344,9 @@ async fn disconnected_member_on_ended_branch_is_retired_on_replay() {
     assert_eq!(c.next_method().await, "reconnected");
     c.answer("session.attach", json!({"sequence":8})).await;
     c.answer("session.branches", tree.clone()).await;
+    mark_history_end("session");
     c.answer("session.history", page(8, json!([]))).await;
-    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    while !history_complete(&h.frame().await) {}
     h.request(4, "session/resume", replay()).await;
     c.answer("session.attach", json!({"sequence":8})).await;
     c.answer("session.branches", tree.clone()).await;
@@ -610,8 +611,9 @@ async fn reconnect_after_new_delivery_before_old_result() {
         .await;
     let history = c.call("session.history").await;
     assert_eq!(history["params"]["after"], 10);
+    mark_history_end("session");
     c.ok(&history, page(10, json!([])));
-    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    while !history_complete(&h.frame().await) {}
     let [x, dx, fx] = x_events();
     c.event("main", fx.clone());
     c.event("main", turn("barrier", 12, None));

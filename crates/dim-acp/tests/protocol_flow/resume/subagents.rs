@@ -3158,8 +3158,11 @@ async fn reused_member_offline_finish_on_other_branch_ignores_old_branch_failure
     c.answer("session.branches", tree_with_default(14, 10, "main"))
         .await;
     session_update(&mut h, "session", "session_info_update").await;
+    mark_history_end("session");
     c.answer("session.history", page(14, json!([]))).await;
-    session_update(&mut h, "session", "config_option_update").await;
+    let frame = h.frame().await;
+    assert!(history_complete(&frame));
+    assert_eq!(frame["params"]["sessionId"], "session");
     c.event("main", turn("back", 15, Some("done")));
     assert_eq!(
         session_update(&mut h, "session", "state_update").await["background"],
@@ -3772,8 +3775,11 @@ async fn reused_member_replay_keeps_newer_title_after_offline_finish() {
     c.answer("session.branches", tree_with_default(14, 11, "main"))
         .await;
     session_update(&mut h, "session", "session_info_update").await;
+    mark_history_end("session");
     c.answer("session.history", page(14, json!([]))).await;
-    session_update(&mut h, "session", "config_option_update").await;
+    let frame = h.frame().await;
+    assert!(history_complete(&frame));
+    assert_eq!(frame["params"]["sessionId"], "session");
     c.event("main", turn("back", 15, Some("done")));
     assert_eq!(
         session_update(&mut h, "session", "state_update").await["background"],
@@ -4621,8 +4627,11 @@ async fn resume_handoff_reconnect_then_replay_keeps_newer_delegation() {
     c.answer("session.branches", tree_with_default(13, 9, "other"))
         .await;
     session_update(&mut h, "session", "session_info_update").await;
+    mark_history_end("session");
     c.answer("session.history", page(9, json!([]))).await;
-    session_update(&mut h, "session", "config_option_update").await;
+    let frame = h.frame().await;
+    assert!(history_complete(&frame));
+    assert_eq!(frame["params"]["sessionId"], "session");
 
     h.request(3, "session/resume", replay()).await;
     c.answer("session.attach", json!({"sequence": 13})).await;

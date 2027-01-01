@@ -720,15 +720,13 @@ async fn unsettled_resume_switch_and_reconnect_apply_highest_snapshot_first() {
     let reconnect_main_live = c.call(TOOL_LIVE_FEATURE).await;
     assert_eq!(reconnect_main_live["params"]["branchId"], "main");
     c.ok(&reconnect_main_live, live_snapshot("main", 1, &[], None));
+    mark_history_end("session");
     c.answer("session.history", page(2, json!([]))).await;
     assert_eq!(
         h.frame().await["params"]["update"]["sessionUpdate"],
         "session_info_update"
     );
-    assert_eq!(
-        h.frame().await["params"]["update"]["sessionUpdate"],
-        "config_option_update"
-    );
+    h.history_complete().await;
     let reissued = h.frame().await;
     assert_eq!(reissued["method"], FORM, "{reissued}");
     assert_eq!(
@@ -1363,10 +1361,13 @@ async fn live_read_survives_failed_reconnect_child_read_and_older_retry() {
             c.reject(&child, "connection_busy");
         }
     }
+    mark_history_end("session");
     c.answer("session.history", page(10, json!([]))).await;
-    for kind in ["session_info_update", "config_option_update"] {
-        assert_eq!(h.frame().await["params"]["update"]["sessionUpdate"], kind);
-    }
+    assert_eq!(
+        h.frame().await["params"]["update"]["sessionUpdate"],
+        "session_info_update"
+    );
+    h.history_complete().await;
     let form = h.frame().await;
     assert_eq!(form["method"], FORM, "{form}");
     assert_eq!(

@@ -576,8 +576,9 @@ async fn ownership_disconnect_does_not_resend_an_unscoped_compaction_stop() {
         json!({"sessionId":"session","branchId":"main"})
     );
     c.frames.send(json!("fixture")).unwrap();
+    mark_history_end("session");
     c.attach("main").await;
-    while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+    while !history_complete(&h.frame().await) {}
     assert!(collect_stops(&mut h, &mut c, 3).await.is_empty());
     h.cancel().await;
     assert_eq!(collect_stops(&mut h, &mut c, 5).await, ["main"]);

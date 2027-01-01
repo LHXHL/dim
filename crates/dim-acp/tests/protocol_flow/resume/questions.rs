@@ -598,9 +598,10 @@ async fn reconnect_replaces_other_branch_questions_with_the_pending_pages() {
     );
     let history = c.call("session.history").await;
     assert_eq!(history["params"]["branchId"], "main");
+    mark_history_end("session");
     c.ok(&history, page(8, json!([])));
     update(&mut h, "session_info_update").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let id = popup(&mut h, "child", "asked-offline").await;
     c.event("child", answered("asked-offline", 5));
     dismissed(&mut h, id).await;
@@ -698,6 +699,7 @@ async fn reconnect_overflow_refreshes_other_branches_and_retires_only_old_compac
         let follow = c.call("session.history").await;
         assert_eq!(follow["params"]["branchId"], "main");
         assert_eq!(follow["params"]["after"], through);
+        mark_history_end("session");
         c.ok(&follow, page(through, json!([])));
         update(&mut h, "session_info_update").await;
         if during_attach {
@@ -711,7 +713,7 @@ async fn reconnect_overflow_refreshes_other_branches_and_retires_only_old_compac
             assert_eq!(retired["compactionId"], r#"["compaction",9]"#);
             assert_eq!(retired["status"], "cancelled");
         }
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
         let id = popup(&mut h, "child", "missed").await;
         c.event("child", answered("missed", 3));
         dismissed(&mut h, id).await;

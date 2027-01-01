@@ -371,7 +371,7 @@ pub(super) struct Switch {
     deferred: Option<Box<SyncResult>>,
     stale: bool,
     pub(super) refresh: bool,
-    quiet_config: bool,
+    pub(super) post_fork: bool,
     moved: bool,
 }
 
@@ -665,9 +665,6 @@ impl Switch {
     }
     pub(super) fn reconnecting(&self) -> bool {
         self.reconnect.is_some()
-    }
-    pub(super) fn post_fork(&self) -> bool {
-        self.quiet_config
     }
 }
 
@@ -2494,7 +2491,7 @@ impl Gateway {
             }
             let switch = s.v2.switching.get_or_insert_default();
             switch.reconnect = Some(Reconnect::Attach(same_instance));
-            switch.quiet_config = false;
+            switch.post_fork = false;
             self.sync(id, None, false);
         }
     }
@@ -2793,8 +2790,19 @@ impl Gateway {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
                     s.v2.adopt_progress(&s.projection);
-                    if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
-                        self.update_configured(&id).await?;
+                    self.update_configured(&id).await?;
+                    #[cfg(feature = "testing")]
+                    if crate::lookup_gate::pause(&format!(
+                        "history:{}:{id}",
+                        tokio::runtime::Handle::current().id()
+                    ))
+                    .await
+                    {
+                        self.outbox.notify(
+                            &self.cx,
+                            "_test/history_complete",
+                            encode_native(SessionId { session_id: &id })?,
+                        )?;
                     }
                 }
                 Ok(SyncResult::Snapshot(mut snapshot)) => {
@@ -2859,7 +2867,6 @@ impl Gateway {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
                     if moved || refresh {
-                        let configured = s.config.v2_options() != session.config.v2_options();
                         if moved {
                             s.v2.switching.as_mut().unwrap().moved = true;
                         }
@@ -2915,9 +2922,7 @@ impl Gateway {
                         if report && let Some(update) = current {
                             s.send_update(&self.cx, &self.outbox, &id, update)?;
                         }
-                        if configured {
-                            self.update_configured(&id).await?;
-                        }
+                        self.update_configured(&id).await?;
                     } else if let Some(current) =
                         s.snapshot(None).filter(|u| Some(u) != before.as_ref())
                     {
@@ -2947,7 +2952,7 @@ impl Gateway {
             }
         }
         let mut branch_moved = false;
-        let mut quiet_config = false;
+        let mut post_fork = false;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
             && let Some(finished) = s.v2.switching.take_if(|switch| switch.token == token)
         {
@@ -2956,7 +2961,7 @@ impl Gateway {
             }
             branch_moved = finished.moved;
             let reload_images = finished.reconnecting() || finished.refresh;
-            quiet_config = finished.quiet_config;
+            post_fork = finished.post_fork;
             if s.removal.is_none() {
                 s.v2.selected = None;
                 s.v2.switch_pending = false;
@@ -2998,7 +3003,7 @@ impl Gateway {
         }
         self.goal_settle(&id, None)?;
         self.usage(&id);
-        if !quiet_config || branch_moved {
+        if !post_fork || branch_moved {
             self.rate_limits_refresh(&id);
         }
         for ready in member_approvals {
@@ -3758,7 +3763,7 @@ impl Gateway {
         let commands = crate::commands::v2_commands(&s.config);
         s.v2.available_commands = commands.clone();
         let response = v2::ResumeSessionResponse::new()
-            .config_options(s.config.v2_options())
+            .config_options(s.config_reply_v2())
             .available_commands(commands)
             .meta(crate::lody::model_capabilities_v2(
                 &s.config,
@@ -4045,7 +4050,7 @@ impl Gateway {
                     self.declarations.model_capabilities,
                 );
                 let response = v2::ForkSessionResponse::new(id.clone())
-                    .config_options(session.config.v2_options())
+                    .config_options(session.config_reply_v2())
                     .available_commands(commands)
                     .meta(meta);
                 self.sessions.insert(id.clone(), Slot::Ready(session));
@@ -4054,7 +4059,7 @@ impl Gateway {
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id)
                     && let Some(switch) = &mut session.v2.switching
                 {
-                    switch.quiet_config = true;
+                    switch.post_fork = true;
                 }
                 Ok(())
             }

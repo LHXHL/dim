@@ -163,6 +163,10 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
             assert_eq!(f["error"]["code"], reply.take().unwrap());
             continue;
         }
+        if group == 7 && history_complete(&f) {
+            waiting = false;
+            continue;
+        }
         let u = &f["params"]["update"];
         match u["sessionUpdate"].as_str().unwrap() {
             "tool_call_update" => {
@@ -222,9 +226,6 @@ async fn check(h: &mut Harness, c: &mut Controls, events: &[Value], group: usize
             }
             "agent_message_chunk" if matches!(group, 0 | 2 | 6) => {
                 assert_eq!(u["content"]["text"], "other")
-            }
-            "config_option_update" if group == 7 => {
-                waiting = false;
             }
             _ => panic!("unexpected update {u}"),
         }
@@ -533,6 +534,7 @@ async fn schedule(seed: u64, group: usize, bits: usize) {
             for e in &events[split.min((cut - 11) as usize)..] {
                 c.event("main", e.clone());
             }
+            mark_history_end("session");
             c.ok(&req, page(cut, json!(events[..(cut - 11) as usize])));
             assert_eq!(
                 read(&mut h).await["params"]["update"]["sessionUpdate"],
@@ -657,12 +659,13 @@ async fn file_result_during_recovery(tracked: bool, image: bool) {
         format!("diff --git /note /note\n--- /note\n+++ /note\n{hunks}")
     );
     if !image {
+        mark_history_end("session");
         if tracked {
             c.ok(&gap, page(8, json!([])));
         } else {
             c.ok(&gap, page(11, json!([end])));
         }
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
         close_externally(&c);
     }
     let remaining = drain_updates(&mut h, &mut c).await;
@@ -723,9 +726,10 @@ async fn missed_handoff(failed: bool, during_gap: bool) {
     if during_gap {
         c.event("main", batch.clone());
     }
+    mark_history_end("session");
     c.ok(&gap, page(8, json!([])));
     if !during_gap {
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
         c.event("main", batch);
     }
     let handoff = update(&mut h, "tool_call_update").await;
@@ -739,7 +743,7 @@ async fn missed_handoff(failed: bool, during_gap: bool) {
     assert_eq!(list["background"].as_array().unwrap().len(), 1);
     assert_eq!(list["background"][0]["toolCallId"], id);
     if during_gap {
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
     }
     c.event("main", ended(14, failed));
     let exit = update(&mut h, "tool_call_update").await;
@@ -1162,9 +1166,10 @@ async fn recovery_history_result_precedes_live_turn_end() {
     c.event("main", turn("turn", 12, Some("done")));
     assert!(drain_updates(&mut h, &mut c).await.is_empty());
     let events = [result(11, json!("built"), false)];
+    mark_history_end("session");
     c.ok(&gap, page(11, json!(events)));
     expect_built(&mut h, &id).await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     assert!(drain_updates(&mut h, &mut c).await.is_empty());
     h.finish().await;
@@ -1252,8 +1257,9 @@ async fn exit_before_batch(failed: bool, during_gap: bool) {
     let gap = c.call("session.history").await;
     update(&mut h, "session_info_update").await;
     if !during_gap {
+        mark_history_end("session");
         c.ok(&gap, page(8, json!([])));
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
     }
     let exit = ended(16, failed);
     c.event("main", exit.clone());
@@ -1322,15 +1328,9 @@ async fn recovery_matches_an_exit_with_the_handoff_found_in_history() {
         if !from_history {
             c.event("main", started(12));
         }
+        mark_history_end("session");
         c.ok(&gap, page(12, json!([started(12)])));
-        let mut updates = Vec::new();
-        loop {
-            let update = h.frame().await["params"]["update"].clone();
-            if update["sessionUpdate"] == "config_option_update" {
-                break;
-            }
-            updates.push(update);
-        }
+        let mut updates = h.updates_before_history_end().await;
         updates.extend(drain_updates(&mut h, &mut c).await);
         h.finish().await;
         check_outcome(&updates, &id, &[exit]);
@@ -1368,13 +1368,14 @@ async fn discarded_compaction_stop_preserves_the_background_tool_on_disconnect()
 
     let gap = reconnect_read(&mut c, "fixture", 14).await;
     update(&mut h, "session_info_update").await;
+    mark_history_end("session");
     c.ok(&gap, page(14, json!([turn("turn", 14, Some("done"))])));
     let idle = update(&mut h, "state_update").await;
     assert_eq!(idle["state"], "idle");
     assert_eq!(idle["stopReason"], "error");
     assert_eq!(idle["error"]["message"], "App Server disconnected");
     assert_eq!(idle["background"], running["background"]);
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let exit = ended(15, true);
     c.event("main", exit.clone());
     let updates = drain_updates(&mut h, &mut c).await;

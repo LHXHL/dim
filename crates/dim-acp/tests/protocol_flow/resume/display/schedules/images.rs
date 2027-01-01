@@ -170,9 +170,10 @@ async fn reconnect_restarts_the_whole_tool_image_budget() {
     assert_eq!(c.call("attachment.read").await["params"]["fileId"], "two");
     let gap = reconnect_read(&mut c, "fixture", 13).await;
     advance_clock(11).await;
+    mark_history_end("session");
     c.ok(&gap, page(13, json!([])));
     update(&mut h, "session_info_update").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     for (file, data) in [("one", "AQID"), ("two", "BAUG")] {
         let read = tokio::select! {
             read = c.call("attachment.read") => read,
@@ -217,6 +218,7 @@ async fn interrupted_image_wait_preserves_the_reason_before_other_work() {
             "replay" => h.request(3, "session/resume", replay()).await,
             "disconnect" => {
                 let gap = reconnect_read(&mut c, "fixture", 12).await;
+                mark_history_end("session");
                 c.ok(&gap, page(12, json!([])));
             }
             "close" => {
@@ -270,7 +272,7 @@ async fn interrupted_image_wait_preserves_the_reason_before_other_work() {
                 assert!(h.frame().await["error"].is_object());
             }
             "disconnect" => {
-                updates_until(&mut h, |u| u["sessionUpdate"] == "config_option_update").await;
+                h.updates_before_history_end().await;
                 read = c.call("attachment.read").await;
             }
             "close" => {

@@ -15,7 +15,26 @@ const ROUTE: &str = "http://127.0.0.1:2/routed/v1";
 mod peer;
 pub(super) use peer::Peer;
 
+fn next_switch(id: &str) -> impl Future<Output = ()> + use<> {
+    let (switched, release) = dim_acp::lookup_gate::install(format!("switched:{id}"));
+    async move {
+        settled("gateway reconciliation", switched).await.unwrap();
+        release.send(()).unwrap();
+    }
+}
+
 impl Peer {
+    pub(super) fn config_updates(&self) -> usize {
+        self.config_update_options().count()
+    }
+
+    pub(super) fn config_update_options(&self) -> impl Iterator<Item = &Value> {
+        self.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "config_option_update")
+            .map(|u| &u["configOptions"])
+    }
+
     pub(super) async fn reject_setup(
         &mut self,
         method: &str,
@@ -259,7 +278,6 @@ async fn session_configuration_title_listing_close_and_delete() {
     assert_eq!(reader.updates.len(), 1, "{:?}", reader.updates);
     assert_eq!(reader.updates[0]["state"], "idle");
     wait_for_execution_settings(&server, id).await;
-    reader.finish().await;
     peer.wait_update(|u| u["sessionUpdate"] == "config_option_update")
         .await;
     peer.ok(
@@ -287,16 +305,20 @@ async fn session_configuration_title_listing_close_and_delete() {
             )
             .await;
         assert_eq!(option(&changed, key)["currentValue"], value);
-        peer.wait_update(|u| {
-            u["sessionUpdate"] == "config_option_update"
-                && u["configOptions"] == changed["configOptions"]
-        })
-        .await;
+        reader
+            .wait_update(|u| {
+                u["sessionUpdate"] == "config_option_update"
+                    && u["configOptions"] == changed["configOptions"]
+            })
+            .await;
         let current = peer
             .ok("session/options", json!({"cwd":cwd,"sessionId":id}))
             .await;
         assert_eq!(changed["configOptions"], current["configOptions"]);
     }
+    reader.ok("session/list", json!({})).await;
+    assert_eq!(reader.config_updates(), 4, "{:?}", reader.updates);
+    reader.finish().await;
     let params = json!({"sessionId":id,"branchId":"main"});
     let adopted = native.rpc("session.model.get", params.clone()).await;
     assert_eq!(
@@ -861,7 +883,8 @@ async fn closing_a_running_session_stops_the_request_and_releases_the_attachment
     peer.finish().await;
     let mut peer = Peer::connect(&server).await;
     peer.initialize().await;
-    peer.ok("session/resume", resume.clone()).await;
+    let restored = peer.ok("session/resume", resume.clone()).await;
+    assert_eq!(restored["configOptions"], opened["configOptions"]);
     assert_eq!(
         peer.updates
             .iter()
@@ -1466,15 +1489,15 @@ async fn routed_model_id_keeps_its_provider_at_creation_and_on_reselection() {
         )
         .await;
     let selected = adopted_model(&mut native, &initial).await;
-    peer.ok(
-        "session/set_config_option",
-        json!({
-            "sessionId":opened["sessionId"],"configId":"model","type":"id","value":value
-        }),
-    )
-    .await;
-    peer.wait_update(|update| update["sessionUpdate"] == "config_option_update")
+    let reselected = peer
+        .ok(
+            "session/set_config_option",
+            json!({
+                "sessionId":opened["sessionId"],"configId":"model","type":"id","value":value
+            }),
+        )
         .await;
+    assert_eq!(reselected["configOptions"], opened["configOptions"]);
     let updated = adopted_model(&mut native, &opened).await;
     for model in [&before, &selected, &updated] {
         assert_eq!(model["model"]["modelId"], ROUTED_MODEL);
@@ -1485,10 +1508,7 @@ async fn routed_model_id_keeps_its_provider_at_creation_and_on_reselection() {
     }
     peer.ok("session/close", json!({"sessionId":opened["sessionId"]}))
         .await;
-    for update in &peer.updates {
-        assert_eq!(update["sessionUpdate"], "config_option_update");
-        assert_eq!(update["configOptions"], opened["configOptions"]);
-    }
+    assert!(peer.updates.is_empty(), "{:?}", peer.updates);
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
@@ -2838,6 +2858,7 @@ async fn fork_reconciles_model_change_during_mcp_bind_on_real_server() {
     .await;
 
     peer.ok("session/list", json!({"cwd": cwd})).await;
+    assert_eq!(peer.config_updates(), 1, "{:?}", peer.updates);
     peer.finish().await;
     stop.cancel();
     let _ = mcp_server.await;

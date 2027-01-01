@@ -125,6 +125,7 @@ pub(super) struct State {
     pub(super) live: activity::Live,
     pub(super) compactions: std::collections::BTreeMap<String, v2::CompactionUpdate>,
     pub(super) interrupted: tools::Interrupted,
+    pub(super) config_options: Vec<v2::SessionConfigOption>,
     pub(super) available_commands: Vec<v2::AvailableCommand>,
     pub(super) tools: tools::Tools,
     pub(super) subagents: subagents::Subagents,

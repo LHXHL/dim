@@ -804,6 +804,11 @@ struct Session {
     before: Option<u64>,
 }
 impl Session {
+    fn config_reply_v2(&mut self) -> Vec<v2::SessionConfigOption> {
+        self.v2.config_options = self.config.v2_options();
+        self.v2.config_options.clone()
+    }
+
     fn cancel_pending(&mut self, reason: Option<String>) -> Result<(), Error> {
         if let Some(command) = self.command.take() {
             command.cancelled.cancel();
@@ -1502,10 +1507,13 @@ impl Gateway {
                 return Ok(());
             }
             let options = session.config.v2_options();
-            self.update_v2(
-                id,
-                v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(options)),
-            )?;
+            if session.v2.config_options != options {
+                session.v2.config_options = options.clone();
+                self.update_v2(
+                    id,
+                    v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(options)),
+                )?;
+            }
             return self.commands(id);
         }
         let options = session.config.options();
@@ -3807,7 +3815,7 @@ impl Gateway {
                             session.v2.bind_view(&session.projection.branch);
                             session.v2.available_commands = commands.clone();
                             v2::NewSessionResponse::new(id.clone())
-                                .config_options(session.config.v2_options())
+                                .config_options(session.config_reply_v2())
                                 .available_commands(commands)
                                 .meta(meta)
                         });
@@ -4268,7 +4276,7 @@ impl Gateway {
                     reply.respond_with_error(error)?;
                 } else if self.protocol == ProtocolVersion::V2 {
                     reply.respond(v2::SetSessionConfigOptionResponse::new(
-                        session.config.v2_options(),
+                        session.config_reply_v2(),
                     ))?;
                 } else if mode {
                     reply.respond(acp::SetSessionModeResponse::new())?;
@@ -6721,7 +6729,7 @@ impl Gateway {
                                     .v2
                                     .switching
                                     .as_ref()
-                                    .is_some_and(resume::Switch::post_fork)
+                                    .is_some_and(|switch| switch.post_fork)
                                     || !s.v2.after_fork.is_empty())
                             {
                                 s.v2.after_fork.push_back((request, *reply));

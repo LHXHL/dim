@@ -444,15 +444,11 @@ async fn recover_result(reconnect: bool) {
     if !reconnect {
         assert_eq!((&mut forwarded).await.unwrap(), old["id"]);
     }
+    let switched = reconnect.then(|| next_switch(&lead));
     release.send(()).unwrap();
     let mut frames = vec![];
-    if reconnect {
-        loop {
-            let frame = peer.read().await;
-            if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
-                break;
-            }
-        }
+    if let Some(switched) = switched {
+        switched.await;
         work.as_object_mut().unwrap().remove("profile");
         work["agentId"] = member["agentId"].clone();
         work["sessionId"] = member["sessionId"].clone();
