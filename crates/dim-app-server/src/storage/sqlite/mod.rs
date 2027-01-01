@@ -162,6 +162,7 @@ impl SqliteStorage {
                 .chain(super::members::SCHEMA)
                 .chain(super::members::INDEXES)
                 .chain(WORKSPACE_GRANTS_SCHEMA)
+                .chain(PLUGIN_RECORDS_SCHEMA)
                 .chain(super::arrays::SCHEMA)
                 .chain(super::identities::SCHEMA)
             {

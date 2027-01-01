@@ -2319,9 +2319,11 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     register::<dim_agent_capabilities::file_storage::plugin_files::PluginFiles>(catalog, None);
+    register::<dim_agent_capabilities::file_storage::plugin_records::PluginRecords>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<CallChannel>());
     for name in [
         "pluginFiles",
+        "pluginRecords",
         "processActivity",
         "sessions",
         "sessionFiles",

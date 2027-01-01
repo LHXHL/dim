@@ -773,7 +773,7 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
              DROP TABLE agent_sessions_v68;
              CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
-             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE plugin_records; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
              INSERT INTO agent_store_format VALUES(49);
              PRAGMA foreign_keys=ON;",
@@ -1107,6 +1107,9 @@ async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() 
         } else {
             ""
         };
+        if db_version < 76 {
+            conn.execute_batch("DROP TABLE plugin_records").unwrap();
+        }
         let archive_downgrade = if (62..69).contains(&db_version) {
             "PRAGMA foreign_keys=OFF;
              PRAGMA legacy_alter_table=ON;
@@ -1442,7 +1445,7 @@ async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_indep
              DROP TABLE agent_sessions_v68;
              CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
-             DROP TABLE agent_store_format;
+             DROP TABLE plugin_records; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66));
              INSERT INTO agent_store_format VALUES (66);
              PRAGMA foreign_keys=ON;",
@@ -1686,7 +1689,7 @@ async fn restore_upgrades_v68_and_v69_backups_with_agent_and_session_skill_selec
                  DROP TABLE agent_sessions_v70;
                  CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
                  PRAGMA legacy_alter_table=OFF;
-                 DROP TABLE agent_store_format;
+                 DROP TABLE plugin_records; DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68));
                  INSERT INTO agent_store_format VALUES (68);
                  PRAGMA foreign_keys=ON;",
@@ -1776,7 +1779,7 @@ async fn restore_upgrades_v68_and_v69_backups_with_agent_and_session_skill_selec
         let connection = Connection::open(&db_path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE agent_store_format;
+                "DROP TABLE plugin_records; DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 69));
                  INSERT INTO agent_store_format VALUES (69);",
             )
@@ -1910,7 +1913,7 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
              DROP TABLE agent_sessions_v68;
              CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
-             DROP TABLE agent_store_format;
+             DROP TABLE plugin_records; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
              INSERT INTO agent_store_format VALUES (67);
              PRAGMA foreign_keys=ON;",
@@ -2214,7 +2217,7 @@ async fn restore_upgrades_v70_backup_and_refuses_future_format_archive() {
         let connection = Connection::open(&db_path).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE agent_store_format;
+                "DROP TABLE plugin_records; DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 70));
                  INSERT INTO agent_store_format VALUES (70);",
             )

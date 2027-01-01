@@ -497,6 +497,7 @@ mod tests {
              INSERT INTO session_grants(session_id, path, kind, mode)
              VALUES ('s1', '/tmp/a', 'dir', 'read');
              PRAGMA foreign_keys=OFF;
+             DROP TABLE plugin_records;
              DROP TABLE workspace_grants;
              PRAGMA legacy_alter_table=ON;
              ALTER TABLE session_grants RENAME TO session_grants_v66;

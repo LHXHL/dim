@@ -705,6 +705,7 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE plugin_records;
              DROP TABLE IF EXISTS workspace_grants;
              PRAGMA legacy_alter_table=ON;
              ALTER TABLE session_grants RENAME TO session_grants_v66;
@@ -888,6 +889,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
@@ -1056,6 +1058,7 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=2",
         )
         .await
@@ -1248,6 +1251,7 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
     client
         .batch_execute(
             "ALTER TABLE timeline_branches DROP COLUMN title;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=3",
         )
         .await
@@ -1470,6 +1474,7 @@ async fn a_format_one_line_is_named_by_its_prompt_on_a_cold_restore() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
@@ -1565,6 +1570,7 @@ async fn postgres_keeps_nul_titles_across_upgrade_create_import_and_fork() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
@@ -1766,6 +1772,7 @@ async fn postgres_backfills_format_one_titles_in_batches_and_a_second_open_skips
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
