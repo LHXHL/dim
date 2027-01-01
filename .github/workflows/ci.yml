@@ -540,11 +540,9 @@ jobs:
       - name: Test macOS native Rust flows
         if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
         run: node scripts/test-macos-native.mjs
-      - name: Test macOS code layout and release packaging
+      - name: Test macOS release packaging
         if: needs.changes.outputs.macos_scripts == 'true'
-        run: |
-          node --test scripts/code-layout-darwin.test.mjs
-          node --test --test-name-pattern='^native package staging' scripts/release.test.mjs
+        run: node --test --test-name-pattern='^native package staging' scripts/release.test.mjs
   acp-registry:
     needs: changes
     if: github.event_name != 'pull_request' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.scripts == 'true')

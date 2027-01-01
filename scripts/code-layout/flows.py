@@ -1,4 +1,4 @@
-"""Offline user flows shared by the layout trainers on every platform."""
+"""Offline user flows for layout training and acceptance."""
 
 import http.server
 import json
@@ -9,7 +9,6 @@ import threading
 import time
 
 _TOOL_MARKER = "layout-probe-marker"
-_UNSET = ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DIM_LAYOUT_SAMPLE", "DIM_LAYOUT_EXIT_SAMPLE")
 
 
 def environment(home, extra=None):
@@ -18,7 +17,7 @@ def environment(home, extra=None):
         for key, value in os.environ.items()
         if not key.startswith(("DIM_", "DIMCODE_"))
         and key.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "LD_PRELOAD")
-        and key not in _UNSET
+        and key != "DYLD_INSERT_LIBRARIES"
     }
     env.update(
         DIMCODE_HOME=str(home),
@@ -149,7 +148,6 @@ def conversation(binary, home, model):
     workspace.mkdir(mode=0o700)
     (workspace / "marker.txt").write_text(_TOOL_MARKER + "\n")
     model.tool_seen.clear()
-    started = time.monotonic()
     result = subprocess.run(
         [
             str(binary),
@@ -167,14 +165,12 @@ def conversation(binary, home, model):
         text=True,
         timeout=120,
     )
-    elapsed = time.monotonic() - started
     if (
         result.returncode
         or "layout-probe-complete" not in result.stdout
         or not model.tool_seen.is_set()
     ):
         raise RuntimeError(f"tool conversation failed: {result.stdout}\n{result.stderr}")
-    return elapsed
 
 
 def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):

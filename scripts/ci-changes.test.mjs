@@ -145,10 +145,10 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
   assert.equal(classify(['.github/workflows/ci.yml']).windows_native,true,'the workflow selects every check group');
 });
 
-test('native macOS CI follows its runner, packaging and Mach-O layout sources',()=>{
+test('native macOS CI follows its runner and release packaging',()=>{
   assert.deepEqual(classify(['scripts/test-macos-native.mjs']),only('rust','scripts'));
-  for (const name of ['release.test.mjs','stage-release.mjs','pack-release.mjs','native-binary.mjs',
-    'code-layout-darwin.test.mjs','code-layout/macho.py','code-layout/link_capture.rs']) {
+  assert.deepEqual(classify(['scripts/code-layout/build.py']),only('scripts'));
+  for (const name of ['release.test.mjs','stage-release.mjs','pack-release.mjs','native-binary.mjs']) {
     assert.deepEqual(classify([`scripts/${name}`]),only('scripts','macos_scripts'),name);
   }
 });

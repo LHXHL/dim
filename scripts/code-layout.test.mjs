@@ -5,6 +5,52 @@ import test from 'node:test';
 
 const directory=fileURLToPath(new URL('./code-layout/',import.meta.url));
 
+test('layout training keeps the workspace separate from the home and needs no reverse DNS', {timeout:15_000},()=>{
+  const python=process.platform==='win32'?'python':'python3';
+  const result=spawnSync(python,['-',directory],{encoding:'utf8',timeout:10_000,input:String.raw`
+from contextlib import ExitStack, closing
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
+sys.path.insert(0, sys.argv[1])
+from flows import LocalModel, configure, conversation
+
+with ExitStack() as stack:
+    home = Path(stack.enter_context(tempfile.TemporaryDirectory())) / 'home'
+    home.mkdir()
+    stack.enter_context(patch('socket.gethostbyaddr', side_effect=AssertionError('unexpected reverse DNS')))
+    model = LocalModel(stack)
+    server = Mock()
+    configure(server, model.http.server_port)
+    create, = [params for (method, params), _ in server.rpc.call_args_list if method == 'provider.create']
+    url = urlsplit(create['connection']['baseUrl'])
+    assert (url.hostname, url.port) == model.http.server_address
+
+    def client(args, **options):
+        assert args[args.index('--home') + 1] == options['env']['DIMCODE_HOME'] == str(home)
+        workspace = Path(args[args.index('--cwd') + 1])
+        assert workspace == options['cwd']
+        assert home != workspace and home not in workspace.parents and workspace not in home.parents
+        marker = (workspace/'marker.txt').read_text()
+        data = json.dumps({'messages':[{'role':'tool','content':marker}]}).encode()
+        with closing(HTTPConnection(url.hostname, url.port, timeout=3)) as connection:
+            connection.request('POST', url.path+'/chat/completions', data, {'Content-Type':'application/json'})
+            assert b'layout-probe-complete' in connection.getresponse().read()
+        return subprocess.CompletedProcess(args, 0, 'layout-probe-complete', '')
+
+    with patch('flows.subprocess.run', side_effect=client):
+        conversation('dimcode', home, model)
+    assert model.tool_seen.is_set()
+`});
+  assert.equal(result.error,undefined,result.stdout+result.stderr);
+  assert.equal(result.status,0,result.stdout+result.stderr);
+});
+
 test('Linux layout relinks the same native inputs and preserves executable behavior', {
   skip:process.platform!=='linux'||process.arch!=='x64',
   timeout:180_000,
@@ -210,12 +256,13 @@ __attribute__((aligned(4096))) int main(void) {
     assert chunk_of['coupled_low'] == chunk_of['coupled_high'], (
         'a translation unit built without -ffunction-sections shares one .text chunk')
     addresses = {name: start for start, _, name in build.symbols(coupled_base)}
-    for flow, name in (('startup', 'coupled_high'), ('tui', 'coupled_low'),
-                       ('conversation', 'alone')):
+    def page(name):
         at = addresses[name]
-        (root / f'{flow}.pages').write_text(
-            f'{0x200000 + at:x}-{0x200000 + at + 4096:x} r-xp {at:08x} 08:01 1 {coupled_base}\n'
-            'Referenced: 4 kB\n')
+        return (f'{0x200000 + at:x}-{0x200000 + at + 4096:x} r-xp {at:08x} 08:01 1 {coupled_base}\n'
+                'Referenced: 4 kB\n')
+    (root / 'startup.pages').write_text(page('coupled_high') + page('main'))
+    (root / 'tui.pages').write_text(page('coupled_low') + page('main'))
+    (root / 'conversation.pages').write_text(page('alone'))
     build.order(coupled_base, coupled_map,
                 [root / f'{flow}.pages' for flow in ('startup', 'tui', 'conversation')],
                 coupled_order)
@@ -224,6 +271,8 @@ __attribute__((aligned(4096))) int main(void) {
     assert coupled_names == sorted(coupled_names, key=addresses.__getitem__), (
         'training ranks the shared chunk in reverse address order, so the order file must'
         ' keep the chunk together for one link to satisfy it')
+    assert ordered.index('main') < ordered.index('coupled_low') < ordered.index('coupled_high') < ordered.index('alone'), (
+        'startup and TUI overlap takes priority over startup, then conversation alone')
     split_order = root / 'split.order'
     split_order.write_text('\n'.join(['coupled_high', 'coupled_low', 'alone']) + '\n')
     split_candidate = root / 'split-candidate'
