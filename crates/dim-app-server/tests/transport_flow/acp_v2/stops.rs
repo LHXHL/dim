@@ -2717,6 +2717,28 @@ async fn steering_across_turn_end_uses_the_turn_visible_when_submitting() {
     }
 }
 
+async fn wait_for_queued_turn(peer: &mut Peer, message: &str) {
+    loop {
+        let mut replied = false;
+        for update in peer
+            .updates
+            .iter()
+            .skip_while(|u| u["messageId"] != message)
+        {
+            replied |= update["sessionUpdate"] == "agent_message_chunk";
+            if let Some(reason) = update.get("stopReason") {
+                assert_eq!(update["state"], "idle");
+                assert_eq!(reason, "end_turn");
+                if replied {
+                    return;
+                }
+            }
+        }
+        let frame = peer.read().await;
+        peer.update(frame);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn steering_does_not_overtake_a_pipelined_manual_compaction() {
     let (mut f, mut relay, other, gate) = before_compaction().await;
@@ -2754,7 +2776,7 @@ async fn steering_does_not_overtake_a_pipelined_manual_compaction() {
     gate.proceed.notify_one();
     assert_eq!(f.peer.accepted(next).await, ids[4]);
     f.call().await.send(Ok(())).unwrap();
-    f.peer.ended_after_message(&ids[4]).await;
+    wait_for_queued_turn(&mut f.peer, &ids[4]).await;
     f.finish().await;
     relay.forward.await.unwrap();
 }
@@ -2774,9 +2796,21 @@ async fn idle_prompt_queues_before_manual_compaction_is_sent() {
     settled("manual compaction", gate.ready.notified()).await;
     forward.send(()).unwrap();
     let ids = f.inputs("main", 4).await;
+    let (result, deliver) = dim_acp::lookup_gate::install(format!("slash-result:{}", f.id));
+    let (reply, resume) = dim_acp::lookup_gate::install(format!("command-reply:{}", f.id));
+    let mut start =
+        dim_app_server::storage::timeline_testing::hold_publication(&f.id, "main", "turn/start");
     gate.proceed.notify_one();
     assert_eq!(f.peer.accepted(next).await, ids[3]);
-    f.peer.ended_after_message(&ids[3]).await;
+    f.peer.wait_update(|u| u["messageId"] == ids[3]).await;
+    settled("queued turn start", start.arrived()).await;
+    settled("compact result", result).await.unwrap();
+    deliver.send(()).unwrap();
+    settled("compact reply", reply).await.unwrap();
+    resume.send(()).unwrap();
+    start.release();
+    wait_for_queued_turn(&mut f.peer, &ids[3]).await;
+    assert!(f.peer.states().ends_with(&["idle", "running", "idle"]));
     f.finish().await;
     relay.forward.await.unwrap();
 }
