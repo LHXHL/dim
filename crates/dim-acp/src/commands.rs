@@ -101,34 +101,27 @@ fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T)
 
 pub(crate) struct Execution<'a> {
     pub(crate) cancel: &'a CancellationToken,
-    pub(crate) sent: Option<&'a std::sync::OnceLock<bool>>,
-}
-
-impl<'a> From<&'a CancellationToken> for Execution<'a> {
-    fn from(cancel: &'a CancellationToken) -> Self {
-        Self { cancel, sent: None }
-    }
+    pub(crate) sent: &'a std::sync::OnceLock<bool>,
 }
 
 impl Execution<'_> {
     fn begin_change(&self) -> Result<(), Error> {
-        if self.sent.is_some_and(|sent| sent.set(true).is_err()) {
+        if self.sent.set(true).is_err() {
             return Err(Error::request_cancelled());
         }
         Ok(())
     }
 }
 
-pub(crate) async fn run<'a>(
+pub(crate) async fn run(
     rpc: &Rpc,
     id: &str,
     branch: &str,
     config: &Config,
     name: &str,
     words: &str,
-    execution: impl Into<Execution<'a>>,
+    execution: Execution<'_>,
 ) -> Result<Option<String>, Error> {
-    let execution = execution.into();
     let cancelled = execution.cancel;
     if cancelled.is_cancelled() {
         return Err(Error::request_cancelled());

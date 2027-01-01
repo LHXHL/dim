@@ -6365,3 +6365,76 @@ async fn archive_running_goal_recovers_explicit_cancel_after_idle_timeout() {
 async fn archive_running_input_recovers_cancellation_after_stop_error() {
     archive_running_prompt(false, false).await;
 }
+
+#[tokio::test]
+async fn archive_v1_invalidates_goal_during_mcp_preparation() {
+    let (mut h, mut c) = start(Daemon::Archive(ArchiveServer::Goals)).await;
+    h.initialize(
+        1,
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"goal":{"version":1}}}}}),
+    )
+    .await;
+    let session = json!({"sessionId":"session"});
+    let goal = json!({"branchId":"main","through":8,"goal":null});
+    let past = [
+        input(&json!({"params":{"submissionId":"old"}}), "past", 1),
+        terminal("past", 2, "consumed"),
+    ];
+    let mut open = json!({
+        "sessionId":"session","cwd":std::env::temp_dir(),
+        "mcpServers":[{"type":"http","name":"pending","url":"http://127.0.0.1:1/mcp","headers":[]}]
+    });
+    h.request(2, "session/load", open.clone()).await;
+    v1_attach(&mut c, 8, false, &past).await;
+    c.answer("session.goal.get", goal.clone()).await;
+    c.answer("session.mcp_temporary.attach", json!({})).await;
+    assert!(h.reply(2).await["result"].is_object());
+    submit_goal(&mut h).await;
+    let renew = c.call("session.mcp_temporary.renew").await;
+    h.request(4, "session/archive", session).await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"session","attachedClients":1}]),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer("session.goal.get", goal.clone()).await;
+    c.answer(
+        "session.input.pending",
+        json!({"branchId":"main","through":8,"inputs":[]}),
+    )
+    .await;
+    c.answer("session.stop", json!({})).await;
+    c.ok(&renew, json!({}));
+    for _ in 0..2 {
+        c.answer("session.idle", json!({})).await;
+    }
+    c.answer("session.mcp_temporary.detach", json!({})).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    c.answer(
+        "session.archive",
+        json!({"sessionId":"session","archivedAt":1}),
+    )
+    .await;
+    assert_eq!(h.answer(3).await["result"]["stopReason"], "cancelled");
+    assert_eq!(h.answer(4).await["result"], json!({}));
+    open["mcpServers"] = json!([]);
+    h.request(5, "session/load", open).await;
+    v1_attach(&mut c, 8, false, &past).await;
+    c.answer("session.goal.get", goal).await;
+    let mut replayed = false;
+    loop {
+        let frame = h.frame().await;
+        if frame["method"] == "session/update" {
+            let update = &frame["params"]["update"];
+            replayed |= update["sessionUpdate"] == "user_message_chunk"
+                && update["content"]["text"] == "hello";
+        } else {
+            assert_eq!(frame["id"], 5, "{frame}");
+            assert!(frame["result"].is_object());
+            break;
+        }
+    }
+    assert!(replayed);
+    h.finish().await;
+}

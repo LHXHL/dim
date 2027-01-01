@@ -434,11 +434,15 @@ impl Gateway {
         let mcp = self.mcp.clone();
         let methods = s.config.methods.clone();
         let submitted = s.v2.submitted.clone();
-        let pending = s
-            .prompt
-            .as_ref()
-            .filter(|p| p.goal.is_none())
-            .map(|p| p.submitted.clone());
+        let pending = if method == "session.archive" {
+            s.prompt
+                .as_ref()
+                .map(|p| &p.admission)
+                .or_else(|| s.command.as_ref().map(|c| &c.admission))
+                .and_then(Admission::invalidate_or_wait)
+        } else {
+            None
+        };
         let args = encode_native(SessionId { session_id: &id })?;
         self.spawn(async move {
             let shutdown = async {

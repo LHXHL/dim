@@ -38,7 +38,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -548,6 +548,20 @@ struct Loading {
     previous: Option<Box<Session>>,
 }
 type PromptResult = Result<acp::PromptResponse, Error>;
+#[derive(Clone, Default)]
+struct Admission {
+    sent: Arc<OnceLock<bool>>,
+    finished: CancellationToken,
+}
+
+impl Admission {
+    fn invalidate_or_wait(&self) -> Option<CancellationToken> {
+        self.sent
+            .get_or_init(|| false)
+            .then(|| self.finished.clone())
+    }
+}
+
 struct Prompt {
     generation: u64,
     goal: Option<goal::Run>,
@@ -562,7 +576,7 @@ struct Prompt {
     recovered: bool,
     terminal: Option<PromptResult>,
     uploading: CancellationToken,
-    submitted: CancellationToken,
+    admission: Admission,
     cancel_uncertain: bool,
     applied: HashMap<String, goal::Input>,
     consumed: HashMap<String, String>,
@@ -778,6 +792,7 @@ struct MemberInteraction {
     request: String,
 }
 struct Command {
+    admission: Admission,
     id: uuid::Uuid,
     reply: Responder,
     compact: bool,
@@ -2676,7 +2691,9 @@ impl Gateway {
                     let conversation = session.projection.branch.clone();
                     let command_id = uuid::Uuid::new_v4();
                     let cancelled = CancellationToken::new();
+                    let admission = Admission::default();
                     session.command = Some(Command {
+                        admission: admission.clone(),
                         id: command_id,
                         reply,
                         compact: name == "compact"
@@ -2685,6 +2702,7 @@ impl Gateway {
                         cancelled: cancelled.clone(),
                     });
                     self.spawn(async move {
+                        let _finished = admission.finished.drop_guard();
                         let result = crate::commands::run(
                             &rpc,
                             &id,
@@ -2692,7 +2710,10 @@ impl Gateway {
                             &config,
                             &name,
                             &words,
-                            &cancelled,
+                            crate::commands::Execution {
+                                cancel: &cancelled,
+                                sent: &admission.sent,
+                            },
                         )
                         .await;
                         Work::Command {
@@ -2727,9 +2748,9 @@ impl Gateway {
                     .map(|method| method.provider.clone())
                     .collect();
                 let uploading = CancellationToken::new();
-                let submitted = CancellationToken::new();
+                let admission = Admission::default();
                 session.prompt = Some(Prompt {
-                    submitted: submitted.clone(),
+                    admission: admission.clone(),
                     generation: rpc.generation(),
                     goal: controls
                         .goal
@@ -2756,8 +2777,7 @@ impl Gateway {
                 let conversation = session.projection.branch.clone();
                 let mcp = self.mcp.clone();
                 self.spawn(async move {
-                    let _submitted = submitted.drop_guard();
-                    let mut sent = false;
+                    let _finished = admission.finished.drop_guard();
                     let result = async {
                         if controls.goal.as_ref().is_none_or(|c| c.action.driving()) {
                             mcp.ensure(&id).await?;
@@ -2775,7 +2795,7 @@ impl Gateway {
                             if action == ActionName::Resume && uploading.is_cancelled() {
                                 return Err(Error::request_cancelled());
                             }
-                            sent = true;
+                            admission.sent.set(true).map_err(|_| Error::request_cancelled())?;
                             let change = change_goal(&rpc, &id, &conversation, action,
                                 control.objective);
                             return change.await.map(Submission::Goal).map_err(|mut error| {
@@ -2797,12 +2817,13 @@ impl Gateway {
                             ) => user?,
                         };
                         if uploading.is_cancelled() { return Err(Error::new(-32800, "Request cancelled before submission")); }
-                        sent = true;
+                        admission.sent.set(true).map_err(|_| Error::request_cancelled())?;
                         let params = json!({"sessionId":id,"branchId":conversation,"submissionId":submission,"user":user,"mode":"queue"});
                         let submitted: Submitted = rpc.typed("session.submit", params).await?;
                         Ok(Submission::Input(submitted.event.id))
                     }.await;
-                    Work::Submitted { id, submission, result,sent }
+                    let sent = admission.sent.get() == Some(&true);
+                    Work::Submitted { id, submission, result, sent }
                 });
             }
             "session/archive" | "session/unarchive" if self.rpc.archive_supported() => {
@@ -3384,7 +3405,11 @@ impl Gateway {
             if let Ok(request) = params::<v2::CancelSessionNotification>(notification.params) {
                 let id = request.session_id.to_string();
                 if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
-                    s.cancel_v2();
+                    let archive = self
+                        .closing
+                        .get(&id)
+                        .is_some_and(|close| close.method == "session.archive");
+                    s.cancel_v2(archive);
                     for (branch, turn) in s.stopping_turns() {
                         for interaction in self.interactions.values() {
                             if interaction.foreground(&id, branch, turn) {
@@ -5145,7 +5170,9 @@ impl Gateway {
             if let Some(idle) = session.stop_waiting_for_images() {
                 session.send_update(&self.cx, &self.outbox, &id, idle)?;
             }
-            session.v2.close(&session.projection);
+            session
+                .v2
+                .close(&session.projection, method == "session.archive");
             for (queued, reply) in session.v2.after_fork.drain(..) {
                 let error = if reply.cancellation().is_cancelled() {
                     Error::request_cancelled()

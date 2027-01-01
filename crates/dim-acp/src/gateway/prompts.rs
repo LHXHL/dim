@@ -1354,9 +1354,9 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn close(&mut self, projection: &Projection) {
+    pub(super) fn close(&mut self, projection: &Projection, archive: bool) {
         self.close_error = None;
-        self.cancel_pending();
+        self.cancel_pending(archive);
         for r in self.submissions.values_mut() {
             if matches!(r.phase, Phase::Queued(..))
                 || matches!(r.phase, Phase::Unbound)
@@ -1388,12 +1388,16 @@ impl State {
             }
         }
     }
-    fn cancel_pending(&mut self) {
+    fn cancel_pending(&mut self, archive: bool) {
         for p in &mut self.pending {
             p.cancel();
         }
         for local in &self.commands {
-            local.cancel();
+            if archive {
+                local.invalidate();
+            } else {
+                local.cancel();
+            }
         }
     }
 }
@@ -1413,9 +1417,9 @@ impl Session {
         self.stopping_turns().find(|target| *target == active)
     }
 
-    pub(super) fn cancel_v2(&mut self) {
+    pub(super) fn cancel_v2(&mut self, archive: bool) {
         let v = &mut self.v2;
-        v.cancel_pending();
+        v.cancel_pending(archive);
         let visible = &self.projection.branch;
         let branch = v.selected.as_ref().map_or(visible, |(_, id)| id);
         let progress = v.branches.get(branch);
@@ -1697,7 +1701,7 @@ impl Gateway {
                             _ = cancel.cancelled() => Err(Error::request_cancelled()),
                             result = crate::commands::run(
                                 &rpc, &id, &branch, &config, &name, &words,
-                                crate::commands::Execution { cancel: &cancel, sent: Some(&sent) }
+                                crate::commands::Execution { cancel: &cancel, sent: &sent }
                             ) => result,
                         };
                         (result, None)
@@ -1978,6 +1982,11 @@ impl Gateway {
             if s.removal.is_some()
                 && self.closing[&id].stage == CloseStage::Waiting
                 && settled
+                && !(self.closing[&id].method == "session.archive"
+                    && v.commands.front().is_some_and(|local| {
+                        local.sent.get() == Some(&true)
+                            && local.sent_compaction(&local.branch).is_none()
+                    }))
                 && !v.stopping()
                 && !v.stops.iter().any(|stop| {
                     matches!(stop.stage, StopStage::Sent(_))
