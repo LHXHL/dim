@@ -236,6 +236,51 @@ pub(in crate::gateway) struct Subagents {
 }
 
 impl Subagents {
+    pub(in crate::gateway) fn previous_members(&self) -> HashMap<String, Option<String>> {
+        self.members
+            .iter()
+            .filter(|(_, m)| m.announced)
+            .map(|(id, m)| (id.clone(), m.title.clone()))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn include_previous(
+        &mut self,
+        root: &str,
+        previous: HashMap<String, Option<String>>,
+    ) {
+        for (id, title) in previous {
+            self.members.entry(id).or_insert_with_key(|id| Member {
+                session: child_id(root, id),
+                title,
+                ..Member::default()
+            });
+        }
+    }
+
+    pub(in crate::gateway) fn member_ids(&self) -> impl Iterator<Item = &String> {
+        self.members.keys()
+    }
+
+    pub(in crate::gateway) fn announce_pending(
+        &mut self,
+        replayed: &mut HashMap<String, Option<String>>,
+    ) -> Vec<Update> {
+        let mut updates = Vec::new();
+        for member in self.members.values_mut().filter(|m| !m.announced) {
+            member.announce(&mut Sink::Replay(&mut updates));
+            replayed.insert(member.session.clone(), member.title.clone());
+        }
+        updates
+    }
+
+    pub(in crate::gateway) fn announced(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.members
+            .iter()
+            .filter(|(_, m)| m.announced)
+            .map(|(id, m)| (id, &m.session))
+    }
+
     pub(in crate::gateway) fn owns_child(&self, id: &str) -> bool {
         self.members
             .values()
