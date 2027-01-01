@@ -1855,13 +1855,14 @@ struct Encoded {
     fact: Option<u64>,
 }
 
+pub(super) fn oversized_update() -> Error {
+    Error::new(-32001, "Session update exceeds the output frame limit")
+}
+
 pub(super) fn update_size(value: &impl Serialize) -> Result<usize, Error> {
     let size = size(value)? + UPDATE_OVERHEAD_BYTES;
     if size > crate::FRAME_LIMIT {
-        return Err(Error::new(
-            -32001,
-            "Session update exceeds the output frame limit",
-        ));
+        return Err(oversized_update());
     }
     Ok(size)
 }

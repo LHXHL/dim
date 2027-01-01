@@ -933,31 +933,84 @@ impl ReplayReader<'_> {
         }
     }
 
+    fn blocks(update: &mut acp::SessionUpdate) -> impl Iterator<Item = &mut acp::ContentBlock> {
+        use acp::SessionUpdate::*;
+        let (chunk, content) = match update {
+            UserMessageChunk(chunk) | AgentMessageChunk(chunk) | AgentThoughtChunk(chunk) => {
+                (Some(&mut chunk.content), None)
+            }
+            ToolCall(call) => (None, Some(&mut call.content)),
+            ToolCallUpdate(call) => (None, call.fields.content.as_mut()),
+            _ => (None, None),
+        };
+        chunk
+            .into_iter()
+            .chain(content.into_iter().flatten().filter_map(|item| match item {
+                acp::ToolCallContent::Content(block) => Some(&mut block.content),
+                _ => None,
+            }))
+    }
+
     async fn attach_update(
         &self,
         id: &str,
         mut update: acp::SessionUpdate,
     ) -> Result<acp::SessionUpdate, Error> {
-        use acp::SessionUpdate::*;
-        let content = match &mut update {
-            UserMessageChunk(chunk) | AgentMessageChunk(chunk) | AgentThoughtChunk(chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                None
+        let mut remaining = None;
+        if self.generation.is_some()
+            && Self::blocks(&mut update).any(|b| matches!(b, acp::ContentBlock::Image(_)))
+        {
+            let mut empty = update.clone();
+            for block in Self::blocks(&mut empty) {
+                if let acp::ContentBlock::Image(image) = block {
+                    Self::take_file(image);
+                }
             }
-            ToolCall(call) => Some(&mut call.content),
-            ToolCallUpdate(call) => call.fields.content.as_mut(),
-            _ => None,
-        };
-        for item in content.into_iter().flatten() {
-            if let acp::ToolCallContent::Content(block) = item {
-                self.attach(id, &mut block.content).await?;
+            let size = resume::update_size(&crate::projection::notification(id, empty))?;
+            remaining = Some(crate::FRAME_LIMIT - size);
+        }
+        for block in Self::blocks(&mut update) {
+            let acp::ContentBlock::Image(image) = block else {
+                continue;
+            };
+            let Some(file_id) = Self::take_file(image) else {
+                continue;
+            };
+            match self.read_image(id, &file_id, remaining).await {
+                Ok(Some(data)) => {
+                    if let Some(room) = &mut remaining {
+                        *room -= data.len();
+                    }
+                    image.data = data;
+                }
+                Err(error) if self.generation.is_some() || !is_native_error(&error) => {
+                    return Err(error);
+                }
+                _ => {
+                    let omitted = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
+                    if let Some(room) = &mut remaining {
+                        *room = (*room + resume::size(block)?)
+                            .checked_sub(resume::size(&omitted)?)
+                            .ok_or_else(resume::oversized_update)?;
+                    }
+                    *block = omitted;
+                }
             }
         }
         Ok(update)
     }
 
     async fn data(&self, id: &str, file: &str) -> Result<Option<String>, Error> {
-        match image_data(*self, id, file).await {
+        self.read_image(id, file, None).await
+    }
+
+    async fn read_image(
+        &self,
+        id: &str,
+        file: &str,
+        remaining: Option<usize>,
+    ) -> Result<Option<String>, Error> {
+        match image_data(*self, id, file, remaining).await {
             Err(error)
                 if self.generation.is_some()
                     && error
@@ -972,42 +1025,26 @@ impl ReplayReader<'_> {
         }
     }
 
-    async fn attach(&self, id: &str, block: &mut acp::ContentBlock) -> Result<(), Error> {
-        let acp::ContentBlock::Image(image) = block else {
-            return Ok(());
+    fn take_file(image: &mut acp::ImageContent) -> Option<String> {
+        let meta = image.meta.as_mut()?;
+        let Value::String(file) = meta.remove("fileId")? else {
+            return None;
         };
-        let Some(file_id) = image
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("fileId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            return Ok(());
-        };
-        image.data = match self.data(id, &file_id).await {
-            Ok(Some(data)) => data,
-            Err(error) if self.generation.is_some() || !is_native_error(&error) => {
-                return Err(error);
-            }
-            _ => {
-                *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
-                return Ok(());
-            }
-        };
-        if let Some(meta) = &mut image.meta {
-            meta.remove("fileId");
-            if meta.is_empty() {
-                image.meta = None;
-            }
+        if meta.is_empty() {
+            image.meta = None;
         }
-        Ok(())
+        Some(file)
     }
 }
 
 const UNAVAILABLE_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
 
-async fn image_data(files: ReplayReader<'_>, id: &str, file_id: &str) -> Result<String, Error> {
+async fn image_data(
+    files: ReplayReader<'_>,
+    id: &str,
+    file_id: &str,
+    remaining: Option<usize>,
+) -> Result<String, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Read<'a> {
@@ -1036,11 +1073,13 @@ async fn image_data(files: ReplayReader<'_>, id: &str, file_id: &str) -> Result<
         if chunk.eof {
             break;
         }
-        bytes.extend(
-            STANDARD
-                .decode(chunk.data)
-                .map_err(|_| Error::internal_error())?,
-        );
+        let decoded = STANDARD
+            .decode(chunk.data)
+            .map_err(|_| Error::internal_error())?;
+        if remaining.is_some_and(|room| (bytes.len() + decoded.len()).div_ceil(3) * 4 > room) {
+            return Err(resume::oversized_update());
+        }
+        bytes.extend(decoded);
         if bytes.len() > 16 * 1024 * 1024 {
             return Err(Error::internal_error());
         }

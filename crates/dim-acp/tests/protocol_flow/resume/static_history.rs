@@ -271,15 +271,21 @@ async fn cancelling_a_blocked_read_stops_images_before_the_next_read() {
                 .await;
         }
         h.cancel_request(2).await;
-        h.request(3, READ, json!({"sessionId":"session"})).await;
-        let next = c.call(STATIC).await;
+        h.request(4, READ, json!({"sessionId":"other"})).await;
+        let other = c.call(STATIC).await;
+        assert_eq!(other["params"]["sessionId"], "other");
         let frame = h.frame().await;
         assert_eq!(frame["method"], "session/update");
         let reply = h.frame().await;
         assert_eq!(reply["id"], 2);
         assert_eq!(reply["error"]["code"], -32800);
+        h.request(3, READ, json!({"sessionId":"session"})).await;
+        let next = c.call(STATIC).await;
+        assert_eq!(next["params"]["sessionId"], "session");
         c.ok(&next, first(0, json!([])));
         assert!(complete(&mut h, 3).await.is_empty());
+        c.ok(&other, first(0, json!([])));
+        assert!(complete(&mut h, 4).await.is_empty());
         h.finish().await;
     }
 }
@@ -972,4 +978,89 @@ async fn admission_is_local_to_the_connection_and_session() {
         h.finish().await;
         other.finish().await;
     }
+}
+
+async fn tool_photos(h: &mut Harness, c: &mut Controls, id: u64, count: usize) {
+    let content: Vec<_> = (0..count).map(|n| json!({
+        "type":"image","source":{"type":"file","fileId":n.to_string(),"mediaType":"image/png"}
+    })).collect();
+    let events = json!([
+        {"id":"call","sequence":1,"create_at":1,"type":"step","name":"tool-call","data":{
+            "turn_id":"t","request_id":"r","calls":[{"id":"a","name":"read","input":{"path":"photo"}}]
+        }},
+        {"id":"results","sequence":2,"create_at":1,"type":"step","name":"tool-result","data":{
+            "turn_id":"t","request_id":"r","call_event_id":"call","results":[{"call_id":"a","result":{"content":content}}]
+        }}
+    ]);
+    h.request(id, READ, json!({"sessionId":"archive"})).await;
+    c.answer(STATIC, first(2, events)).await;
+    let frame = h.frame().await;
+    assert_eq!(frame["params"]["sessionId"], "archive");
+    assert_eq!(frame["params"]["update"]["sessionUpdate"], "tool_call");
+}
+
+#[tokio::test]
+async fn image_budget_stops_a_tool_result_in_the_first_oversized_chunk() {
+    let (mut h, mut c) = live_client(false).await;
+    tool_photos(&mut h, &mut c, 3, 5).await;
+    for file in ["0", "1"] {
+        assert_eq!(answer_image(&mut c, file, 72).await, 6 * 1024 * 1024);
+    }
+    for offset in [0, 3 * 512 * 1024] {
+        let call = c.call("attachment.read").await;
+        assert_eq!(call["params"]["fileId"], "2");
+        assert_eq!(call["params"]["offset"], offset);
+        c.ok(&call, json!({"data":"AAAA".repeat(512 * 1024),"eof":false}));
+    }
+    tokio::select! {
+        call = c.native.recv() => panic!("unexpected file read after exceeding the frame limit: {call:?}"),
+        reply = h.frame() => {
+            assert_eq!(reply["id"], 3);
+            assert_eq!(reply["error"]["code"], -32001);
+            assert_eq!(reply["error"]["message"], "Session update exceeds the output frame limit");
+        }
+    }
+    receive_live(&mut h, &c, false, 9).await;
+    h.request(4, READ, json!({"sessionId":"archive"})).await;
+    c.answer(STATIC, first(0, json!([]))).await;
+    assert!(complete(&mut h, 4).await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn image_budget_accepts_the_last_base64_group_that_fits() {
+    let (mut h, mut c) = client(false).await;
+    tool_photos(&mut h, &mut c, 2, 2).await;
+    for _ in 0..2 {
+        c.answer("attachment.read", json!({"data":"","eof":true}))
+            .await;
+    }
+    let empty = h.frame().await;
+    assert_eq!(
+        empty["params"]["update"]["sessionUpdate"],
+        "tool_call_update"
+    );
+    assert_eq!(h.frame().await["result"], json!({}));
+    let available = 16 * 1024 * 1024 - 128 - serde_json::to_vec(&empty["params"]).unwrap().len();
+    tool_photos(&mut h, &mut c, 3, 2).await;
+    let first = answer_image(&mut c, "0", 72).await;
+    let second = (available - first) / 4 * 4;
+    let call = c.call("attachment.read").await;
+    assert_eq!(call["params"]["fileId"], "1");
+    c.ok(
+        &call,
+        json!({"data":"AAAA".repeat(second / 4 - 1),"eof":false}),
+    );
+    for _ in 0..3 {
+        c.answer("attachment.read", json!({"data":"AA==","eof":false}))
+            .await;
+    }
+    c.answer("attachment.read", json!({"data":"","eof":true}))
+        .await;
+    let frame = h.frame().await;
+    let blocks = &frame["params"]["update"]["content"];
+    assert_eq!(blocks[0]["content"]["data"].as_str().unwrap().len(), first);
+    assert_eq!(blocks[1]["content"]["data"].as_str().unwrap().len(), second);
+    assert_eq!(h.frame().await["result"], json!({}));
+    h.finish().await;
 }
