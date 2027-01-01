@@ -1218,6 +1218,56 @@ async fn open_subagents_session(h: &mut Harness, c: &mut Controls) {
     resume_updates(h, 2).await;
 }
 
+#[tokio::test]
+async fn close_scopes_member_cancellation_only_when_the_current_connection_supports_it() {
+    let (mut h, mut c) = initialized_subagents().await;
+    for legacy in [false, true] {
+        if legacy {
+            c.frames.send(json!("legacy")).unwrap();
+            assert_eq!(c.next_method().await, "reconnected");
+            loop {
+                h.request(4, "session/list", json!({})).await;
+                tokio::select! {
+                    list = c.call("session.list") => {
+                        c.ok(&list, json!([]));
+                        assert!(h.answer(4).await["result"].is_object());
+                        break;
+                    }
+                    frame = h.answer(4) => {
+                        assert_eq!(frame["error"]["data"]["code"], "daemon_unavailable");
+                    }
+                }
+            }
+        }
+        open_subagents_session(&mut h, &mut c).await;
+        h.request(3, "session/close", json!({"sessionId":"session"}))
+            .await;
+        c.directory("main").await;
+        c.clients(1).await;
+        c.clients(1).await;
+        c.answer("session.stop", json!({})).await;
+        c.answer("session.idle", json!({})).await;
+        let request = pending_delegation("delegation", 8, None, Some("member"));
+        c.answer(
+            "session.collaboration.pending",
+            json!({"branchId":"main","through":9,"requests":[request]}),
+        )
+        .await;
+        let cancel = c.call("session.collaboration.cancel").await;
+        let mut expected =
+            json!({"sessionId":"session","branchId":"main","memberSessionId":"member"});
+        if !legacy {
+            expected["appendReportFor"] = json!("delegation");
+        }
+        assert_eq!(cancel["params"], expected);
+        c.ok(&cancel, json!({"status":"cancelled"}));
+        c.answer("session.idle", json!({})).await;
+        assert_eq!(c.next_method().await, "session.detach");
+        assert_eq!(h.answer(3).await["result"], json!({}));
+    }
+    h.finish().await;
+}
+
 pub(super) async fn start_running_member(h: &mut Harness, c: &Controls) {
     c.event("main", collab_request("r", 9, None));
     c.event("main", collab_delivered_ok(10, "r", "m"));

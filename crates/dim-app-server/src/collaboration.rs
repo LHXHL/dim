@@ -1129,6 +1129,7 @@ struct Op {
     turn_id: String,
     request: bool,
     suppressed: bool,
+    append_report: Option<watch::Sender<bool>>,
     delivered: bool,
     detail: Option<String>,
     waiter: Option<Waiter>,
@@ -1334,6 +1335,7 @@ impl CollaborationSession {
                                 turn_id: turn_id.to_owned(),
                                 request,
                                 suppressed: false,
+                                append_report: None,
                                 delivered: false,
                                 detail: None,
                                 waiter: Some(sender),
@@ -1626,6 +1628,9 @@ impl CollaborationSession {
         if p.member_session_id.is_empty() {
             return Err(RpcError::invalid("memberSessionId must not be empty"));
         }
+        if p.append_report_for.as_deref() == Some("") {
+            return Err(RpcError::invalid("appendReportFor must not be empty"));
+        }
         if self.role == CollaborationRole::Member {
             return Err(RpcError::invalid("members can only message, read and list"));
         }
@@ -1663,17 +1668,30 @@ impl CollaborationSession {
                 input: Option<String>,
             },
         }
-        let work = {
+        let (work, append_report) = {
             let mut state = self.state.lock().unwrap();
-            let Some(request) = state
-                .requests
-                .get_mut(&p.member_session_id)
-                .filter(|request| request.branch == branch_id)
-            else {
+            let State {
+                branches, requests, ..
+            } = &mut *state;
+            let Some(request) = requests.get_mut(&p.member_session_id).filter(|request| {
+                request.branch == branch_id
+                    && p.append_report_for
+                        .as_ref()
+                        .is_none_or(|id| id == &request.op)
+            }) else {
                 return Ok(json!({"status": "idle"}));
             };
+            let append_report = p
+                .append_report_for
+                .as_ref()
+                .and_then(|id| branches.get_mut(&branch_id)?.ops.get_mut(id))
+                .map(|op| {
+                    op.append_report
+                        .get_or_insert_with(|| watch::channel(false).0)
+                        .clone()
+                });
             request.cancelled_by_client = true;
-            match &request.target {
+            let work = match &request.target {
                 RequestTarget::Local {
                     session,
                     member_branch,
@@ -1711,10 +1729,16 @@ impl CollaborationSession {
                         })
                     }
                 }
+            };
+            (work, append_report)
+        };
+        let accepted = || {
+            if let Some(append_report) = &append_report {
+                append_report.send_replace(true);
             }
         };
         match work {
-            None => return Ok(json!({"status": "cancelled"})),
+            None => accepted(),
             Some(CancelTarget::Local {
                 session,
                 branch,
@@ -1724,12 +1748,14 @@ impl CollaborationSession {
                 self.carry_out_stop(&session, &branch, &input, CANCELLED_BY_CLIENT, stopping)
                     .await
                     .map_err(cancel_rpc)?;
+                accepted();
             }
             Some(CancelTarget::External {
                 provider,
                 agent_id,
                 input,
             }) => {
+                accepted();
                 self.cancel_external_request(
                     &provider,
                     &agent_id,
@@ -2194,6 +2220,7 @@ impl CollaborationSession {
             turn_id,
             request,
             suppressed: false,
+            append_report: None,
             delivered: false,
             detail: None,
             waiter: None,
@@ -3614,19 +3641,27 @@ impl CollaborationSession {
         result_id: &str,
         data: &CollaborationResultData,
     ) -> dim_agent_runtime::Result<()> {
-        let suppressed = {
+        let append_report = {
             let mut state = self.state.lock().unwrap();
             let Some(branch) = state.branches.get_mut(branch_id) else {
                 return Ok(());
             };
-            branch
+            let Some(op) = branch
                 .ops
                 .remove(&data.request_event_id)
-                .is_none_or(|op| op.suppressed || branch.closing)
+                .filter(|op| !op.suppressed && !branch.closing)
+            else {
+                return Ok(());
+            };
+            op.append_report.map(|sender| sender.subscribe())
         };
-        if suppressed {
-            return Ok(());
-        }
+        let mode = if let Some(mut accepted) = append_report
+            && accepted.wait_for(|&append| append).await.is_ok()
+        {
+            InputMode::Append
+        } else {
+            InputMode::Steer
+        };
         if self.line_closed(branch_id).await == Some(true) {
             return Ok(());
         }
@@ -3652,7 +3687,7 @@ impl CollaborationSession {
         );
         let input = InputMessageData {
             blocks: vec![context_block::raw(text, None)],
-            mode: Some(InputMode::Steer),
+            mode: Some(mode),
             ..Default::default()
         };
         #[cfg(feature = "testing")]
@@ -4382,6 +4417,8 @@ struct CancelParams {
     session_id: String,
     branch_id: Option<String>,
     member_session_id: String,
+    #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
+    append_report_for: Option<String>,
 }
 
 #[derive(Deserialize)]

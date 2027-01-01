@@ -1146,6 +1146,9 @@ impl Connection {
                                                         name,
                                                     )
                                                 };
+                                                if installed("CollaborationSession") {
+                                                    features.push(APPEND_REPORT_FEATURE);
+                                                }
                                                 if params.features.iter().any(|f| f == tool_live)
                                                     && installed("ToolMethods")
                                                     && installed("ToolLive")

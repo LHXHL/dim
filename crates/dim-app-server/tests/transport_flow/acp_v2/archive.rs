@@ -1,7 +1,10 @@
 use super::*;
 
 async fn connect(server: &RunningServer, v2: bool) -> Peer {
-    let mut peer = Peer::connect(server).await;
+    initialize_archive(Peer::connect(server).await, v2).await
+}
+
+async fn initialize_archive(mut peer: Peer, v2: bool) -> Peer {
     let capability = if v2 {
         peer.initialize().await["capabilities"]["session"]["archive"].clone()
     } else {
@@ -625,7 +628,36 @@ async fn archive_withdraws_messages_left_by_a_detached_client() {
     check_archive_queue(f, first, queued, None).await;
 }
 
-async fn archive_member_report(v2: bool) {
+async fn legacy_report_peer(server: &RunningServer, v2: bool) -> Peer {
+    let socket = UnixStream::connect(server.unix_path.as_ref().unwrap())
+        .await
+        .unwrap();
+    let (read, write) = socket.into_split();
+    let mut native = dim_client::Client::from_io(
+        read,
+        write,
+        dim_client::HandshakeConfig {
+            profile: None,
+            client_kind: "other",
+            client_name: "AcpGateway",
+            protocol_version: 3,
+        },
+    );
+    let id = native
+        .greet_with_features(dim_acp::NATIVE_FEATURES)
+        .await
+        .unwrap();
+    let mut hello = native.response(id).await.unwrap();
+    hello["features"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|f| f != "session.collaboration.cancel.appendReportFor");
+    native.complete_hello(hello).unwrap();
+    initialize_archive(Peer::mount(native, None).await, v2).await
+}
+
+async fn archive_member_report(v2: bool, mode: dim_agent_types::InputMode) {
+    let append = mode == dim_agent_types::InputMode::Append;
     let store = crate::deletion::Store::new();
     let (tx, mut calls) = mpsc::unbounded_channel();
     let model = Arc::new(Model(tx, AtomicBool::new(false)));
@@ -656,7 +688,11 @@ async fn archive_member_report(v2: bool) {
         }
     })
     .await;
-    let mut peer = connect(&server, v2).await;
+    let mut peer = if append {
+        connect(&server, v2).await
+    } else {
+        legacy_report_peer(&server, v2).await
+    };
     let resume = json!({"sessionId":lead,"cwd":store.0,"mcpServers":[]});
     peer.ok("session/resume", resume.clone()).await;
     let session = agent.get_session(lead).unwrap();
@@ -679,10 +715,33 @@ async fn archive_member_report(v2: bool) {
             .any(|e| e.sequence > before && matches!(e.kind, EventKind::StopInterrupt(_)))
     );
     release.send(()).unwrap();
-    let call = settled("report wakes the leader", calls.recv())
+    if append {
+        use crate::collaboration::{fact, report};
+        let applied = fact(&session, "cancellation report appended", |events| {
+            let input = events.iter().find(|e| {
+                e.sequence > before
+                    && matches!(&e.kind, EventKind::InputMessage(d) if report(d).is_some())
+            })?;
+            events
+                .iter()
+                .find(|e| matches!(&e.kind, EventKind::InputApplied(d) if d.input_id == input.id))
+                .map(|e| e.sequence)
+        })
+        .await;
+        let mut progress = session.dispatch_watch("main").unwrap();
+        settled(
+            "report dispatched",
+            progress.wait_for(|d| d.sequence >= applied),
+        )
         .await
         .unwrap();
-    call.send(Ok(())).unwrap();
+        assert!(calls.try_recv().is_err());
+    } else {
+        let call = settled("report wakes the leader", calls.recv())
+            .await
+            .unwrap();
+        call.send(Ok(())).unwrap();
+    }
     session.idle("main").await.unwrap();
     let reply = peer.reply(archive).await;
     assert_eq!(reply["result"], json!({}), "{reply}");
@@ -736,7 +795,7 @@ async fn archive_member_report(v2: bool) {
                 let EventKind::InputMessage(d) = &e.kind else {
                     return false;
                 };
-                d.mode == Some(dim_agent_types::InputMode::Steer)
+                d.mode == Some(mode)
                     && matches!(
                         d.blocks.as_slice(), [dim_agent_types::InputBlock::Raw{text,..}]
                         if text.contains(&results[0].id)
@@ -744,11 +803,17 @@ async fn archive_member_report(v2: bool) {
             })
             .collect();
         assert_eq!(reports.len(), 1);
-        assert!(events.iter().any(|e| e.sequence > reports[0].sequence
-            && matches!(
-                &e.kind, EventKind::TurnEnd(d)
-                if matches!(d.outcome, dim_agent_types::TurnOutcome::Completed{..})
-            )));
+        if append {
+            assert!(!events.iter().any(|e| e.sequence > before
+                && matches!(e.kind, EventKind::TurnStart(_) | EventKind::ModelStart(_))));
+            assert!(calls.try_recv().is_err());
+        } else {
+            assert!(events.iter().any(|e| e.sequence > reports[0].sequence
+                && matches!(
+                    &e.kind, EventKind::TurnEnd(d)
+                    if matches!(d.outcome, dim_agent_types::TurnOutcome::Completed{..})
+                )));
+        }
     }
     drop(client);
     peer.finish().await;
@@ -758,12 +823,17 @@ async fn archive_member_report(v2: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archive_v1_allows_the_turn_started_by_a_member_report_to_finish() {
-    archive_member_report(false).await;
+    archive_member_report(false, dim_agent_types::InputMode::Steer).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archive_v2_allows_the_turn_started_by_a_member_report_to_finish() {
-    archive_member_report(true).await;
+    archive_member_report(true, dim_agent_types::InputMode::Steer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_v2_appends_the_cancelled_member_report_without_starting_a_turn() {
+    archive_member_report(true, dim_agent_types::InputMode::Append).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
