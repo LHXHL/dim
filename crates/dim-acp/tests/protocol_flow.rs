@@ -48,6 +48,7 @@ const TERMINAL_ID: &str = "[\"dim\",\"fixture\",\"device\",\"terminal\"]";
 
 #[derive(Clone, Copy, PartialEq)]
 enum ArchiveServer {
+    Goals,
     ChildHistory,
     Current,
     Legacy,
@@ -314,6 +315,13 @@ async fn greeted(
                     "session.summaries",
                     "session.exec.stop",
                 ]);
+                if server == ArchiveServer::Goals {
+                    features.extend([
+                        "session.goal",
+                        "session.goal.get.run",
+                        "session.goal.pause.run",
+                    ]);
+                }
                 if server == ArchiveServer::ChildHistory {
                     features.extend(["session.catalog.sessionIds", "session.catalog"]);
                 }
@@ -491,7 +499,7 @@ async fn start_at(
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal) {
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal | Daemon::Archive(ArchiveServer::Goals)) {
                             let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
                                 .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;

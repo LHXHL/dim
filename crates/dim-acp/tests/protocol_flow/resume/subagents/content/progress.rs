@@ -655,7 +655,7 @@ async fn unanswered_member_requests_leave_room_for_the_parent_and_expire_waiting
 }
 
 #[tokio::test]
-async fn archive_rechecks_the_parent_with_all_32_member_requests_outstanding() {
+async fn archive_stops_the_parent_with_all_32_member_requests_outstanding() {
     let (mut h, mut c) = archivable_parent().await;
     fill_member_requests(&mut h, &mut c).await;
     tokio::time::resume();

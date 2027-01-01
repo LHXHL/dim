@@ -767,7 +767,6 @@ struct Command {
     id: uuid::Uuid,
     reply: Responder,
     compact: bool,
-    finished: CancellationToken,
     cancelled: CancellationToken,
 }
 #[derive(Default)]
@@ -849,6 +848,13 @@ impl Session {
 enum Slot {
     Loading(Box<Loading>),
     Ready(Box<Session>),
+}
+
+impl Slot {
+    fn needs_cancellation(&self) -> bool {
+        matches!(self, Self::Ready(session) if session.prompt.as_ref()
+            .is_some_and(|p| p.cancelled && !p.cancel_uncertain))
+    }
 }
 
 #[derive(PartialEq)]
@@ -2532,9 +2538,7 @@ impl Gateway {
                     let conversation = session.projection.branch.clone();
                     let command_id = uuid::Uuid::new_v4();
                     let cancelled = CancellationToken::new();
-                    let finished = CancellationToken::new();
                     session.command = Some(Command {
-                        finished: finished.clone(),
                         id: command_id,
                         reply,
                         compact: name == "compact"
@@ -2543,7 +2547,6 @@ impl Gateway {
                         cancelled: cancelled.clone(),
                     });
                     self.spawn(async move {
-                        let _finished = finished.drop_guard();
                         let result = crate::commands::run(
                             &rpc,
                             &id,
@@ -4356,13 +4359,14 @@ impl Gateway {
                             }
                         }
                         if archive {
+                            let args = encode_native(SessionId { session_id: &id })?;
                             let rpc = self.rpc.clone();
                             self.spawn(async move {
                                 let result = tokio::select! {
                                     biased;
                                     () = stop.cancelled() => Err(busy()),
                                     () = tokio::time::sleep_until(deadline) => Err(Error::new(-32001, "Session close timed out")),
-                                    result = close::archive_detached(&rpc, &id) => result,
+                                    result = rpc.call("session.archive", args) => result,
                                 };
                                 Work::Closed { id, stop, result }
                             });
@@ -4984,7 +4988,9 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
             return reply.respond_with_error(busy());
         };
-        if session.configuring || session.removal.is_some() || session.stopping {
+        if session.configuring
+            || method == "session.archive" && (session.removal.is_some() || session.stopping)
+        {
             return reply.respond_with_error(busy());
         }
         session.removal = Some(Removal::Requested);
@@ -4992,9 +4998,7 @@ impl Gateway {
             if let Some(idle) = session.stop_waiting_for_images() {
                 session.send_update(&self.cx, &self.outbox, &id, idle)?;
             }
-            session
-                .v2
-                .close(&session.projection, method == "session.archive");
+            session.v2.close(&session.projection);
             for (queued, reply) in session.v2.after_fork.drain(..) {
                 let error = if reply.cancellation().is_cancelled() {
                     Error::request_cancelled()
@@ -5025,7 +5029,7 @@ impl Gateway {
             self.drive_v2(id)
         } else {
             self.closing.get_mut(&id).unwrap().stage = CloseStage::Sent;
-            self.shutdown_session(id)
+            self.close_v2(id)
         }
     }
 
@@ -5070,11 +5074,27 @@ impl Gateway {
             if result.is_err() && self.rpc.ready() {
                 self.reopen_interactions(id, |_| true);
                 self.interaction_state(id)?;
+                if close.method == "session.archive"
+                    && !self.recovering
+                    && self.sessions.get(id).is_some_and(Slot::needs_cancellation)
+                {
+                    self.cancel_input(id.to_owned());
+                }
             }
             for reply in close.replies {
                 match &result {
-                    Err(error) if close.method == "session.archive" => reply
-                        .respond_with_error(self.archive_error(id.to_owned(), error.clone()))?,
+                    Err(error) if close.method == "session.archive" => {
+                        let error = if error
+                            .data
+                            .as_ref()
+                            .is_some_and(|d| d["code"] == "session_busy")
+                        {
+                            Error::new(-32001, "Failed to stop Session work for archiving")
+                        } else {
+                            self.archive_error(id.to_owned(), error.clone())
+                        };
+                        reply.respond_with_error(error)?;
+                    }
                     Err(error) => reply.respond_with_error(error.clone())?,
                     Ok(()) if close.method == "session.archive" => {
                         self.archive_reply(reply, true)?
@@ -5097,11 +5117,7 @@ impl Gateway {
             self.recovering = false;
             let mut cancelled = Vec::new();
             for (id, slot) in &self.sessions {
-                if let Slot::Ready(session) = slot
-                    && let Some(p) = &session.prompt
-                    && p.cancelled
-                    && !p.cancel_uncertain
-                {
+                if slot.needs_cancellation() {
                     cancelled.push(id.clone());
                 }
             }
@@ -5142,7 +5158,9 @@ impl Gateway {
         }
         if let Some(close) = self.closing.get_mut(&id) {
             match close.stage {
-                _ if close.method == "session.archive" => self.finish_close(&id, Err(busy()))?,
+                _ if close.method == "session.archive" => {
+                    self.finish_close(&id, Err(self.missing(id.clone())))?
+                }
                 CloseStage::Sent if close.method == "session.delete" => {}
                 CloseStage::Waiting if close.method == "session.delete" => {
                     close.stage = CloseStage::Sent;

@@ -1360,3 +1360,46 @@ async fn a_live_member_advances_before_archived_output_drains() {
     assert_eq!(h.frame().await["id"], 3);
     h.finish().await;
 }
+
+#[tokio::test]
+async fn archive_shared_sessions_never_send_a_stop_request() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = history_client(v2, Daemon::Archive(ArchiveServer::Current)).await;
+        if v2 {
+            super::subagents::resume_for_archive(&mut h, &mut c, 2).await;
+        } else {
+            h.request(2, "session/load", open_args(false)).await;
+            c.answer("session.attach", json!({"sequence":8})).await;
+            c.directory("main").await;
+            c.answer("session.history", page(8, json!([]))).await;
+            c.answer(
+                "session.exec.pending",
+                json!({"branchId":"main","through":8,"tasks":[]}),
+            )
+            .await;
+            c.answer(
+                "session.collaboration.pending",
+                json!({"branchId":"main","through":8,"requests":[]}),
+            )
+            .await;
+            c.answer(
+                "session.turn.get",
+                json!({"branchId":"main","through":8,"turn":null,"output":null}),
+            )
+            .await;
+            assert!(h.reply(2).await["result"].is_object());
+        }
+        h.request(3, "session/archive", json!({"sessionId":"session"}))
+            .await;
+        c.answer(
+            "session.summaries",
+            json!([{"sessionId":"session","attachedClients":2}]),
+        )
+        .await;
+        assert_eq!(h.answer(3).await["error"]["code"], -32001);
+        h.request(4, "session/list", json!({})).await;
+        c.answer("session.summaries", json!([])).await;
+        assert!(h.answer(4).await["result"].is_object());
+        h.finish().await;
+    }
+}

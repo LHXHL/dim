@@ -1350,9 +1350,9 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn close(&mut self, projection: &Projection, archive: bool) {
+    pub(super) fn close(&mut self, projection: &Projection) {
         self.close_error = None;
-        self.cancel_pending(archive);
+        self.cancel_pending();
         for r in self.submissions.values_mut() {
             if matches!(r.phase, Phase::Queued(..))
                 || matches!(r.phase, Phase::Unbound)
@@ -1384,16 +1384,12 @@ impl State {
             }
         }
     }
-    fn cancel_pending(&mut self, archive: bool) {
+    fn cancel_pending(&mut self) {
         for p in &mut self.pending {
             p.cancel();
         }
         for local in &self.commands {
-            if archive {
-                local.invalidate();
-            } else {
-                local.cancel();
-            }
+            local.cancel();
         }
     }
 }
@@ -1415,7 +1411,7 @@ impl Session {
 
     pub(super) fn cancel_v2(&mut self) {
         let v = &mut self.v2;
-        v.cancel_pending(self.removal.is_some());
+        v.cancel_pending();
         let visible = &self.projection.branch;
         let branch = v.selected.as_ref().map_or(visible, |(_, id)| id);
         let progress = v.branches.get(branch);
@@ -1978,11 +1974,6 @@ impl Gateway {
             if s.removal.is_some()
                 && self.closing[&id].stage == CloseStage::Waiting
                 && settled
-                && !(self.closing[&id].method == "session.archive"
-                    && v.commands.front().is_some_and(|local| {
-                        local.sent.get() == Some(&true)
-                            && local.sent_compaction(&local.branch).is_none()
-                    }))
                 && !v.stopping()
                 && !v.stops.iter().any(|stop| {
                     matches!(stop.stage, StopStage::Sent(_))
@@ -2004,7 +1995,7 @@ impl Gateway {
                         CloseReport::Idle
                     });
                     self.closing.get_mut(&id).unwrap().stage = CloseStage::Sent;
-                    return self.shutdown_session(id);
+                    return self.close_v2(id);
                 }
             }
             if s.removal.is_some()
@@ -2375,7 +2366,10 @@ impl Gateway {
                         };
                     }
                     if uncertain && w.keyed && s.removal.is_some() {
-                        v.close_error = Some(busy());
+                        v.close_error = Some(match self.closing.get(&id).map(|c| c.method) {
+                            Some("session.archive") => submission_unknown(&id, &sid),
+                            _ => busy(),
+                        });
                     }
                     if let Ok(Delivery::Submitted(r)) = &result
                         && r.inserted

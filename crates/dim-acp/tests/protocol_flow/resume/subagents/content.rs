@@ -977,64 +977,43 @@ async fn archive_parent(
         .await;
     let clients = json!({"sessions":[{"sessionId":"session","attachedClients":1}]});
     c.answer("session.catalog", clients.clone()).await;
-    for first in [true, false] {
-        let through = if first { sequence - 1 } else { sequence };
-        c.directory("main").await;
-        if first {
-            for _ in 0..2 {
-                c.answer("session.catalog", clients.clone()).await;
-            }
-        }
-        c.answer("session.loop.list", json!({"loops":[]})).await;
-        c.answer(
-            "session.input.pending",
-            json!({"branchId":"main","through":through,"inputs":[]}),
-        )
-        .await;
-        c.answer(
-            "session.turn.get",
-            json!({"branchId":"main","through":through,"turn":null}),
-        )
-        .await;
-        if first {
-            c.answer("session.stop", json!({})).await;
-        }
-        let requests = if first {
-            json!([pending_delegation(request, 9, None, Some(member))])
-        } else {
-            json!([])
-        };
-        c.answer(
-            "session.collaboration.pending",
-            json!({"branchId":"main","through":through,"requests":requests}),
-        )
-        .await;
-        if first {
-            let cancel = c.call("session.collaboration.cancel").await;
-            assert_eq!(cancel["params"]["memberSessionId"], member);
-            c.event(
-                "main",
-                collab_result(
-                    sequence,
-                    request,
-                    member,
-                    json!({"status":"cancelled","reason":"stopped"}),
-                ),
-            );
-            c.ok(&cancel, json!({}));
-        }
-        c.answer(
-            "session.exec.pending",
-            json!({"branchId":"main","through":through,"tasks":[]}),
-        )
-        .await;
-    }
+    c.directory("main").await;
+    let through = sequence - 1;
+    c.answer("session.loop.list", json!({"loops":[]})).await;
+    c.answer(
+        "session.input.pending",
+        json!({"branchId":"main","through":through,"inputs":[]}),
+    )
+    .await;
+    c.answer("session.stop", json!({})).await;
+    c.answer("session.idle", json!({})).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":through,
+        "requests":[pending_delegation(request,9,None,Some(member))]}),
+    )
+    .await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(cancel["params"]["memberSessionId"], member);
+    c.event(
+        "main",
+        collab_result(
+            sequence,
+            request,
+            member,
+            json!({"status":"cancelled","reason":"stopped"}),
+        ),
+    );
+    c.ok(&cancel, json!({}));
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":through,"tasks":[]}),
+    )
+    .await;
+    c.answer("session.idle", json!({})).await;
     assert_eq!(c.next_method().await, "session.detach");
     let write = c.call("session.archive").await;
-    assert_eq!(
-        write["params"],
-        json!({"sessionId":"session","requireInactive":true})
-    );
+    assert_eq!(write["params"], json!({"sessionId":"session"}));
     c.ok(&write, json!({"sessionId":"session","archivedAt":1}));
 }
 

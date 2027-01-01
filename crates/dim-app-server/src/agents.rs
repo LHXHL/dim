@@ -3538,11 +3538,20 @@ impl AgentIndex {
         let Some(loops) = self.admission_ctx().get::<dim_agent_scheduler::Loops>() else {
             return Ok(None);
         };
-        Ok(match loops.has_live_loop(id).await {
-            Ok(false) => None,
-            Ok(true) => Some(ArchiveOutcome::InUse("a Session loop is active".to_owned())),
-            Err(error) => Some(ArchiveOutcome::LoopReadFailed(error.code())),
-        })
+        let blocker = match loops.has_live_loop(id).await {
+            Ok(false) => return Ok(None),
+            Ok(true) => ArchiveOutcome::InUse("a Session loop is active".to_owned()),
+            Err(error) => ArchiveOutcome::LoopReadFailed(error.code()),
+        };
+        let exists = match &self.session_store {
+            Some(store) => store.session_config_text(id).await?.is_some(),
+            None => self.session(id).is_some(),
+        };
+        Ok(Some(if exists {
+            blocker
+        } else {
+            ArchiveOutcome::NotFound
+        }))
     }
 
     pub(crate) async fn archive_session(

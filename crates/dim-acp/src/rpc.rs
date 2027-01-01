@@ -253,7 +253,6 @@ impl State {
             "session.unarchive",
             "session.summaries",
             "session.branches",
-            "session.turn.get",
         ]
         .into_iter()
         .all(|method| self.features.iter().any(|feature| feature == method))

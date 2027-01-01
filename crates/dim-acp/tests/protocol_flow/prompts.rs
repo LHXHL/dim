@@ -5557,7 +5557,11 @@ fn active_goal() -> Value {
 }
 
 async fn v1_goal_session(runs: bool, busy: bool) -> (Harness, Controls) {
-    let (mut h, mut c) = start(Daemon::GoalRuns(runs)).await;
+    goal_session_with(Daemon::GoalRuns(runs), busy).await
+}
+
+async fn goal_session_with(daemon: Daemon, busy: bool) -> (Harness, Controls) {
+    let (mut h, mut c) = start(daemon).await;
     h.initialize(1, json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1}}}}})).await;
     h.request(2, "session/new", json!({"cwd":"/tmp","mcpServers":[]}))
         .await;
@@ -5594,7 +5598,12 @@ fn queued_goal() -> Value {
 
 async fn v1_goal_running(runs: bool) -> (Harness, Controls) {
     let (mut h, mut c) = v1_goal_session(runs, false).await;
-    submit_goal(&mut h).await;
+    start_goal(&mut h, &mut c, runs).await;
+    (h, c)
+}
+
+async fn start_goal(h: &mut Harness, c: &mut Controls, runs: bool) {
+    submit_goal(h).await;
     c.answer("session.goal.set", json!({"sequence":9})).await;
     let mut params = json!({"sessionId":"session","branchId":"main"});
     let mut snapshot = json!({"branchId":"main","through":10,
@@ -5613,7 +5622,6 @@ async fn v1_goal_running(runs: bool) -> (Harness, Controls) {
             break;
         }
     }
-    (h, c)
 }
 
 #[tokio::test]
@@ -6239,4 +6247,121 @@ async fn fallback_compaction_reports_that_no_new_summary_was_written() {
     assert_eq!(update["_meta"]["lody"]["fallback"], true, "{frame}");
     assert_eq!(h.state("idle").await["stopReason"], "end_turn");
     h.finish().await;
+}
+
+async fn v1_submit(h: &mut Harness, c: &mut Controls, id: u64, text: &str) -> Value {
+    h.unkeyed(id, text).await;
+    let submit = timeout_at(c.deadline, c.native.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(submit["method"], "session.submit", "{submit}");
+    submit
+}
+
+async fn archive_running_prompt(goal: bool, timeout: bool) {
+    let (mut h, mut c) = goal_session_with(Daemon::Archive(ArchiveServer::Goals), false).await;
+    if goal {
+        start_goal(&mut h, &mut c, true).await;
+        c.event("main", queued_goal());
+    } else {
+        let submit = v1_submit(&mut h, &mut c, 3, "hello").await;
+        let event = input(&submit, "goal", 9);
+        c.ok(&submit, json!({"event":event}));
+        c.event("main", event);
+    }
+    c.event("main", turn("mine", 10, None));
+    c.event("main", terminal("goal", 11, "consumed"));
+    h.request(4, "session/archive", json!({"sessionId":"session"}))
+        .await;
+    c.answer(
+        "session.summaries",
+        json!([{"sessionId":"session","attachedClients":1}]),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer(
+        "session.goal.get",
+        json!({"branchId":"main","through":11,"goal":goal.then(active_goal)}),
+    )
+    .await;
+    if goal {
+        c.answer("session.goal.pause", json!({"sequence":12})).await;
+    }
+    c.answer(
+        "session.input.pending",
+        json!({"branchId":"main","through":11,"inputs":[]}),
+    )
+    .await;
+    let stop = c.call("session.stop").await;
+    if goal {
+        c.ok(&stop, json!({"stopped":true}));
+        let idle = c.call("session.idle").await;
+        c.event("main", turn("mine", 12, Some("cancelled")));
+        if timeout {
+            h.cancel().await;
+            h.request(6, "session/list", json!({})).await;
+            c.answer("session.summaries", json!([])).await;
+            assert!(h.answer(6).await["result"].is_object());
+            advance_close_clock(&mut h, &mut c, 61).await;
+            let error = h.answer(4).await;
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("timed out"),
+                "{error}"
+            );
+            c.ok(&idle, json!({}));
+        } else {
+            c.reject(&idle, "storage_failed");
+        }
+    } else {
+        c.reject(&stop, "storage_failed");
+    }
+    if !timeout {
+        let error = h.answer(4).await;
+        assert_eq!(
+            error["error"]["data"]["nativeAppError"], "storage_failed",
+            "{error}"
+        );
+    }
+    c.deadline = Instant::now() + Duration::from_secs(5);
+    if goal {
+        let pause = c.call("session.goal.pause").await;
+        assert_eq!(pause["params"]["run"], 9);
+        c.reject(&pause, "goal_run_not_active");
+    } else {
+        c.answer("session.stop", json!({"stopped":true})).await;
+        c.event("main", turn("mine", 12, Some("cancelled")));
+    }
+    assert_eq!(h.answer(3).await["result"]["stopReason"], "cancelled");
+    if goal {
+        let mut paused = active_goal();
+        paused["status"] = json!({"kind":"paused","reason":"user"});
+        c.answer(
+            "session.goal.get",
+            json!({"branchId":"main","through":12,"goal":paused}),
+        )
+        .await;
+    }
+    let next = v1_submit(&mut h, &mut c, 5, "next").await;
+    c.reject(&next, "input_blocked");
+    assert_eq!(h.answer(5).await["result"]["stopReason"], "refusal");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn archive_running_goal_recovers_cancellation_after_idle_error() {
+    archive_running_prompt(true, false).await;
+}
+
+#[tokio::test]
+async fn archive_running_goal_recovers_explicit_cancel_after_idle_timeout() {
+    archive_running_prompt(true, true).await;
+}
+
+#[tokio::test]
+async fn archive_running_input_recovers_cancellation_after_stop_error() {
+    archive_running_prompt(false, false).await;
 }

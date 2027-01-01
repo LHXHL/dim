@@ -682,9 +682,10 @@ async fn archive_member_report(v2: bool) {
     let call = settled("report wakes the leader", calls.recv())
         .await
         .unwrap();
+    call.send(Ok(())).unwrap();
+    session.idle("main").await.unwrap();
     let reply = peer.reply(archive).await;
     assert_eq!(reply["result"], json!({}), "{reply}");
-    assert!(call.is_closed());
     let mut client = Client::new_version(&server, false, 3).await;
     assert_ok(
         &client
@@ -746,7 +747,7 @@ async fn archive_member_report(v2: bool) {
         assert!(events.iter().any(|e| e.sequence > reports[0].sequence
             && matches!(
                 &e.kind, EventKind::TurnEnd(d)
-                if matches!(d.outcome, dim_agent_types::TurnOutcome::Cancelled{..})
+                if matches!(d.outcome, dim_agent_types::TurnOutcome::Completed{..})
             )));
     }
     drop(client);
@@ -756,12 +757,12 @@ async fn archive_member_report(v2: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn archive_v1_stops_the_turn_started_by_a_member_report() {
+async fn archive_v1_allows_the_turn_started_by_a_member_report_to_finish() {
     archive_member_report(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn archive_v2_stops_the_turn_started_by_a_member_report() {
+async fn archive_v2_allows_the_turn_started_by_a_member_report_to_finish() {
     archive_member_report(true).await;
 }
 
@@ -805,4 +806,275 @@ async fn archive_resume_returns_configuration_changed_while_detached() {
     drop(native);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+async fn waiting_loop(
+    native: &mut Client,
+    server: &RunningServer,
+    cwd: &std::path::Path,
+) -> String {
+    let created = native
+        .rpc(
+            "session.create",
+            json!({"cwd":cwd,"interactive":true,"origin":"acp",
+        "tools":["exec","agent","loop"],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let sid = json!({"sessionId":id});
+    let target = json!({"sessionId":id,"branchId":"main"});
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    assert_ok(
+        &native
+            .rpc(
+                "session.loop.start",
+                json!({"sessionId":id,"branchId":"main","everySeconds":3600,"prompt":"round"}),
+            )
+            .await,
+    );
+    settled("next loop round scheduled", async {
+        loop {
+            let read = native.rpc("session.loop.list", target.clone()).await;
+            assert_ok(&read);
+            if read["result"]["loops"][0]["round"] == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    session.idle("main").await.unwrap();
+    assert_ok(&native.rpc("session.detach", sid).await);
+    settled("no subscribers", async {
+        while server.uses(id) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    id.to_owned()
+}
+
+async fn archive_workload(v2: bool) {
+    use dim_agent_capabilities::{
+        model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
+    };
+    let store = crate::deletion::Store::new();
+    let socket = private_temp_dir("archive-");
+    let home = store.0.join("home");
+    std::fs::create_dir_all(home.join(dim_agent_scheduler::LOOPS_FILE).parent().unwrap()).unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: store.0.join("outputs"),
+        },
+        Default::default(),
+    );
+    defaults::mock_model_hosts(&mut builder);
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::collaboration::install(&mut builder);
+    dim_modality::install(&mut builder);
+    dim_agent_scheduler::install(&mut builder);
+    dim_goal::install(&mut builder);
+    builder
+        .require_part(dim_goal::SESSION_PART)
+        .require_part(dim_goal::BRANCH_PART);
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home),
+            unix_path: Some(socket.path().join("server.sock")),
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+    let mut native = Client::new_version(&server, false, 3).await;
+    let provider = add_plain_model(&mut native, "fixture").await;
+    assert_ok(
+        &native
+            .rpc(
+                "provider.select",
+                json!({"providerId":provider,"modelId":"fixture"}),
+            )
+            .await,
+    );
+    assert_ok(&native.rpc("loop.list", json!({})).await);
+    let mut peer = connect(&server, v2).await;
+    let deleted = waiting_loop(&mut native, &server, &store.0).await;
+    let removed = json!({"sessionId":deleted});
+    let mut other = Client::new_version(&server, false, 3).await;
+    assert_ok(&other.rpc("session.delete", removed.clone()).await);
+    drop(other);
+    let all = peer.ok("session/list", json!({"archived":"include"})).await;
+    assert_eq!(all["sessions"], json!([]));
+    for method in ["session/archive", "session/archive", "session/unarchive"] {
+        peer.error(method, removed.clone(), -32002).await;
+    }
+    let id = waiting_loop(&mut native, &server, &store.0).await;
+    let id = id.as_str();
+    let sid = json!({"sessionId":id});
+    let target = json!({"sessionId":id,"branchId":"main"});
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let busy = peer.error("session/archive", sid.clone(), -32001).await;
+    assert_eq!(busy["nativeAppError"], "session_active");
+    assert_ok(&native.rpc("session.attach", sid.clone()).await);
+    crate::deletion::turn(
+        &mut native,
+        id,
+        r#"tool:exec {"command":"mkfifo task && cat task","runInBackground":true,"timeoutMs":-1}"#,
+    )
+    .await;
+    let tasks = native.rpc("session.exec.pending", target.clone()).await;
+    assert!(tasks["result"]["tasks"][0]["taskId"].is_string(), "{tasks}");
+    let agents = native.rpc("agent.list", json!({})).await;
+    let delegate = json!({"action":"request","agentId":agents["result"][0]["agentId"],
+        "prompt":r#"tool:exec {"command":"mkfifo member && cat member","timeoutMs":60000}"#});
+    crate::deletion::turn(&mut native, id, &format!("tool:agent {delegate}")).await;
+    let pending = native
+        .rpc("session.collaboration.pending", target.clone())
+        .await;
+    assert!(
+        pending["result"]["requests"][0]["delivery"]["session_id"].is_string(),
+        "{pending}"
+    );
+    let policy = native.rpc("session.permission.get", target.clone()).await;
+    assert_ok(
+        &native
+            .rpc(
+                "session.permission.update",
+                json!({"sessionId":id,"branchId":"main",
+        "expectedVersion":policy["result"]["version"],"policy":{"preset":"workspace-write"}}),
+            )
+            .await,
+    );
+    peer.ok(
+        "session/resume",
+        json!({"sessionId":id,"cwd":store.0,"mcpServers":[]}),
+    )
+    .await;
+    async fn interaction(peer: &mut Peer, method: &str) -> Value {
+        loop {
+            let frame = peer.read().await;
+            if frame["method"] == method {
+                return frame;
+            }
+            peer.update(frame);
+        }
+    }
+    for shared in [true, false] {
+        let text = format!("tool:exec {}", json!({"command":format!("echo {shared}")}));
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":text}),
+                )
+                .await,
+        );
+        let approval = native.notice("approval.request").await;
+        let permission = interaction(&mut peer, "session/request_permission").await;
+        let queued = native
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","mode":"queue","text":"later"}),
+            )
+            .await;
+        assert_ok(&queued);
+        let input = &queued["result"]["event"]["id"];
+        let archive = if shared {
+            assert_ok(
+                &native
+                    .rpc(
+                        "session.goal.set",
+                        json!({"sessionId":id,"branchId":"main","objective":"keep going"}),
+                    )
+                    .await,
+            );
+            let before = session.sequence("main").unwrap();
+            peer.error("session/archive", sid.clone(), -32001).await;
+            assert!(session.state("main").unwrap().running);
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.sequence > before && matches!(e.kind, EventKind::StopInterrupt(_)))
+            );
+            let goal = native.rpc("session.goal.get", target.clone()).await;
+            assert_eq!(goal["result"]["goal"]["status"]["kind"], "active", "{goal}");
+            let loops = native.rpc("session.loop.list", target.clone()).await;
+            assert_eq!(loops["result"]["loops"][0]["state"], "running");
+            let queue = native.rpc("session.input.pending", target.clone()).await;
+            assert!(
+                queue["result"]["inputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["inputId"] == *input && i["applied"] == false),
+                "{queue}"
+            );
+            assert_ok(&native.rpc("session.goal.pause", target.clone()).await);
+            assert_ok(
+                &native
+                    .rpc(
+                        "approval.respond",
+                        json!({
+                            "sessionId":id, "branchId":"main",
+                            "requestId":approval["params"]["requestId"],"decision":"deny"
+                        }),
+                    )
+                    .await,
+            );
+            session.idle("main").await.unwrap();
+            None
+        } else {
+            assert_ok(&native.rpc("session.detach", sid.clone()).await);
+            Some(peer.send("session/archive", sid.clone()).await)
+        };
+        let withdrawn = interaction(&mut peer, "$/cancel_request").await;
+        assert_eq!(withdrawn["params"]["requestId"], permission["id"]);
+        if let Some(archive) = archive {
+            assert_eq!(peer.reply(archive).await["result"], json!({}));
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(
+                        |e| matches!(&e.kind,EventKind::InputDeleted(data) if data.input_id==*input)
+                    )
+                    .count(),
+                1
+            );
+            assert_eq!(events.iter().filter(|e| matches!(&e.kind,EventKind::ApprovalCancelled(data) if data.approval_id==approval["params"]["requestId"])).count(),1);
+            assert_eq!(events.iter().filter(|e| matches!(&e.kind,EventKind::TurnEnd(data) if matches!(data.outcome,dim_agent_types::TurnOutcome::Cancelled{..}))).count(),1);
+            assert_ok(&native.rpc("session.attach", sid.clone()).await);
+        }
+    }
+    let members = native
+        .rpc("session.collaboration.pending", target.clone())
+        .await;
+    assert_eq!(members["result"]["requests"], json!([]));
+    let tasks = native.rpc("session.exec.pending", target.clone()).await;
+    assert_eq!(tasks["result"]["tasks"], json!([]));
+    let loops = native.rpc("session.loop.list", target).await;
+    assert_eq!(loops["result"]["loops"][0]["state"], "stopped");
+    let list = peer.ok("session/list", json!({"archived":"only"})).await;
+    assert_eq!(list["sessions"][0]["sessionId"], id);
+    peer.finish().await;
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_v1_checks_before_stopping_work() {
+    archive_workload(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_v2_checks_before_stopping_work() {
+    archive_workload(true).await;
 }

@@ -76,29 +76,6 @@ async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
         .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))
 }
 
-pub(super) async fn archive_detached(rpc: &Rpc, id: &str) -> Result<Value, Error> {
-    let generation = rpc.generation();
-    let mut delay = std::time::Duration::from_millis(1);
-    loop {
-        let result = Gateway::require_inactive(rpc, "session.archive", id).await;
-        if delay > RETRY
-            || !result.as_ref().is_err_and(|e| {
-                e.data
-                    .as_ref()
-                    .is_some_and(|d| d["nativeAppError"] == "session_active")
-            })
-            || attached_clients(rpc, id).await? != 0
-        {
-            return result;
-        }
-        tokio::time::sleep(delay).await;
-        if rpc.generation() != generation {
-            return Err(rpc::unavailable());
-        }
-        delay *= 2;
-    }
-}
-
 async fn owned_turn(
     rpc: &Rpc,
     target: &Target<'_>,
@@ -175,232 +152,113 @@ fn settled<T>(result: Result<T, Error>) -> Result<(), Error> {
 }
 
 async fn members(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
-    Stops::default().members(rpc, target).await
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Cancel<'a> {
+        #[serde(flatten)]
+        target: &'a Target<'a>,
+        member_session_id: String,
+    }
+    let mut read = Read::new(target.session_id, target.branch_id);
+    let mut members = HashSet::new();
+    loop {
+        let page: PendingDelegations = rpc
+            .typed("session.collaboration.pending", encode_native(&read)?)
+            .await?;
+        for request in page.requests {
+            if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
+                request.delivery
+            {
+                members.insert(session_id);
+            }
+        }
+        if !read.advance(page.branch_id, page.through, page.next)? {
+            break;
+        }
+    }
+    for member_session_id in members {
+        let args = encode_native(Cancel {
+            target,
+            member_session_id,
+        })?;
+        settled(rpc.call("session.collaboration.cancel", args).await)?;
+    }
+    Ok(())
 }
 
 async fn commands(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
-    Stops::default().commands(rpc, target).await
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        #[serde(flatten)]
+        target: &'a Target<'a>,
+        task_id: String,
+    }
+    for task in Read::new(target.session_id, target.branch_id)
+        .tasks(rpc)
+        .await?
+    {
+        let args = encode_native(Stop {
+            target,
+            task_id: task.task_id,
+        })?;
+        settled(rpc.call("session.exec.stop", args).await)?;
+    }
+    Ok(())
 }
 
 async fn shells(rpc: &Rpc, session_id: &str) -> Result<(), Error> {
-    Stops::default().shells(rpc, session_id).await
-}
-
-#[derive(Default)]
-struct Stops {
-    pending: bool,
-    delegations: HashSet<String>,
-    tasks: HashSet<String>,
-    shells: HashSet<String>,
-}
-
-impl Stops {
-    async fn members(&mut self, rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Cancel<'a> {
-            #[serde(flatten)]
-            target: &'a Target<'a>,
-            member_session_id: String,
-        }
-        let mut read = Read::new(target.session_id, target.branch_id);
-        let mut members = HashSet::new();
-        loop {
-            let page: PendingDelegations = rpc
-                .typed("session.collaboration.pending", encode_native(&read)?)
-                .await?;
-            for request in page.requests {
-                self.pending = true;
-                if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
-                    request.delivery
-                    && self.delegations.insert(request.event_id)
-                {
-                    members.insert(session_id);
-                }
-            }
-            if !read.advance(page.branch_id, page.through, page.next)? {
-                break;
-            }
-        }
-        for member_session_id in members {
-            let args = encode_native(Cancel {
-                target,
-                member_session_id,
-            })?;
-            settled(rpc.call("session.collaboration.cancel", args).await)?;
-        }
-        Ok(())
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Run {
+        run_id: String,
     }
-
-    async fn commands(&mut self, rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Stop<'a> {
-            #[serde(flatten)]
-            target: &'a Target<'a>,
-            task_id: String,
-        }
-        for task in Read::new(target.session_id, target.branch_id)
-            .tasks(rpc)
-            .await?
-        {
-            self.pending = true;
-            if !self.tasks.insert(task.task_id.clone()) {
-                continue;
-            }
-            let args = encode_native(Stop {
-                target,
-                task_id: task.task_id,
-            })?;
-            settled(rpc.call("session.exec.stop", args).await)?;
-        }
-        Ok(())
+    #[derive(Deserialize)]
+    struct Runs {
+        runs: Vec<Run>,
     }
-
-    async fn stop_loops(&mut self, rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Stop<'a> {
-            session_id: &'a str,
-            loop_id: &'a str,
-        }
-        let list: crate::commands::LoopList = rpc
-            .typed("session.loop.list", encode_native(target)?)
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        session_id: &'a str,
+        #[serde(flatten)]
+        run: Run,
+    }
+    let list: Runs = rpc
+        .typed("shell.list", encode_native(SessionId { session_id })?)
+        .await?;
+    for run in list.runs {
+        rpc.call("shell.stop", encode_native(Stop { session_id, run })?)
             .await?;
-        for loop_id in list.live_ids() {
-            self.pending = true;
-            let args = encode_native(Stop {
-                session_id: target.session_id,
-                loop_id,
-            })?;
-            rpc.call("session.loop.stop", args).await?;
-        }
-        Ok(())
     }
-
-    async fn shells(&mut self, rpc: &Rpc, session_id: &str) -> Result<(), Error> {
-        #[derive(Deserialize, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Run {
-            run_id: String,
-        }
-        #[derive(Deserialize)]
-        struct Runs {
-            runs: Vec<Run>,
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Stop<'a> {
-            session_id: &'a str,
-            #[serde(flatten)]
-            run: Run,
-        }
-        let list: Runs = rpc
-            .typed("shell.list", encode_native(SessionId { session_id })?)
-            .await?;
-        for run in list.runs {
-            self.pending = true;
-            if !self.shells.insert(run.run_id.clone()) {
-                continue;
-            }
-            rpc.call("shell.stop", encode_native(Stop { session_id, run })?)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn interrupt(
-        &mut self,
-        rpc: &Rpc,
-        target: &Target<'_>,
-        first: bool,
-    ) -> Result<(), Error> {
-        let state: TurnRead = rpc
-            .typed("session.turn.get", encode_native(target)?)
-            .await?;
-        if state.branch_id != target.branch_id {
-            return Err(Error::internal_error());
-        }
-        let running = state.turn.is_some_and(|turn| !turn.ended);
-        if first || running {
-            self.pending |= running;
-            rpc.call("session.stop", encode_native(target)?).await?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
-async fn stop_for_archive(rpc: &Rpc, id: &str, methods: &HashSet<String>) -> Result<(), Error> {
-    let mut stops = Stops::default();
-    let mut first = true;
-    loop {
-        let tree = resume::directory(rpc, id).await?;
-        if first && attached_clients(rpc, id).await? != 1 {
-            return Err(busy());
-        }
-        let open: Vec<_> = tree
-            .branches
-            .iter()
-            .filter(|b| b.state == "open")
-            .map(|b| Target {
-                session_id: id,
-                branch_id: &b.branch_id,
-            })
-            .collect();
-        let mut goals = Vec::new();
-        if methods.contains("session.goal.get") && methods.contains("session.goal.pause") {
-            for target in &open {
-                settled(read_goal(rpc, id, target.branch_id, 0).await.map(|read| {
-                    if read
-                        .goal
-                        .is_some_and(|g| g.status == dim_agent_types::GoalViewStatus::Active)
-                    {
-                        goals.push(target.branch_id);
-                    }
-                }))?;
-            }
-        }
-        if first && attached_clients(rpc, id).await? != 1 {
-            return Err(busy());
-        }
-        stops.pending = !goals.is_empty();
-        if methods.contains("session.loop.list") && methods.contains("session.loop.stop") {
-            for target in &open {
-                settled(stops.stop_loops(rpc, target).await).map_err(|mut error| {
-                    error.message = "Could not read Session loop records".into();
-                    error
-                })?;
-            }
-        }
-        for branch in goals {
-            settled(change_goal(rpc, id, branch, ActionName::Pause, None).await)?;
-        }
-        stops.pending |= withdraw_queued(rpc, &open).await?;
-        for target in &open {
-            settled(stops.interrupt(rpc, target, first).await)?;
-        }
-        for target in &open {
-            if methods.contains("session.collaboration.pending")
-                && methods.contains("session.collaboration.cancel")
-            {
-                settled(stops.members(rpc, target).await)?;
-            }
-            if methods.contains("session.exec.pending") && rpc.supports("session.exec.stop") {
-                settled(stops.commands(rpc, target).await)?;
-            }
-        }
-        if methods.contains("shell.list") && methods.contains("shell.stop") {
-            stops.shells(rpc, id).await?;
-        }
-        if !stops.pending {
-            return Ok(());
-        }
-        first = false;
-        tokio::time::sleep(RETRY).await;
+async fn stop_loops(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        session_id: &'a str,
+        loop_id: &'a str,
     }
+    let list: crate::commands::LoopList = rpc
+        .typed("session.loop.list", encode_native(target)?)
+        .await
+        .map_err(|mut error| {
+            error.message = "Could not read Session loop records".into();
+            error
+        })?;
+    for loop_id in list.live_ids() {
+        let args = encode_native(Stop {
+            session_id: target.session_id,
+            loop_id,
+        })?;
+        rpc.call("session.loop.stop", args).await?;
+    }
+    Ok(())
 }
 
-async fn withdraw_queued(rpc: &Rpc, open: &[Target<'_>]) -> Result<bool, Error> {
+async fn withdraw_queued(rpc: &Rpc, open: &[Target<'_>]) -> Result<(), Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Withdraw<'a> {
@@ -408,7 +266,6 @@ async fn withdraw_queued(rpc: &Rpc, open: &[Target<'_>]) -> Result<bool, Error> 
         target: &'a Target<'a>,
         input_id: String,
     }
-    let mut found = false;
     for target in open {
         let mut read = Read::new(target.session_id, target.branch_id);
         loop {
@@ -420,7 +277,6 @@ async fn withdraw_queued(rpc: &Rpc, open: &[Target<'_>]) -> Result<bool, Error> 
                 if input.applied || input.mode != dim_agent_types::InputMode::Queue {
                     continue;
                 }
-                found = true;
                 let args = encode_native(Withdraw {
                     target,
                     input_id: input.input_id,
@@ -432,7 +288,7 @@ async fn withdraw_queued(rpc: &Rpc, open: &[Target<'_>]) -> Result<bool, Error> 
             }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 async fn stop(
@@ -440,9 +296,14 @@ async fn stop(
     id: &str,
     methods: &HashSet<String>,
     submitted: &HashSet<String>,
+    archive: bool,
 ) -> Result<(), Error> {
     let tree = resume::directory(rpc, id).await?;
-    let mut clients = attached_clients(rpc, id).await?;
+    let mut clients = if archive {
+        1
+    } else {
+        attached_clients(rpc, id).await?
+    };
     let open: Vec<_> = tree
         .branches
         .iter()
@@ -473,17 +334,25 @@ async fn stop(
             )?;
         }
     }
-    if clients == 1 {
+    if !archive && clients == 1 {
         clients = attached_clients(rpc, id).await?;
     }
     let shared_session = clients > 1;
     if clients == 0 || shared_session && submitted.is_empty() {
         return Ok(());
     }
+    if archive && methods.contains("session.loop.list") && methods.contains("session.loop.stop") {
+        for target in &open {
+            stop_loops(rpc, target).await?;
+        }
+    }
     if !shared_session {
         for branch in active_goals {
             settled(change_goal(rpc, id, branch, ActionName::Pause, None).await)?;
         }
+    }
+    if archive {
+        withdraw_queued(rpc, &open).await?;
     }
     for target in &open {
         settled(
@@ -546,7 +415,7 @@ impl Gateway {
         });
         at
     }
-    pub(super) fn shutdown_session(&self, id: String) -> Result<(), Error> {
+    pub(super) fn close_v2(&self, id: String) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get(&id) else {
             return Ok(());
         };
@@ -557,22 +426,19 @@ impl Gateway {
         let mcp = self.mcp.clone();
         let methods = s.config.methods.clone();
         let submitted = s.v2.submitted.clone();
-        let pending = s.prompt.as_ref().map(|p| p.submitted.clone()).or_else(|| {
-            s.command
-                .as_ref()
-                .filter(|c| !c.compact)
-                .map(|c| c.finished.clone())
-        });
+        let pending = s
+            .prompt
+            .as_ref()
+            .filter(|p| p.goal.is_none())
+            .map(|p| p.submitted.clone());
         let args = encode_native(SessionId { session_id: &id })?;
         self.spawn(async move {
             let shutdown = async {
                 if let Some(pending) = pending {
                     pending.cancelled().await;
                 }
-                if method == "session.archive" {
-                    stop_for_archive(&rpc, &id, &methods).await?;
-                } else if method != "session.delete" {
-                    stop(&rpc, &id, &methods, &submitted).await?;
+                if method != "session.delete" {
+                    stop(&rpc, &id, &methods, &submitted, method == "session.archive").await?;
                 }
                 mcp.release(&id).await;
                 if method != "session.delete" {
