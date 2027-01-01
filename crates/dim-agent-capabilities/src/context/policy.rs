@@ -1,5 +1,6 @@
 mod fallback;
 mod running;
+mod unread;
 
 use super::preparation::TurnRecovery;
 use crate::{
@@ -1335,13 +1336,6 @@ impl ContextPolicy {
             &view.prepared,
         );
         let mut rule = Retention::new(self, view, model.as_ref(), &step, &order, budget).await?;
-        if let Some(end) = rule.latest_batch
-            && !self
-                .unread_batch(&view.history[end - 1].position, view.through)
-                .await?
-        {
-            rule.latest_batch = None;
-        }
         let replacement_size = rule.summary_estimate;
         let cuts = legal_cuts(&order, &view.history);
         let could_shrink = step.trigger != CompactionTrigger::Threshold
@@ -1436,10 +1430,10 @@ impl ContextPolicy {
                 strategy: diagnostics.record,
             })
         };
-        let completed = |composed: Composed,
-                         diagnostics: StrategyDiagnostics,
-                         retain_limit: Option<String>,
-                         strategy: &str| {
+        let completed = async |composed: Composed,
+                               diagnostics: StrategyDiagnostics,
+                               retain_limit: Option<String>,
+                               strategy: &str| {
             if rule.recovery && composed.tokens > rule.recovery_ceiling() {
                 return ContextCompactionResult::Failed {
                     error: format!(
@@ -1456,6 +1450,12 @@ impl ContextPolicy {
                         diagnostics,
                         None,
                     )),
+                };
+            }
+            let composed = rule.with_unread(self, composed).await;
+            if rule.recovery_batch.is_some() && cancel.is_cancelled() {
+                return ContextCompactionResult::Cancelled {
+                    reason: cancelled(),
                 };
             }
             let mark = insufficient_space(
@@ -1702,14 +1702,14 @@ impl ContextPolicy {
                     diagnostics: Some(record(None, None, None, 0, diagnostics, None)),
                 }
             } else {
-                completed(composed, diagnostics, None, "fallback")
+                completed(composed, diagnostics, None, "fallback").await
             }
         } else {
             match result {
                 StepOutcome::Completed {
                     composed,
                     diagnostics,
-                } => completed(composed, diagnostics, limit, &name),
+                } => completed(composed, diagnostics, limit, &name).await,
                 StepOutcome::Skipped {
                     reason,
                     diagnostics,
@@ -2183,6 +2183,7 @@ struct Retention<'a> {
     empty: f64,
     summary_estimate: f64,
     latest_batch: Option<usize>,
+    recovery_batch: Option<(usize, Vec<Arc<AgentEvent>>)>,
     pins: Vec<Pin>,
     effects: Vec<(usize, usize, ToolEffect)>,
     running: running::Running,
@@ -2224,7 +2225,10 @@ impl<'a> Retention<'a> {
         if let Some(reply) = &latest {
             ids.push(&reply.id);
         }
+        let recovery = step.trigger == CompactionTrigger::ProviderOutputBudgetExhausted;
         let mut latest_batch = None;
+        let mut batch_request = String::new();
+        let mut batch = Vec::new();
         let mut reply_request = None;
         let mut tools = HashMap::new();
         for (index, entry) in view.history.iter().enumerate() {
@@ -2291,8 +2295,18 @@ impl<'a> Retention<'a> {
                     }
                     EventKind::ToolResult(data) if tools.contains_key(row.event.id.as_str()) => {
                         let end = tools[row.event.id.as_str()];
-                        if data.call_event_id.is_some() && row.event.parent_call_id.is_none() {
-                            latest_batch = latest_batch.max(Some(end));
+                        if data.call_event_id.is_some()
+                            && row.event.parent_call_id.is_none()
+                            && latest_batch.is_none_or(|index| end > index)
+                        {
+                            latest_batch = Some(end);
+                            if recovery {
+                                if batch_request != data.request_id {
+                                    batch.clear();
+                                    batch_request.clone_from(&data.request_id);
+                                }
+                                batch.push(row.event.clone());
+                            }
                         }
                         for (result_index, result) in data.results.iter().enumerate() {
                             for effect in result.result.effects.iter().flatten() {
@@ -2406,11 +2420,23 @@ impl<'a> Retention<'a> {
             let at = pins.partition_point(|pin| pin.entry < reply.entry);
             pins.insert(at, reply);
         }
+        if let Some(end) = latest_batch.filter(|_| step.trigger != CompactionTrigger::Manual) {
+            let unread = policy
+                .unread_batch(&view.history[end - 1].position, view.through)
+                .await;
+            let unread = match step.provider_budget {
+                Some(_) => unread.unwrap_or(false),
+                None => unread?,
+            };
+            if !unread {
+                latest_batch = None;
+            }
+        }
         Ok(Self {
             view,
             model,
             manual: step.trigger == CompactionTrigger::Manual,
-            recovery: step.trigger == CompactionTrigger::ProviderOutputBudgetExhausted,
+            recovery,
             order,
             budget,
             empty,
@@ -2418,6 +2444,7 @@ impl<'a> Retention<'a> {
             latest_batch: latest_batch.filter(|_| {
                 step.provider_budget.is_none() && step.trigger != CompactionTrigger::Manual
             }),
+            recovery_batch: latest_batch.filter(|_| recovery).map(|end| (end, batch)),
             pins,
             effects,
             running: running::Running::default(),
