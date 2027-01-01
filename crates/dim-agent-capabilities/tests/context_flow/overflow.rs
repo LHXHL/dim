@@ -2426,7 +2426,8 @@ async fn forced_handover_and_section_repair_stop_on_terminal_failures() {
         assert!(events.iter().any(|event| matches!(&event.kind,
             EventKind::ContextCompaction(ContextCompactionData {
                 outcome: ContextCompactionResult::Failed { diagnostics: Some(d), .. }, ..
-            }) if d.model_call_count == attempts as u64 && d.model_usage == (from == 1).then(|| usage(1.))
+            }) if d.model_call_count == attempts as u64
+                && d.model_usage == (from == 1).then(|| usage(1.))
         )));
         agent.close().await.unwrap();
     }
