@@ -2055,7 +2055,7 @@ async fn poll_within<T>(
     .unwrap_or_else(|_| panic!("deadline: {what}"))
 }
 
-async fn fact<T>(
+pub(super) async fn fact<T>(
     session: &Session,
     what: &str,
     check: impl Fn(&[Arc<AgentEvent>]) -> Option<T>,
@@ -4899,17 +4899,20 @@ async fn a_client_cancel_stops_a_running_member_and_writes_nothing_when_idle() {
         .unwrap()
         .id
         .clone();
-    poll("the cancel's report reaches the leader", async || {
-        events(&lead_session)
-            .await
-            .iter()
-            .any(|event| {
-                matches!(&event.kind,
-                EventKind::InputMessage(data) if report(data) == Some(result_id.as_str()))
+    let mode = fact(
+        &lead_session,
+        "the cancel's report reaches the leader",
+        |events| {
+            events.iter().find_map(|event| match &event.kind {
+                EventKind::InputMessage(data) if report(data) == Some(&result_id) => {
+                    Some(data.mode)
+                }
+                _ => None,
             })
-            .then_some(())
-    })
+        },
+    )
     .await;
+    assert_eq!(mode, Some(dim_agent_types::InputMode::Steer));
 
     let stops = async |session: &Session| {
         events(session)
@@ -4933,6 +4936,82 @@ async fn a_client_cancel_stops_a_running_member_and_writes_nothing_when_idle() {
         "an idle cancel writes no stop/interrupt"
     );
 
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_cancel_does_not_stop_a_new_delegation_to_the_same_member() {
+    let (store, _, _) = InputHoldStore::new();
+    let (server, agent, mut client, lead, session, holder, gate) = launch_held_team(store).await;
+    let request = json!({"action":"request","agentId":holder,"prompt":"tool:hold {}"});
+    say(&mut client, &lead, tool(request.clone()), "queue").await;
+    let member = next_member(&session, 0).await;
+    let child = agent.get_session(&member).unwrap();
+    let wait_hold = async |count| {
+        fact(&child, "member running", |events| {
+            let holds = events
+                .iter()
+                .filter(|e| matches!(&e.kind, EventKind::ToolCall(d) if d.calls[0].name == "hold"));
+            (holds.count() == count).then_some(())
+        })
+        .await;
+    };
+    wait_hold(1).await;
+    let pending = client
+        .rpc(
+            "session.collaboration.pending",
+            json!({"sessionId":lead,"branchId":"main"}),
+        )
+        .await;
+    let old = pending["result"]["requests"][0]["eventId"]
+        .as_str()
+        .unwrap();
+    let cancel = json!({
+        "sessionId":lead,"branchId":"main","memberSessionId":member,"appendReportFor":old
+    });
+    for invalid in [json!(""), Value::Null] {
+        let mut bad = cancel.clone();
+        bad["appendReportFor"] = invalid;
+        let error = client.rpc("session.collaboration.cancel", bad).await;
+        assert_eq!(error["error"]["code"], -32602, "{error}");
+    }
+    gate.add_permits(1);
+    let result = fact(&session, "first delegation completed", |events| {
+        events.iter().find_map(|e| match &e.kind {
+            EventKind::CollaborationResult(d)
+                if d.request_event_id == old && d.outcome == CollaborationOutcome::Completed =>
+            {
+                Some(e.id.clone())
+            }
+            _ => None,
+        })
+    })
+    .await;
+    report_taken(&mut client, &lead, &session, &result).await;
+    let mut next = request;
+    next["sessionId"] = json!(member);
+    say(&mut client, &lead, tool(next), "queue").await;
+    wait_hold(2).await;
+    let reply = client.rpc("session.collaboration.cancel", cancel).await;
+    assert_ok(&reply);
+    assert_eq!(
+        reply["result"]["status"],
+        "idle",
+        "stops: {:?}",
+        stop_reasons(&child).await
+    );
+    assert!(stop_reasons(&child).await.is_empty());
+    gate.add_permits(1);
+    fact(&session, "second delegation completed", |events| {
+        (result_of(events, &member)
+            == [
+                CollaborationOutcome::Completed,
+                CollaborationOutcome::Completed,
+            ])
+        .then_some(())
+    })
+    .await;
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -7643,7 +7722,7 @@ async fn launch_gated_tools(
     (server, agent)
 }
 
-async fn committed_has(timeline: &dim_agent_runtime::Timeline, kind: &str) -> bool {
+pub(super) async fn committed_has(timeline: &dim_agent_runtime::Timeline, kind: &str) -> bool {
     let through = timeline.committed();
     timeline_events(timeline, TimelineQueryScope::Branch, ..=through)
         .await
@@ -8936,7 +9015,7 @@ async fn a_closing_leader_gives_no_hold_and_refuses_the_request() {
     server.join().await.unwrap();
 }
 
-fn report(data: &InputMessageData) -> Option<&str> {
+pub(super) fn report(data: &InputMessageData) -> Option<&str> {
     let [InputBlock::Raw { text, .. }] = data.blocks.as_slice() else {
         return None;
     };

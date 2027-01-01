@@ -241,6 +241,9 @@ async fn greeted(
                 ]);
             }
             if daemon == Daemon::Subagents {
+                if instance != "legacy" {
+                    features.push("session.collaboration.cancel.appendReportFor");
+                }
                 features.extend([
                     "session.rename",
                     "session.model.preview",
@@ -488,8 +491,14 @@ async fn start_at(
                             .map(|name|json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::Subagents|Daemon::ChildPending) {
-                            let methods = ["session.collaboration.pending"]
-                                .map(|name|json!({"name":name,"mutating":false}));
+                            let mut methods = vec![
+                                json!({"name":"session.collaboration.pending","mutating":false}),
+                            ];
+                            if daemon == Daemon::Subagents {
+                                methods.push(json!({
+                                    "name":"session.collaboration.cancel","mutating":true
+                                }));
+                            }
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true},{"name":"session.question.respond","mutating":true}]}})).await;

@@ -2814,3 +2814,475 @@ async fn idle_prompt_queues_before_manual_compaction_is_sent() {
     f.finish().await;
     relay.forward.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_preserves_messages_left_by_a_detached_client() {
+    use dim_agent_types::TurnOutcome;
+    let mut f = Fixture::start().await;
+    let mut first = f.hold().await;
+    let session = f.session();
+    let before = session.sequence("main").unwrap();
+    let mut other = Client::new_version(&f.server, false, 3).await;
+    let target = json!({"sessionId":f.id});
+    assert_ok(&other.rpc("session.attach", target.clone()).await);
+    let mut queued = Vec::new();
+    for text in ["second", "third"] {
+        let submit = other
+            .rpc(
+                "session.submit",
+                json!({"sessionId":f.id,"branchId":"main","mode":"queue","text":text}),
+            )
+            .await;
+        assert_ok(&submit);
+        queued.push(submit["result"]["event"]["id"].as_str().unwrap().to_owned());
+    }
+    assert_ok(&other.rpc("session.detach", target).await);
+    drop(other);
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    settled("original call stopped", first.closed()).await;
+    for _ in &queued {
+        f.call().await.send(Ok(())).expect("queued turn stopped");
+    }
+    let reply = f.peer.reply(close).await;
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let mut consumed = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut stops = 0;
+    for event in events.iter().filter(|e| e.sequence > before) {
+        match &event.kind {
+            EventKind::InputConsumed(d) if queued.contains(&d.input_id) => {
+                consumed.push(d.input_id.clone())
+            }
+            EventKind::InputDeleted(_) => panic!("close deleted queued input"),
+            EventKind::StopInterrupt(_) => stops += 1,
+            EventKind::TurnEnd(d) => outcomes.push(&d.outcome),
+            _ => {}
+        }
+    }
+    assert_eq!(stops, 1);
+    assert_eq!(consumed, queued);
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [
+                TurnOutcome::Cancelled { .. },
+                TurnOutcome::Completed { .. },
+                TurnOutcome::Completed { .. }
+            ]
+        ),
+        "{outcomes:?}"
+    );
+    f.finish().await;
+}
+
+async fn delegate_wait(client: &mut Client, cwd: &std::path::Path) -> (String, Value) {
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": cwd, "tools": ["echo","hold","agent"],
+                "permissionPolicy":{"allowedTools":["echo","hold","agent"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap();
+    let agents = client.rpc("agent.list", json!({})).await;
+    let request = json!({
+        "action":"request","agentId":agents["result"][0]["agentId"],
+        "prompt":r#"tool:hold {}"#
+    });
+    crate::deletion::turn(client, lead, &format!("tool:agent {request}")).await;
+    let parent = json!({"sessionId":lead,"branchId":"main"});
+    let pending = client.rpc("session.collaboration.pending", parent).await;
+    assert_ok(&pending);
+    (lead.to_owned(), pending["result"]["requests"][0].clone())
+}
+
+async fn waiting_member(
+    dispatch: &crate::model_get::HeldDispatch,
+) -> (
+    Fixture,
+    Session,
+    Value,
+    Arc<crate::collaboration::GateTools>,
+) {
+    let store = crate::deletion::Store::new();
+    let (tx, calls) = mpsc::unbounded_channel();
+    let model = Arc::new(Model(tx, AtomicBool::new(false)));
+    let tools = Arc::new(crate::collaboration::GateTools::new(Arc::new(
+        tokio::sync::Semaphore::new(0),
+    )));
+    let mut config = store.config();
+    config
+        .session_defaults
+        .tools
+        .get_or_insert_default()
+        .push("hold".into());
+    let server = launch_inner_with_model(
+        tools.clone(),
+        Some(model.clone()),
+        config,
+        dim_app_server::collaboration::install,
+        |builder| dispatch.install(builder),
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let (lead, delegation) = delegate_wait(&mut client, &store.0).await;
+    let member = delegation["delivery"]["session_id"].as_str().unwrap();
+    let child = agent.get_session(member).unwrap();
+    settled("delivered member waiting", tools.started()).await;
+    drop(client);
+    settled("creator detached", async {
+        while server.uses(&lead) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut peer = Peer::connect(&server).await;
+    peer.initialize().await;
+    let mut f = Fixture {
+        store,
+        model,
+        calls,
+        server,
+        peer,
+        id: lead,
+    };
+    f.attach().await;
+    f.session().idle("main").await.unwrap();
+    (f, child, delegation, tools)
+}
+
+async fn cancel_member(f: &Fixture, child: &Session, append_for: Option<&str>, busy: bool) {
+    let mut client = Client::new_version(&f.server, false, 3).await;
+    let mut params = json!({"sessionId":f.id,"branchId":"main","memberSessionId":child.id()});
+    if let Some(id) = append_for {
+        params["appendReportFor"] = json!(id);
+    }
+    if busy {
+        f.server
+            .service::<dim_app_server::storage::SessionStore>()
+            .unwrap()
+            .timeline_diagnostics()
+            .fail_query_at(
+                child.sequence("main").unwrap(),
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ),
+            );
+    }
+    let reply = client.rpc("session.collaboration.cancel", params).await;
+    let interrupted = crate::collaboration::committed_has(
+        child.line("main").unwrap().timeline(),
+        "stop/interrupt",
+    )
+    .await;
+    if busy {
+        assert_eq!(reply["error"]["code"], -32603, "{reply}");
+        assert!(!interrupted);
+    } else {
+        assert_eq!(reply["result"]["status"], "cancelled", "{reply}");
+        assert!(interrupted);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_scoped_cancel_preserves_completed_report() {
+    failed_scoped_cancel(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_scoped_cancel_preserves_ordinary_cancel_report() {
+    failed_scoped_cancel(true).await;
+}
+
+async fn failed_scoped_cancel(cancel: bool) {
+    use crate::collaboration::{fact, report};
+    use dim_agent_types::{CollaborationOutcome, InputMode};
+    let mut dispatch = crate::model_get::HeldDispatch::new();
+    let (mut f, child, delegation, tools) = waiting_member(&dispatch).await;
+    let session = f.session();
+    let before = session.sequence("main").unwrap();
+    let request = delegation["eventId"].as_str().unwrap();
+    dispatch
+        .pause(child.line("main").unwrap().timeline(), "main")
+        .await;
+    cancel_member(&f, &child, Some(request), true).await;
+    if cancel {
+        cancel_member(&f, &child, None, false).await;
+    } else {
+        tools.add_permits(1);
+    }
+    dispatch.release();
+    fact(&session, "member report", |events| {
+        let result = events.iter().find_map(|e| match &e.kind {
+            EventKind::CollaborationResult(d) if d.request_event_id == request => {
+                assert!(matches!(
+                    (&d.outcome, cancel),
+                    (CollaborationOutcome::Completed, false)
+                        | (CollaborationOutcome::Cancelled { .. }, true)
+                ));
+                Some(&e.id)
+            }
+            _ => None,
+        })?;
+        events.iter().find_map(|e| match &e.kind {
+            EventKind::InputMessage(d) if report(d) == Some(result) => {
+                assert_eq!(d.mode, Some(InputMode::Steer));
+                Some(())
+            }
+            _ => None,
+        })
+    })
+    .await;
+    fact(&session, "parent turn ended", |events| {
+        events
+            .iter()
+            .any(|e| e.sequence > before && matches!(e.kind, EventKind::TurnEnd(_)))
+            .then_some(())
+    })
+    .await;
+    session.idle("main").await.unwrap();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let after = events.iter().filter(|e| e.sequence > before);
+    assert_eq!(
+        after
+            .clone()
+            .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .filter(|e| matches!(e.kind, EventKind::ModelCall(_)))
+            .count(),
+        1
+    );
+    f.peer.ok("session/close", json!({"sessionId": f.id})).await;
+    f.finish().await;
+}
+
+enum ReportTiming {
+    BeforeIdle,
+    AfterDetach,
+    AfterFailedCancel,
+    DuringCancel,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_appends_member_report_after_failed_cancel() {
+    close_member_report(ReportTiming::AfterFailedCancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_appends_member_report_during_cancel() {
+    close_member_report(ReportTiming::DuringCancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_appends_member_report_before_final_idle() {
+    close_member_report(ReportTiming::BeforeIdle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_appends_member_report_after_detach() {
+    close_member_report(ReportTiming::AfterDetach).await;
+}
+
+async fn close_member_report(timing: ReportTiming) {
+    use crate::collaboration::{committed_has, fact, report};
+    use dim_agent_types::{CollaborationOutcome, InputMode};
+    let mut dispatch = crate::model_get::HeldDispatch::new();
+    let (mut f, child, delegation, _tools) = waiting_member(&dispatch).await;
+    f.model.1.store(true, Ordering::SeqCst);
+    let late = !matches!(timing, ReportTiming::BeforeIdle);
+    let session = f.session();
+    let before = session.sequence("main").unwrap();
+    let request = delegation["eventId"].as_str().unwrap();
+    let adopt = f
+        .server
+        .service::<dim_app_server::collaboration::Collaboration>()
+        .unwrap()
+        .hold_next_adopt_write();
+    let pause = if late {
+        dispatch
+            .pause(child.line("main").unwrap().timeline(), "main")
+            .await;
+        match timing {
+            ReportTiming::AfterFailedCancel => cancel_member(&f, &child, None, true).await,
+            ReportTiming::DuringCancel => cancel_member(&f, &child, None, false).await,
+            _ => {}
+        }
+        None
+    } else {
+        Some(dim_acp::lookup_gate::install(format!(
+            "members-cancelled:{}",
+            f.id
+        )))
+    };
+    let close = f
+        .peer
+        .send("session/close", json!({"sessionId":f.id}))
+        .await;
+    if late {
+        let frame = f.peer.reply(close).await;
+        assert_eq!(frame["result"], json!({}), "{frame}");
+        assert_eq!(f.server.uses(&f.id), 0);
+        assert!(committed_has(child.line("main").unwrap().timeline(), "stop/interrupt").await);
+        assert!(
+            !committed_has(
+                session.line("main").unwrap().timeline(),
+                "collaboration/result"
+            )
+            .await
+        );
+        dispatch.release();
+    }
+    let (held, release) = settled("report ready", adopt).await.unwrap();
+    assert_eq!(held, f.id);
+    assert!(
+        branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.sequence > before && matches!(e.kind, EventKind::StopInterrupt(_)))
+    );
+    let resume = if let Some((paused, resume)) = pause {
+        settled("cancel answered", paused).await.unwrap();
+        Some(resume)
+    } else {
+        None
+    };
+    release.send(()).unwrap();
+    let (result, input, applied) = fact(&session, "report applied", |events| {
+        let result = events.iter().find(|e| {
+            matches!(&e.kind, EventKind::CollaborationResult(d) if d.request_event_id == request)
+        })?;
+        let input = events.iter().find(
+            |e| matches!(&e.kind, EventKind::InputMessage(d) if report(d) == Some(&result.id)),
+        )?;
+        let applied = events
+            .iter()
+            .find(|e| matches!(&e.kind, EventKind::InputApplied(d) if d.input_id == input.id))?;
+        Some((result.id.clone(), input.id.clone(), applied.sequence))
+    })
+    .await;
+    let mut progress = session.dispatch_watch("main").unwrap();
+    settled(
+        "report dispatched",
+        progress.wait_for(|d| d.sequence >= applied),
+    )
+    .await
+    .unwrap();
+    tokio::select! {
+        call = f.calls.recv() => {
+            let call = call.unwrap();
+            assert!(!call.is_closed());
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            let turns = events.iter().filter(|e| {
+                e.sequence > before && matches!(e.kind, EventKind::TurnStart(_))
+            }).count();
+            panic!("cancellation report started {turns} extra parent turn(s) and a model call");
+        }
+        idle = session.idle("main") => { idle.unwrap(); },
+    }
+    if let Some(resume) = resume {
+        resume.send(()).unwrap();
+        let frame = f.peer.reply(close).await;
+        assert_eq!(frame["result"], json!({}), "{frame}");
+    }
+    assert_eq!(f.server.uses(&f.id), 0);
+    child.idle("main").await.unwrap();
+    assert!(!child.state("main").unwrap().running);
+    for reopen in [false, true] {
+        if reopen {
+            let list = f.peer.ok("session/list", json!({})).await;
+            assert!(
+                list["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["sessionId"] == f.id)
+            );
+            f.attach().await;
+        }
+        let events = branch_events(&f.session(), "main", ..).await.unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::CollaborationResult(d) if d.request_event_id == request => {
+                    Some((&e.id, &d.outcome))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            results.as_slice(),
+            [(id, CollaborationOutcome::Cancelled { .. })] if **id == result
+        ));
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::InputMessage(d) if report(d) == Some(&result) => Some((&e.id, d.mode)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports, [(&input, Some(InputMode::Append))]);
+        assert!(!events.iter().any(|e| e.sequence > before
+            && match &e.kind {
+                EventKind::TurnStart(_) | EventKind::ModelStart(_) => true,
+                EventKind::InputDeleted(d) => d.input_id == input,
+                EventKind::InputConsumed(d) => d.input_id == input,
+                _ => false,
+            }));
+        assert!(f.calls.try_recv().is_err());
+    }
+    let mut client = Client::new_version(&f.server, false, 3).await;
+    let pending = client
+        .rpc(
+            "session.collaboration.pending",
+            json!({"sessionId":f.id,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(pending["result"]["requests"], json!([]), "{pending}");
+    let prompt = f.send("continue").await;
+    let message = f.peer.accepted(prompt).await;
+    f.call().await.send(Ok(())).unwrap();
+    f.peer.ended_after_message(&message).await;
+    let events = branch_events(&f.session(), "main", ..).await.unwrap();
+    let consumed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::InputConsumed(d) if d.input_id == input || d.input_id == message => {
+                Some(&d.input_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(consumed, [&input, &message]);
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ModelCall(d) if e.sequence > before => Some(&d.request.messages),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        serde_json::to_string(calls[0])
+            .unwrap()
+            .matches(&result)
+            .count(),
+        1
+    );
+    drop(client);
+    f.finish().await;
+}
