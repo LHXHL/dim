@@ -164,8 +164,12 @@ impl Outbox {
         }
     }
     pub(crate) fn replay_fits(&self, size: usize) -> bool {
+        self.fits(size, false)
+    }
+    pub(crate) fn fits(&self, size: usize, child: bool) -> bool {
         let pending = self.pending.lock().unwrap().bytes[self.budget as usize];
         let limit = match self.budget {
+            _ if child => 1024 * 1024,
             Budget::Shared => SHARED_REPLAY_LIMIT,
             Budget::History => HISTORY_LIMIT,
         };

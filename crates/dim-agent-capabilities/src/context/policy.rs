@@ -1,6 +1,7 @@
 mod fallback;
 mod running;
 
+use super::preparation::TurnRecovery;
 use crate::{
     context::usage::Estimate,
     history::{
@@ -767,6 +768,7 @@ impl ContextPolicy {
         usage: Option<&crate::context::usage::ContextUsage>,
         ignored: &crate::context::usage::IgnoredExtensions,
         appended: &std::sync::Mutex<AppendedUsage>,
+        turn_recovery: TurnRecovery,
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> Result<PreparedRequest, HostError> {
@@ -1039,8 +1041,40 @@ impl ContextPolicy {
                 })
             });
             let recovery = provider_budget.is_some();
+            if recovery && turn_recovery != TurnRecovery::Available {
+                if turn_recovery == TurnRecovery::Restarting
+                    && let Some(compaction) = view.compaction()
+                    && !view.history.iter().any(|entry| {
+                        entry.operator
+                            && entry.position.branch_id == self.timeline.branch_id()
+                            && entry.position.sequence > compaction.through
+                    })
+                {
+                    return Err(HostError::Failed {
+                        message: format!(
+                            "The context window is full. {}",
+                            ModelFailureKind::ContextTooLong.action()
+                        ),
+                        budget: None,
+                        kind: HostErrorKind::Other,
+                        model: Some(Box::new(ModelFailureFacts {
+                            kind: ModelFailureKind::OutputLimit,
+                            provider_code: Some("model_context_window_exceeded".into()),
+                            attempts: 0,
+                            ..ModelFailureFacts::unknown(None)
+                        })),
+                        presentation: None,
+                    });
+                }
+                return Err(recovery_failure(
+                    "The input still exceeds the context window.",
+                    &view.prepared,
+                    model.as_ref(),
+                ));
+            }
             let compact = recovery
-                || (automatic.input >= model.threshold_tokens()
+                || (turn_recovery != TurnRecovery::Restarting
+                    && automatic.input >= model.threshold_tokens()
                     && match numeric_regrowth {
                         Some(regrown) => regrown,
                         None => self.regrown(&view, model.as_ref()).await?,

@@ -69,6 +69,9 @@ enum Daemon {
     Script,
     Directories,
     SystemPrompt(&'static str),
+    ChildHistory,
+    ChildGoal,
+    ChildPending,
     GoalRuns(bool),
     PendingInputs,
     HoldFirstDetach,
@@ -161,6 +164,9 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::ChildHistory
+            | Daemon::ChildGoal
+            | Daemon::ChildPending
             | Daemon::Login { .. }
             | Daemon::Directories
             | Daemon::SystemPrompt(_)
@@ -189,6 +195,9 @@ async fn greeted(
         Daemon::Script
         | Daemon::Directories
         | Daemon::SystemPrompt(_)
+        | Daemon::ChildHistory
+        | Daemon::ChildGoal
+        | Daemon::ChildPending
         | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
@@ -238,6 +247,18 @@ async fn greeted(
                     features.retain(|name| *name != "session.fork.appendSystemPrompt");
                 }
             }
+            if matches!(
+                daemon,
+                Daemon::ChildHistory | Daemon::ChildPending | Daemon::ChildGoal
+            ) {
+                features.extend([
+                    "session.catalog.sessionIds",
+                    "session.catalog",
+                    "session.history.static",
+                    "session.host_config.get",
+                    "session.host_config.update",
+                ]);
+            }
             if daemon == Daemon::Subagents {
                 features.extend([
                     "session.rename",
@@ -272,6 +293,9 @@ async fn greeted(
                     "account.providers",
                     "account.usage",
                 ]);
+            }
+            if daemon == Daemon::ChildGoal {
+                features.push("session.goal");
             }
             if let Daemon::GoalRuns(runs) = daemon {
                 features.push("session.goal");
@@ -401,6 +425,9 @@ async fn start_at(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::ChildHistory
+                | Daemon::ChildGoal
+                | Daemon::ChildPending
                 | Daemon::Login { .. }
                 | Daemon::Directories
                 | Daemon::SystemPrompt(_)
@@ -453,7 +480,7 @@ async fn start_at(
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_)) {
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal) {
                             let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
                                 .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
@@ -480,7 +507,7 @@ async fn start_at(
                             ]
                             .map(|name|json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && daemon == Daemon::Subagents {
+                        } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::Subagents|Daemon::ChildPending) {
                             let methods = ["session.collaboration.pending"]
                                 .map(|name|json!({"name":name,"mutating":false}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;

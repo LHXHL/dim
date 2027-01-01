@@ -12165,3 +12165,142 @@ async fn a_delegation_started_by_the_discarded_output_refuses_the_replacement() 
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn static_member_history_ownership_survives_reuse_archive_and_reload() {
+    async fn check(c: &mut Client, parent: &str, m: &str, label: &str, expected: bool) -> Value {
+        let catalog = c
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.catalog.sessionIds"));
+        let mut found = false;
+        if catalog {
+            let rows = c
+                .rpc(
+                    "session.catalog",
+                    json!({"sessionIds":[m], "withInternal":true,"archived":"include","limit":1}),
+                )
+                .await;
+            assert_ok(&rows);
+            let row = &rows["result"]["sessions"][0];
+            found = row["sessionId"] == m
+                && row["origin"] == "internal"
+                && row["parentSessionId"] == parent;
+        }
+        assert_eq!(found, expected, "{label}");
+        if !found {
+            return Value::Null;
+        }
+        let history = c
+            .rpc("session.history.static", json!({"sessionId":m}))
+            .await;
+        assert_ok(&history);
+        history["result"].clone()
+    }
+    let store = Store::new();
+    for persistent in [false, true] {
+        let (server, agent) = if persistent {
+            launch_with_agent(Arc::new(MockTools), store.config()).await
+        } else {
+            launch_team().await
+        };
+        let mut c = Client::new_version(&server, false, 4).await;
+        let lead = leader(&mut c, allowed()).await;
+        let s = agent.get_session(&lead).unwrap();
+        let id = c.rpc("agent.list", json!({})).await["result"][0]["agentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (m, ms) = settled_member(&mut c, &agent, &lead, &s, &id).await;
+        let first = check(
+            &mut c,
+            &lead,
+            &m,
+            if persistent { "normal" } else { "memory" },
+            persistent,
+        )
+        .await;
+        if !persistent {
+            drop((ms, c, agent, s));
+            server.shutdown();
+            server.join().await.unwrap();
+            continue;
+        }
+        let cut = events(&s).await.last().unwrap().sequence;
+        let fork = c
+            .rpc("session.fork", json!({"sessionId":lead,"at":cut}))
+            .await;
+        assert_ok(&fork);
+        let q = fork["result"]["sessionId"].as_str().unwrap();
+        let inherited = c
+            .rpc("session.history.static", json!({"sessionId":q}))
+            .await;
+        assert_ok(&inherited);
+        assert!(inherited["result"]["events"].to_string().contains(&m));
+        say(
+            &mut c,
+            &lead,
+            tool(json!({"action":"request","agentId":id,"sessionId":m,"prompt":"later work"})),
+            "queue",
+        )
+        .await;
+        returned(&mut c, &lead, &s, 2).await;
+        let again = check(&mut c, &lead, &m, "reuse", true).await;
+        assert!(again["events"].to_string().contains("later work"));
+        assert!(!first["events"].to_string().contains("later work"));
+        check(&mut c, q, &m, "fork", false).await;
+        let denied = c.rpc("session.archive", json!({"sessionId":m})).await;
+        assert_eq!(denied["error"]["data"]["appError"], "session_invalid_input");
+        assert_ok(&c.rpc("session.archive", json!({"sessionId":lead})).await);
+        check(&mut c, &lead, &m, "archived parent", true).await;
+        drop((ms, c, agent, s));
+        server.shutdown();
+        server.join().await.unwrap();
+        for seed in [0, 1, 2] {
+            if seed == 1 {
+                let connection = store.connection();
+                let changed = connection
+                    .execute(
+                        "UPDATE agent_sessions SET archived_at_ms = 123,
+                     config = json_set(config, '$.cwd', ?1) WHERE session_id = ?2",
+                        [store.0.to_str().unwrap(), &m],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            }
+            if seed == 2 {
+                let connection = store.connection();
+                let changed = connection
+                    .execute(
+                        "UPDATE agent_sessions SET config = json_set(config, '$.cwd', ?1)
+                     WHERE session_id = ?2",
+                        [store.0.to_str().unwrap(), &lead],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+            }
+            let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+            let mut c = Client::new_version(&server, false, 4).await;
+            assert!(!server.has_session_slot(&m));
+            let h = check(
+                &mut c,
+                &lead,
+                &m,
+                ["cold", "seeded archive+member cwd", "changed parent cwd"][seed],
+                true,
+            )
+            .await;
+            assert!(h["events"].to_string().contains("later work"));
+            assert!(!server.has_session_slot(&m));
+            if seed == 2 {
+                assert_eq!(h["cwd"], json!(store.0));
+            } else {
+                assert_eq!(h["cwd"], first["cwd"]);
+            }
+            drop((c, agent));
+            server.shutdown();
+            server.join().await.unwrap();
+        }
+    }
+}

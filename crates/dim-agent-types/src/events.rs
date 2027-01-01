@@ -972,6 +972,23 @@ pub enum ModelOutputOutcome {
     },
 }
 
+impl ModelOutputOutcome {
+    pub fn window_recovery(&self) -> Option<&ProviderOutputBudgetFacts> {
+        match self {
+            Self::Failed {
+                budget,
+                failure: Some(failure),
+                ..
+            } if failure.kind == ModelFailureKind::OutputLimit
+                && failure.provider_code.as_deref() == Some("model_context_window_exceeded") =>
+            {
+                budget.as_ref()
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPresentation {

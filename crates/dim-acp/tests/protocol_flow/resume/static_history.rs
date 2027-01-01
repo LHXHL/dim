@@ -1220,3 +1220,96 @@ async fn generated_sessions_allow_unrelated_reads_and_opens() {
         }
     }
 }
+
+#[tokio::test]
+async fn saved_delegations_only_announce_members_without_starting_live_reads() {
+    use super::subagents::{collab_delivered_ok, collab_request};
+    for v2 in [false, true] {
+        let (mut h, mut c) = history_client(v2, Daemon::ChildHistory).await;
+        let mut start = first(
+            4,
+            json!([
+                message("note", 1),
+                terminal("note", 2, "consumed"),
+                collab_request("assignment", 3, Some("Research"))
+            ]),
+        );
+        start["nextAfter"] = json!(3);
+        start["done"] = json!(false);
+        read(&mut h, &mut c, 2, start).await;
+        let mut end = page(4, json!([collab_delivered_ok(4, "assignment", "worker")]));
+        end["branchId"] = json!("main");
+        c.answer(STATIC, end).await;
+        let updates = tokio::select! {
+            call = c.native.recv() => panic!("unexpected member request: {call:?}"),
+            updates = complete(&mut h, 2) => updates,
+        };
+        assert_eq!(updates.len(), if v2 { 2 } else { 1 });
+        assert_eq!(updates[0]["messageId"], "note");
+        if v2 {
+            assert_eq!(
+                updates[1],
+                json!({
+                    "sessionUpdate":"subagent_update",
+                    "sessionId":json!(["subagent", "session", "worker"]).to_string(),
+                    "title":"Research"
+                })
+            );
+        }
+        h.request(3, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 3);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_live_member_advances_before_archived_output_drains() {
+    let (mut h, mut c) = history_client(true, Daemon::ChildHistory).await;
+    open_live(&mut h, &mut c, true).await;
+    subagents::start_running_member(&mut h, &c).await;
+    let lookup = c.call("session.catalog").await;
+    let mut old = message("old", 1);
+    old["data"]["user"]["content"][0]["text"] = json!("x".repeat(2 * 1024 * 1024));
+    archive(
+        &mut h,
+        &mut c,
+        first(2, json!([old, terminal("old", 2, "consumed")])),
+    )
+    .await;
+    let saved = c.call(STATIC).await;
+    assert_eq!(saved["params"]["sessionId"], "archive");
+    c.ok(
+        &lookup,
+        json!({"sessions":[{
+            "sessionId":"m","origin":"internal","parentSessionId":"session","attachedClients":0
+        }]}),
+    );
+    let mut live = first(
+        3,
+        json!([message("live", 1), terminal("live", 2, "consumed")]),
+    );
+    live["cwd"] = json!(std::fs::canonicalize(replay()["cwd"].as_str().unwrap()).unwrap());
+    live["done"] = json!(false);
+    live["nextAfter"] = json!(2);
+    c.answer(STATIC, live).await;
+    let next = c.call(STATIC).await;
+    assert_eq!(next["params"]["sessionId"], "m");
+    assert_eq!(next["params"]["after"], 2);
+    let history = h.frame().await;
+    assert_eq!(history["params"]["sessionId"], "archive");
+    assert_eq!(history["params"]["update"]["messageId"], "old");
+    let text = &history["params"]["update"]["content"][0]["text"];
+    assert_eq!(text.as_str().unwrap().len(), 2 * 1024 * 1024);
+    let frame = h.frame().await;
+    assert_eq!(
+        frame["params"]["sessionId"],
+        json!(["subagent", "session", "m"]).to_string()
+    );
+    assert_eq!(frame["params"]["update"]["messageId"], "live");
+    assert_eq!(frame["params"]["update"]["content"][0]["text"], "live");
+    c.ok(&next, page(3, json!([])));
+    finish_archive(&c, saved);
+    assert_eq!(h.frame().await["id"], 3);
+    h.finish().await;
+}
