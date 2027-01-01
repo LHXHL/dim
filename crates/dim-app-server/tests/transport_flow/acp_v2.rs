@@ -2164,6 +2164,98 @@ async fn subagent_server(
     (server, native, lead)
 }
 
+fn approval_assignment() -> String {
+    format!(
+        "tool:agent {}",
+        json!({
+            "action": "request",
+            "title": "Verifier",
+            "profile": {
+                "name": "approval-worker",
+                "description": "approval fixture",
+                "systemPrompt": "work",
+                "tools": ["agent", "danger"]
+            },
+            "prompt": "tool:danger {\"command\":\"cargo test\"}"
+        })
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_v2_child_cancel_withdraws_permission_and_reports_the_result() {
+    let home = temp_dir("dim-acp-cancel-");
+    let cwd = home.path().canonicalize().unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (server, native, lead) = subagent_server(&home, runs.clone(), |_| {}).await;
+    drop(native);
+    let mut peer = Peer::observe_files(&server, &lead, &cwd).await;
+    let prompt = peer
+        .send(
+            "session/prompt",
+            json!({
+                "sessionId": lead, "prompt":[{"type":"text","text":approval_assignment()}]
+            }),
+        )
+        .await;
+    let mut child = None;
+    let mut permission = None;
+    while child.is_none() || permission.is_none() {
+        let frame = peer.read().await;
+        let update = &frame["params"]["update"];
+        if frame["method"] == "session/request_permission" {
+            permission = Some(frame);
+        } else if update["sessionUpdate"] == "subagent_update"
+            && update["state"]["state"] == "running"
+        {
+            assert_eq!(update["capabilities"], json!({"cancel":{}}));
+            child = Some(update["sessionId"].clone());
+        } else if frame["id"] == prompt {
+            assert!(frame["result"]["messageId"].is_string(), "{frame}");
+        }
+    }
+    let child = child.unwrap();
+    let permission = permission.unwrap();
+    assert_eq!(permission["params"]["sessionId"], child);
+    peer.notify("session/cancel", json!({"sessionId":child}))
+        .await;
+    let mut withdrawn = false;
+    let mut idle = false;
+    let mut mirrored = false;
+    let mut reported = false;
+    let mut cleared = false;
+    while !(withdrawn && idle && mirrored && cleared) {
+        let frame = peer.read().await;
+        let session = &frame["params"]["sessionId"];
+        let update = &frame["params"]["update"];
+        if frame["method"] == "$/cancel_request" {
+            assert_eq!(frame["params"]["requestId"], permission["id"]);
+            withdrawn = true;
+        } else if session == &child && update["state"] == "idle" {
+            assert_eq!(update["stopReason"], "cancelled", "{frame}");
+            idle = true;
+        } else if update["sessionId"] == child && update["state"]["state"] == "idle" {
+            assert_eq!(session, &lead);
+            assert_eq!(update["state"]["stopReason"], "cancelled", "{frame}");
+            assert_eq!(update["capabilities"], json!({}));
+            mirrored = true;
+        } else if session == &lead && update["sessionUpdate"] == "agent_message_chunk" {
+            reported |= update["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Status: cancelled"));
+        } else if session == &lead
+            && reported
+            && update["state"] == "idle"
+            && update["background"] == json!([])
+        {
+            cleared = true;
+        }
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
     tokio::time::timeout(FLOW_GUARD, async {
@@ -2179,20 +2271,7 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             .await;
         peer.updates.clear();
 
-        let prompt_text = format!(
-            "tool:agent {}",
-            json!({
-                "action": "request",
-                "title": "Verifier",
-                "profile": {
-                    "name": "approval-worker",
-                    "description": "approval fixture",
-                    "systemPrompt": "work",
-                    "tools": ["agent", "danger"]
-                },
-                "prompt": "tool:danger {\"command\":\"cargo test\"}"
-            })
-        );
+        let prompt_text = approval_assignment();
         let prompt_id = peer
             .send(
                 "session/prompt",
@@ -2269,7 +2348,15 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                 }
                 "subagent_update" => {
                     assert_eq!(session, lead, "{frame}");
-                    assert!(update.get("capabilities").is_none(), "{frame}");
+                    match update["state"]["state"].as_str() {
+                        Some("running") => assert_eq!(update["capabilities"], json!({"cancel":{}})),
+                        Some("idle") => assert_eq!(update["capabilities"], json!({})),
+                        _ if update.get("capabilities").is_some() => {
+                            assert!(saw_child_running);
+                            assert_eq!(update["capabilities"], json!({}));
+                        }
+                        _ => {}
+                    }
                     let announced = update["sessionId"].as_str().unwrap().to_owned();
                     if let Some(existing) = &child_id {
                         assert_eq!(existing, &announced);
@@ -2557,6 +2644,24 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             })
             .expect("fresh connection must report off-branch subagent as unknown");
         assert!(off_announce < off_marker && off_marker < off_unknown);
+        let off_mirror = fresh_frames
+            .iter()
+            .position(|(id, u)| {
+                id == &lead && u["sessionId"] == off_child && u["state"]["state"] == "unknown"
+            })
+            .expect("the parent must mirror the off-branch state");
+        let off_offer = fresh_frames
+            .iter()
+            .position(|(id, u)| {
+                id == &lead && u["sessionId"] == off_child && u.get("capabilities").is_some()
+            })
+            .expect("the pending assignment must become cancellable after replay");
+        assert!(off_unknown < off_mirror && off_mirror < off_offer);
+        assert_eq!(
+            fresh_frames[off_offer].1["capabilities"],
+            json!({"cancel":{}})
+        );
+        assert!(fresh_frames[off_offer].1.get("state").is_none());
         assert!(
             fresh_frames[off_announce + 1..off_marker]
                 .iter()

@@ -118,7 +118,7 @@ async fn only_negotiated_whole_reads_accept_a_bare_session() {
     h.finish().await;
     let (h, _c, history) = handshake(
         true,
-        Daemon::Subagents,
+        Daemon::Subagents(false),
         json!({"ai.lody/session_history":{"version":1}}),
     )
     .await;

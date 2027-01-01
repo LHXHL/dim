@@ -48,6 +48,13 @@ impl Pending {
         }
     }
 
+    pub(super) fn child_warning(&mut self, child: String, request: std::sync::Weak<str>) {
+        self.held.bytes += child.len();
+        self.held
+            .output
+            .push_back(Output::ChildWarning(child, request));
+    }
+
     pub(super) fn update(&mut self, update: Update, sequence: Option<u64>) -> Result<(), Error> {
         self.held.bytes += size(&update)?;
         self.held.output.push_back(match (sequence, update) {
@@ -204,6 +211,7 @@ enum Output {
     Image(CancellationToken, Encoded),
     Content(Box<Event>, Option<String>),
     SubagentEvent(bool, String, Box<Event>),
+    ChildWarning(String, std::sync::Weak<str>),
     Usage(Value),
     Tool(u64, Box<v2::ToolCallUpdate>),
     Compaction(u64, Box<v2::CompactionUpdate>),
@@ -591,6 +599,12 @@ impl Session {
         if let Some(followers) = &mut self.followers
             && children::hold(followers, &sent)
         {
+            if let prompts::subagents::Sent::Parent(Update::SubagentUpdate(sub)) = sent
+                && let MaybeUndefined::Value(capabilities) = sub.capabilities
+            {
+                let update = v2::SubagentUpdate::new(sub.session_id).capabilities(capabilities);
+                self.send_update(cx, outbox, root, Update::SubagentUpdate(update))?;
+            }
             return Ok(());
         }
         match sent {
@@ -3240,6 +3254,14 @@ impl Gateway {
             {
                 s.send_update(&self.cx, &self.outbox, &id, notice)?;
             }
+            if !s.v2.switch_pending {
+                for sent in s.v2.subagents.settled(
+                    &s.projection.branch,
+                    self.rpc.supports(prompts::subagents::CANCEL),
+                ) {
+                    s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
+                }
+            }
             s.send_cancellation_warnings(&self.cx, &self.outbox, &id)?;
             if matches!(s.v2.directories, Some(DirectoryNotice::Lost)) {
                 s.v2.directories = None;
@@ -3542,6 +3564,7 @@ impl Gateway {
         let mut requests = Vec::new();
         let mut member_approvals = Vec::new();
         let mut waiting = Vec::new();
+        let mut child_warnings = Vec::new();
         if let Some(shown) = held.replayed
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
         {
@@ -3621,6 +3644,7 @@ impl Gateway {
                     }
                     s.send_update(&self.cx, &self.outbox, id, *update)?;
                 }
+                Output::ChildWarning(child, request) => child_warnings.push((child, request)),
                 Output::SubagentEvent(current, branch, event) => {
                     if current && event.sequence <= s.projection.through {
                         continue;
@@ -3649,6 +3673,16 @@ impl Gateway {
         }
         self.apply_live_set(id, held.live);
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
+            for (child, request) in child_warnings {
+                if s.removal != Some(Removal::Closed) && request.upgrade().is_some() {
+                    s.send_child_update(
+                        &self.cx,
+                        &self.outbox,
+                        &child,
+                        prompts::cancellation_warning(),
+                    )?;
+                }
+            }
             if !waiting.is_empty() {
                 let connection = s.images.connection.clone();
                 let shutdown = self.work_stop.clone();
@@ -3900,6 +3934,9 @@ impl Gateway {
             pending.held.readers.extend(snapshot.cold_readers.drain());
         }
         let replay = pending.replay;
+        if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
+            s.v2.subagents.cancel_supported = false;
+        }
         if replay {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
                 pending.held.start_replay(Some(s));
@@ -4043,6 +4080,12 @@ impl Gateway {
         let (more_requests, more_member_approvals) = self.drain_held(&id, pending.held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
             s.v2.delivery.replay_markers = None;
+            for sent in s.v2.subagents.settled(
+                &s.projection.branch,
+                self.rpc.supports(prompts::subagents::CANCEL),
+            ) {
+                s.send_subagent(&self.cx, &self.outbox, &id, sent)?;
+            }
         }
         requests.extend(more_requests);
         member_approvals.extend(more_member_approvals);
@@ -4263,6 +4306,8 @@ impl Gateway {
                     if branch == ROOT_BRANCH_ID {
                         session.projection.through = created.sequence.unwrap_or(attached.sequence);
                     }
+                    session.v2.subagents.cancel_supported =
+                        rpc.supports(prompts::subagents::CANCEL);
                     session.v2.directories =
                         (!roots.is_empty()).then_some(DirectoryNotice::Requested);
                     session.v2.activity.config_through = cut;

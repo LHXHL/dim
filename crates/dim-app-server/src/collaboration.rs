@@ -1628,23 +1628,27 @@ impl CollaborationSession {
         if p.member_session_id.is_empty() {
             return Err(RpcError::invalid("memberSessionId must not be empty"));
         }
+        if p.request_event_id.as_deref() == Some("") {
+            return Err(RpcError::invalid("requestEventId must not be empty"));
+        }
         if p.append_report_for.as_deref() == Some("") {
             return Err(RpcError::invalid("appendReportFor must not be empty"));
         }
         if self.role == CollaborationRole::Member {
             return Err(RpcError::invalid("members can only message, read and list"));
         }
-        let known_local = self
-            .collaboration
-            .member_agent(&self.session_id, &p.member_session_id)
-            .is_some();
-        let known_in_flight = self
-            .state
-            .lock()
-            .unwrap()
-            .requests
-            .contains_key(&p.member_session_id);
-        if !known_local && !known_in_flight {
+        if p.request_event_id.is_none()
+            && self
+                .collaboration
+                .member_agent(&self.session_id, &p.member_session_id)
+                .is_none()
+            && !self
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .contains_key(&p.member_session_id)
+        {
             return Err(refusal_rpc(Refusal::TeamMemberNotFound));
         }
         let branch_id = match p.branch_id {
@@ -1675,6 +1679,9 @@ impl CollaborationSession {
             } = &mut *state;
             let Some(request) = requests.get_mut(&p.member_session_id).filter(|request| {
                 request.branch == branch_id
+                    && p.request_event_id
+                        .as_ref()
+                        .is_none_or(|id| id == &request.op)
                     && p.append_report_for
                         .as_ref()
                         .is_none_or(|id| id == &request.op)
@@ -4417,6 +4424,8 @@ struct CancelParams {
     session_id: String,
     branch_id: Option<String>,
     member_session_id: String,
+    #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
+    request_event_id: Option<String>,
     #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
     append_report_for: Option<String>,
 }

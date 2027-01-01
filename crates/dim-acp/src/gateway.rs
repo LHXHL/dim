@@ -85,6 +85,7 @@ pub(crate) struct MemberApprovalReady {
 
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
+    ChildCancel(String, String, std::sync::Weak<str>, Result<(), Error>),
     Frame(String, resume::Frame),
     Caught(String, String, resume::Signal, bool),
     HistoryUpdate(static_history::Update),
@@ -3470,6 +3471,7 @@ impl Gateway {
                     }
                     return self.drive_v2(id);
                 }
+                return self.cancel_child(id);
             }
             return Ok(());
         }
@@ -3618,7 +3620,9 @@ impl Gateway {
         }
         if generation != self.rpc.generation() {
             match work {
-                Work::Submitted { .. } | Work::PromptV2(_, prompts::Action::Cancel(_)) => {}
+                Work::ChildCancel(..)
+                | Work::Submitted { .. }
+                | Work::PromptV2(_, prompts::Action::Cancel(_)) => {}
                 Work::Created { reply, result, .. } => {
                     self.creating -= 1;
                     let mut error = rpc::unavailable();
@@ -3657,6 +3661,24 @@ impl Gateway {
             }
         }
         match work {
+            Work::ChildCancel(root, child, request, result) => {
+                if result.is_err()
+                    && request.upgrade().is_some()
+                    && let Some(Slot::Ready(s)) = self.sessions.get_mut(&root)
+                {
+                    if let Some(pending) = self.resumes.get_mut(&root) {
+                        pending.child_warning(child, request);
+                        self.check_resume_buffer(&root).await?;
+                    } else {
+                        s.send_child_update(
+                            &self.cx,
+                            &self.outbox,
+                            &child,
+                            prompts::cancellation_warning(),
+                        )?;
+                    }
+                }
+            }
             Work::Caught(root, child, signal, stopped) => {
                 return self.caught(root, child, signal, stopped);
             }
@@ -4077,6 +4099,8 @@ impl Gateway {
                                 self.compaction_updates,
                             )
                         };
+                        session.v2.subagents.cancel_supported =
+                            self.rpc.supports(prompts::subagents::CANCEL);
                         session.v2.directories =
                             (!loading.roots.is_empty()).then_some(DirectoryNotice::Requested);
                         session.v2.activity.config_through = prepared.through;
