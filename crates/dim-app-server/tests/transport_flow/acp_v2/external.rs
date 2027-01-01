@@ -280,3 +280,109 @@ async fn external_followups_wait_for_release_and_can_be_withdrawn() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_sessions_reject_client_system_instructions_before_setup() {
+    reject_fork_instructions(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_external_sessions_reject_fork_instructions() {
+    reject_fork_instructions(Some(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+            .unwrap()
+            .into(),
+    ))
+    .await;
+}
+
+async fn reject_fork_instructions(postgres: Option<std::path::PathBuf>) {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let server = start_instruction_server_with(&home, None, postgres).await;
+    let work = home.join("work");
+    let mut client = RpcClient::connect_local_version(&server, &[APPROVAL_TURN_FEATURE], 3).await;
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: MockDriverState::new("mock", MockTurnBehavior::RequestApproval),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    let id = create_attached_session(&mut client, &work, Some("external:mock")).await;
+    let mut observer = RpcClient::connect_local_version(&server, &[], 3).await;
+    assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+    let denied = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId":id,"at":0,"appendSystemPrompt":"additional instructions"
+            }),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("External")
+    );
+    let all = observer
+        .rpc("session.summaries", json!({"includeClosed":true}))
+        .await;
+    assert_eq!(all["result"].as_array().unwrap().len(), 1);
+    assert!(observer.notices.is_empty(), "{:?}", observer.notices);
+    for v2 in [false, true] {
+        let mut peer = Peer::connect_as(&server, Some("external:mock".into())).await;
+        if v2 {
+            peer.initialize().await;
+        } else {
+            peer.ok(
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            )
+            .await;
+        }
+        for method in [
+            "session/new",
+            "session/load",
+            "session/resume",
+            "session/fork",
+        ] {
+            if v2 && method == "session/load" {
+                continue;
+            }
+            let mut args = json!({"cwd":&work,"mcpServers":[],"systemPrompt":{
+                "mode":"append","content":[{"type":"text","text":"additional instructions"}]}});
+            if method != "session/new" {
+                args["sessionId"] = json!(id);
+            }
+            let token = peer.send(method, args).await;
+            let frame = peer.read().await;
+            assert_eq!(frame["id"], token);
+            assert_eq!(frame["error"]["code"], -32602, "{method}: {frame}");
+            assert!(
+                frame["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("external"),
+                "{frame}"
+            );
+        }
+        let all = client
+            .rpc(
+                "session.summaries",
+                json!({"includeClosed":true,"archived":"include"}),
+            )
+            .await;
+        assert_ok(&all);
+        assert_eq!(all["result"].as_array().unwrap().len(), 1);
+        peer.ok(
+            "session/resume",
+            json!({"sessionId":id,"cwd":&work,"mcpServers":[]}),
+        )
+        .await;
+        peer.finish().await;
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}

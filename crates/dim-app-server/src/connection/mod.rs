@@ -1178,6 +1178,7 @@ impl Connection {
                                             }
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
+                                                features.push("session.fork.appendSystemPrompt");
                                                 features.push("session.fork.branch");
                                                 features.push("session.fork.expectedConfig");
                                                 features.push("session.import");
@@ -2251,12 +2252,6 @@ impl Connection {
                 }
                 (Some(&p.session_id), None)
             }
-            Call::Export(p) => {
-                if p.branch_id.as_deref().is_some_and(str::is_empty) {
-                    return Err(RpcError::invalid("branchId must not be empty"));
-                }
-                (Some(&p.session_id), None)
-            }
             Call::Import(_) => {
                 if !rpc.index.has_session_store() {
                     return Err(RpcError::app(
@@ -2369,7 +2364,7 @@ impl Connection {
         }
         self.authorize_recorded_version(rpc, id, rpc.index.version_of(id))
     }
-    fn authorize_recorded_version(
+    pub(crate) fn authorize_recorded_version(
         &self,
         rpc: &RpcService,
         id: &str,

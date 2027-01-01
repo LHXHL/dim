@@ -1152,6 +1152,8 @@ pub struct AgentIndex {
     #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
     #[cfg(feature = "testing")]
+    fork_prompt_hold: Arc<Mutex<Option<Arc<crate::ThreadTestHold>>>>,
+    #[cfg(feature = "testing")]
     catalog_hold: Arc<Mutex<Option<Arc<crate::ThreadTestHold>>>>,
     #[cfg(feature = "testing")]
     external_publish_hold: Arc<Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>>,
@@ -1384,6 +1386,12 @@ impl AgentIndex {
     #[cfg(feature = "testing")]
     pub(crate) fn uses(&self, id: &str) -> usize {
         self.directory.inner.lock().expect("agent index").uses(id)
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_fork_prompt(&self) -> Arc<crate::ThreadTestHold> {
+        let hold = Arc::new(crate::ThreadTestHold::new());
+        *self.fork_prompt_hold.lock().expect("fork prompt hold") = Some(hold.clone());
+        hold
     }
     #[cfg(feature = "testing")]
     pub(crate) fn hold_next_catalog_read(&self) -> Arc<crate::ThreadTestHold> {
@@ -3943,6 +3951,7 @@ impl AgentIndex {
         source: &str,
         branch_id: Option<&str>,
         at: u64,
+        append_system_prompt: Option<String>,
         expected: Option<&dim_agent_types::SessionConfigExpectation>,
         scope: Option<(&crate::provider::ProviderService, &str)>,
     ) -> Result<Session, RpcError> {
@@ -3963,6 +3972,12 @@ impl AgentIndex {
             return Err(
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
+        }
+        let with_prompt = append_system_prompt.is_some();
+        if with_prompt && usage.host.driver.is_some() {
+            return Err(RpcError::invalid(
+                "External agents cannot take fork instructions",
+            ));
         }
         if let Some(driver) = &usage.host.driver
             && !driver.prior_history
@@ -4075,34 +4090,62 @@ impl AgentIndex {
                 .map_err(|error| AgentError::Storage(format!("the fork configuration: {error}")))?;
         }
         let source = source.to_owned();
-        let timeline = store.timeline_store();
+        let publisher = store.clone();
         let (id, options, ownership) = self.prepared(
             local_project_cwd(&config),
             &usage.host.agent_id,
             move |fork| {
                 Box::pin(async move {
-                    match chain {
-                        Some(segments) => {
-                            crate::storage::fork_branch_session(
-                                &store, &source, &fork, &segments, &facts, &record,
-                            )
-                            .await
-                        }
-                        None => store.fork_session(&source, &fork, at, &record).await,
-                    }
+                    use crate::storage::fork_chain::ForkPoint;
+                    let point = match &chain {
+                        Some(segments) => ForkPoint::Branch(segments, &facts),
+                        None => ForkPoint::Root(at),
+                    };
+                    store
+                        .copy_fork(&source, &fork, point, &record, with_prompt)
+                        .await
                 })
             },
         );
         let creation = async {
             let fork = usage.host.agent.create_session(config, options).await?;
-            if let Some((boundary, _)) = missing
-                && let Err(error) = boundary.record(&fork).await
-            {
+            let initialize = async {
+                if let Some((boundary, _)) = missing {
+                    boundary.record(&fork).await?;
+                }
+                if let Some(text) = append_system_prompt {
+                    use dim_agent_capabilities::host_config;
+                    #[cfg(feature = "testing")]
+                    {
+                        let hold = self.fork_prompt_hold.lock().unwrap().take();
+                        if let Some(hold) = hold {
+                            hold.mark_entered();
+                            hold.wait_released().await;
+                        }
+                    }
+                    let invalid =
+                        || AgentError::InvalidInput("Cannot apply fork instructions".into());
+                    let current = host_config::get(&fork).map_err(|_| invalid())?;
+                    let expected_version = current.version;
+                    let patch = host_config::Patch {
+                        append_system_prompt: Some(text),
+                        ..Default::default()
+                    };
+                    host_config::update(&fork, current, expected_version, patch)
+                        .await
+                        .map_err(|_| invalid())?;
+                    publisher
+                        .publish_fork(&id, &usage.host.agent_id, version)
+                        .await?;
+                }
+                Ok(())
+            };
+            if let Err(error) = initialize.await {
                 use dim_agent_runtime::TimelineStore;
                 if let Err(close) = fork.close().await {
                     tracing::error!(%close, session_id = %id, "Fork cleanup failed");
                 }
-                timeline.rollback_session(&id).await?;
+                publisher.timeline_store().rollback_session(&id).await?;
                 return Err(error);
             }
             Ok(fork)
@@ -4116,7 +4159,11 @@ impl AgentIndex {
                 creation,
                 ownership,
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                AgentError::InvalidInput(message) if with_prompt => RpcError::invalid(message),
+                other => other.into(),
+            })?;
         self.ctx
             .get()
             .expect("AgentsPlugin apply sets its context")
@@ -4734,6 +4781,8 @@ impl DynPlugin for AgentsPlugin {
                 stopping: CancellationToken::new(),
                 #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),
+                #[cfg(feature = "testing")]
+                fork_prompt_hold: Arc::new(Mutex::new(None)),
                 #[cfg(feature = "testing")]
                 catalog_hold: Arc::new(Mutex::new(None)),
                 #[cfg(feature = "testing")]

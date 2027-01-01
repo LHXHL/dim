@@ -9,6 +9,8 @@ struct Fork<'a> {
     at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_config: Option<SessionConfigExpectation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    append_system_prompt: Option<String>,
 }
 
 async fn cut(rpc: &Rpc, query: TurnQuery<'_>) -> Result<Option<u64>, Error> {
@@ -31,8 +33,8 @@ async fn cut(rpc: &Rpc, query: TurnQuery<'_>) -> Result<Option<u64>, Error> {
 }
 
 impl Gateway {
-    pub(super) fn fork_branch(&self, id: &str) -> Option<String> {
-        if !self.rpc.supports("session.branch_set_default") {
+    pub(super) fn fork_branch(&self, rpc: &Rpc, id: &str) -> Option<String> {
+        if !rpc.supports("session.branch_set_default") {
             return Some(ROOT_BRANCH_ID.to_owned());
         }
         let session = match self.sessions.get(id)? {
@@ -50,7 +52,14 @@ pub(super) async fn create(
     turn_id: Option<&str>,
     expected_config: Option<SessionConfigExpectation>,
     admission: Arc<RwLock<()>>,
+    append_system_prompt: Option<String>,
 ) -> Result<(Created, OwnedRwLockReadGuard<()>), Error> {
+    if append_system_prompt.is_some() {
+        system_prompt::target(
+            source.agent_id.as_deref(),
+            source.parent_session_id.is_some(),
+        )?;
+    }
     let session_id = source.session_id.as_str();
     let branch = viewed.or_else(|| source.branches.map(|summary| summary.default_branch_id));
     let tree = if branch.is_none() && rpc.supports("session.branches") {
@@ -111,11 +120,16 @@ pub(super) async fn create(
         }
         found.ok_or_else(Error::invalid_params)?
     };
+    #[cfg(feature = "testing")]
+    if append_system_prompt.is_some() {
+        crate::lookup_gate::pause(&format!("cut:{session_id}")).await;
+    }
     let params = encode_native(Fork {
         session_id,
         branch_id: (branch != ROOT_BRANCH_ID).then_some(&branch),
         at,
         expected_config,
+        append_system_prompt,
     })?;
     let guard = admission.read_owned().await;
     let created = rpc.typed("session.fork", params).await?;

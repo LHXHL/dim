@@ -1,7 +1,7 @@
 use super::timeline::append_batch;
 use super::{PostgresStorage, session};
 use crate::protocol::SessionOrigin;
-use crate::storage::fork_chain::ForkFacts;
+use crate::storage::fork_chain::{ForkFacts, ForkPoint};
 use dim_agent_runtime::{SessionConfig, StoredEvent, TimelineKey};
 use dim_agent_types::{
     AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, BranchStartData, EventKind,
@@ -325,9 +325,15 @@ async fn a_branch_fork_flattens_the_chain_and_settles_unfinished_ancestor_work()
     facts.host_updates = host_updates;
 
     let segments = vec![(ROOT_BRANCH_ID.to_owned(), 12), ("child".to_owned(), 6)];
-    pg.fork_branch_session("source", "fork", &segments, &facts, &config)
-        .await
-        .unwrap();
+    pg.fork_session(
+        "source",
+        "fork",
+        ForkPoint::Branch(&segments, &facts),
+        &config,
+        false,
+    )
+    .await
+    .unwrap();
 
     let client = pg.client().await.unwrap();
     let kinds: Vec<String> = client
@@ -582,12 +588,15 @@ async fn a_branch_fork_keeps_the_arrays_its_trace_drafts_carry() {
         )],
     )
     .await;
-    pg.fork_branch_session(
+    pg.fork_session(
         "source",
         "fork",
-        &[(ROOT_BRANCH_ID.into(), 1), ("child".into(), 1)],
-        &ForkFacts::default(),
+        ForkPoint::Branch(
+            &[(ROOT_BRANCH_ID.into(), 1), ("child".into(), 1)],
+            &ForkFacts::default(),
+        ),
         &config,
+        false,
     )
     .await
     .unwrap();

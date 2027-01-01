@@ -1198,6 +1198,7 @@ impl RpcService {
                     &params.session_id,
                     params.branch_id.as_deref(),
                     params.at,
+                    params.append_system_prompt,
                     params.expected_config.as_ref(),
                     self.ctx
                         .get::<crate::provider::ProviderService>()
@@ -1225,9 +1226,11 @@ impl RpcService {
                 )
                 .await
                 .map(|at| Reply::ForkPoint(ForkPointResult { at })),
-            Call::Export(params) => crate::agents::portable::rpc_export(self, params)
-                .await
-                .map(Reply::Export),
+            Call::Export(params) => {
+                crate::agents::portable::rpc_export(self, Some(connection), params)
+                    .await
+                    .map(Reply::Export)
+            }
             Call::Import(params) => crate::agents::portable::rpc_import(
                 self,
                 connection.protocol_version(),

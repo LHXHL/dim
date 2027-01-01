@@ -241,6 +241,7 @@ export type ForkParams = {
   sessionId: string
   branchId?: string
   at: number
+  appendSystemPrompt?: string
   expectedConfig?: SessionConfigExpectation
 }
 

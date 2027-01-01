@@ -219,12 +219,13 @@ struct Call {
 pub(crate) struct Rpc {
     calls: mpsc::Sender<Call>,
     state: Arc<RwLock<State>>,
+    pinned: Option<(u64, Arc<[String]>)>,
 }
 struct State {
     changed: CancellationToken,
     generation: u64,
     ready: bool,
-    features: Vec<String>,
+    features: Arc<[String]>,
     delivery: Delivery,
 }
 
@@ -287,7 +288,7 @@ impl Rpc {
             delivery: Delivery::Waiting(failure),
             generation: 0,
             ready: true,
-            features: client.features().to_vec(),
+            features: client.features().into(),
         }));
         let (calls, incoming) = mpsc::channel(128);
         let driver = Driver {
@@ -295,7 +296,14 @@ impl Rpc {
             pending: HashMap::new(),
         };
         tasks.spawn(drive(client, incoming, stop, driver, features));
-        (Self { calls, state }, failed)
+        (
+            Self {
+                calls,
+                state,
+                pinned: None,
+            },
+            failed,
+        )
     }
 
     pub(crate) fn waiting_for_subscription(&self) -> bool {
@@ -327,7 +335,17 @@ impl Rpc {
         })
     }
 
+    pub(crate) fn pin_connection(&mut self) -> Result<(), Error> {
+        let state = self.state.read().map_err(|_| unavailable())?;
+        if !state.ready {
+            return Err(unavailable());
+        }
+        self.pinned = Some((state.generation, state.features.clone()));
+        Ok(())
+    }
+
     pub(crate) fn supports(&self, method: &str) -> bool {
+        let offered = |features: &[String]| features.iter().any(|feature| feature == method);
         matches!(
             method,
             "session.attach"
@@ -336,20 +354,34 @@ impl Rpc {
                 | "session.stop"
                 | "session.list"
                 | "session.close"
-        ) || self
-            .state
-            .read()
-            .is_ok_and(|state| state.features.iter().any(|feature| feature == method))
+        ) || match &self.pinned {
+            Some((_, features)) => offered(features),
+            None => self
+                .state
+                .read()
+                .is_ok_and(|state| offered(&state.features)),
+        }
     }
 
     pub(crate) async fn call(&self, method: &'static str, params: Value) -> Result<Value, Error> {
-        let generation = {
+        let generation = if let Some((generation, _)) = &self.pinned {
+            *generation
+        } else {
             let state = self.state.read().map_err(|_| unavailable())?;
             if !state.ready {
                 return Err(unavailable());
             }
             state.generation
         };
+        self.call_at(generation, method, params).await
+    }
+
+    pub(crate) async fn call_at(
+        &self,
+        generation: u64,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, Error> {
         self.request(generation, method, params, None)
             .await?
             .await
@@ -424,6 +456,9 @@ impl Rpc {
     }
 
     pub(crate) fn generation(&self) -> u64 {
+        if let Some((generation, _)) = &self.pinned {
+            return *generation;
+        }
         self.state
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -578,7 +613,7 @@ async fn drive(
                     let mut state = state.write().unwrap();
                     state.ready = true;
                     std::mem::take(&mut state.changed).cancel();
-                    state.features = client.features().to_vec();
+                    state.features = client.features().into();
                     let same_instance = client.instance_id() == instance;
                     if !same_instance && matches!(state.delivery, Delivery::Waiting(_)) {
                         drop(state);

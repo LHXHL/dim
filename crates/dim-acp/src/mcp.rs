@@ -9,22 +9,22 @@ use std::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) type Servers = BTreeMap<String, Value>;
-pub(crate) fn servers(input: Vec<acp::McpServer>) -> Result<Servers, Error> {
+pub(crate) fn servers(input: Vec<acp::McpServer>, check: bool) -> Result<Servers, Error> {
     let mut result = BTreeMap::new();
     for server in input {
         let (name, configuration) = match server {
-            acp::McpServer::Stdio(server) => (
-                server.name,
-                json!({"command":server.command,"args":server.args,"env":pairs(server.env.into_iter().map(|v|(v.name,v.value)))?}),
-            ),
-            acp::McpServer::Http(server) => (
-                server.name,
-                json!({"type":"http","url":server.url,"headers":pairs(server.headers.into_iter().map(|v|(v.name.to_ascii_lowercase(),v.value)))?}),
-            ),
-            acp::McpServer::Sse(server) => (
-                server.name,
-                json!({"type":"sse","url":server.url,"headers":pairs(server.headers.into_iter().map(|v|(v.name.to_ascii_lowercase(),v.value)))?}),
-            ),
+            acp::McpServer::Stdio(s) => {
+                let env = s.env.into_iter().map(|v| (v.name, v.value));
+                (s.name, process(s.command, s.args, env, check)?)
+            }
+            acp::McpServer::Http(s) => {
+                let headers = s.headers.into_iter().map(|v| (v.name, v.value));
+                (s.name, remote("http", s.url, headers, check)?)
+            }
+            acp::McpServer::Sse(s) => {
+                let headers = s.headers.into_iter().map(|v| (v.name, v.value));
+                (s.name, remote("sse", s.url, headers, check)?)
+            }
             _ => return Err(Error::invalid_params()),
         };
         if name.trim().is_empty() || result.insert(name, configuration).is_some() {
@@ -33,18 +33,22 @@ pub(crate) fn servers(input: Vec<acp::McpServer>) -> Result<Servers, Error> {
     }
     Ok(result)
 }
-pub(crate) fn v2_servers(input: Vec<v2::McpServer>, stdio: bool) -> Result<Servers, Error> {
+pub(crate) fn v2_servers(
+    input: Vec<v2::McpServer>,
+    check: bool,
+    stdio: bool,
+) -> Result<Servers, Error> {
     let mut result = BTreeMap::new();
     for server in input {
         let (name, configuration) = match server {
-            v2::McpServer::Stdio(server) if stdio && server.command.0.is_absolute() => (
-                server.name,
-                json!({"command":server.command,"args":server.args,"env":pairs(server.env.into_iter().map(|v|(v.name,v.value)))?}),
-            ),
-            v2::McpServer::Http(server) => (
-                server.name,
-                json!({"type":"http","url":server.url,"headers":pairs(server.headers.into_iter().map(|v|(v.name.to_ascii_lowercase(),v.value)))?}),
-            ),
+            v2::McpServer::Stdio(s) if stdio && s.command.0.is_absolute() => {
+                let env = s.env.into_iter().map(|v| (v.name, v.value));
+                (s.name, process(s.command.0, s.args, env, check)?)
+            }
+            v2::McpServer::Http(s) => {
+                let headers = s.headers.into_iter().map(|v| (v.name, v.value));
+                (s.name, remote("http", s.url, headers, check)?)
+            }
             _ => return Err(Error::invalid_params()),
         };
         if name.trim().is_empty() || result.insert(name, configuration).is_some() {
@@ -52,6 +56,55 @@ pub(crate) fn v2_servers(input: Vec<v2::McpServer>, stdio: bool) -> Result<Serve
         }
     }
     Ok(result)
+}
+fn process(
+    command: std::path::PathBuf,
+    args: Vec<String>,
+    env: impl Iterator<Item = (String, String)>,
+    check: bool,
+) -> Result<Value, Error> {
+    let env = pairs(env)?;
+    if check
+        && (command.to_string_lossy().trim().is_empty()
+            || command.as_os_str().as_encoded_bytes().contains(&0)
+            || args.iter().any(|a| !a.contains("${") && a.contains('\0'))
+            || env.iter().any(|(k, v)| {
+                k.is_empty() || k.contains(['=', '\0']) || !v.contains("${") && v.contains('\0')
+            }))
+    {
+        return Err(Error::invalid_params());
+    }
+    Ok(json!({"command":command,"args":args,"env":env}))
+}
+fn remote(
+    kind: &str,
+    url: String,
+    headers: impl Iterator<Item = (String, String)>,
+    check: bool,
+) -> Result<Value, Error> {
+    let headers = pairs(headers.map(|(k, v)| (k.to_ascii_lowercase(), v)))?;
+    if check && !url.contains("${") {
+        let uri = url::Url::parse(&url).map_err(|_| Error::invalid_params())?;
+        if !matches!(uri.scheme(), "http" | "https")
+            || !uri.username().is_empty()
+            || uri.password().is_some()
+            || uri.fragment().is_some()
+        {
+            return Err(Error::invalid_params());
+        }
+    }
+    if check
+        && headers.iter().any(|(name, value)| {
+            matches!(
+                name.as_str(),
+                "accept" | "mcp-session-id" | "mcp-protocol-version" | "last-event-id"
+            ) || name.parse::<http::HeaderName>().is_err()
+                || !value.contains("${") && value.parse::<http::HeaderValue>().is_err()
+        })
+    {
+        return Err(Error::invalid_params());
+    }
+    Ok(json!({"type":kind,"url":url,"headers":headers}))
 }
 fn pairs(
     values: impl Iterator<Item = (String, String)>,
