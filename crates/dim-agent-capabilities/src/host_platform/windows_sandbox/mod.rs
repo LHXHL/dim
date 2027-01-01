@@ -283,7 +283,8 @@ pub(crate) async fn prepare_plan(
         read_only_dirs.sort_by_key(|(path, _)| path.components().count());
     } else {
         let sensitive =
-            compact_sensitive_denylist(platform, &spec.env, &workspace_dirs, &product_homes).await;
+            compact_sensitive_denylist(platform, &spec.env, Some(&workspace_dirs), &product_homes)
+                .await;
         let resolved_grants =
             resolve_sandbox_grants(platform, grants, backend == WindowsBackend::Mxc).await;
         let mounts = partition_model_a_mounts(

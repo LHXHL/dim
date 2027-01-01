@@ -773,6 +773,23 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
 
+    let outside = home.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let rejected = client
+        .rpc(
+            "session.additional_directories.set",
+            json!({"sessionId":session,"directories":[outside]}),
+        )
+        .await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the configured workspace roots"),
+        "{rejected}"
+    );
+
     async fn submit_and_wait(client: &mut Client, session: &str, text: String) {
         let sent = client
             .rpc(

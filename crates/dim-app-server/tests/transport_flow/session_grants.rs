@@ -2142,3 +2142,1271 @@ async fn revoking_write_grants_invokes_sandbox_cleanup_only_when_last_reference_
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+pub(super) async fn directory_server(root: &std::path::Path) -> (RunningServer, Client) {
+    directory_server_with(root, None, None).await
+}
+
+async fn directory_server_with(
+    root: &std::path::Path,
+    boundary: Option<dim_agent_capabilities::host_platform::FileToolBoundary>,
+    restart_at: Option<std::path::PathBuf>,
+) -> (RunningServer, Client) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+        dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig {
+            boundary: boundary.clone(),
+            output_root: root.join("product/native/outputs"),
+        },
+        Default::default(),
+    );
+    dim_app_server::permissions::rules::install(&mut builder);
+    dim_app_server::permissions::session_grants::install(&mut builder);
+    dim_agent_capabilities::permission::file_access::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let restarting = restart_at.is_some();
+    let endpoint = restart_at.unwrap_or_else(|| {
+        let socket = private_temp_dir("dir-sock-");
+        let path = socket.path().join("server.sock");
+        hold_temp_dir(socket);
+        path
+    });
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(root.join("product")),
+            target_home: Some(root.join("product/native")),
+            platform_home: Some(root.join("home")),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec!["read".into(), "write".into(), "exec".into()]),
+                ..Default::default()
+            },
+            workspace_boundary: boundary,
+            tool_modes: vec![
+                dim_agent_types::ToolMode::Normal,
+                dim_agent_types::ToolMode::Shell,
+            ],
+            unix_path: Some(endpoint),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 4).await;
+    if restarting {
+        return (server, client);
+    }
+    let provider =
+        super::model_startup::reasoning_provider(&mut client, "http://127.0.0.1:1/v1").await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.select",
+                json!({"providerId":provider,"modelId":"alpha"}),
+            )
+            .await,
+    );
+    (server, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additional_directories_follow_the_loaded_session_and_preserve_approvals() {
+    use dim_agent_capabilities::{
+        host_platform::{HostPlatform, testing::take_revoked_write_roots},
+        permission::{Decision, DecisionRequest, Permission, session_grants::SessionGrants},
+        shell::session::{CallContext, ShellCommandRequest, ShellSession},
+    };
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::Builder::new()
+        .prefix("dirs-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.join("main");
+    let first = root.join("first");
+    let second = root.join("second");
+    let nested = first.join("nested");
+    let sensitive = root.join("home/.ssh");
+    for dir in [&cwd, &nested, &second, &sensitive] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let alias = root.join("alias");
+    symlink(&first, &alias).unwrap();
+    let (server, mut client) = directory_server(&root).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.additionalDirectories"))
+    );
+    let created = client.rpc(
+        "session.create",
+        json!({"cwd":cwd,"permissionPolicy":{"preset":"workspace-write","allowedTools":["exec"]}}),
+    ).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let branch = json!({"sessionId":id,"branchId":"main"});
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    let permission = session
+        .line("main")
+        .unwrap()
+        .service::<Permission>()
+        .unwrap();
+    let decide = async |name: &str, path: &std::path::Path| {
+        permission
+            .decide(
+                DecisionRequest {
+                    call: dim_agent_types::ApprovalCallData {
+                        name: name.into(),
+                        input: json!({"path":path,"content":"data"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    },
+                    risk: Some(format!("{name}_filesystem")),
+                },
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await
+            .unwrap()
+    };
+    let set = "session.additional_directories.set";
+    let replace = |dirs: Value| json!({"sessionId":id,"directories":dirs});
+    let file = first.join("probe");
+    assert!(matches!(decide("write", &file).await, Decision::Ask { .. }));
+    assert_ok(
+        &client
+            .rpc(set, replace(json!([alias, first, nested, cwd])))
+            .await,
+    );
+    assert_eq!(
+        grants.additional_directories().await,
+        [first.clone(), nested.clone()]
+    );
+    let routed = server.agent().unwrap().routed_session(id).unwrap();
+    assert_eq!(
+        routed
+            .scope()
+            .call(dim_agent_runtime::SessionCall::new(
+                "sessionGrants",
+                "additionalDirectories",
+                vec![],
+            ))
+            .await
+            .unwrap(),
+        Some(json!(grants.additional_directories().await))
+    );
+    assert_eq!(decide("read", &file).await, Decision::Allow);
+    assert_eq!(decide("write", &file).await, Decision::Allow);
+    let forbidden = root.join("linked");
+    symlink(&sensitive, &forbidden).unwrap();
+    let plain = root.join("file");
+    std::fs::write(&plain, "data").unwrap();
+    for bad in [
+        root.clone(),
+        root.join("product"),
+        sensitive,
+        root.join("home"),
+        forbidden,
+        plain,
+        root.join("missing"),
+        "relative".into(),
+    ] {
+        let error = client.rpc(set, replace(json!([second, bad]))).await;
+        assert_eq!(error["error"]["code"], -32602, "{bad:?}: {error}");
+        assert_eq!(
+            grants.additional_directories().await,
+            [first.clone(), nested.clone()]
+        );
+    }
+    assert!(matches!(
+        decide("write", &second.join("other")).await,
+        Decision::Ask { .. }
+    ));
+    assert_eq!(decide("write", &file).await, Decision::Allow);
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&second, &alias).unwrap();
+    assert_eq!(grants.additional_directories().await, [nested]);
+    assert!(matches!(decide("write", &file).await, Decision::Ask { .. }));
+    assert_ok(&client.rpc(set, replace(json!([first]))).await);
+    for mode in ["read-only", "workspace-write"] {
+        let version =
+            client.rpc("session.permission.get", branch.clone()).await["result"]["version"].clone();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({"sessionId":id,"branchId":"main","expectedVersion":version,
+            "policy":{"preset":mode,"allowedTools":["exec"]}}),
+                )
+                .await,
+        );
+        assert_eq!(decide("read", &file).await, Decision::Allow);
+        let write = decide("write", &file).await;
+        if mode == "read-only" {
+            assert!(matches!(write, Decision::Deny { .. }), "{write:?}");
+        } else {
+            assert_eq!(write, Decision::Allow);
+        }
+    }
+    let shell = session
+        .line("main")
+        .unwrap()
+        .service::<ShellSession>()
+        .unwrap();
+    let run = async |name: &str| {
+        shell
+            .run_command(ShellCommandRequest {
+                command: match name {
+                    "remember" => "dim_reorder_probe=preserved".into(),
+                    "recall" => format!(
+                        "printf %s \"$dim_reorder_probe\" > '{}'",
+                        first.join(name).display()
+                    ),
+                    _ => format!("printf data > '{}'", first.join(name).display()),
+                },
+                title: None,
+                context: CallContext {
+                    turn_id: name.into(),
+                    request_id: name.into(),
+                    call_id: name.into(),
+                },
+                timeout_ms: 15_000,
+                run_in_background: false,
+                env: None,
+                expected_cwd: None,
+            })
+            .await
+            .unwrap()
+    };
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    let sandboxed = backend["result"]["available"].as_bool().unwrap();
+    if sandboxed {
+        assert_ok(&client.rpc(set, replace(json!([first, second]))).await);
+        run("remember").await;
+        assert_ok(&client.rpc(set, replace(json!([second, first]))).await);
+        run("recall").await;
+        assert_eq!(
+            std::fs::read_to_string(first.join("recall")).unwrap(),
+            "preserved",
+            "reordering the same roots must preserve the persistent shell"
+        );
+        assert_ok(&client.rpc(set, replace(json!([first]))).await);
+        let written = run("before").await;
+        assert_eq!(
+            std::fs::read_to_string(first.join("before")).unwrap(),
+            "data",
+            "{written:?}"
+        );
+        let cmd = format!("printf exec > '{}'", file.display());
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main",
+            "text":format!("tool:exec {}",json!({"command":cmd,"title":"Write file"}))}),
+                )
+                .await,
+        );
+        assert_ok(&client.rpc("session.idle", branch.clone()).await);
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let result = events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0].result),
+            _ => None,
+        });
+        assert!(
+            result.is_some_and(|tool| tool.is_error != Some(true)),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "exec");
+    }
+    let environment = async || {
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| {
+                let EventKind::InputMessage(data) = &event.kind else {
+                    return None;
+                };
+                data.blocks.iter().find_map(|block| match block {
+                    dim_agent_types::InputBlock::Raw { text, .. }
+                        if text.contains("dim/environment/context") =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap()
+    };
+    assert!(environment().await.contains(&format!(
+        "<additional_directory>{}</additional_directory>",
+        first.display()
+    )));
+    assert_ok(&client.rpc(set, replace(json!([]))).await);
+    assert!(!environment().await.contains("<additional_directory>"));
+    if sandboxed {
+        let denied = run("after").await;
+        assert!(!first.join("after").exists(), "{denied:?}");
+    }
+    assert!(matches!(decide("write", &file).await, Decision::Ask { .. }));
+    let platform = server.service::<HostPlatform>().unwrap();
+    assert!(take_revoked_write_roots(&platform).is_empty());
+    for method in ["session.grants.add", "workspace.grants.add"] {
+        let mut params = json!({"path":first,"mode":"write","kind":"dir"});
+        if method.starts_with("session") {
+            params["sessionId"] = json!(id);
+        } else {
+            params["workspaceRoot"] = json!(cwd);
+        }
+        assert_ok(&client.rpc(method, params).await);
+        assert_ok(&client.rpc(set, replace(json!([first]))).await);
+        assert_ok(&client.rpc(set, replace(json!([]))).await);
+        assert_eq!(decide("write", &file).await, Decision::Allow);
+        assert!(take_revoked_write_roots(&platform).is_empty());
+        if method.starts_with("session") {
+            assert_ok(
+                &client
+                    .rpc(
+                        "session.grants.remove",
+                        json!({"sessionId":id,"path":first}),
+                    )
+                    .await,
+            );
+            assert!(matches!(decide("write", &file).await, Decision::Ask { .. }));
+            assert_eq!(
+                take_revoked_write_roots(&platform),
+                std::slice::from_ref(&first)
+            );
+        }
+    }
+    assert_ok(&client.rpc(set, replace(json!([second]))).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId":id,"path":second,"mode":"write","kind":"dir"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId":id,"path":second}),
+            )
+            .await,
+    );
+    assert!(take_revoked_write_roots(&platform).is_empty());
+    assert_eq!(
+        decide("write", &second.join("other")).await,
+        Decision::Allow
+    );
+    server.restart("Agents").await.unwrap();
+    assert_eq!(
+        grants.additional_directories().await,
+        std::slice::from_ref(&second)
+    );
+    assert_ok(&client.rpc("session.detach", json!({"sessionId":id})).await);
+    let agent = server.agent().unwrap();
+    settled("unload after detaching", async {
+        while agent.get_session(id).is_some() || server.has_session_slot(id) {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(take_revoked_write_roots(&platform).is_empty());
+    assert!(grants.additional_directories().await.is_empty());
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let restored = server.agent().unwrap().get_session(id).unwrap();
+    assert!(
+        restored
+            .session_service::<SessionGrants>()
+            .unwrap()
+            .additional_directories()
+            .await
+            .is_empty()
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additional_directories_survive_until_attach_and_never_transfer_to_an_unlisted_fork() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    let temp = tempfile::Builder::new()
+        .prefix("dirs-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.join("work");
+    let dir = root.join("extra");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let (server, _) = directory_server(&root).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    let sandboxed = backend["result"]["available"].as_bool().unwrap();
+    let create = json!({"cwd":cwd,"interactive":true,"additionalDirectories":[dir],
+        "permissionPolicy":{"preset":"workspace-write","allowedTools":["exec"]}});
+    let source = client.rpc("session.create", create.clone()).await;
+    assert_ok(&source);
+    let source_id = &source["result"]["sessionId"];
+    let mut peer = super::acp_v2::directory_peer(&server, false).await;
+    for kind in ["created", "empty", "listed"] {
+        let response = match kind {
+            "created" => source.clone(),
+            "empty" => {
+                client
+                    .rpc("session.fork", json!({"sessionId":source_id,"at":0}))
+                    .await
+            }
+            _ => {
+                client
+                    .rpc(
+                        "session.fork",
+                        json!({"sessionId":source_id,"at":0,"additionalDirectories":[dir]}),
+                    )
+                    .await
+            }
+        };
+        assert_ok(&response);
+        let id = response["result"]["sessionId"].as_str().unwrap();
+        server.unload_idle_sessions().await;
+        assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        let grants = session.session_service::<SessionGrants>().unwrap();
+        let allowed = kind != "empty";
+        if allowed {
+            assert_eq!(
+                grants.additional_directories().await,
+                std::slice::from_ref(&dir)
+            );
+        } else {
+            assert!(grants.additional_directories().await.is_empty());
+        }
+        for tool in ["write", "exec"] {
+            if tool == "exec" && (!sandboxed || !allowed) {
+                continue;
+            }
+            let target = dir.join(format!("{kind}-{tool}"));
+            let input = if tool == "exec" {
+                json!({"command":format!("printf data > '{}'",target.display()), "title":"Write file"})
+            } else {
+                json!({"path":target,"content":"data"})
+            };
+            assert_ok(
+                &client
+                    .rpc(
+                        "session.submit",
+                        json!({"sessionId":id,"branchId":"main",
+                "text":format!("tool:{tool} {input}")}),
+                    )
+                    .await,
+            );
+            if !allowed {
+                let approval = client.notice("approval.request").await;
+                assert_eq!(approval["params"]["sessionId"], id);
+                assert!(!target.exists());
+                assert_ok(
+                    &client
+                        .rpc(
+                            "approval.respond",
+                            json!({"sessionId":id,"branchId":"main",
+                    "requestId":approval["params"]["requestId"],"decision":"deny"}),
+                        )
+                        .await,
+                );
+            }
+            assert_ok(
+                &client
+                    .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+                    .await,
+            );
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let result = events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ToolResult(data) => Some(&data.results[0].result),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                result.is_error == Some(true),
+                !allowed,
+                "{kind} {tool}: {result:?}"
+            );
+            assert_eq!(target.exists(), allowed, "{kind} {tool}: {result:?}");
+        }
+        if kind == "listed" {
+            for loaded in [source_id.as_str().unwrap(), id] {
+                peer.ok(
+                    "session/load",
+                    json!({"sessionId":loaded,"cwd":cwd,"mcpServers":[]}),
+                )
+                .await;
+                assert!(
+                    server
+                        .agent()
+                        .unwrap()
+                        .get_session(loaded)
+                        .unwrap()
+                        .session_service::<SessionGrants>()
+                        .unwrap()
+                        .additional_directories()
+                        .await
+                        .is_empty()
+                );
+            }
+        }
+    }
+    peer.finish().await;
+    let mut creator = Client::new_version(&server, false, 4).await;
+    let abandoned = creator.rpc("session.create", create).await;
+    assert_ok(&abandoned);
+    let id = abandoned["result"]["sessionId"].as_str().unwrap();
+    drop(creator);
+    settled("the creating connection closed before attachment", async {
+        while server.has_session_slot(id) {
+            server.unload_idle_sessions().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additional_directories_unchanged_sets_leave_the_environment_alone() {
+    use dim_agent_capabilities::prompt::{
+        Prompt, PromptConfigure, PromptSourceAdoption, snapshot, sources::environments_update,
+    };
+    let temp = private_temp_dir("dirs-");
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.join("main");
+    let first = root.join("first");
+    let second = root.join("second");
+    for dir in [&cwd, &first, &second] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (server, mut client) = directory_server(&root).await;
+    let created = client.rpc("session.create", json!({"cwd":cwd})).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let line = server
+        .agent()
+        .unwrap()
+        .get_session(id)
+        .unwrap()
+        .line("main")
+        .unwrap();
+    let prompt = line.service::<Prompt>().unwrap();
+    let target = environments_update().reload.remove(0);
+    let key = (target.source.clone(), target.scope.clone());
+    for dirs in [json!([]), json!([first, second])] {
+        let set = "session.additional_directories.set";
+        let params = |list: Value| json!({"sessionId":id,"directories":list});
+        assert_ok(&client.rpc(set, params(dirs.clone())).await);
+        assert!(snapshot(&prompt).entries.contains_key(&key));
+        prompt
+            .configure(PromptConfigure {
+                sources: vec![PromptSourceAdoption {
+                    target: target.clone(),
+                    entry: None,
+                    version: None,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!snapshot(&prompt).entries.contains_key(&key));
+        let mut reordered = dirs.clone();
+        reordered.as_array_mut().unwrap().reverse();
+        assert_ok(&client.rpc(set, params(reordered)).await);
+        assert!(
+            !snapshot(&prompt).entries.contains_key(&key),
+            "refreshed {dirs}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn try_directory_write(
+    server: &RunningServer,
+    client: &mut Client,
+    id: &str,
+    tool: &str,
+    target: &std::path::Path,
+) -> bool {
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let start = session.sequence("main").unwrap();
+    let marker = std::path::Path::new(&session.config().cwd)
+        .join(format!("started-{}", uuid::Uuid::new_v4()));
+    let input = if tool == "write" {
+        json!({"path":target,"content":"data"})
+    } else {
+        json!({"command":format!("printf started > '{}' && printf data > '{}'",
+            marker.display(),target.display()),"title":"Write file"})
+    };
+    assert!(!target.exists());
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main",
+        "text":format!("tool:{tool} {input}")}),
+            )
+            .await,
+    );
+    let idle = client
+        .send("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await;
+    loop {
+        let value = if let Some(i) = client
+            .notices
+            .iter()
+            .position(|v| v["method"] == "approval.request")
+        {
+            client.notices.remove(i)
+        } else {
+            client.read("tool completion or approval").await
+        };
+        if value["id"] == idle {
+            assert_ok(&value);
+            break;
+        }
+        if value["method"] == "approval.request" {
+            assert_eq!(value["params"]["sessionId"], id);
+            client
+                .send(
+                    "approval.respond",
+                    json!({"sessionId":id,"branchId":"main",
+                "requestId":value["params"]["requestId"],"decision":"deny"}),
+                )
+                .await;
+        }
+    }
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let result = events
+        .iter()
+        .rev()
+        .take_while(|event| event.sequence > start)
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0].result),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing tool result for {tool} {target:?}"));
+    if session.config().permission_policy.preset == dim_agent_types::PermissionPreset::ReadOnly {
+        assert!(!marker.exists());
+        assert!(
+            matches!(&result.content,dim_agent_types::ToolContent::Text(text)
+            if text.contains("read-only preset")),
+            "{result:?}"
+        );
+    } else if tool != "write" {
+        assert_eq!(
+            std::fs::read_to_string(&marker).as_deref().ok(),
+            Some("started"),
+            "{tool} must run before judging {target:?}: {result:?}"
+        );
+    }
+    let wrote = target.exists();
+    if wrote {
+        assert!(std::fs::read_to_string(target).unwrap().starts_with("data"));
+    } else {
+        eprintln!("{tool} {target:?}: {result:?}");
+    }
+    wrote
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn additional_directories_admission_and_write_boundaries() {
+    use dim_agent_capabilities::host_platform::FileToolBoundary;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    for (column, mode) in ["read-only", "workspace-write", "strict"]
+        .into_iter()
+        .enumerate()
+    {
+        let temp = tempfile::Builder::new()
+            .prefix("dirs-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("project/main");
+        let extra = root.join("extra");
+        let prefix = root.join("extra-other");
+        let outside = root.join("outside");
+        let replaced = root.join("slot/replaced");
+        for path in [
+            cwd.join(".git"),
+            cwd.join(".agents"),
+            extra.join(".git"),
+            extra.join(".agents"),
+            prefix.clone(),
+            outside.clone(),
+            replaced.clone(),
+            root.join("home/.ssh"),
+            root.join("home/.config/gh"),
+            root.join("product/native"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        symlink(&outside, extra.join("link")).unwrap();
+        symlink(&extra, root.join("alias")).unwrap();
+        std::fs::write(root.join("file"), "data").unwrap();
+        let strict = mode == "strict";
+        let boundary = strict.then(|| FileToolBoundary {
+            workspace: cwd.clone(),
+            home: cwd.clone(),
+            write_roots: vec![extra.clone(), root.join("slot")],
+            read_only_roots: vec![],
+        });
+        let (server, mut client) = directory_server_with(&root, boundary, None).await;
+        let backend = client.rpc("host.execution.backend", json!({})).await;
+        assert_ok(&backend);
+        let sandboxed = backend["result"]["available"].as_bool().unwrap();
+        let mut sessions = Vec::new();
+        for tool in ["write", "exec", "execute"] {
+            if tool != "write" && !sandboxed {
+                eprintln!("SKIP {mode} {tool}: no sandbox backend");
+                continue;
+            }
+            let mut policy = json!({"preset": if strict {"workspace-write"} else {mode}});
+            if mode != "read-only" && tool != "write" {
+                policy["allowedTools"] = json!([tool]);
+            }
+            let created = client
+                .rpc(
+                    "session.create",
+                    json!({"cwd":cwd,"tools":[tool],
+                "toolMode":if tool=="execute" {"shell"} else {"normal"},
+                "permissionPolicy":policy}),
+                )
+                .await;
+            assert_ok(&created);
+            let id = created["result"]["sessionId"].as_str().unwrap();
+            assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+            let set = "session.additional_directories.set";
+            if mode == "workspace-write" && tool == "write" {
+                let uid = root.metadata().unwrap().uid();
+                let session_temp = std::env::temp_dir().join(format!("dim-s-{uid}"));
+                for (path, accept) in [
+                    (extra.clone(), true),
+                    (root.join("alias"), true),
+                    ("/".into(), false),
+                    (root.join("home"), false),
+                    (root.join("product"), false),
+                    (root.clone(), false),
+                    (root.join("product/native"), false),
+                    (root.join("home/.ssh"), false),
+                    (root.join("home/.config/gh"), false),
+                    (root.join("home/.config"), false),
+                    (session_temp, false),
+                    (root.join("project"), true),
+                    (cwd.join(".agents"), true),
+                    (root.join("missing"), false),
+                    (root.join("file"), false),
+                    ("relative".into(), false),
+                    (cwd.join("../../extra"), true),
+                    (cwd.join("../../product"), false),
+                    #[cfg(target_os = "macos")]
+                    (root.join("EXTRA"), true),
+                    #[cfg(target_os = "macos")]
+                    (root.join("PRODUCT"), false),
+                ] {
+                    #[cfg(target_os = "macos")]
+                    if path == root.join("EXTRA") && !path.exists() {
+                        eprintln!("SKIP case alias on a case-sensitive volume");
+                        continue;
+                    }
+                    let reply = client
+                        .rpc(set, json!({"sessionId":id,"directories":[path]}))
+                        .await;
+                    if accept {
+                        assert!(reply["result"].is_object(), "{path:?}: {reply}");
+                    } else {
+                        assert_eq!(reply["error"]["code"], -32602, "{path:?}: {reply}");
+                    }
+                }
+            }
+            if strict {
+                let reply = client
+                    .rpc(set, json!({"sessionId":id,"directories":[outside]}))
+                    .await;
+                assert_eq!(reply["error"]["code"], -32602, "{reply}");
+            }
+            assert_ok(
+                &client
+                    .rpc(set, json!({"sessionId":id,"directories":[extra,replaced]}))
+                    .await,
+            );
+            sessions.push((tool, id.to_owned()));
+        }
+        for (row, (dir, allowed)) in [
+            (extra.clone(), [false, true, true]),
+            (extra.join("link"), [false, false, false]),
+            (prefix, [false, false, false]),
+            (cwd.join(".git"), [false, true, true]),
+            (extra.join(".git"), [false, true, true]),
+            (cwd.join(".agents"), [false, true, true]),
+            (extra.join(".agents"), [false, true, true]),
+            (replaced.clone(), [false, false, false]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if dir == replaced {
+                std::fs::remove_dir(&dir).unwrap();
+                symlink(&outside, &dir).unwrap();
+            }
+            for (tool, id) in &sessions {
+                let target = dir.join(format!("{row}-{tool}"));
+                let wrote = try_directory_write(&server, &mut client, id, tool, &target).await;
+                assert_eq!(wrote, allowed[column], "{mode} {tool} {dir:?}");
+            }
+        }
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn additional_directories_disappearing_across_server_instances_do_not_block_prompts() {
+    for (v2, deleted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let temp = tempfile::Builder::new()
+            .prefix("dirs-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("main");
+        let extra = root.join("extra");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let (server, _) = directory_server(&root).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let endpoint = server.unix_path.clone().unwrap();
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd":cwd,"permissionPolicy":{"preset":"workspace-write"},
+                    "additionalDirectories":[extra]
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+        let before = extra.join("before");
+        assert!(try_directory_write(&server, &mut client, id, "write", &before).await);
+        std::fs::remove_file(&before).unwrap();
+        let mut peer = super::acp_v2::directory_peer(&server, v2).await;
+        peer.ok(
+            "session/resume",
+            json!({"sessionId":id,"cwd":cwd,
+            "mcpServers":[],"additionalDirectories":[extra]}),
+        )
+        .await;
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+        if deleted {
+            std::fs::remove_dir(&extra).unwrap();
+        }
+        let (server, mut client) = directory_server_with(&root, None, Some(endpoint)).await;
+        if v2 {
+            peer.wait_update(|u| {
+                u["sessionUpdate"] == "notice"
+                    && u["severity"] == "warning"
+                    && u["title"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Additional directories"))
+            })
+            .await;
+        } else {
+            settled("v1 recovery", async {
+                loop {
+                    let list = peer.send("session/list", json!({})).await;
+                    let response = peer.reply(list).await;
+                    if response["result"].is_object() {
+                        break;
+                    }
+                    assert_eq!(
+                        response["error"]["data"]["code"], "daemon_unavailable",
+                        "{response}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            peer.wait_update(|u| u["_meta"]["dim/history"]["replace"] == true)
+                .await;
+        }
+        let reply = peer
+            .ok(
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"hello"}]}),
+            )
+            .await;
+        if v2 {
+            assert!(reply["messageId"].is_string(), "{reply}");
+            peer.wait_update(|u| {
+                u["sessionUpdate"] == "state_update" && u["stopReason"] == "end_turn"
+            })
+            .await;
+        } else {
+            assert_eq!(reply["stopReason"], "end_turn", "{reply}");
+        }
+        assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+        assert_ok(
+            &client
+                .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+                .await,
+        );
+        peer.finish().await;
+        if deleted {
+            std::fs::create_dir(&extra).unwrap();
+        }
+        let args =
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[],"additionalDirectories":[extra]});
+        verify_reopen(&server, &mut client, id, args, &extra, v2).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+pub(super) async fn verify_reopen(
+    server: &RunningServer,
+    client: &mut Client,
+    id: &str,
+    args: Value,
+    extra: &std::path::Path,
+    v2: bool,
+) {
+    assert!(super::acp_v2::directories(server, id).await.is_empty());
+    assert!(!try_directory_write(server, client, id, "write", &extra.join("after")).await);
+    let mut peer = super::acp_v2::directory_peer(server, v2).await;
+    peer.ok("session/resume", args).await;
+    assert_eq!(
+        super::acp_v2::directories(server, id).await,
+        [extra.to_owned()]
+    );
+    peer.finish().await;
+    assert!(try_directory_write(server, client, id, "write", &extra.join("reopened")).await);
+}
+
+async fn directory_pair() -> (tempfile::TempDir, RunningServer, Client, String) {
+    let temp = tempfile::Builder::new()
+        .prefix("dirs-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["main", "slow", "healthy", "other"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let (server, mut client) = directory_server(&root).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":root.join("main"),
+                "permissionPolicy":{"preset":"workspace-write","allowedTools":["exec"]},
+                "additionalDirectories":[root.join("slow"),root.join("healthy")]
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    (temp, server, client, id)
+}
+
+async fn with_frozen_directory_clock<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::pause();
+    let start = std::time::Instant::now();
+    let result = tokio::select! {
+        result = work => result,
+        () = async {
+            while start.elapsed() < FLOW_GUARD {
+                tokio::task::yield_now().await;
+            }
+        } => panic!("directory operation stalled while the clock was paused"),
+    };
+    tokio::time::resume();
+    result
+}
+
+#[tokio::test]
+async fn live_directories_skip_a_stalled_root_until_it_recovers() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    use dim_app_server::permissions::session_grants::testing::hold;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let root = temp.path().canonicalize().unwrap();
+    let slow = root.join("slow");
+    let healthy = root.join("healthy");
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    let mut gate = hold(&format!("read:{}", slow.display()));
+    let mut first = std::pin::pin!(grants.additional_directories());
+    tokio::select! {
+        _ = &mut gate.validating => {}
+        result = &mut first => panic!("read missed the gate: {result:?}"),
+    }
+    let (first, concurrent) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(first, grants.additional_directories())
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, std::slice::from_ref(&healthy));
+    assert_eq!(concurrent, first);
+    with_frozen_directory_clock(async {
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            grants.additional_directories().await,
+            std::slice::from_ref(&healthy)
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    })
+    .await;
+    let main = root.join("main");
+    assert!(try_directory_write(&server, &mut client, &id, "write", &healthy.join("good")).await);
+    assert!(try_directory_write(&server, &mut client, &id, "write", &main.join("local")).await);
+    let read = json!({"path":main.join("local")});
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": id, "branchId":"main","text":format!("tool:read {read}")
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0].result),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(&result.content, dim_agent_types::ToolContent::Text(text) if text.contains("data")),
+        "{result:?}"
+    );
+    assert!(!try_directory_write(&server, &mut client, &id, "write", &slow.join("blocked")).await);
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    if backend["result"]["available"] == true {
+        assert!(
+            try_directory_write(&server, &mut client, &id, "exec", &main.join("command")).await
+        );
+    }
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !grants.additional_directories().await.contains(&slow) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(try_directory_write(&server, &mut client, &id, "write", &slow.join("restored")).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_directories_check_the_committed_list_before_admission() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    use dim_app_server::permissions::session_grants::testing::hold;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let root = temp.path().canonicalize().unwrap();
+    let slow = root.join("slow");
+    let other = root.join("other");
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    with_frozen_directory_clock(async {
+        for (path, next) in [(&slow, vec![other.clone()]), (&other, vec![])] {
+            let mut gate = hold(&format!("read:{}", path.display()));
+            let mut read = std::pin::pin!(grants.additional_directories());
+            tokio::select! {
+                _ = &mut gate.validating => {}
+                result = &mut read => panic!("read missed the gate: {result:?}"),
+            }
+            assert_ok(
+                &client
+                    .rpc(
+                        "session.additional_directories.set",
+                        json!({"sessionId":id,"directories":next}),
+                    )
+                    .await,
+            );
+            assert_eq!(grants.additional_directories().await, next);
+            drop(gate);
+            assert_eq!(read.await, next);
+        }
+    })
+    .await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_directories_timeout_keeps_only_verified_unchanged_entries() {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    use dim_app_server::permissions::session_grants::testing::hold;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let root = temp.path().canonicalize().unwrap();
+    let slow = root.join("slow");
+    let healthy = root.join("healthy");
+    let other = root.join("other");
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let grants = session.session_service::<SessionGrants>().unwrap();
+    let mut gate = hold(&format!("read:{}", slow.display()));
+    let mut read = std::pin::pin!(grants.additional_directories());
+    tokio::select! {
+        _ = &mut gate.validating => {}
+        result = &mut read => panic!("read missed the gate: {result:?}"),
+    }
+    assert_ok(
+        &client
+            .rpc(
+                "session.additional_directories.set",
+                json!({"sessionId":id,"directories":[healthy,other]}),
+            )
+            .await,
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), read)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&healthy)
+    );
+    assert_eq!(grants.additional_directories().await, [healthy, other]);
+    drop(gate);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_directories_clear_does_not_change_an_admitted_command() {
+    clear_during_command(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_directories_another_client_clears_while_a_command_is_running() {
+    clear_during_command(true).await;
+}
+
+async fn clear_during_command(another_client: bool) {
+    use dim_agent_capabilities::{
+        host_platform::{HostPlatform, testing::take_revoked_write_roots},
+        shell::session::{CallContext, ShellCommandRequest, ShellSession},
+    };
+    use std::io::Write;
+    let (temp, server, mut client, id) = directory_pair().await;
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    if backend["result"]["available"] == true {
+        let root = temp.path().canonicalize().unwrap();
+        let platform = server.service::<HostPlatform>().unwrap();
+        let mut other = if another_client {
+            let mut other = Client::new_version(&server, false, 4).await;
+            assert_ok(&other.rpc("session.attach", json!({"sessionId":id})).await);
+            Some(other)
+        } else {
+            None
+        };
+        let gate = root.join("main/gate");
+        let started = root.join("main/started");
+        let target = root.join("slow/allowed");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gate)
+            .unwrap();
+        let session = server.agent().unwrap().get_session(&id).unwrap();
+        let shell = session
+            .line("main")
+            .unwrap()
+            .service::<ShellSession>()
+            .unwrap();
+        let mut running = std::pin::pin!(shell.run_command(ShellCommandRequest {
+            command: format!(
+                "cd '{}' && printf started > '{}' && read value < '{}' && printf %s \"$value\" > '{}'",
+                root.join("slow").display(),
+                started.display(),
+                gate.display(),
+                target.display()
+            ),
+            title: None,
+            context: CallContext {
+                turn_id: "running".into(),
+                request_id: "running".into(),
+                call_id: "running".into()
+            },
+            timeout_ms: 15_000,
+            run_in_background: false,
+            env: None,
+            expected_cwd: None,
+        }));
+        tokio::select! {
+            result = &mut running => panic!("command ended before clear: {result:?}"),
+            () = async {
+                while !tokio::fs::try_exists(&started).await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_ok(
+            &other
+                .as_mut()
+                .unwrap_or(&mut client)
+                .rpc(
+                    "session.additional_directories.set",
+                    json!({"sessionId":id,"directories":[]}),
+                )
+                .await,
+        );
+        assert!(take_revoked_write_roots(&platform).is_empty());
+        writeln!(pipe, "data").unwrap();
+        let result = running.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target).as_deref().ok(),
+            Some("data"),
+            "{result:?}"
+        );
+        assert!(
+            !try_directory_write(&server, &mut client, &id, "exec", &root.join("slow/next")).await
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}

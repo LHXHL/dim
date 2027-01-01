@@ -184,6 +184,8 @@ struct CreateLaunchFingerprint<'a> {
     startup: Option<CreateStartupFingerprint>,
     system_prompt_sha256: Option<String>,
     append_system_prompt_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_directories_sha256: Option<String>,
     #[serde(flatten)]
     instructions: dim_agent_runtime::InstructionSources,
     #[serde(skip_serializing_if = "dim_agent_runtime::InstructionMode::is_auto")]
@@ -268,6 +270,12 @@ pub(crate) fn create_launch_fingerprint(
         startup,
         system_prompt_sha256: params.system_prompt.as_deref().map(sha256_hex),
         append_system_prompt_sha256: params.append_system_prompt.as_deref().map(sha256_hex),
+        additional_directories_sha256: (!params.additional_directories.is_empty()).then(|| {
+            sha256_hex(
+                &serde_json::to_string(&params.additional_directories)
+                    .expect("wire paths are UTF-8"),
+            )
+        }),
         instructions: params.instructions(),
         environment_context: params.environment_context.unwrap_or_default(),
         input_guide: params.input_guide.unwrap_or_default(),
@@ -1146,6 +1154,9 @@ impl Connection {
                                                         name,
                                                     )
                                                 };
+                                                if self.supports_directories() {
+                                                    features.push("session.additionalDirectories");
+                                                }
                                                 if installed("CollaborationSession") {
                                                     features.push(APPEND_REPORT_FEATURE);
                                                 }
@@ -1631,6 +1642,11 @@ impl Connection {
         site: CallSite,
         progress: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<SessionAnswer, RpcError> {
+        if method == "session.additional_directories.set"
+            && (!self.supports_directories() || self.submission_authorization.get().is_some())
+        {
+            return Err(RpcError::unknown_method());
+        }
         if method == dim_agent_types::TOOL_LIVE_FEATURE && !self.tool_live() {
             return Err(RpcError::unknown_method());
         }
@@ -1711,7 +1727,28 @@ impl Connection {
         }
         Ok(())
     }
+    fn supports_directories(&self) -> bool {
+        self.entry == Entry::Local
+            && ["SessionGrants", "FileAccessFacts"].iter().all(|name| {
+                dim_agent_runtime::has_part(
+                    &self.hub.parts,
+                    dim_agent_runtime::PartScope::Session,
+                    name,
+                )
+            })
+    }
+
     fn admit_entry(&self, rpc: &RpcService, call: &Call) -> Result<(), RpcError> {
+        let directories = match call {
+            Call::Create(args) => !args.additional_directories.is_empty(),
+            Call::Fork(args) => !args.additional_directories.is_empty(),
+            _ => false,
+        };
+        if directories
+            && (self.submission_authorization.get().is_some() || !self.supports_directories())
+        {
+            return Err(RpcError::invalid("Additional directories unavailable"));
+        }
         if matches!(call, Call::Contributed { method, .. } if method == "attachment.import")
             && self.entry != Entry::Local
         {
@@ -1746,6 +1783,7 @@ impl Connection {
                 startup: None,
                 system_prompt: None,
                 append_system_prompt: None,
+                additional_directories: _,
                 project_instructions: None,
                 user_instructions: None,
                 environment_context: None,
@@ -3272,6 +3310,7 @@ impl Connection {
         if let Some(mode) = params.tool_mode {
             config.tool_mode = mode;
         }
+        let directories = (params.additional_directories, self.closed.clone());
         let held;
         let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(driver) =
             host.driver.as_ref()
@@ -3350,6 +3389,7 @@ impl Connection {
                     origin,
                     params.worktree,
                     launch_input,
+                    directories,
                     finish,
                 )
                 .await;
@@ -3438,7 +3478,7 @@ impl Connection {
             };
             let pending_slot = Arc::new(Mutex::new(None::<crate::agents::PendingSession>));
             let adopt_error_slot = Arc::new(Mutex::new(None::<RpcError>));
-            let adopt_state = Arc::new(Mutex::new(Some((config, params.worktree))));
+            let adopt_state = Arc::new(Mutex::new(Some((config, params.worktree, directories))));
             let adopt_index = rpc.index.clone();
             let adopt_host = host.clone();
             let adopt_version = self.protocol_version();
@@ -3455,7 +3495,7 @@ impl Connection {
                 let adopt_error = adopt_error.clone();
                 let launch_input = launch_input.clone();
                 Box::pin(async move {
-                    let (mut config, worktree) = state
+                    let (mut config, worktree, directories) = state
                         .lock()
                         .unwrap()
                         .take()
@@ -3469,6 +3509,7 @@ impl Connection {
                             origin,
                             worktree,
                             launch_input.clone(),
+                            directories,
                             move |session| {
                                 Box::pin(async move {
                                     creation
@@ -3696,6 +3737,7 @@ impl Connection {
                     origin,
                     params.worktree,
                     launch_input,
+                    directories,
                     finish,
                 )
                 .await;

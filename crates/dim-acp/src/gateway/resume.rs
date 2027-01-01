@@ -28,7 +28,8 @@ pub(super) struct Pending {
     child_stop: CancellationToken,
     pub(super) held: Held,
     replay: bool,
-    changing_prompt: bool,
+    changing_setup: bool,
+    has_directories: bool,
 }
 
 enum Phase {
@@ -548,7 +549,7 @@ impl Session {
         if matches!(&update, Update::StateUpdate(_)) {
             self.v2.activity.reported = true;
         }
-        self.publish_update(cx, outbox, Encoded::new(id, update)?)
+        self.publish_update(cx, outbox, outbox.encode_update(id, update)?)
     }
 
     fn send_cancellation_warnings(
@@ -577,7 +578,7 @@ impl Session {
         id: &str,
         update: Update,
     ) -> Result<(), Error> {
-        self.publish_update(cx, outbox, Encoded::child(id, update)?)
+        self.publish_update(cx, outbox, outbox.encode_child(id, update)?)
     }
 
     pub(super) fn send_subagent(
@@ -1476,9 +1477,11 @@ async fn prepare(
     turn_ids: bool,
     reads: &LiveReads,
 ) -> Result<Box<Ready>, Error> {
+    check_roots(&args.additional_directories).await?;
     let cwd = canonical(&args.cwd.into_inner()).await?;
-    let attached = match step(attach_session(rpc, id, Some(cwd.clone()), None)).await {
-        Ok(attached) => attached,
+    let roots = v2_roots(args.additional_directories);
+    let (attached, recovered) = match step(attach_session(rpc, id, Some(cwd.clone()), None)).await {
+        Ok(attached) => (attached, false),
         Err(error)
             if prompt.is_none()
                 && error.data.as_ref().is_some_and(|data| {
@@ -1498,15 +1501,17 @@ async fn prepare(
             else {
                 return Err(error);
             };
+            step(set_roots(rpc, id, &roots)).await?;
             if step(Config::recover_model(rpc, id, Some(&cwd), &model.0, true))
                 .await
                 .is_err()
             {
                 return Err(error);
             }
-            step(attach_session(rpc, id, Some(cwd.clone()), None))
+            let attached = step(attach_session(rpc, id, Some(cwd.clone()), None))
                 .await
-                .map_err(|_| error)?
+                .map_err(|_| error)?;
+            (attached, true)
         }
         Err(error) => return Err(error),
     };
@@ -1520,6 +1525,9 @@ async fn prepare(
     .await?;
     let tree = directory(rpc, id).await?;
     let branch = default_branch(Some(&tree), &attached);
+    if !recovered {
+        step(set_roots(rpc, id, &roots)).await?;
+    }
     let active_match = active.filter(|entry| entry.branch == branch);
     let delivered = active_match.as_ref().map(|entry| entry.through);
     let active_goal = active_match.as_ref().is_some_and(|entry| entry.goal);
@@ -1917,19 +1925,30 @@ pub(super) fn update_size(value: &impl Serialize) -> Result<usize, Error> {
     Ok(size)
 }
 
-impl Encoded {
-    fn new(id: &str, update: Update) -> Result<Self, Error> {
-        Self::build(id, update, false)
+impl Outbox {
+    fn encode_update(&self, id: &str, update: Update) -> Result<Encoded, Error> {
+        Encoded::build(id, self.child_roots(update), false)
     }
 
+    fn encode_child(&self, id: &str, update: Update) -> Result<Encoded, Error> {
+        Encoded::build(id, self.child_roots(update), true)
+    }
+
+    fn child_roots(&self, mut update: Update) -> Update {
+        if let Update::SubagentUpdate(sub) = &mut update
+            && self.additional_directories
+        {
+            sub.additional_directories = MaybeUndefined::Value(Vec::new());
+        }
+        update
+    }
+}
+
+impl Encoded {
     fn open(id: &str, record: prompts::tools::Record, ancestor: bool) -> Result<Self, Error> {
-        let mut data = Self::new(id, Update::ToolCallUpdate(record.call.clone()))?;
+        let mut data = Self::build(id, Update::ToolCallUpdate(record.call.clone()), false)?;
         data.open = Some((Box::new(record), ancestor));
         Ok(data)
-    }
-
-    fn child(id: &str, update: Update) -> Result<Self, Error> {
-        Self::build(id, update, true)
     }
 
     fn build(id: &str, update: Update, child: bool) -> Result<Self, Error> {
@@ -2190,7 +2209,8 @@ impl Publisher {
         update: Update,
         position: Option<OutputPosition>,
     ) -> Result<(), Error> {
-        self.send(id, Encoded::new(id, update)?, position).await
+        self.send(id, self.outbox.encode_update(id, update)?, position)
+            .await
     }
 
     async fn send(
@@ -2406,7 +2426,7 @@ impl Replay {
                         if standalone {
                             continue;
                         }
-                        let mut data = Encoded::new(id, update)?;
+                        let mut data = publisher.outbox.encode_update(id, update)?;
                         data.fact = Some(event.sequence);
                         publisher.send(id, data, None).await?;
                     }
@@ -2527,7 +2547,9 @@ impl Gateway {
             Some(Slot::Ready(s)) => Some(s.as_mut()),
             _ => None,
         };
-        Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session, None)
+        self.outbox
+            .encode_update(id, update)?
+            .publish(&self.cx, &self.outbox, session, None)
     }
 
     pub(super) async fn deliver_frame(&mut self, id: &str, mut frame: Frame) -> Result<(), Error> {
@@ -3219,6 +3241,17 @@ impl Gateway {
                 s.send_update(&self.cx, &self.outbox, &id, notice)?;
             }
             s.send_cancellation_warnings(&self.cx, &self.outbox, &id)?;
+            if matches!(s.v2.directories, Some(DirectoryNotice::Lost)) {
+                s.v2.directories = None;
+                let warning = v2::Notice::new(
+                    v2::NoticeSeverity::Warning,
+                    concat!(
+                        "Additional directories were lost when the server restarted. ",
+                        "Reopen the session with the full list to use them again."
+                    ),
+                );
+                s.send_update(&self.cx, &self.outbox, &id, Update::Notice(warning))?;
+            }
             if reload_images || s.images.connection.is_cancelled() {
                 s.images.connection = CancellationToken::new();
                 for (input, (mut read, _)) in std::mem::take(&mut s.images.reads) {
@@ -3283,8 +3316,12 @@ impl Gateway {
         reply: Responder,
     ) -> Result<(), Error> {
         let id = args.session_id.to_string();
+        let mut rpc = self.rpc.clone();
+        if let Err(error) = rpc.pin_connection() {
+            return reply.respond_with_error(error);
+        }
         let mut ids = HashSet::new();
-        if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
+        if let Err(error) = self.establishment(&rpc, &args.cwd.0, &args.additional_directories) {
             return reply.respond_with_error(error);
         }
         if !matches!(args.replay_from, None | Some(v2::ReplayFrom::Start(_)))
@@ -3300,7 +3337,7 @@ impl Gateway {
         if self.reading_history(&id) {
             return reply.respond_with_error(busy());
         }
-        let changing_prompt = prompt.is_some();
+        let changing_setup = prompt.is_some() || rpc.supports(DIRECTORIES);
         if let Some(close) = self.closing.get_mut(&id) {
             if close.method == "session.delete" {
                 return reply.respond_with_error(self.missing(id));
@@ -3314,7 +3351,7 @@ impl Gateway {
         }
         if let Some(pending) = self.resumes.get(&id) {
             return reply.respond_with_error(match pending.phase {
-                Phase::Preparing(_) if changing_prompt || pending.changing_prompt => busy(),
+                Phase::Preparing(_) if changing_setup || pending.changing_setup => busy(),
                 Phase::Preparing(_) => Error::invalid_request(),
                 Phase::Cleaning(_) => busy(),
             });
@@ -3328,8 +3365,8 @@ impl Gateway {
         }
         let servers = match crate::mcp::v2_servers(
             std::mem::take(&mut args.mcp_servers),
-            changing_prompt,
-            self.rpc.supports("mcp.temporary.stdio"),
+            changing_setup,
+            rpc.supports("mcp.temporary.stdio"),
         ) {
             Ok(servers) => servers,
             Err(e) => return reply.respond_with_error(e),
@@ -3353,10 +3390,10 @@ impl Gateway {
                 child_stop: children.stop.clone(),
                 held: Held::default(),
                 replay: args.replay_from.is_some(),
-                changing_prompt,
+                changing_setup,
+                has_directories: !args.additional_directories.is_empty(),
             },
         );
-        let rpc = self.rpc.clone();
         let goals = self.goals();
         let turn_ids = self.declarations.fork_at_turn;
         let (active, receipts) = match self.sessions.get_mut(&id) {
@@ -3389,7 +3426,10 @@ impl Gateway {
             .replay_from
             .is_some()
             .then(|| self.publisher(Source::Replay(token)));
-        let reads = self.live_reads(token);
+        let reads = LiveReads {
+            generation: rpc.generation(),
+            ..self.live_reads(token)
+        };
         self.spawn_generation(reads.generation, async move {
             let result = tokio::select! {
                 biased;
@@ -3467,7 +3507,8 @@ impl Gateway {
         let (requests, member_approvals) = self.drain_held(id, held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             for update in s.reconcile_v2(Exit::Partial) {
-                s.publish_update(&self.cx, &self.outbox, Encoded::new(id, update)?)?;
+                let frame = self.outbox.encode_update(id, update)?;
+                s.publish_update(&self.cx, &self.outbox, frame)?;
             }
             if partial
                 && let Some(Update::StateUpdate(current)) = s.snapshot(None)
@@ -4025,6 +4066,9 @@ impl Gateway {
         };
         let commands = crate::commands::v2_commands(&s.config);
         s.v2.available_commands = commands.clone();
+        s.v2.directories = pending
+            .has_directories
+            .then_some(DirectoryNotice::Requested);
         let response = v2::ResumeSessionResponse::new()
             .config_options(s.config_reply_v2())
             .available_commands(commands)
@@ -4079,7 +4123,7 @@ impl Gateway {
                 Err(error) => return reply.respond_with_error(error),
             };
         let mut ids = HashSet::new();
-        if let Err(error) = establishment(&args.cwd.0, args.additional_directories.len()) {
+        if let Err(error) = self.establishment(&rpc, &args.cwd.0, &args.additional_directories) {
             return reply.respond_with_error(error);
         }
         let prompt = match system_prompt::v2(&rpc, args.system_prompt) {
@@ -4097,7 +4141,7 @@ impl Gateway {
         }
         let servers = match crate::mcp::v2_servers(
             args.mcp_servers,
-            prompt.is_some(),
+            prompt.is_some() || !args.additional_directories.is_empty(),
             rpc.supports("mcp.temporary.stdio"),
         ) {
             Ok(servers) => servers,
@@ -4125,9 +4169,11 @@ impl Gateway {
         let viewed = self.fork_branch(&rpc, &source);
         let path = args.cwd.into_inner();
         let options = args.config_options;
+        let roots = v2_roots(args.additional_directories);
         self.spawn_generation(rpc.generation(), async move {
             let mut created_id = None;
             let result = async {
+                check_roots(&roots).await?;
                 let cwd = canonical(&path).await?;
                 #[derive(Serialize)]
                 struct Summaries {
@@ -4159,7 +4205,7 @@ impl Gateway {
                     fork_turn.as_deref(),
                     None,
                     admission,
-                    prompt,
+                    (prompt, &roots),
                 )
                 .await?;
                 let id = created.session_id;
@@ -4217,6 +4263,8 @@ impl Gateway {
                     if branch == ROOT_BRANCH_ID {
                         session.projection.through = created.sequence.unwrap_or(attached.sequence);
                     }
+                    session.v2.directories =
+                        (!roots.is_empty()).then_some(DirectoryNotice::Requested);
                     session.v2.activity.config_through = cut;
                     if let Some(tree) = &tree {
                         session.v2.default_through = default_through(tree);

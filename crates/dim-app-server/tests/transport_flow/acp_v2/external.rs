@@ -386,3 +386,130 @@ async fn reject_fork_instructions(postgres: Option<std::path::PathBuf>) {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn external_directory_server() -> (
+    tempfile::TempDir,
+    RunningServer,
+    RpcClient,
+    rutis::host::FiberView,
+) {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let server = start_instruction_server(&home).await;
+    let mut client = RpcClient::connect_local_version(&server, &[], 3).await;
+    assert!(
+        client
+            .features
+            .iter()
+            .any(|s| s == "session.additionalDirectories")
+    );
+    let plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: MockDriverState::new("mock", MockTurnBehavior::RequestApproval),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+    (dir, server, client, plugin)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_sessions_reject_additional_directories_before_publication() {
+    let (dir, server, mut client, _plugin) = external_directory_server().await;
+    let work = dir.path().canonicalize().unwrap().join("work");
+    let extra = tempfile::tempdir_in("/tmp").unwrap();
+    let create = json!({"cwd":work,"agentId":"external:mock","additionalDirectories":[]});
+    let created = client.rpc("session.create", create.clone()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let fork = json!({"sessionId":id,"at":0,"additionalDirectories":[]});
+    let replace = json!({"sessionId":id,"directories":[]});
+    let set = "session.additional_directories.set";
+    let mut observer = RpcClient::connect_local_version(&server, &[], 3).await;
+    assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+    for (method, mut params, key) in [
+        ("session.create", create, "additionalDirectories"),
+        ("session.fork", fork.clone(), "additionalDirectories"),
+        (set, replace.clone(), "directories"),
+    ] {
+        params[key] = json!([extra.path()]);
+        let denied = client.rpc(method, params).await;
+        assert_eq!(denied["error"]["code"], -32602, "{method}: {denied}");
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("External agent"),
+            "{denied}"
+        );
+    }
+    let all = observer
+        .rpc(
+            "session.summaries",
+            json!({"includeClosed":true,"archived":"include"}),
+        )
+        .await;
+    assert_eq!(all["result"].as_array().unwrap().len(), 1);
+    assert!(observer.notices.is_empty(), "{:?}", observer.notices);
+    assert_ok(&client.rpc(set, replace).await);
+    assert_ok(&client.rpc("session.fork", fork).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_gateway_does_not_offer_additional_directories() {
+    let (dir, server, mut client, _plugin) = external_directory_server().await;
+    let work = dir.path().canonicalize().unwrap().join("work");
+    let extra = tempfile::tempdir_in("/tmp").unwrap();
+    let id = create_attached_session(&mut client, &work, Some("external:mock")).await;
+    for v2 in [false, true] {
+        let mut peer = Peer::connect_as(&server, Some("external:mock".into())).await;
+        let caps = if v2 {
+            peer.initialize().await["capabilities"]["session"].clone()
+        } else {
+            peer.ok(
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            )
+            .await["agentCapabilities"]["sessionCapabilities"]
+                .clone()
+        };
+        assert!(
+            caps.is_object() && caps.get("additionalDirectories").is_none(),
+            "{caps}"
+        );
+        for method in [
+            "session/new",
+            "session/resume",
+            "session/load",
+            "session/fork",
+            "session/options",
+        ] {
+            if (v2 && method == "session/load")
+                || (method == "session/options" && (!v2 || caps.get("options").is_none()))
+            {
+                continue;
+            }
+            let mut args =
+                json!({"cwd":work,"mcpServers":[],"additionalDirectories":[extra.path()]});
+            if !matches!(method, "session/new" | "session/options") {
+                args["sessionId"] = json!(id);
+            }
+            let token = peer.send(method, args).await;
+            let denied = peer.reply(token).await;
+            assert_eq!(denied["error"]["code"], -32602, "{method}: {denied}");
+            assert_eq!(
+                denied["error"]["data"]["code"], "unsupported_additional_directories",
+                "{method}: {denied}"
+            );
+        }
+        peer.ok(
+            "session/resume",
+            json!({"sessionId":id,"cwd":work,"mcpServers":[],"additionalDirectories":[]}),
+        )
+        .await;
+        peer.finish().await;
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}

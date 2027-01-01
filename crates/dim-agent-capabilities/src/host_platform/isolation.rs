@@ -134,6 +134,12 @@ struct WslPaths<'a> {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub(super) fn wsl_protected_paths() -> [PathBuf; 2] {
+    let wsl = system_wsl_paths();
+    [wsl.wsl_interop.into(), wsl.wslg_distro.into()]
+}
+
+#[cfg(not(target_os = "macos"))]
 fn system_wsl_paths() -> WslPaths<'static> {
     WslPaths {
         root: Path::new("/"),
@@ -756,7 +762,8 @@ impl HostPlatform {
         };
         let product_homes = super::protected_product_homes(self);
         let sensitive =
-            compact_sensitive_denylist(self, &spec.env, &workspace_dirs, &product_homes).await;
+            compact_sensitive_denylist(self, &spec.env, Some(&workspace_dirs), &product_homes)
+                .await;
         let resolved_grants = resolve_sandbox_grants(self, grants, cfg!(target_os = "macos")).await;
         let (toolchain_dirs, _) = existing_roots(&toolchain_roots(self)).await;
 

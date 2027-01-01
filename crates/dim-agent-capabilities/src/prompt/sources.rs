@@ -1376,6 +1376,7 @@ impl DynPlugin for EmptyPromptSourcesPlugin {
 }
 
 struct Sources {
+    grants: Option<Key<crate::permission::session_grants::SessionGrants>>,
     ctx: Ctx,
     platform: Arc<HostPlatform>,
     config: Arc<SessionConfig>,
@@ -1732,7 +1733,7 @@ impl LoadPrompt for Sources {
                         return Ok(None);
                     }
                     let snapshot = self.environments.get().snapshot();
-                    let body = render_session_environments(
+                    let mut body = render_session_environments(
                         &self.ctx,
                         &self.platform,
                         &snapshot,
@@ -1740,6 +1741,16 @@ impl LoadPrompt for Sources {
                         self.tools.effective_mode() == dim_agent_types::ToolMode::Shell,
                     )
                     .await?;
+                    if let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key))
+                    {
+                        for path in grants.additional_directories().await {
+                            body.push_str(&xml_tag(
+                                "additional_directory",
+                                &path.to_string_lossy(),
+                            ));
+                            body.push('\n');
+                        }
+                    }
                     (Some(body), PromptDelivery::State, 200)
                 }
                 DATE => (
@@ -1778,6 +1789,7 @@ impl LoadPrompt for Sources {
 }
 
 pub struct PromptSourcesPlugin {
+    grants: Option<Key<crate::permission::session_grants::SessionGrants>>,
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
@@ -1805,6 +1817,10 @@ impl PromptSourcesPlugin {
             tools: names.key()?,
             sources: names.key()?,
             registry: registry_ready_key(session),
+            grants: names
+                .registered::<crate::permission::session_grants::SessionGrants>()
+                .then(|| names.key())
+                .transpose()?,
             language: names.key()?,
             environments: names.key()?,
             settings: names
@@ -1865,6 +1881,7 @@ impl DynPlugin for PromptSourcesPlugin {
                 },
             };
             let builtin = Arc::new(Sources {
+                grants: self.grants.clone(),
                 ctx: ctx.clone(),
                 platform,
                 config: config.clone(),

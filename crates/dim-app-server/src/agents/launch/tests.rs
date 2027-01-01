@@ -173,6 +173,7 @@ async fn a_stale_reservation_is_reclaimed_and_the_flight_stays_exclusive() {
             SessionOrigin::Client,
             None,
             Some(input),
+            Default::default(),
             |_| Box::pin(async { Ok(()) }),
         )
         .await
@@ -218,6 +219,7 @@ async fn a_failed_finish_rolls_back_the_session_and_releases_the_key() {
             SessionOrigin::Client,
             None,
             Some(input),
+            Default::default(),
             |_| {
                 Box::pin(async {
                     Err(CreateSessionError::Rpc(RpcError::app(
@@ -251,6 +253,7 @@ async fn a_failed_finish_rolls_back_the_session_and_releases_the_key() {
             SessionOrigin::Client,
             None,
             Some(input),
+            Default::default(),
             |_| Box::pin(async { Ok(()) }),
         )
         .await
@@ -295,6 +298,7 @@ async fn discarding_a_pending_creation_rolls_back_its_session_and_key() {
             SessionOrigin::Client,
             None,
             Some(input),
+            Default::default(),
             |_| Box::pin(async { Ok(()) }),
         )
         .await

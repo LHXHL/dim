@@ -346,7 +346,7 @@ impl Reader {
             }
             if !self.silent || cwd || matches!(update, Update::Notice(_)) {
                 let dest = if cwd { &self.root } else { &self.child };
-                let mut frame = Encoded::child(dest, update)?;
+                let mut frame = publisher.outbox.encode_child(dest, update)?;
                 if frame.size > LIMIT {
                     let update = &mut frame.notification.update;
                     let blocks = match update {
@@ -384,7 +384,9 @@ impl Reader {
                     if let Some(t) = &mut text {
                         t.truncated = true;
                     }
-                    frame = Encoded::child(dest, frame.notification.update)?;
+                    frame = publisher
+                        .outbox
+                        .encode_child(dest, frame.notification.update)?;
                     if frame.size > LIMIT {
                         self.stop(Some(MISSING));
                         continue;
@@ -772,7 +774,7 @@ impl Publisher {
                         MISSING,
                     )));
                 }
-                let mut marker = Encoded::child(
+                let mut marker = self.outbox.encode_child(
                     &reader.child,
                     Update::ReplayComplete(v2::ReplayComplete::new()),
                 )?;

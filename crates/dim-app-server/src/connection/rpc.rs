@@ -669,7 +669,7 @@ impl RpcService {
                 crate::connection::control::request_shutdown(&self.control, true);
                 return None;
             }
-            Call::Create(params) => connection.create(self, *params).await,
+            Call::Create(params) => Box::pin(connection.create(self, *params)).await,
             Call::ModelPreview(params) => self.preview_model(params, &connection.id).await,
             Call::AccountExpiration(params) => {
                 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1207,7 +1207,10 @@ impl RpcService {
                     &params.session_id,
                     params.branch_id.as_deref(),
                     params.at,
-                    params.append_system_prompt,
+                    (
+                        params.append_system_prompt,
+                        (params.additional_directories, connection.closed.clone()),
+                    ),
                     params.expected_config.as_ref(),
                     self.ctx
                         .get::<crate::provider::ProviderService>()

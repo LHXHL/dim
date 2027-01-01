@@ -1,25 +1,40 @@
+use crate::agents::external_agents::{EXTERNAL_DRIVER_BINDING_KEY, ExternalDriverBinding};
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     environment::{LOCAL_TARGET, SessionEnvironments},
     file_storage::FileStorage,
-    host_platform::{HostPlatform, is_protected_product_home_grant_write},
+    host_platform::{
+        HostPlatform, SensitiveDenylist, is_protected_product_home_grant_write,
+        protected_workspace_paths,
+    },
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     permission::session_grants::{
         BoundGrantTarget, GrantRemovalTargets, PersistSessionGrant, ReadSessionGrants,
         SessionGrantStore, SessionGrants, resolve_grant_path_with_home,
         resolve_grant_removal_targets, select_grant_removal_target,
     },
+    prompt::sources::{ENVIRONMENT, environments_update},
+    timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
+use dim_agent_runtime::{AgentBuilder, LineCall, Names, SessionScope};
 use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
+
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub fn install(builder: &mut AgentBuilder) {
     builder.require_feature(
@@ -29,14 +44,270 @@ pub fn install(builder: &mut AgentBuilder) {
     );
 }
 
+const READ_LIMIT: Duration = Duration::from_secs(2);
+
+type Directory = (PathBuf, PathBuf);
+
+#[derive(Clone)]
+struct DirectoryCheck {
+    deadline: Instant,
+    result: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct AdditionalDirectories {
+    pub(crate) roots: Mutex<Vec<Directory>>,
+    checking: Mutex<HashMap<Directory, DirectoryCheck>>,
+    replacements: tokio::sync::Mutex<()>,
+}
+
+impl AdditionalDirectories {
+    async fn check(
+        self: &Arc<Self>,
+        entry: &Directory,
+        protected: &Arc<SensitiveDenylist>,
+        files: &Arc<FileStorage>,
+        deadline: Instant,
+    ) -> bool {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let mut check = self
+            .checking
+            .lock()
+            .unwrap()
+            .entry(entry.clone())
+            .or_insert_with(|| {
+                let (tx, result) = watch::channel(false);
+                let owner = Arc::downgrade(self);
+                let entry = entry.clone();
+                let protected = protected.clone();
+                let files = files.clone();
+                tokio::spawn(async move {
+                    #[cfg(feature = "testing")]
+                    if let Some(gate) = testing::arrive(&format!("read:{}", entry.0.display())) {
+                        gate.pause().await;
+                    }
+                    let valid = StoreGrants::resolve(&entry.0, &protected, &files)
+                        .await
+                        .is_ok_and(|now| now == entry.1);
+                    if let Some(owner) = owner.upgrade() {
+                        owner.checking.lock().unwrap().remove(&entry);
+                    }
+                    let _ = tx.send(valid && Instant::now() < deadline);
+                });
+                DirectoryCheck { deadline, result }
+            })
+            .clone();
+        if Instant::now() >= check.deadline {
+            return false;
+        }
+        matches!(
+            timeout_at(check.deadline.min(deadline), check.result.changed()).await,
+            Ok(Ok(()))
+        ) && *check.result.borrow()
+    }
+}
+
+fn directory_check_failed(_: tokio::task::JoinError) -> RpcError {
+    RpcError::app(
+        -32000,
+        "directory_validation_failed",
+        "Directory check failed",
+    )
+}
+
+pub(crate) async fn validate_directories(
+    ctx: &Ctx,
+    external: bool,
+    cwd: PathBuf,
+    paths: Vec<PathBuf>,
+) -> Result<Vec<Directory>, RpcError> {
+    if external {
+        return Err(RpcError::invalid(
+            "External agent Sessions do not support additional directories",
+        ));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let platform = ctx.get::<HostPlatform>().ok_or_else(RpcError::reloading)?;
+        let files = ctx.get::<FileStorage>().ok_or_else(RpcError::reloading)?;
+        let protected = protected_workspace_paths(&platform).await;
+        let cwd = tokio::task::spawn_blocking(move || canonical_write_root_key(cwd))
+            .await
+            .map_err(directory_check_failed)?;
+        let mut seen = std::collections::HashSet::from([cwd]);
+        let mut next = Vec::new();
+        for path in paths {
+            #[cfg(feature = "testing")]
+            if let Some(gate) = path.to_str().and_then(testing::arrive) {
+                gate.pause().await;
+            }
+            let root = StoreGrants::resolve(&path, &protected, &files).await?;
+            if seen.insert(normalize_write_root_key(&root)) {
+                next.push((path, root));
+            }
+        }
+        next.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
+        Ok(next)
+    })
+    .await
+    .map_err(|_| {
+        RpcError::app(
+            -32000,
+            "directory_timeout",
+            "Additional directory did not respond. Try again.",
+        )
+    })?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReplaceDirectories {
+    #[serde(rename = "sessionId")]
+    _session_id: String,
+    directories: Vec<PathBuf>,
+}
+
 struct StoreGrants {
+    external: bool,
+    additional: Arc<AdditionalDirectories>,
+    tree: Option<Key<TimelineTree>>,
+    scope: Arc<SessionScope>,
+    platform: Option<Arc<HostPlatform>>,
     ctx: Ctx,
     environments: Option<Key<SessionEnvironments>>,
     store: Arc<SessionStore>,
     session_id: String,
     fallback_workspace: PathBuf,
 }
+impl StoreGrants {
+    fn local_cwd(&self) -> Option<PathBuf> {
+        let envs = self.ctx.get_at(self.environments.as_ref()?)?.get();
+        if !envs.snapshot().is_local_only() {
+            return None;
+        }
+        Some(PathBuf::from(&envs.envs.get(LOCAL_TARGET)?.cwd))
+    }
+
+    async fn policy(&self) -> Option<(SensitiveDenylist, Arc<FileStorage>)> {
+        let platform = self.platform.as_ref()?;
+        Some((protected_workspace_paths(platform).await, self.ctx.get()?))
+    }
+
+    async fn resolve(
+        path: &Path,
+        protected: &SensitiveDenylist,
+        files: &Arc<FileStorage>,
+    ) -> Result<PathBuf, RpcError> {
+        let invalid =
+            || RpcError::invalid("Expected an accessible, unprotected absolute directory");
+        if !path.is_absolute() || protected.overlaps(path) {
+            return Err(invalid());
+        }
+        let root = tokio::fs::canonicalize(path).await.map_err(|_| invalid())?;
+        if root.to_str().is_none()
+            || protected.overlaps(&root)
+            || !tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir())
+        {
+            return Err(invalid());
+        }
+        let files = files.clone();
+        let root = tokio::task::spawn_blocking(move || {
+            dim_agent_capabilities::file_storage::check_workspace_boundary(&files, &root)
+                .map(|()| root)
+        })
+        .await
+        .map_err(directory_check_failed)?
+        .map_err(|error| RpcError::invalid(error.to_string()))?;
+        #[cfg(windows)]
+        let root = PathBuf::from(
+            dim_agent_capabilities::host_platform::strip_windows_verbatim(root.to_str().unwrap()),
+        );
+        Ok(root)
+    }
+
+    async fn set(&self, request: ReplaceDirectories) -> Result<serde_json::Value, RpcError> {
+        #[cfg(feature = "testing")]
+        let gate = testing::arrive(&self.session_id);
+        let _replacement = self.additional.replacements.lock().await;
+        #[cfg(feature = "testing")]
+        if let Some(gate) = gate {
+            gate.pause().await;
+        }
+        let mut next = Vec::new();
+        if !request.directories.is_empty() {
+            let nonlocal =
+                || RpcError::invalid("Additional directories require a local-only Session");
+            let cwd = self.local_cwd().ok_or_else(nonlocal)?;
+            next = validate_directories(&self.ctx, self.external, cwd.clone(), request.directories)
+                .await?;
+            if self.local_cwd().as_ref() != Some(&cwd) {
+                return Err(nonlocal());
+            }
+        }
+        if !self.replace(next) {
+            return reply(crate::protocol::Empty {});
+        }
+        if let Some(tree) = self.tree.as_ref().and_then(|key| self.ctx.get_at(key)) {
+            let mut update = environments_update();
+            update.reload.retain(|target| target.source == ENVIRONMENT);
+            let params = serde_json::to_value(update).expect("prompt update serializes");
+            for line in tree.directory().lines {
+                let call = LineCall::new(line.info.id, "prompt", "configure", vec![params.clone()]);
+                if let Err(error) = self.scope.line_call(call).await {
+                    tracing::warn!(%error, "additional directories prompt refresh failed");
+                }
+            }
+        }
+        reply(crate::protocol::Empty {})
+    }
+
+    fn replace(&self, next: Vec<Directory>) -> bool {
+        let mut current = self.additional.roots.lock().unwrap();
+        let changed = current
+            .iter()
+            .map(|(_, root)| root)
+            .ne(next.iter().map(|(_, root)| root));
+        *current = next;
+        changed
+    }
+}
+
 impl ReadSessionGrants for StoreGrants {
+    fn additional_directories(&self) -> BoxFuture<'_, Vec<PathBuf>> {
+        Box::pin(async move {
+            let mut entries = self.additional.roots.lock().unwrap().clone();
+            if entries.is_empty() || self.local_cwd().is_none() {
+                return Vec::new();
+            }
+            let deadline = Instant::now() + READ_LIMIT;
+            let Ok(Some((protected, files))) = timeout_at(deadline, self.policy()).await else {
+                return Vec::new();
+            };
+            let protected = Arc::new(protected);
+            loop {
+                let checked = futures_util::future::join_all(
+                    entries
+                        .iter()
+                        .map(|entry| self.additional.check(entry, &protected, &files, deadline)),
+                )
+                .await;
+                let current = self.additional.roots.lock().unwrap();
+                let unchanged = *current == entries;
+                if !unchanged && !current.is_empty() && Instant::now() < deadline {
+                    entries.clone_from(&current);
+                    continue;
+                }
+                return entries
+                    .into_iter()
+                    .zip(checked)
+                    .filter(|(entry, valid)| *valid && (unchanged || current.contains(entry)))
+                    .map(|((_, root), _)| root)
+                    .collect();
+            }
+        })
+    }
+
     fn grants(
         &self,
         _: CancellationToken,
@@ -102,6 +373,8 @@ impl PersistSessionGrant for StoreGrantWriter {
 }
 
 struct SessionGrantsPlugin {
+    driver: Key<ExternalDriverBinding>,
+    tree: Option<Key<TimelineTree>>,
     host: Key<SessionGrants>,
     writer: Key<SessionGrantStore>,
     store: Key<SessionStore>,
@@ -113,6 +386,12 @@ struct SessionGrantsPlugin {
 impl SessionGrantsPlugin {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
+            driver: Key::named(EXTERNAL_DRIVER_BINDING_KEY)
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
+            tree: names
+                .registered::<TimelineTree>()
+                .then(|| names.key())
+                .transpose()?,
             host: names.key()?,
             writer: names.key()?,
             store: names.key()?,
@@ -155,15 +434,45 @@ impl DynPlugin for SessionGrantsPlugin {
             let files = ctx.get::<FileStorage>();
             let session_id = identity.session_id().clone();
             let cwd = PathBuf::from(&config.cwd);
+            let directory = ctx.root_ctx().get::<crate::agents::AgentDirectory>();
+            let reader = Arc::new(StoreGrants {
+                external: ctx.get_at(&self.driver).is_some(),
+                platform: platform.clone(),
+                additional: directory
+                    .map(|directory| directory.additional_directories(&session_id))
+                    .unwrap_or_default(),
+                scope: identity,
+                tree: self.tree.clone(),
+                ctx: ctx.clone(),
+                environments: self.environments.clone(),
+                store: store.clone(),
+                session_id: session_id.clone(),
+                fallback_workspace: cwd.clone(),
+            });
             ctx.provide_at(
                 self.host.clone(),
-                Arc::new(SessionGrants::new(Arc::new(StoreGrants {
-                    ctx: ctx.clone(),
-                    environments: self.environments.clone(),
-                    store: store.clone(),
-                    session_id: session_id.clone(),
-                    fallback_workspace: cwd.clone(),
-                }))),
+                Arc::new(SessionGrants::new(reader.clone())),
+            )?;
+            let cleanup = reader.clone();
+            ctx.effect(move || async move {
+                if cleanup.scope.phase() >= dim_agent_runtime::SessionPhase::Closing {
+                    cleanup.additional.roots.lock().unwrap().clear();
+                }
+                Ok(())
+            })?;
+            SessionMethods::register_handler(
+                &methods,
+                ctx,
+                "session.additional_directories",
+                vec![MethodDecl::new(
+                    "session.additional_directories.set",
+                    true,
+                    Interruption::Drain,
+                )],
+                Arc::new(move |call, _, _| {
+                    let reader = reader.clone();
+                    Box::pin(async move { reader.set(params(call.params)?).await })
+                }),
             )?;
             ctx.provide_at(
                 self.writer.clone(),

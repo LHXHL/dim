@@ -1215,6 +1215,7 @@ impl Connection {
         let (replayed, replay_complete) = watch::channel(false);
         let previous = {
             let mut attachments = self.attachments.lock().expect("attachments");
+            usage.attached();
             let previous = attachments.insert(
                 session_id.clone(),
                 Attachment {

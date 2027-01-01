@@ -72,7 +72,7 @@ fn path_eq(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     #[cfg(windows)]
     {
         path_key_starts_with(&normalize_path_key(path), &normalize_path_key(prefix))
@@ -201,12 +201,24 @@ pub(super) async fn resolve_sandbox_grants(
     resolved
 }
 
-pub(super) struct SensitiveDenylist {
+pub struct SensitiveDenylist {
     pub(super) dirs: Vec<PathBuf>,
     pub(super) files: Vec<PathBuf>,
 }
 
+pub async fn protected_workspace_paths(platform: &HostPlatform) -> SensitiveDenylist {
+    let homes = super::protected_product_homes(platform);
+    compact_sensitive_denylist(platform, &platform.env, None, &homes).await
+}
+
 impl SensitiveDenylist {
+    pub fn overlaps(&self, path: &Path) -> bool {
+        self.dirs
+            .iter()
+            .chain(&self.files)
+            .any(|other| path_starts_with(path, other) || path_starts_with(other, path))
+    }
+
     fn contains_dir(&self, dest: &Path, src: &Path) -> bool {
         self.dirs
             .iter()
@@ -270,16 +282,23 @@ fn env_absolute_path(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf
 pub(super) async fn compact_sensitive_denylist(
     platform: &HostPlatform,
     env: &[(OsString, OsString)],
-    workspaces: &[(PathBuf, PathBuf)],
+    workspaces: Option<&[(PathBuf, PathBuf)]>,
     product_homes: &[PathBuf],
 ) -> SensitiveDenylist {
-    let homes = collect_candidate_homes(platform, env);
+    let mut homes = collect_candidate_homes(platform, env);
+    if workspaces.is_none() && !homes.contains(&platform.home) {
+        homes.push(platform.home.clone());
+    }
     let mut candidate_dirs: Vec<PathBuf> = product_homes.to_vec();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if workspaces.is_none() {
+        candidate_dirs.extend(super::isolation::wsl_protected_paths());
+    }
     let mut candidate_files = Vec::new();
     let session_temp_roots = super::temp_scope::session_temp_root_paths();
     for root in &session_temp_roots {
         #[cfg(all(unix, not(target_os = "macos")))]
-        if root.starts_with(Path::new("/tmp")) {
+        if workspaces.is_some() && root.starts_with(Path::new("/tmp")) {
             continue;
         }
         candidate_dirs.push(root.clone());
@@ -310,6 +329,7 @@ pub(super) async fn compact_sensitive_denylist(
 
     let is_workspace_exact = |candidate: &Path| {
         workspaces
+            .unwrap_or_default()
             .iter()
             .any(|(dest, src)| path_eq(dest, candidate) || path_eq(src, candidate))
     };
@@ -576,7 +596,7 @@ mod tests {
         ];
 
         let denylist =
-            compact_sensitive_denylist(&platform, &env, &workspaces, &product_homes).await;
+            compact_sensitive_denylist(&platform, &env, Some(&workspaces), &product_homes).await;
 
         assert!(
             !denylist.dirs.iter().any(|dir| path_eq(dir, &ssh_dir)),
