@@ -106,7 +106,25 @@ async fn a_retry_after_a_failed_put_answers_repeated() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_queued_retry(fixture: &LoaderFixture) {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread,
+        "the retry must yield at the event lock before the test can observe its admission"
+    );
+    let activity = fixture
+        .host
+        .root()
+        .get::<dim_app_server::ProcessActivity>()
+        .unwrap();
+    wait_for(
+        "the retry waiting on the first publish's event lock",
+        || activity.holds() == 2,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_retry_while_the_first_append_is_paused_answers_repeated() {
     let files = Arc::new(CountingSessionFiles::default());
     let fixture = LoaderFixture::mount_with_session_files(Some(files.clone())).await;
@@ -128,9 +146,9 @@ async fn a_retry_while_the_first_append_is_paused_answers_repeated() {
 
     let retry = {
         let producer = fixture.producer.clone();
-        let request = request.clone();
         tokio::spawn(async move { producer.publish(request).await })
     };
+    wait_for_queued_retry(&fixture).await;
     gate.release();
     let receipt = retry.await.unwrap().unwrap();
     let delivery = &receipt["deliveries"][0];
@@ -262,7 +280,7 @@ async fn a_delivery_in_flight_updates_the_view_the_next_generation_reads() {
     assert_eq!(receipt["deliveries"], json!([]), "{receipt}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "current_thread")]
 async fn a_retry_reuses_the_files_of_a_partial_publish() {
     let files = Arc::new(CountingSessionFiles::default());
     let fixture = LoaderFixture::mount_with_session_files(Some(files.clone())).await;
@@ -284,6 +302,7 @@ async fn a_retry_reuses_the_files_of_a_partial_publish() {
         let producer = fixture.producer.clone();
         tokio::spawn(async move { producer.publish(request).await })
     };
+    wait_for_queued_retry(&fixture).await;
     gate.release();
     let first = first.await.unwrap().unwrap();
     assert_eq!(
