@@ -885,6 +885,17 @@ impl Projection {
         content
     }
 
+    pub(crate) fn history_event(&mut self, event: &Event) -> Vec<acp::SessionUpdate> {
+        let updates = self.event(event);
+        if let EventContent::ToolResult(data) = &event.content {
+            for result in &data.results {
+                self.calls
+                    .remove(&tool_id(&self.branch, &data.request_id, &result.call_id));
+            }
+        }
+        updates
+    }
+
     pub(crate) fn event(&mut self, event: &Event) -> Vec<acp::SessionUpdate> {
         let turn = match &event.content {
             EventContent::TurnStart(data) => Some(data.turn_id.clone()),

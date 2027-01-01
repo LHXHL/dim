@@ -78,7 +78,7 @@ export interface LodyClientCapabilitiesMeta {
   usage?: { version: 1 };
   subagentEvents?: { version: 1 };
   elicitation?: { version: 1 };
-  sessionHistory?: { version: 2 };
+  sessionHistory?: { version: 1 | 2 };
   promptSuggestions?: { version: 1 };
 }
 
@@ -96,7 +96,7 @@ export interface LodyAgentCapabilitiesMeta {
   };
   sessionTitle?: { version: 1 };
   promptSuggestions?: { version: 1 };
-  sessionHistory?: { version: 2 };
+  sessionHistory?: { version: 1 | 2 };
   forkAtTurn?: { version: 1 };
   rateLimits?: { version: 1; query: true };
 }

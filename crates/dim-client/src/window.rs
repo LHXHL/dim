@@ -53,10 +53,18 @@ pub fn ancestor_segments(
     (segments, reaches_root)
 }
 
-fn terminal_events(events: &[Event]) -> (HashSet<String>, HashSet<u64>) {
-    let mut completed = HashSet::new();
-    let mut compacted = HashSet::new();
-    for event in events {
+#[derive(Default)]
+pub struct InheritedEvents {
+    completed: HashSet<String>,
+    compacted: HashSet<u64>,
+}
+
+impl InheritedEvents {
+    pub fn observe(&mut self, event: &Event) {
+        let Self {
+            completed,
+            compacted,
+        } = self;
         match &event.content {
             EventContent::ExecEnded(data) => {
                 completed.insert(data.task_id.clone());
@@ -78,21 +86,29 @@ fn terminal_events(events: &[Event]) -> (HashSet<String>, HashSet<u64>) {
             _ => {}
         }
     }
-    (completed, compacted)
-}
 
-pub fn settle_inherited_events(events: Vec<Event>) -> Vec<Event> {
-    let (completed, compacted) = terminal_events(&events);
-    events
-        .into_iter()
-        .filter(|event| match &event.content {
+    pub fn includes(&self, event: &Event) -> bool {
+        let Self {
+            completed,
+            compacted,
+        } = self;
+        match &event.content {
             EventContent::ExecStarted(data) => completed.contains(&data.task_id),
             EventContent::CollaborationRequest(_) => completed.contains(&event.id),
             EventContent::CollaborationDelivered(data) => completed.contains(&data.op_event_id),
             EventContent::CompactionStart(_) => compacted.contains(&event.sequence),
             _ => true,
-        })
-        .collect()
+        }
+    }
+}
+
+pub fn settle_inherited_events(mut events: Vec<Event>) -> Vec<Event> {
+    let mut inherited = InheritedEvents::default();
+    for event in &events {
+        inherited.observe(event);
+    }
+    events.retain(|event| inherited.includes(event));
+    events
 }
 
 pub fn count_row_identities(events: &[Event]) -> usize {

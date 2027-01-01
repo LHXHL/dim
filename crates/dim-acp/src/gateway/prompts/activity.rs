@@ -473,7 +473,12 @@ fn stored_image(block: &ContentBlock) -> bool {
     matches!(block,ContentBlock::Image {source} if source.data.is_none() && source.url.is_none())
 }
 
-async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) -> Result<(), Error> {
+async fn load_images(
+    files: ReplayReader<'_>,
+    id: &str,
+    user: &mut UserInput,
+    replay: bool,
+) -> Result<(), Error> {
     for block in &mut user.content {
         if !stored_image(block) {
             continue;
@@ -482,13 +487,13 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
             unreachable!()
         };
         let data = match source.file_id.as_deref() {
-            Some(file) => image_data(rpc, id, file).await,
+            Some(file) => files.data(id, file).await,
             None => Err(Error::internal_error()),
         };
         match data {
-            Ok(data) => source.data = Some(data),
+            Ok(Some(data)) => source.data = Some(data),
             Err(e) if replay => return Err(e),
-            Err(_) => {
+            _ => {
                 *block = ContentBlock::Text {
                     text: UNAVAILABLE_IMAGE.into(),
                 }
@@ -510,18 +515,25 @@ pub(in crate::gateway) enum ImageRead {
 }
 
 impl ImageRead {
-    pub(in crate::gateway) async fn load(self, rpc: &Rpc, id: &str, input: String) -> Update {
+    pub(in crate::gateway) async fn load(
+        self,
+        files: ReplayReader<'_>,
+        id: &str,
+        input: String,
+    ) -> Result<Update, Error> {
         match self {
             Self::User(mut user) => {
-                let _ = load_images(rpc, id, &mut user, false).await;
-                Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
+                load_images(files, id, &mut user, files.static_read.is_some()).await?;
+                Ok(Update::UserMessage(
+                    v2::UserMessage::new(input).content(external(user)),
+                ))
             }
             Self::Tool {
                 call,
                 output,
                 deadline,
                 ..
-            } => tools::loaded_result(rpc, id, *call, output, deadline).await,
+            } => tools::loaded_result(files, id, *call, output, deadline).await,
         }
     }
 }
@@ -570,7 +582,7 @@ impl Session {
 
     pub(in crate::gateway) async fn hydrate_v2(
         &mut self,
-        rpc: &Rpc,
+        files: ReplayReader<'_>,
         id: &str,
         event: &Event,
     ) -> Result<(), Error> {
@@ -579,7 +591,7 @@ impl Session {
             .to_vec()
         {
             if let Some(user) = self.projection.inputs.get_mut(&input) {
-                load_images(rpc, id, user, true).await?;
+                load_images(files, id, user, true).await?;
             }
         }
         Ok(())

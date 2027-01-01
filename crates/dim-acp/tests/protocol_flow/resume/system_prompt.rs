@@ -486,7 +486,7 @@ async fn v1_attachment_disconnect_after_commit_ends_the_stream() {
     timeout_at(h.deadline, h.server).await.unwrap().unwrap();
 }
 
-async fn begin_creation(
+pub(super) async fn begin_creation(
     h: &mut Harness,
     c: &mut Controls,
     cwd: &std::path::Path,
