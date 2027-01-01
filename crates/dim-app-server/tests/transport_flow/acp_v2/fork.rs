@@ -472,6 +472,22 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
     assert_eq!(error["nativeAppError"], "invalid_params");
     replay.finish().await;
     v1.finish().await;
+    loop {
+        let frame = v2.read().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "usage_update" {
+            continue;
+        }
+        assert_eq!(frame["params"]["sessionId"], id.as_str(), "{frame}");
+        assert_eq!(update["sessionUpdate"], "notice", "{frame}");
+        assert_eq!(update["severity"], "warning", "{frame}");
+        assert_eq!(
+            update["title"],
+            "The conversation changed elsewhere. Reload this session from the start to continue."
+        );
+        break;
+    }
     v2.finish().await;
     f.finish().await;
 }
