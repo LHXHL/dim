@@ -3180,6 +3180,9 @@ impl Gateway {
         {
             return reply.respond_with_error(Error::invalid_params());
         }
+        if self.reading_history(&id) {
+            return reply.respond_with_error(busy());
+        }
         let changing_prompt = prompt.is_some();
         if let Some(close) = self.closing.get_mut(&id) {
             if close.method == "session.delete" {

@@ -285,6 +285,10 @@ impl Outbox {
 pub(crate) struct Stream(Arc<Mutex<PendingReply>>);
 
 impl Stream {
+    pub(crate) fn pending(&self) -> bool {
+        self.0.lock().unwrap().responder.is_some()
+    }
+
     pub(crate) fn publish(&self, send: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
         let pending = self.0.lock().unwrap();
         if pending.responder.is_none() {

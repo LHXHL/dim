@@ -855,6 +855,7 @@ struct Closing {
 pub(crate) struct Gateway {
     closing: HashMap<String, Closing>,
     resumes: HashMap<String, resume::Pending>,
+    history_reads: HashMap<String, crate::outbox::Stream>,
     rpc: Rpc,
     cx: ConnectionTo<Client>,
     protocol: ProtocolVersion,
@@ -1260,6 +1261,7 @@ impl Gateway {
             version,
             closing: HashMap::new(),
             resumes: HashMap::new(),
+            history_reads: HashMap::new(),
             initialized: false,
             provider_routes_used: false,
             pending_provider_routes: 0,
@@ -2258,6 +2260,9 @@ impl Gateway {
                     return reply.respond_with_error(error);
                 }
                 let id = session_id.to_string();
+                if self.reading_history(&id) {
+                    return reply.respond_with_error(busy());
+                }
                 if prompt.is_some() && self.is_child_session(&id) {
                     return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
                 }

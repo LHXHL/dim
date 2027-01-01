@@ -555,18 +555,7 @@ async fn tool_images_stream_in_result_order_before_the_batch_finishes() {
 
 async fn live_client(v2: bool) -> (Harness, Controls) {
     let (mut h, mut c) = client(v2).await;
-    if v2 {
-        h.reload(&mut c, "main", 8).await;
-    } else {
-        h.request(
-            2,
-            "session/load",
-            json!({"sessionId":"session","cwd":replay()["cwd"],"mcpServers":[]}),
-        )
-        .await;
-        c.attach("main").await;
-        assert!(h.reply(2).await["result"].is_object());
-    }
+    open_live(&mut h, &mut c, v2).await;
     (h, c)
 }
 
@@ -806,4 +795,181 @@ async fn large_history_updates_progress_while_live_updates_are_still_queued() {
     }
     assert_eq!(h.frame().await["result"], json!({}));
     h.finish().await;
+}
+
+async fn expect_busy(h: &mut Harness, c: &mut Controls, id: u64, method: &str, args: Value) {
+    h.request(id, method, args).await;
+    tokio::select! {
+        call = c.native.recv() => panic!("overlapping {method} reached the server: {call:?}"),
+        reply = h.frame() => {
+            assert_eq!(reply["id"], id, "{reply}");
+            assert_eq!(reply["error"]["code"], -32001, "{reply}");
+            assert_eq!(reply["error"]["data"]["code"], "session_busy", "{reply}");
+        }
+    }
+}
+
+fn open_args(v2: bool) -> Value {
+    if v2 {
+        replay()
+    } else {
+        json!({"sessionId":"session","cwd":replay()["cwd"],"mcpServers":[]})
+    }
+}
+
+async fn open_live(h: &mut Harness, c: &mut Controls, v2: bool) {
+    if v2 {
+        h.reload(c, "main", 8).await;
+    } else {
+        h.request(99, "session/load", open_args(false)).await;
+        c.attach("main").await;
+        assert!(h.reply(99).await["result"].is_object());
+    }
+}
+
+async fn receive_live(h: &mut Harness, c: &Controls, v2: bool, seq: u64) {
+    let text = format!("live-{seq}");
+    c.event("main", message(&text, seq));
+    c.event(
+        "main",
+        terminal(&text, seq + 1, if v2 { "applied" } else { "consumed" }),
+    );
+    let frame = h.frame().await;
+    assert_eq!(frame["params"]["sessionId"], "session");
+    let content = &frame["params"]["update"]["content"];
+    let block = if v2 { &content[0] } else { content };
+    assert_eq!(block["text"], text, "{frame}");
+}
+
+#[tokio::test]
+async fn admission_keeps_an_opening_or_live_session_subscribed() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = client(v2).await;
+        h.request(
+            2,
+            if v2 { "session/resume" } else { "session/load" },
+            open_args(v2),
+        )
+        .await;
+        c.answer("session.attach", json!({"sequence":8})).await;
+        c.directory("main").await;
+        let history = c.call("session.history").await;
+        expect_busy(&mut h, &mut c, 3, READ, json!({"sessionId":"session"})).await;
+        c.ok(&history, page(8, json!([])));
+        if v2 {
+            c.directory("main").await;
+        } else {
+            c.answer(
+                "session.turn.get",
+                json!({"branchId":"main","through":8,"turn":null}),
+            )
+            .await;
+        }
+        assert!(h.reply(2).await["result"].is_object());
+        receive_live(&mut h, &c, v2, 9).await;
+        expect_busy(&mut h, &mut c, 4, READ, json!({"sessionId":"session"})).await;
+        receive_live(&mut h, &c, v2, 11).await;
+        h.request(5, "session/close", json!({"sessionId":"session"}))
+            .await;
+        let close = c
+            .call(if v2 {
+                "session.branches"
+            } else {
+                "session.close"
+            })
+            .await;
+        expect_busy(&mut h, &mut c, 6, READ, json!({"sessionId":"session"})).await;
+        c.reject(&close, "storage_failed");
+        assert!(h.reply(5).await["error"].is_object());
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn admission_rejects_duplicate_reads_and_open_until_success() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = client(v2).await;
+        h.request(2, READ, json!({"sessionId":"session"})).await;
+        let pending = c.call(STATIC).await;
+        expect_busy(&mut h, &mut c, 3, READ, json!({"sessionId":"session"})).await;
+        expect_busy(&mut h, &mut c, 4, "session/resume", open_args(v2)).await;
+        if !v2 {
+            expect_busy(&mut h, &mut c, 5, "session/load", open_args(false)).await;
+        }
+        c.ok(
+            &pending,
+            first(
+                2,
+                json!([message("saved", 1), terminal("saved", 2, "consumed")]),
+            ),
+        );
+        let updates = complete(&mut h, 2).await;
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].to_string().contains("saved"));
+        open_live(&mut h, &mut c, v2).await;
+        receive_live(&mut h, &c, v2, 9).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn admission_is_released_by_error_cancellation_and_reconnect() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = client(v2).await;
+        for id in 2..=4 {
+            h.request(id, READ, json!({"sessionId":"session"})).await;
+            let pending = c.call(STATIC).await;
+            match id {
+                2 => c.reject(&pending, "storage_failed"),
+                3 => h.cancel_request(id).await,
+                _ => c.frames.send(json!(1)).unwrap(),
+            }
+            let reply = h.frame().await;
+            assert_eq!(reply["id"], id);
+            assert!(reply["error"].is_object());
+            if id == 3 {
+                assert_eq!(reply["error"]["code"], -32800);
+            }
+        }
+        assert_eq!(c.next_method().await, "reconnected");
+        loop {
+            h.request(5, READ, json!({"sessionId":"session"})).await;
+            tokio::select! {
+                call = c.call(STATIC) => {
+                    c.ok(&call, first(0, json!([])));
+                    assert!(complete(&mut h, 5).await.is_empty());
+                    break;
+                }
+                reply = h.frame() => assert_eq!(reply["error"]["data"]["code"], "daemon_unavailable", "{reply}"),
+            }
+        }
+        h.request(6, READ, json!({"sessionId":"session"})).await;
+        c.call(STATIC).await;
+        h.cancel_request(6).await;
+        assert_eq!(h.frame().await["error"]["code"], -32800);
+        open_live(&mut h, &mut c, v2).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn admission_is_local_to_the_connection_and_session() {
+    for v2 in [false, true] {
+        let (mut h, mut c) = client(v2).await;
+        let (mut other, mut native) = client(v2).await;
+        open_live(&mut other, &mut native, v2).await;
+        h.request(2, READ, json!({"sessionId":"session"})).await;
+        let pending = c.call(STATIC).await;
+        receive_live(&mut other, &native, v2, 9).await;
+        c.ok(&pending, first(0, json!([])));
+        assert!(complete(&mut h, 2).await.is_empty());
+        h.request(3, READ, json!({"sessionId":"archive"})).await;
+        let pending = c.call(STATIC).await;
+        open_live(&mut h, &mut c, v2).await;
+        receive_live(&mut h, &c, v2, 9).await;
+        c.ok(&pending, first(0, json!([])));
+        assert!(complete(&mut h, 3).await.is_empty());
+        h.finish().await;
+        other.finish().await;
+    }
 }

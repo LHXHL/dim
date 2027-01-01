@@ -115,7 +115,23 @@ impl Update {
 }
 
 impl Gateway {
-    pub(super) fn read_static_history(&self, id: String, reply: Responder) -> Result<(), Error> {
+    pub(super) fn reading_history(&self, id: &str) -> bool {
+        self.history_reads.get(id).is_some_and(Stream::pending)
+    }
+
+    pub(super) fn read_static_history(
+        &mut self,
+        id: String,
+        reply: Responder,
+    ) -> Result<(), Error> {
+        self.history_reads.retain(|_, stream| stream.pending());
+        if self.sessions.contains_key(&id)
+            || self.resumes.contains_key(&id)
+            || self.closing.contains_key(&id)
+            || self.history_reads.contains_key(&id)
+        {
+            return reply.respond_with_error(busy());
+        }
         let mut rpc = self.rpc.clone();
         if let Err(error) = rpc.pin_connection() {
             return reply.respond_with_error(error);
@@ -126,6 +142,7 @@ impl Gateway {
         let generation = rpc.generation();
         let missing = self.missing(id.clone());
         let stream = reply.stream();
+        self.history_reads.insert(id.clone(), stream.clone());
         let publisher = self.static_replay(stream.clone(), generation);
         let turn_ids = self.declarations.fork_at_turn;
         let compaction = self.compaction_updates;
