@@ -7,8 +7,9 @@ use v2::SessionUpdate as Update;
 pub(super) const UPDATE_OVERHEAD_BYTES: usize = 128;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(PartialEq)]
+#[derive(PartialEq,Default)]
 pub(super) enum ConfigDelivery {
+    #[default]
     Live,
     Held,
     Changed,
@@ -1645,6 +1646,22 @@ async fn prepare(
     }))
 }
 
+pub(super) fn replay_session(
+    branch: &str,
+    cwd: String,
+    config: Config,
+    turn_ids: bool,
+    compaction_updates: bool,
+) -> Session {
+    Session {
+        turn_ids,
+        projection: Projection::new(branch, cwd.clone(), compaction_updates),
+        cwd,
+        config,
+        ..Default::default()
+    }
+}
+
 struct Replay {
     publisher: Publisher,
     chain: Chain,
@@ -1708,35 +1725,7 @@ async fn snapshot(
 ) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
         v2,
-        turn_ids,
-        suggestion: suggestion::State::Idle,
-        goal: goal::State::default(),
-        grantable: false,
-        projection: Projection::new(branch, cwd.clone(), false),
-        cwd,
-        config,
-        agent_id: None,
-        prompt: None,
-        command: None,
-        configuring: false,
-        config_delivery: ConfigDelivery::Live,
-        images: Default::default(),
-        policy_revision: 0,
-        model_through: 0,
-        questions: Default::default(),
-        question_through: HashMap::new(),
-        usage_pending: None,
-        usage_again: false,
-        client_has_usage: false,
-        usage_scope: None,
-        title_revision: None,
-        subagents: Default::default(),
-        stopping: false,
-        removal: None,
-        pending_remove: None,
-        recovery: None,
-        chain: None,
-        before: None,
+        ..replay_session(branch, cwd, config, turn_ids, false)
     });
     let mut read = Read::new(id, branch);
     let replaying = replay.is_some();
@@ -3939,37 +3928,12 @@ impl Gateway {
                         return Err(error);
                     }
                     let mut session = Box::new(Session {
-                        v2: prompts::State::default(),
-                        turn_ids,
-                        suggestion: suggestion::State::Idle,
-                        goal: goal::State::default(),
                         grantable: attached.origin.as_deref().is_some_and(|o| o != "internal")
                             && attached.parent_session_id.is_none(),
-                        projection: Projection::new(&branch, cwd.clone(), false),
-                        cwd,
-                        config,
                         agent_id: attached.agent_id.clone(),
-                        prompt: None,
-                        command: None,
-                        configuring: false,
-                        config_delivery: ConfigDelivery::Live,
-                        images: Default::default(),
-                        policy_revision: 0,
                         model_through: cut,
-                        questions: Default::default(),
-                        question_through: HashMap::new(),
-                        usage_pending: None,
-                        usage_again: false,
-                        client_has_usage: false,
-                        usage_scope: None,
                         title_revision: Some(0),
-                        subagents: Default::default(),
-                        stopping: false,
-                        removal: None,
-                        pending_remove: None,
-                        recovery: None,
-                        chain: None,
-                        before: None,
+                        ..replay_session(&branch, cwd, config, turn_ids, false)
                     });
                     if branch == ROOT_BRANCH_ID {
                         session.projection.through = created.sequence.unwrap_or(attached.sequence);

@@ -771,6 +771,7 @@ enum Removal {
     Closed,
 }
 
+#[derive(Default)]
 struct Session {
     v2: prompts::State,
     turn_ids: bool,
@@ -3644,31 +3645,10 @@ impl Gateway {
                             self.outbox.suggestion(&self.cx, &id, &turn, None)?;
                         }
                         let mut session = Session {
-                            v2: prompts::State::default(),
-                            turn_ids: self.declarations.fork_at_turn,
-                            suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
-                            cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,
-                            projection: Projection::new(
-                                branch.clone(),
-                                loading.cwd,
-                                self.compaction_updates,
-                            ),
-                            prompt: None,
-                            command: None,
-                            config: prepared.config,
                             agent_id: prepared.agent_id,
-                            configuring: false,
-                            config_delivery: resume::ConfigDelivery::Live,
-                            images: Default::default(),
-                            policy_revision: 0,
                             model_through: prepared.model_through,
-                            questions: dim_client::question::Pending::default(),
-                            question_through: HashMap::new(),
-                            usage_pending: None,
-                            usage_again: false,
-                            client_has_usage: false,
                             usage_scope: self.declarations.usage.then(|| {
                                 loading
                                     .previous
@@ -3680,18 +3660,19 @@ impl Gateway {
                                         )
                                     })
                             }),
-                            title_revision: None,
-                            stopping: false,
-                            removal: None,
-                            pending_remove: None,
-                            recovery: None,
-                            chain: None,
                             before,
                             subagents: loading
                                 .previous
                                 .as_mut()
                                 .map(|previous| std::mem::take(&mut previous.subagents))
                                 .unwrap_or_default(),
+                            ..resume::replay_session(
+                                &branch,
+                                loading.cwd,
+                                prepared.config,
+                                self.declarations.fork_at_turn,
+                                self.compaction_updates,
+                            )
                         };
                         session.v2.activity.config_through = prepared.through;
                         if let Some(scope) = &mut session.usage_scope {
