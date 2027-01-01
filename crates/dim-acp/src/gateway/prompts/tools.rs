@@ -195,6 +195,8 @@ fn text(value: impl Into<String>) -> v2::ToolCallContent {
     Block::Text(v2::TextContent::new(value)).into()
 }
 
+pub(in crate::gateway) const IMAGE_READ_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 const IMAGE_BUDGET: usize = crate::FRAME_LIMIT / 2;
 const OVERSIZED_IMAGE: &str = "[Image omitted: the result exceeds the output frame limit.]";
 
@@ -349,33 +351,46 @@ fn render(result: &ToolContent, diff: Option<v2::ToolCallContent>, missing: &str
 
 impl ImageRead {
     pub(in crate::gateway) fn interrupted(self) -> Option<Update> {
-        let Self::Tool(call, output) = self else {
+        let Self::Tool { call, output, .. } = self else {
             return None;
         };
         Some(Update::ToolCallUpdate((*call).content(output.content)))
     }
 }
 
-pub(super) async fn loaded_result(rpc: &Rpc, id: &str, call: Call, result: Output) -> Update {
+pub(super) async fn loaded_result(
+    rpc: &Rpc,
+    id: &str,
+    call: Call,
+    result: Output,
+    deadline: tokio::time::Instant,
+) -> Update {
     let Output {
         content: mut output,
         files,
         mut available,
     } = result;
+    let mut fallback = output.clone();
     for &(index, ..) in &files {
-        output[index] = text(OVERSIZED_IMAGE);
+        fallback[index] = text(OVERSIZED_IMAGE);
     }
-    let fallback = Update::ToolCallUpdate(call.clone().content(output.clone()));
+    let fallback = Update::ToolCallUpdate(call.clone().content(fallback));
     let overhead = serde_json::to_vec(&v2::UpdateSessionNotification::new(id, fallback))
         .expect("tool update is JSON")
         .len()
         + resume::UPDATE_OVERHEAD_BYTES;
     available = available.min(crate::FRAME_LIMIT.saturating_sub(overhead));
     for (index, file, media) in files {
-        output[index] = match image_data(rpc, id, &file).await {
-            Ok(data) => image(v2::ImageContent::new(data, media), &mut available),
-            Err(_) => text(UNAVAILABLE_IMAGE),
-        };
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, image_data(rpc, id, &file)).await {
+            Ok(Ok(data)) => {
+                output[index] = image(v2::ImageContent::new(data, media), &mut available)
+            }
+            Ok(Err(_)) => (),
+            Err(_) => break,
+        }
     }
     Update::ToolCallUpdate(call.content(output))
 }
@@ -961,7 +976,16 @@ impl Tools {
                     r.call.apply_update(patch.clone());
                     let call = if self.replay { r.call.clone() } else { patch };
                     r.call = r.call.clone().content(output.content.clone());
-                    images.push((key, ImageRead::Tool(Box::new(call), output)));
+                    images.push((
+                        key,
+                        ImageRead::Tool {
+                            call: Box::new(call),
+                            output,
+                            deadline: tokio::time::Instant::now() + IMAGE_READ_LIMIT,
+                            foreground: (view == View::Current && r.task.is_none())
+                                .then(|| turn.to_owned()),
+                        },
+                    ));
                     return;
                 }
                 patch = patch.content(output.content);

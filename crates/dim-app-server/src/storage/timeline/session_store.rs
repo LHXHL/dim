@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::fork_chain::ForkPoint;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TurnWindow {
@@ -1098,6 +1099,17 @@ impl SessionStore {
         at: u64,
         config: &str,
     ) -> Result<()> {
+        self.copy_fork(source, fork, ForkPoint::Root(at), config, false)
+            .await
+    }
+    pub(crate) async fn copy_fork(
+        &self,
+        source: &str,
+        fork: &str,
+        point: ForkPoint<'_>,
+        config: &str,
+        defer_owner: bool,
+    ) -> Result<()> {
         dim_agent_runtime::check_session_id(source)?;
         dim_agent_runtime::check_session_id(fork)?;
         dim_agent_runtime::check_new_session_id(fork)?;
@@ -1106,8 +1118,40 @@ impl SessionStore {
             self.reject_deletion(&cwd, &ownership).await?;
         }
         match &self.backend {
-            SessionBackend::Sqlite(t) => t.fork_session(source, fork, at, config).await,
-            SessionBackend::Postgres(t) => t.db.fork_session(source, fork, at, config).await,
+            SessionBackend::Sqlite(t) => match point {
+                ForkPoint::Root(at) => t.copy_root(source, fork, at, config, defer_owner).await,
+                ForkPoint::Branch(segments, facts) => {
+                    t.fork_branch_session(source, fork, segments, facts, config, defer_owner)
+                        .await
+                }
+            },
+            SessionBackend::Postgres(t) => {
+                t.db.fork_session(source, fork, point, config, defer_owner)
+                    .await
+            }
+        }
+    }
+    pub(crate) async fn publish_fork(&self, id: &str, agent: &str, version: u32) -> Result<()> {
+        const SQL: &str =
+            "INSERT INTO session_owners(session_id, agent_id, protocol_version) VALUES ($1,$2,$3)";
+        match &self.backend {
+            SessionBackend::Sqlite(t) => {
+                let (id, agent) = (id.to_owned(), agent.to_owned());
+                t.db.run(move |db| {
+                    db.execute(SQL, params![id, agent, version])
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await
+            }
+            SessionBackend::Postgres(t) => {
+                t.db.client()
+                    .await?
+                    .execute(SQL, &[&id, &agent, &(version as i32)])
+                    .await
+                    .map_err(crate::storage::postgres::db_error)?;
+                Ok(())
+            }
         }
     }
     pub async fn session_config_text(&self, session_id: &str) -> Result<Option<String>> {

@@ -3477,3 +3477,6 @@ async fn branch_creation_inside_another_batch_keeps_the_existing_refusal() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[path = "static_history.rs"]
+mod static_history;

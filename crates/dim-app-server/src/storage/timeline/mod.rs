@@ -1846,30 +1846,3 @@ pub(super) fn validate_directory(
     }
     Ok(branches.into_values().collect())
 }
-
-pub(crate) async fn fork_branch_session(
-    store: &SessionStore,
-    source: &str,
-    fork: &str,
-    segments: &[(String, u64)],
-    facts: &super::fork_chain::ForkFacts,
-    config: &str,
-) -> Result<()> {
-    dim_agent_runtime::check_session_id(source)?;
-    dim_agent_runtime::check_session_id(fork)?;
-    dim_agent_runtime::check_new_session_id(fork)?;
-    let ownership = store.ownership.lock().await;
-    if let Some(cwd) = config_cwd(config) {
-        store.reject_deletion(&cwd, &ownership).await?;
-    }
-    match &store.backend {
-        SessionBackend::Sqlite(t) => {
-            t.fork_branch_session(source, fork, segments, facts, config)
-                .await
-        }
-        SessionBackend::Postgres(t) => {
-            t.db.fork_branch_session(source, fork, segments, facts, config)
-                .await
-        }
-    }
-}

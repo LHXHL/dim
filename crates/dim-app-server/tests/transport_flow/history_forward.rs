@@ -90,6 +90,11 @@ async fn a_forward_first_batch_above_the_frame_fails_history_too_large() {
     )
     .await;
 
+    let first = client
+        .rpc("session.history.static", json!({"sessionId":id,"limit":1}))
+        .await;
+    assert_ok(&first);
+    let through = &first["result"]["through"];
     let mut after = 0;
     loop {
         let page = client
@@ -103,6 +108,11 @@ async fn a_forward_first_batch_above_the_frame_fails_history_too_large() {
                 page["error"]["data"]["appError"], "history_too_large",
                 "{page}"
             );
+            let params = json!({
+                "sessionId":id, "branchId":"main", "after":after, "through":through, "limit":4096
+            });
+            let stored = client.rpc("session.history.static", params).await;
+            assert_eq!(stored["error"]["data"]["appError"], "history_too_large");
             break;
         }
         assert_ok(&page);

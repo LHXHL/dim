@@ -2,10 +2,14 @@ use super::*;
 
 #[path = "resume/display.rs"]
 mod display;
+#[path = "resume/output_order.rs"]
+mod output_order;
 #[path = "resume/questions.rs"]
 mod questions;
 #[path = "resume/subagents.rs"]
 mod subagents;
+#[path = "resume/system_prompt.rs"]
+mod system_prompt;
 
 fn replay() -> Value {
     json!({"sessionId":"session","cwd":"/tmp","replayFrom":{"type":"start"}})
@@ -9648,3 +9652,6 @@ async fn failed_replay_keeps_the_compaction_error_for_a_cancelled_retry() {
     assert_eq!(h.frame().await["id"], 5);
     h.finish().await;
 }
+
+#[path = "resume/steering.rs"]
+mod steering;

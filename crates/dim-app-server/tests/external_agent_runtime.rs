@@ -6096,12 +6096,13 @@ fn enable_project_skill(home: &std::path::Path, name: &str) {
 }
 
 async fn start_instruction_server(home: &std::path::Path) -> RunningServer {
-    start_instruction_server_with(home, None).await
+    start_instruction_server_with(home, None, None).await
 }
 
 async fn start_instruction_server_with(
     home: &std::path::Path,
     probe: Option<HookProbe>,
+    session_postgres_url_file: Option<std::path::PathBuf>,
 ) -> RunningServer {
     let native = home.join("native");
     let user = home.join("user");
@@ -6140,6 +6141,7 @@ async fn start_instruction_server_with(
         ));
     }
     let mut config = ServerConfig {
+        session_postgres_url_file,
         product_home: Some(home.to_path_buf()),
         platform_home: Some(user),
         target_home: Some(native.clone()),
@@ -7015,7 +7017,7 @@ async fn external_agent_first_selection_drops_a_promotion_expansion_after_a_hook
     }
 
     let probe = HookProbe::new();
-    let server = start_instruction_server_with(&root, Some(probe.clone())).await;
+    let server = start_instruction_server_with(&root, Some(probe.clone()), None).await;
     let turn_started = Arc::new(Notify::new());
     let release_turn = Arc::new(Notify::new());
     let state = MockDriverState::new(

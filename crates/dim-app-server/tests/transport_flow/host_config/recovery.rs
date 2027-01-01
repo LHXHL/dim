@@ -848,3 +848,304 @@ async fn review2_zero_cut_child_without_an_update_keeps_its_creation_boundary() 
     server.join().await.unwrap();
     assert!(system.contains("OLD_HOST"), "{system}");
 }
+
+async fn fork_instructions(postgres: Option<PathBuf>) {
+    let home = private_temp_dir("dh-");
+    let home = home.path();
+    let (server, mut client, _) = product(home, postgres.clone()).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.fork.appendSystemPrompt"))
+    );
+    let source = create_host_with(&mut client, home, &["branch"]).await;
+    deletion::turn(&mut client, &source, "first").await;
+    let session = server.agent().unwrap().get_session(&source).unwrap();
+    let at = session.sequence("main").unwrap();
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId":source,"parentBranchId":"main","at":at,"prompt":"alternative"
+            }),
+        )
+        .await;
+    assert_ok(&opened);
+    let branch = opened["result"]["branch"]["branchId"].as_str().unwrap();
+    let line = json!({"sessionId":source,"branchId":branch});
+    let idle = client.rpc("session.idle", line.clone()).await;
+    assert_ok(&idle);
+    assert_ok(&client.rpc("session.branch_set_default", line).await);
+    let update = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":source,"expectedVersion":0,"appendSystemPrompt":"LATER_HOST"
+            }),
+        )
+        .await;
+    assert_ok(&update);
+    let mut expected = vec![(source.clone(), update["result"].clone())];
+    for cut in [
+        json!({"sessionId":source,"at":0}),
+        json!({"sessionId":source,"at":at}),
+        json!({"sessionId":source,"branchId":branch,"at":idle["result"]["sequence"]}),
+    ] {
+        for prompt in [None, Some("OLD_HOST"), Some("COPY_HOST")] {
+            let mut params = cut.clone();
+            if let Some(text) = prompt {
+                params["appendSystemPrompt"] = json!(text);
+            }
+            let forked = client.rpc("session.fork", params).await;
+            assert_ok(&forked);
+            let id = forked["result"]["sessionId"].as_str().unwrap();
+            let read = client.rpc(GET, json!({"sessionId":id})).await;
+            assert_ok(&read);
+            let config = &read["result"];
+            assert_eq!(config["appendSystemPrompt"], prompt.unwrap_or("OLD_HOST"));
+            assert_eq!(config["tools"], json!(["branch"]));
+            let fork = server.agent().unwrap().get_session(id).unwrap();
+            let events = chain_events(&fork, "main", ..).await.unwrap();
+            let writes = events
+                .iter()
+                .filter(|e| e.kind.key() == "host-config/updated")
+                .count();
+            assert_eq!(writes, usize::from(prompt == Some("COPY_HOST")));
+            assert_eq!(config["version"] == 0, writes == 0);
+            expected.push((id.to_owned(), config.clone()));
+        }
+    }
+    let read = client.rpc(GET, json!({"sessionId":source})).await;
+    assert_eq!(read["result"], update["result"]);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, mut client, _) = product(home, postgres).await;
+    for (id, config) in expected {
+        let read = client.rpc(GET, json!({"sessionId":id})).await;
+        assert_eq!(read["result"], config, "{read}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_fork_instructions_follow_the_selected_cut_after_restart() {
+    fork_instructions(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_fork_instructions_follow_the_selected_cut_after_restart() {
+    fork_instructions(Some(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+            .unwrap()
+            .into(),
+    ))
+    .await;
+}
+
+async fn failed_fork_instructions(postgres: Option<PathBuf>) {
+    let home = private_temp_dir("dh-");
+    let home = home.path();
+    let (server, mut client, _) = product(home, postgres.clone()).await;
+    let source = create_host(&mut client, home).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.join("work"),"systemPrompt":"BASE_HOST","appendSystemPrompt":"OLD_HOST",
+                "launchId":uuid::Uuid::new_v4().to_string()
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let legacy = created["result"]["sessionId"].as_str().unwrap();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    old_creation(
+        home,
+        postgres.as_deref(),
+        legacy,
+        Some("BASE_HOST"),
+        Some("OLD_HOST"),
+        false,
+    )
+    .await;
+    let (server, mut client, _) = product(home, postgres.clone()).await;
+    let mut observer = Client::new_version(&server, false, 3).await;
+    assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+    let pg = if let Some(path) = &postgres {
+        let url = std::fs::read_to_string(path).unwrap();
+        let (db, conn) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        Some(db)
+    } else {
+        None
+    };
+    let count = async || -> i64 {
+        let sql = "SELECT COUNT(*) FROM agent_sessions";
+        match &pg {
+            Some(db) => db.query_one(sql, &[]).await.unwrap().get(0),
+            None => rusqlite::Connection::open(home.join("native/dimcode.sqlite"))
+                .unwrap()
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap(),
+        }
+    };
+    let initial = count().await;
+    for id in [legacy, source.as_str()] {
+        let read = client.rpc(GET, json!({"sessionId":id})).await;
+        assert_eq!(read["result"]["appendSystemPrompt"], "OLD_HOST", "{read}");
+        if id == source {
+            if let Some(db) = &pg {
+                db.batch_execute(
+                    "CREATE FUNCTION reject_update() RETURNS trigger AS $$
+                    BEGIN RAISE EXCEPTION 'write failed'; END; $$ LANGUAGE plpgsql;
+                    CREATE TRIGGER reject_update BEFORE INSERT ON timeline_events
+                    FOR EACH ROW WHEN (NEW.kind='host-config/updated')
+                    EXECUTE FUNCTION reject_update();",
+                )
+                .await
+                .unwrap();
+            } else {
+                rusqlite::Connection::open(home.join("native/dimcode.sqlite"))
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE TRIGGER reject_update BEFORE INSERT ON timeline_events
+                    WHEN NEW.kind='host-config/updated' BEGIN SELECT RAISE(ABORT,'failed'); END;",
+                    )
+                    .unwrap();
+            }
+        }
+        for text in [Value::Null, json!(123), json!("COPY_HOST")] {
+            let reply = client
+                .rpc(
+                    "session.fork",
+                    json!({
+                        "sessionId":id,"at":0,"appendSystemPrompt":text
+                    }),
+                )
+                .await;
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+            assert_eq!(count().await, initial);
+            let listed = observer
+                .rpc("session.summaries", json!({"includeClosed":true}))
+                .await;
+            assert_eq!(listed["result"].as_array().unwrap().len() as i64, initial);
+            assert!(observer.notices.is_empty(), "{:?}", observer.notices);
+            assert_eq!(
+                client.rpc(GET, json!({"sessionId":id})).await["result"],
+                read["result"]
+            );
+        }
+    }
+    if let Some(db) = &pg {
+        db.batch_execute(
+            "CREATE TRIGGER reject_cleanup BEFORE DELETE ON agent_sessions
+             FOR EACH ROW EXECUTE FUNCTION reject_update();",
+        )
+        .await
+        .unwrap();
+    } else {
+        rusqlite::Connection::open(home.join("native/dimcode.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_cleanup BEFORE DELETE ON agent_sessions
+                 BEGIN SELECT RAISE(ABORT,'cleanup failed'); END;",
+            )
+            .unwrap();
+    }
+    let reply = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":source,"at":0,"appendSystemPrompt":"COPY_HOST"}),
+        )
+        .await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    assert_eq!(count().await, initial + 1);
+    let sql = "SELECT session_id FROM agent_sessions WHERE session_id NOT IN ($1,$2)";
+    let copy: String = match &pg {
+        Some(db) => db.query_one(sql, &[&source, &legacy]).await.unwrap().get(0),
+        None => rusqlite::Connection::open(home.join("native/dimcode.sqlite"))
+            .unwrap()
+            .query_row(sql, [&source, legacy], |row| row.get(0))
+            .unwrap(),
+    };
+    async fn visibility(client: &mut Client, id: &str) -> (usize, usize, u64) {
+        let summaries = client
+            .rpc("session.summaries", json!({"includeClosed":true}))
+            .await;
+        let catalog = client
+            .rpc("session.catalog", json!({"limit":10,"includeClosed":true}))
+            .await;
+        let workspaces = client.rpc("session.workspace.summaries", json!({})).await;
+        let export = client.rpc("session.export", json!({"sessionId":id})).await;
+        assert_eq!(
+            export["error"]["data"]["appError"], "session_closed",
+            "{export}"
+        );
+        let attach = client.rpc("session.attach", json!({"sessionId":id})).await;
+        let read = client.rpc(GET, json!({"sessionId":id})).await;
+        assert!(attach.get("error").is_some(), "{attach}");
+        assert!(read.get("error").is_some(), "{read}");
+        (
+            summaries["result"].as_array().unwrap().len(),
+            catalog["result"]["sessions"].as_array().unwrap().len(),
+            workspaces["result"]["workspaces"][0]["sessionCount"]
+                .as_u64()
+                .unwrap(),
+        )
+    }
+    if let Some(db) = &pg {
+        db.batch_execute(
+            "DROP TRIGGER reject_cleanup ON agent_sessions;
+             DROP TRIGGER reject_update ON timeline_events;
+             DROP FUNCTION reject_update();",
+        )
+        .await
+        .unwrap();
+    } else {
+        rusqlite::Connection::open(home.join("native/dimcode.sqlite"))
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_cleanup; DROP TRIGGER reject_update;")
+            .unwrap();
+    }
+    let before = visibility(&mut observer, &copy).await;
+    drop((client, observer));
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, mut client, _) = product(home, postgres).await;
+    let after = visibility(&mut client, &copy).await;
+    assert!(server.agent().unwrap().get_session(&source).is_none());
+    let exported = client
+        .rpc("session.export", json!({"sessionId":source}))
+        .await;
+    assert_ok(&exported);
+    assert_eq!(exported["result"]["archive"]["sourceSessionId"], source);
+    assert!(server.agent().unwrap().get_session(&source).is_none());
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!([before, after], [(2, 2, 2); 2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_failed_fork_instructions_never_publish_a_copy() {
+    failed_fork_instructions(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_failed_fork_instructions_never_publish_a_copy() {
+    failed_fork_instructions(Some(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+            .unwrap()
+            .into(),
+    ))
+    .await;
+}

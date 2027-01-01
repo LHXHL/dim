@@ -3,12 +3,13 @@ mod fork;
 mod history_tools;
 mod prompts;
 mod resume;
+mod system_prompt;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
 use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
     goal::{self, Cancel, CancelScope},
     lody::{ActionName, GoalControl},
-    projection::Projection,
+    projection::{Projection, StreamedText},
     rpc::{self, Native, Rpc},
 };
 use agent_client_protocol::{
@@ -84,6 +85,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
         u64,
@@ -91,6 +93,7 @@ pub(crate) enum Work {
         tokio::sync::oneshot::Sender<()>,
     ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
+    CheckPrompt(String, u64, tokio::sync::oneshot::Sender<Result<(), Error>>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
     MemberApprovalDetail(Box<MemberApprovalReady>),
@@ -116,6 +119,10 @@ pub(crate) enum Work {
         result: Result<Vec<crate::auth::Method>, Error>,
     },
     Authenticated {
+        reply: Responder,
+        provider: String,
+    },
+    LoggedOut {
         reply: Responder,
         providers: Vec<String>,
         result: Result<Value, Error>,
@@ -228,6 +235,8 @@ pub(crate) struct Submitted {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionInfo {
+    agent_id: Option<String>,
+    parent_session_id: Option<String>,
     session_id: String,
     cwd: String,
     title: Option<String>,
@@ -305,6 +314,17 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    fn continues(&self, previous: &Session) -> bool {
+        previous.projection.branch == self.branch
+            && previous
+                .chain
+                .as_ref()
+                .is_some_and(|loaded| loaded.0.chain == self.chain)
+            && self
+                .child_low
+                .is_none_or(|low| low <= previous.projection.through + 1)
+    }
+
     fn cursor_through(&self) -> u64 {
         self.chain.offset(self.chain.current()) + self.through
     }
@@ -315,16 +335,7 @@ fn delivered(previous: Option<&Session>, prepared: &Prepared, replay: bool) -> O
         return prepared.before;
     }
     let current = prepared.chain.current();
-    if let Some(previous) = previous.filter(|previous| {
-        previous.projection.branch == prepared.branch
-            && previous
-                .chain
-                .as_ref()
-                .is_some_and(|loaded| loaded.0.chain == prepared.chain)
-    }) && prepared
-        .child_low
-        .is_none_or(|low| low <= previous.projection.through + 1)
-    {
+    if let Some(previous) = previous.filter(|previous| prepared.continues(previous)) {
         return previous.before;
     }
     prepared.chain.encode(current, prepared.child_low)
@@ -504,6 +515,7 @@ struct HistoryCapabilities {
 }
 
 struct Loading {
+    system_prompt: Option<String>,
     preparation: u64,
     mcp_added: bool,
     cwd: String,
@@ -817,7 +829,7 @@ impl Session {
 }
 
 enum Slot {
-    Loading(Loading),
+    Loading(Box<Loading>),
     Ready(Box<Session>),
 }
 
@@ -832,7 +844,7 @@ struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
     stage: CloseStage,
-    queued: Option<(v2::ResumeSessionRequest, Responder, tokio::time::Instant)>,
+    queued: Option<(resume::Request, Responder, tokio::time::Instant)>,
     stop: tokio_util::sync::DropGuard,
 }
 
@@ -1037,6 +1049,8 @@ impl Gateway {
                 .image(v2::PromptImageCapabilities::new())
                 .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
         );
+        session.system_prompt =
+            system_prompt::supported(rpc).then(v2::SessionSystemPromptCapabilities::new);
         session.options = self
             .options_supported()
             .then(v2::SessionOptionsCapabilities::new);
@@ -1091,6 +1105,10 @@ impl Gateway {
             )
             .session_capabilities(
                 acp::SessionCapabilities::new()
+                    .system_prompt(
+                        system_prompt::supported(&self.rpc)
+                            .then(acp::SessionSystemPromptCapabilities::new),
+                    )
                     .resume(acp::SessionResumeCapabilities::default())
                     .list(acp::SessionListCapabilities::default())
                     .close(acp::SessionCloseCapabilities::default())
@@ -1534,7 +1552,7 @@ impl Gateway {
         cwd: String,
         waiter: Waiter,
         mcp_added: bool,
-        expected_config: Option<SessionConfigExpectation>,
+        (expected_config, system_prompt): (Option<SessionConfigExpectation>, Option<String>),
         route_admission: Option<OwnedRwLockReadGuard<()>>,
     ) {
         self.next_preparation += 1;
@@ -1546,7 +1564,8 @@ impl Gateway {
         };
         self.prepare_history(
             id,
-            Loading {
+            Box::new(Loading {
+                system_prompt,
                 preparation,
                 mcp_added,
                 cwd,
@@ -1555,7 +1574,7 @@ impl Gateway {
                 buffered: Vec::new(),
                 live: prompts::Live::default(),
                 previous,
-            },
+            }),
             route_admission,
         );
     }
@@ -1563,7 +1582,7 @@ impl Gateway {
     fn prepare_history(
         &mut self,
         id: String,
-        loading: Loading,
+        loading: Box<Loading>,
         route_admission: Option<OwnedRwLockReadGuard<()>>,
     ) {
         let rpc = self.rpc.clone();
@@ -1580,6 +1599,7 @@ impl Gateway {
             .map(|s| Opening::Resume(s.projection.branch.clone(), s.projection.through))
             .unwrap_or(Opening::Load);
         let mcp = self.mcp.clone();
+        let prompt = loading.system_prompt.clone();
         self.sessions.insert(id.clone(), Slot::Loading(loading));
         let reads = self.live_reads(preparation);
         self.spawn_generation(reads.generation, async move {
@@ -1592,6 +1612,9 @@ impl Gateway {
                     route_admission,
                 )
                 .await?;
+                let change =
+                    system_prompt::Change::prepare(&rpc, &id, &attached, prompt, reads.generation)
+                        .await?;
                 let prepared = read_history(
                     &rpc,
                     &id,
@@ -1603,6 +1626,9 @@ impl Gateway {
                 )
                 .await?;
                 mcp.ensure(&id).await?;
+                if let Some(change) = change {
+                    change.apply(&rpc, Some(&reads)).await?;
+                }
                 Ok(prepared)
             }
             .await;
@@ -1636,7 +1662,7 @@ impl Gateway {
             };
         }
         if request.method == "initialize" {
-            let terminal = if v2 {
+            let (terminal, url) = if v2 {
                 let init = read!(v2::InitializeRequest);
                 self.declarations =
                     crate::lody::Declarations::read_v2(init.capabilities.meta.as_ref());
@@ -1644,13 +1670,14 @@ impl Gateway {
                 if !missing.is_empty() {
                     return reply.respond_with_error(rpc::missing_features(&missing));
                 }
-                self.form = init
-                    .capabilities
-                    .elicitation
-                    .is_some_and(|support| support.form.is_some());
-                init.capabilities
-                    .auth
-                    .is_some_and(|auth| auth.terminal.is_some())
+                let elicitation = init.capabilities.elicitation.as_ref();
+                self.form = elicitation.is_some_and(|support| support.form.is_some());
+                (
+                    init.capabilities
+                        .auth
+                        .is_some_and(|auth| auth.terminal.is_some()),
+                    elicitation.is_some_and(|support| support.supports_url()),
+                )
             } else {
                 if self.initialized || self.initializing {
                     return reply.respond_with_error(Error::invalid_request());
@@ -1685,7 +1712,14 @@ impl Gateway {
                         "App Server lacks required ACP session methods",
                     ));
                 }
-                crate::protocol::terminal_auth(&initialize.client_capabilities)
+                (
+                    crate::protocol::terminal_auth(&initialize.client_capabilities),
+                    initialize
+                        .client_capabilities
+                        .elicitation
+                        .as_ref()
+                        .is_some_and(|support| support.supports_url()),
+                )
             };
             self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
@@ -1695,7 +1729,7 @@ impl Gateway {
             self.spawn(async move {
                 let (session_title, result) = tokio::join!(
                     crate::lody::announces_session_title(&rpc, declared),
-                    crate::auth::discover(&rpc, login.as_ref(), terminal, v2)
+                    crate::auth::discover(&rpc, login.as_ref(), terminal, url, v2)
                 );
                 Work::Initialized {
                     reply,
@@ -1708,15 +1742,32 @@ impl Gateway {
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
         }
-        let rpc = self.rpc.clone();
+        let mut rpc = self.rpc.clone();
+        if request.method == "session/fork"
+            && request
+                .params
+                .get("systemPrompt")
+                .is_some_and(|value| !value.is_null())
+            && let Err(error) = rpc.pin_connection()
+        {
+            return reply.respond_with_error(error);
+        }
         let controls = if v2 {
             match request.method.as_str() {
                 "session/resume" => {
-                    let args = read!(v2::ResumeSessionRequest);
+                    let mut args = read!(v2::ResumeSessionRequest);
+                    let prompt = match system_prompt::v2(&self.rpc, args.system_prompt.take()) {
+                        Ok(text) => text,
+                        Err(error) => return reply.respond_with_error(error),
+                    };
                     if self.is_child_session(args.session_id.0.as_ref()) {
-                        return reply.respond_with_error(Error::invalid_params());
+                        return reply.respond_with_error(if prompt.is_some() {
+                            Error::new(-32602, system_prompt::CHILD)
+                        } else {
+                            Error::invalid_params()
+                        });
                     }
-                    return self.resume_v2(args, reply);
+                    return self.resume_v2((args, prompt), reply);
                 }
                 "session/prompt" => {
                     let args = read!(v2::PromptRequest);
@@ -1902,80 +1953,80 @@ impl Gateway {
             "authenticate" | "auth/login" | "auth/logout"
                 if v2 || request.method == "authenticate" =>
             {
-                let (method, providers) = if request.method == "auth/logout" {
+                if request.method == "auth/logout" {
                     let _ = read!(v2::LogoutAuthRequest);
                     if !self.authenticating.is_empty() {
                         return reply.respond_with_error(busy());
                     }
                     self.authenticating.extend(self.managed());
-                    (None, self.authenticating.iter().cloned().collect())
+                    let providers: Vec<_> = self.authenticating.iter().cloned().collect();
+                    self.spawn(async move {
+                        let result = async {
+                            for provider in &providers {
+                                rpc.call("account.logout", json!({"providerId":provider}))
+                                    .await?;
+                            }
+                            encode_native(v2::LogoutAuthResponse::new())
+                        }
+                        .await;
+                        Work::LoggedOut {
+                            reply,
+                            providers,
+                            result,
+                        }
+                    });
+                    return Ok(());
+                }
+                let id = if v2 {
+                    read!(v2::LoginAuthRequest).method_id.to_string()
                 } else {
-                    let id = if v2 {
-                        read!(v2::LoginAuthRequest).method_id.to_string()
-                    } else {
-                        read!(acp::AuthenticateRequest).method_id.to_string()
-                    };
-                    let Some(method) = self
-                        .auth_methods
-                        .iter()
-                        .find(|m| m.id == id && m.terminal.is_none())
-                        .cloned()
-                    else {
-                        return reply.respond_with_error(Error::invalid_params());
-                    };
-                    if !self.authenticating.insert(method.provider.clone()) {
-                        return reply.respond_with_error(busy());
-                    }
-                    let providers = vec![method.provider.clone()];
-                    (Some(method), providers)
+                    read!(acp::AuthenticateRequest).method_id.to_string()
                 };
+                let Some(method) = self
+                    .auth_methods
+                    .iter()
+                    .find(|m| m.id == id && m.terminal.is_none())
+                    .cloned()
+                else {
+                    return reply.respond_with_error(Error::invalid_params());
+                };
+                if !self.authenticating.insert(method.provider.clone()) {
+                    return reply.respond_with_error(busy());
+                }
                 let login = self.login.clone().expect("advertised login has a host");
-                let cancel = reply.cancellation();
+                let cx = self.cx.clone();
                 let stop = self.work_stop.clone();
                 let incoming = self.incoming.clone();
-                let generation = self.rpc.generation();
+                let generation = rpc.generation();
+                let tasks = self.tasks.clone();
                 self.tasks.spawn(async move {
-                    let result = async {
-                        if let Some(method) = method {
-                            let result =
-                                crate::auth::authenticate(rpc, login, method, cancel, stop).await;
-                            if !v2 {
-                                result?;
-                                return encode_native(acp::AuthenticateResponse::new());
-                            }
-                            result.map_err(|error| {
-                                if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED
-                                {
-                                    error
-                                } else {
-                                    v2::Error::auth_required().into()
-                                }
-                            })?;
-                            return encode_native(v2::LoginAuthResponse::new());
-                        }
-                        for provider in &providers {
-                            rpc.call("account.logout", json!({"providerId":provider}))
-                                .await?;
-                        }
-                        encode_native(v2::LogoutAuthResponse::new())
+                    let pending = crate::auth::SignIn {
+                        rpc: &rpc,
+                        method: &method,
+                        reply: &reply,
+                        generation,
+                        stop: &stop,
+                        tasks: &tasks,
                     }
+                    .authenticate(&login, &cx)
                     .await;
                     let work = Work::Authenticated {
                         reply,
-                        providers,
-                        result,
+                        provider: method.provider,
                     };
                     let _ = incoming
                         .send(Incoming::Work(generation, Box::new(work)))
                         .await;
+                    if let Some(attempt) = pending {
+                        rpc.cancel_login(attempt).await;
+                    }
                 });
             }
             "session/new" => {
-                let (path, roots, servers, initial) = if v2 {
+                let (path, roots, servers, initial, prompt) = if v2 {
                     let args = read!(v2::NewSessionRequest);
                     let mut ids = HashSet::new();
-                    if args.system_prompt.is_some()
-                        || !args.config_options.is_empty() && !self.options_supported()
+                    if !args.config_options.is_empty() && !self.options_supported()
                         || args.config_options.iter().any(|item| {
                             !ids.insert(&item.config_id)
                                 || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
@@ -1989,19 +2040,31 @@ impl Gateway {
                         args.additional_directories.len(),
                         crate::mcp::v2_servers(
                             args.mcp_servers,
+                            args.system_prompt.is_some(),
                             rpc.supports("mcp.temporary.stdio"),
                         ),
                         args.config_options,
+                        system_prompt::v2(&rpc, args.system_prompt),
                     )
                 } else {
                     let args = read!(acp::NewSessionRequest);
                     (
                         args.cwd,
                         args.additional_directories.len(),
-                        crate::mcp::servers(args.mcp_servers),
+                        crate::mcp::servers(args.mcp_servers, args.system_prompt.is_some()),
                         Vec::new(),
+                        system_prompt::v1(&rpc, args.system_prompt),
                     )
                 };
+                let append_system_prompt = match prompt {
+                    Ok(text) => text,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                if append_system_prompt.is_some()
+                    && let Err(error) = system_prompt::target(self.agent_id.as_deref(), false)
+                {
+                    return reply.respond_with_error(error);
+                }
                 let servers = match servers
                     .and_then(|servers| establishment(&path, roots).map(|()| servers))
                 {
@@ -2088,6 +2151,8 @@ impl Gateway {
                             origin: Option<&'static str>,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             agent_id: Option<String>,
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            append_system_prompt: Option<String>,
                         }
                         let route_admission = match guard {
                             Some(guard) => guard,
@@ -2101,6 +2166,7 @@ impl Gateway {
                                     initial,
                                     origin: rpc.supports("session.create.origin").then_some("acp"),
                                     agent_id: agent,
+                                    append_system_prompt,
                                 })?,
                             )
                             .await?;
@@ -2128,33 +2194,40 @@ impl Gateway {
                 } else {
                     Preparation::Resume
                 };
-                let parsed = if replay {
-                    params::<acp::LoadSessionRequest>(request.params).and_then(|request| {
-                        Ok((
-                            request.session_id,
-                            request.cwd,
-                            request.additional_directories.len(),
-                            crate::mcp::servers(request.mcp_servers)?,
-                        ))
-                    })
+                let (session_id, cwd, roots, servers, prompt) = if replay {
+                    let a = read!(acp::LoadSessionRequest);
+                    (
+                        a.session_id,
+                        a.cwd,
+                        a.additional_directories.len(),
+                        a.mcp_servers,
+                        a.system_prompt,
+                    )
                 } else {
-                    params::<acp::ResumeSessionRequest>(request.params).and_then(|request| {
-                        Ok((
-                            request.session_id,
-                            request.cwd,
-                            request.additional_directories.len(),
-                            crate::mcp::servers(request.mcp_servers)?,
-                        ))
-                    })
+                    let a = read!(acp::ResumeSessionRequest);
+                    (
+                        a.session_id,
+                        a.cwd,
+                        a.additional_directories.len(),
+                        a.mcp_servers,
+                        a.system_prompt,
+                    )
                 };
-                let (session_id, cwd, roots, servers) = match parsed {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
+                let prompt = match system_prompt::v1(&rpc, prompt) {
+                    Ok(text) => text,
+                    Err(e) => return reply.respond_with_error(e),
+                };
+                let servers = match crate::mcp::servers(servers, prompt.is_some()) {
+                    Ok(servers) => servers,
+                    Err(e) => return reply.respond_with_error(e),
                 };
                 if let Err(error) = establishment(&cwd, roots) {
                     return reply.respond_with_error(error);
                 }
                 let id = session_id.to_string();
+                if prompt.is_some() && self.is_child_session(&id) {
+                    return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
+                }
                 let cwd = cwd.to_string_lossy().into_owned();
                 match self.sessions.get_mut(&id) {
                     Some(Slot::Loading(loading)) => {
@@ -2162,12 +2235,14 @@ impl Gateway {
                             return reply.respond_with_error(Error::invalid_params());
                         }
                         if loading.waiters.len() >= 128
+                            || loading.system_prompt != prompt
                             || loading.expected_config != expected_config
                             || !self.mcp.can_coalesce(&id, &servers)
                         {
                             return reply.respond_with_error(busy());
                         }
                         loading.waiters.push(Waiter { reply, kind });
+                        return Ok(());
                     }
                     Some(Slot::Ready(session)) => {
                         if session.prompt.is_some()
@@ -2179,6 +2254,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         if !replay
+                            && prompt.is_none()
                             && expected_config.is_none()
                             && session.cwd == cwd
                             && !self.mcp.supported()
@@ -2213,41 +2289,29 @@ impl Gateway {
                                     .meta(meta),
                             );
                         }
-                        let added = match self.mcp.plan(&id, servers) {
-                            Ok(added) => added,
-                            Err(error) => return reply.respond_with_error(error),
-                        };
-                        self.prepare(
-                            id,
-                            cwd,
-                            Waiter { reply, kind },
-                            added,
-                            expected_config,
-                            None,
-                        );
                     }
                     None => {
                         if self.sessions.len() >= 128 {
                             return reply.respond_with_error(busy());
                         }
-                        let added = match self.mcp.plan(&id, servers) {
-                            Ok(added) => added,
-                            Err(error) => return reply.respond_with_error(error),
-                        };
-                        self.prepare(
-                            id,
-                            cwd,
-                            Waiter { reply, kind },
-                            added,
-                            expected_config,
-                            None,
-                        );
                     }
                 }
+                let added = match self.mcp.plan(&id, servers) {
+                    Ok(added) => added,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                self.prepare(
+                    id,
+                    cwd,
+                    Waiter { reply, kind },
+                    added,
+                    (expected_config, prompt),
+                    None,
+                );
             }
-            "session/fork" if self.rpc.supports("session.fork") => {
+            "session/fork" if rpc.supports("session.fork") => {
                 if v2 {
-                    return self.fork_v2(request.params, reply);
+                    return self.fork_v2(rpc, request.params, reply);
                 }
                 let expected_config = (controls.configuration
                     != SessionConfigExpectation::default())
@@ -2255,14 +2319,21 @@ impl Gateway {
                 if expected_config.is_some() && !rpc.supports("session.fork.expectedConfig") {
                     return reply.respond_with_error(crate::lody::unsupported("sessionConfig"));
                 }
-                if !self.rpc.supports("session.turn.get") {
+                if !rpc.supports("session.turn.get") {
                     return reply.respond_with_error(Error::new(
                         -32001,
                         "App Server lacks session.turn.get required for ACP session/fork",
                     ));
                 }
                 let args = read!(acp::ForkSessionRequest);
-                let servers = match crate::mcp::servers(args.mcp_servers) {
+                let fork_prompt = match system_prompt::v1(&rpc, args.system_prompt) {
+                    Ok(prompt) => prompt,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                if fork_prompt.is_some() && self.is_child_session(args.session_id.0.as_ref()) {
+                    return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
+                }
+                let servers = match crate::mcp::servers(args.mcp_servers, fork_prompt.is_some()) {
                     Ok(value) => value,
                     Err(error) => return reply.respond_with_error(error),
                 };
@@ -2275,8 +2346,8 @@ impl Gateway {
                 self.creating += 1;
                 let admission = self.provider_route_admission.clone();
                 let source = args.session_id.to_string();
-                let viewed = self.fork_branch(&source);
-                self.spawn(async move {
+                let viewed = self.fork_branch(&rpc, &source);
+                self.spawn_generation(rpc.generation(), async move {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
                         cwd = tokio::fs::canonicalize(&args.cwd)
@@ -2306,6 +2377,7 @@ impl Gateway {
                             controls.fork_turn.as_deref(),
                             expected_config,
                             admission,
+                            fork_prompt,
                         )
                         .await
                     }
@@ -2515,6 +2587,9 @@ impl Gateway {
                     if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                         if session.configuring {
                             return reply.respond_with_error(busy());
+                        }
+                        if let Some(idle) = session.stop_waiting_for_images() {
+                            session.send_update(&self.cx, &self.outbox, &id, idle)?;
                         }
                         session.removal = Some(Removal::Requested);
                         session.v2.close(&session.projection);
@@ -2757,14 +2832,13 @@ impl Gateway {
                                 #[serde(flatten)]
                                 session: SessionInfo,
                                 closed: Option<bool>,
-                                parent_session_id: Option<String>,
                             }
                             rpc.typed::<Vec<Row>>(method, args)
                                 .await?
                                 .into_iter()
                                 .filter(|r| {
                                     r.closed != Some(true)
-                                        && r.parent_session_id.is_none()
+                                        && r.session.parent_session_id.is_none()
                                         && !prompts::subagents::is_child_id(&r.session.session_id)
                                         && Path::new(&r.session.cwd).is_absolute()
                                 })
@@ -3149,7 +3223,7 @@ impl Gateway {
     }
 
     async fn work(&mut self, generation: u64, work: Work) -> Result<(), Error> {
-        if let Work::Authenticated { providers, .. } = &work {
+        if let Work::LoggedOut { providers, .. } = &work {
             self.authenticating.retain(|id| !providers.contains(id));
         }
         if generation != self.rpc.generation() {
@@ -3173,7 +3247,8 @@ impl Gateway {
                     self.initializing = false;
                     return reply.respond_with_error(rpc::unavailable());
                 }
-                Work::Authenticated { reply, .. }
+                Work::Authenticated { .. } => {}
+                Work::LoggedOut { reply, .. }
                 | Work::Goal(_, _, reply, _)
                 | Work::Providers { reply, .. }
                 | Work::Response { reply, .. }
@@ -3191,6 +3266,13 @@ impl Gateway {
         }
         match work {
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
+            Work::ImageFailed(id, key, stop) => {
+                if !stop.is_cancelled()
+                    && let Some(Slot::Ready(s)) = self.sessions.get_mut(&id)
+                {
+                    s.finish_image(&self.cx, &self.outbox, &id, &key)?;
+                }
+            }
             Work::LiveRead(id, token, snapshot, ack) => {
                 if self.current_live_read(&id, token) {
                     self.apply_tool_live(&id, snapshot)?;
@@ -3389,7 +3471,18 @@ impl Gateway {
                     Err(error) => reply.respond_with_error(error)?,
                 }
             }
-            Work::Authenticated { reply, result, .. } => reply.respond_with_result(result)?,
+            Work::Authenticated { reply, provider } => {
+                self.authenticating.remove(&provider);
+                reply.flush_decision()?;
+            }
+            Work::LoggedOut { reply, result, .. } => reply.respond_with_result(result)?,
+            Work::CheckPrompt(id, token, ack) => {
+                let valid = matches!(self.sessions.get(&id), Some(Slot::Loading(slot))
+                    if slot.preparation == token && !self.closing.contains_key(&id)
+                        && slot.waiters.iter().any(|w| !w.reply.cancellation().is_cancelled())
+                        && !slot.buffered.iter().any(|(m,p)| resume::default_changed(m,p)));
+                let _ = ack.send(valid.then_some(()).ok_or_else(busy));
+            }
             Work::Created {
                 reply,
                 cwd,
@@ -3411,7 +3504,7 @@ impl Gateway {
                                 kind: Preparation::New,
                             },
                             added,
-                            None,
+                            (None, None),
                             Some(route_admission),
                         )
                     }
@@ -3819,7 +3912,7 @@ impl Gateway {
                             }
                         }
                         if resume {
-                            self.catch_up(&id, segments.pop().unwrap()).await?;
+                            self.catch_up(&id, segments.pop().unwrap(), None).await?;
                         }
                         if gap && let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.projection.turn = current_turn;
@@ -4381,6 +4474,11 @@ impl Gateway {
                         self.next_preparation += 1;
                         session.goal = goal::State::new(self.next_preparation);
                         session.grantable = prepared.grantable;
+                        let streamed = if prepared.continues(session) {
+                            session.projection.take_streamed_text()
+                        } else {
+                            None
+                        };
                         let previous_through = session.projection.through;
                         let before = delivered(Some(&**session), &prepared, false);
                         let complete = before.is_none() && prepared.chain.reaches_root;
@@ -4494,7 +4592,7 @@ impl Gateway {
                                     .notify(&self.cx, "_lody/subagents/event", snapshot)?;
                             }
                         }
-                        self.catch_up(&id, child).await?;
+                        self.catch_up(&id, child, streamed).await?;
                         if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                             session.recovery = None;
                             if let Some(run) = session.prompt.as_mut().and_then(|p| p.goal.as_mut())
@@ -4916,6 +5014,19 @@ impl Gateway {
             }
             "session.model.progress" => {
                 let progress: Progress = decode_native(params)?;
+                #[cfg(feature = "testing")]
+                if !progress.text.is_empty() {
+                    if crate::lookup_gate::pause(&format!(
+                        "omit-text-progress:{}",
+                        progress.session_id
+                    ))
+                    .await
+                    {
+                        return Ok(());
+                    }
+                    crate::lookup_gate::pause(&format!("text-progress:{}", progress.session_id))
+                        .await;
+                }
                 let id = progress.session_id.clone();
                 if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
                     if progress.branch_id != session.projection.branch {
@@ -5187,6 +5298,7 @@ impl Gateway {
                     previous
                 }
             };
+            session.projection.discard_preview();
             if let Some(prompt) = &mut session.prompt {
                 prompt.cancel_uncertain |= prompt.cancelling;
                 prompt.cancelling = false;
@@ -5195,6 +5307,9 @@ impl Gateway {
                 reply.respond_with_error(rpc::unavailable())?;
             }
             if self.protocol == ProtocolVersion::V2 {
+                if let Some(idle) = session.stop_waiting_for_images() {
+                    session.send_update(&self.cx, &self.outbox, &id, idle)?;
+                }
                 for sent in session.v2.subagents.disconnected() {
                     session.send_subagent(&self.cx, &self.outbox, &id, sent)?;
                 }
@@ -5449,7 +5564,12 @@ impl Gateway {
         }
     }
 
-    async fn catch_up(&mut self, id: &str, child: SegmentHistory) -> Result<(), Error> {
+    async fn catch_up(
+        &mut self,
+        id: &str,
+        child: SegmentHistory,
+        streamed: Option<StreamedText>,
+    ) -> Result<(), Error> {
         let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
             unreachable!()
         };
@@ -5463,6 +5583,9 @@ impl Gateway {
             } else {
                 s.projection.track_input(&event);
             }
+        }
+        if let Some(text) = streamed {
+            s.projection.restore_streamed_text(text);
         }
         for event in events {
             if recovering {
@@ -5634,6 +5757,9 @@ impl Gateway {
                     .select_branch(&change.branch, notice.event.sequence);
                 session.v2.switch_pending = true;
                 if session.removal.is_none() {
+                    if let Some(idle) = session.stop_waiting_for_images() {
+                        session.send_update(&self.cx, &self.outbox, &notice.session_id, idle)?;
+                    }
                     self.begin_switch(notice.session_id, Some(change.branch.clone()));
                 }
             }
@@ -5827,7 +5953,7 @@ impl Gateway {
             EventContent::Configuration(_) | EventContent::PermissionChanged(_)
         );
         if self.protocol == ProtocolVersion::V2 {
-            let mut images: Vec<_> = session.live_image(&notice.event).into_iter().collect();
+            let mut images = session.live_images(&notice.event, session.projection.turn.as_deref());
             let updates = session.project_v2(&notice.event, &mut images);
             let subagents = session.subagent_updates(&notice.session_id, None, &notice.event);
             let state = session.interaction_update(

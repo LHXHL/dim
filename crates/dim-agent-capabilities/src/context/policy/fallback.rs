@@ -4,30 +4,7 @@ impl StepOutcome {
     pub(super) fn needs_fallback(&self, model: &dyn ContextModel) -> bool {
         match self {
             Self::Completed { composed, .. } => composed.tokens > input_budget(model),
-            Self::Failed {
-                error: HostError::Failed { kind, model, .. },
-                ..
-            } => match model.as_deref().map(|failure| failure.kind) {
-                Some(ModelFailureKind::Unknown) | None => !matches!(
-                    kind,
-                    HostErrorKind::Transport
-                        | HostErrorKind::OwnerClosed
-                        | HostErrorKind::NoAvailableModel
-                        | HostErrorKind::Http {
-                            status: Some(401..=404 | 408 | 429 | 500..=599),
-                            ..
-                        }
-                ),
-                Some(kind) => !matches!(
-                    kind,
-                    ModelFailureKind::Network
-                        | ModelFailureKind::RateLimited
-                        | ModelFailureKind::ServerError
-                        | ModelFailureKind::AuthRejected
-                        | ModelFailureKind::QuotaExhausted
-                        | ModelFailureKind::NotFound
-                ),
-            },
+            Self::Failed { error, .. } => !terminal_summary_error(error),
             _ => false,
         }
     }
@@ -84,6 +61,11 @@ impl Retention<'_> {
         .map(overflow_message)
     }
 
+    pub(super) fn recovery_ceiling(&self) -> f64 {
+        let original = self.model.count_tokens(&self.view.prepared);
+        input_budget(self.model).min(original.next_down())
+    }
+
     pub(super) fn fallback(&self, cuts: &[CompactionCut]) -> Option<Composed> {
         let last = cuts.last()?;
         let previous = self.view.checkpoint.as_ref().and_then(|checkpoint| {
@@ -99,8 +81,7 @@ impl Retention<'_> {
             .map(crate::history::summary_message)
             .unwrap_or_else(|| note.clone());
         let limit = self.limit(&self.view.history, cuts, self.cost(&message));
-        let original = self.model.count_tokens(&self.view.prepared);
-        let ceiling = input_budget(self.model).min(original.next_down());
+        let ceiling = self.recovery_ceiling();
         let attempt = |cut: &CompactionCut, message: Message| {
             let composed = self.compose(cut.entry, cut.retain_from.clone(), vec![message], ceiling);
             (composed.latest_fits && composed.tokens <= ceiling).then_some(composed)

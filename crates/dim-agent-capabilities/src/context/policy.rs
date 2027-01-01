@@ -1290,6 +1290,24 @@ impl ContextPolicy {
                          diagnostics: StrategyDiagnostics,
                          retain_limit: Option<String>,
                          strategy: &str| {
+            if rule.recovery && composed.tokens > rule.recovery_ceiling() {
+                return ContextCompactionResult::Failed {
+                    error: format!(
+                        "Context recovery requires a smaller request within the input budget. \
+                         Compacted input: {} tokens. Input budget: {} tokens.",
+                        composed.tokens,
+                        input_budget(model.as_ref()),
+                    ),
+                    diagnostics: Some(record(
+                        Some(composed.retain_from),
+                        retain_limit,
+                        Some(composed.tokens),
+                        0,
+                        diagnostics,
+                        None,
+                    )),
+                };
+            }
             let mark = insufficient_space(
                 resident_parts(
                     view,
@@ -2647,6 +2665,33 @@ fn recovery_overflow(
         _ => "Context recovery could not fit the request.".into(),
     };
     recovery_failure(&message, request, model)
+}
+
+pub(super) fn terminal_summary_error(error: &HostError) -> bool {
+    let HostError::Failed { kind, model, .. } = error else {
+        return true;
+    };
+    match model.as_deref().map(|failure| failure.kind) {
+        Some(ModelFailureKind::Unknown) | None => matches!(
+            kind,
+            HostErrorKind::Transport
+                | HostErrorKind::OwnerClosed
+                | HostErrorKind::NoAvailableModel
+                | HostErrorKind::Http {
+                    status: Some(401..=404 | 408 | 429 | 500..=599),
+                    ..
+                }
+        ),
+        Some(kind) => matches!(
+            kind,
+            ModelFailureKind::Network
+                | ModelFailureKind::RateLimited
+                | ModelFailureKind::ServerError
+                | ModelFailureKind::AuthRejected
+                | ModelFailureKind::QuotaExhausted
+                | ModelFailureKind::NotFound
+        ),
+    }
 }
 
 fn recovery_failure(message: &str, request: &ModelRequest, model: &dyn ContextModel) -> HostError {

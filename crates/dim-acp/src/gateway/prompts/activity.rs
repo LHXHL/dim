@@ -113,6 +113,8 @@ pub(in crate::gateway) struct Activity {
     interrupted: bool,
     pub(super) pending_manual: Option<u64>,
     pub(super) user_messages: HashSet<String>,
+    steering: Vec<String>,
+    pub(in crate::gateway) inline: HashMap<String, Vec<Block>>,
     pub(super) compacting: std::collections::BTreeMap<u64, ActiveCompaction>,
     retire_through: Option<u64>,
     tools: HashSet<String>,
@@ -124,6 +126,16 @@ pub(in crate::gateway) struct Activity {
 }
 
 impl Activity {
+    pub(in crate::gateway) fn resume_live(&mut self, previous: &mut Self) {
+        *self = Self {
+            steering: std::mem::take(&mut self.steering),
+            user_messages: std::mem::take(&mut self.user_messages),
+            config_through: self.config_through,
+            reported: false,
+            ..std::mem::take(previous)
+        };
+    }
+
     pub(in crate::gateway) fn manual(&self) -> Option<u64> {
         self.compacting
             .values()
@@ -451,12 +463,10 @@ impl Session {
     }
 }
 
-fn image_input(event: &Event) -> Option<&str> {
-    match &event.content {
-        EventContent::InputApplied(d) => Some(&d.input_id),
-        EventContent::InputConsumed(d) => Some(&d.input_id),
-        _ => None,
-    }
+fn deferred_input(event: &Event, turn: Option<&str>) -> bool {
+    turn.is_some()
+        && matches!(&event.content,
+        EventContent::InputApplied(d) if d.mode == Some(InputMode::Steer))
 }
 
 fn stored_image(block: &ContentBlock) -> bool {
@@ -491,7 +501,12 @@ async fn load_images(rpc: &Rpc, id: &str, user: &mut UserInput, replay: bool) ->
 #[derive(Clone)]
 pub(in crate::gateway) enum ImageRead {
     User(UserInput),
-    Tool(Box<v2::ToolCallUpdate>, tools::Output),
+    Tool {
+        call: Box<v2::ToolCallUpdate>,
+        output: tools::Output,
+        deadline: tokio::time::Instant,
+        foreground: Option<String>,
+    },
 }
 
 impl ImageRead {
@@ -501,28 +516,56 @@ impl ImageRead {
                 let _ = load_images(rpc, id, &mut user, false).await;
                 Update::UserMessage(v2::UserMessage::new(input).content(external(user)))
             }
-            Self::Tool(call, result) => tools::loaded_result(rpc, id, *call, result).await,
+            Self::Tool {
+                call,
+                output,
+                deadline,
+                ..
+            } => tools::loaded_result(rpc, id, *call, output, deadline).await,
         }
     }
 }
 
 impl Session {
-    pub(in crate::gateway) fn live_image(&self, event: &Event) -> Option<(String, ImageRead)> {
-        let input = image_input(event)?;
-        let user = self.projection.inputs.get(input)?;
-        if self.v2.delivery.shown.messages.contains(input)
-            || self.v2.pending.iter().any(|p| {
-                p.input
-                    .as_ref()
-                    .is_some_and(|i| i.id == input && i.origin != Origin::Replacement)
-            })
-        {
-            return None;
+    fn image_inputs<'a>(&'a self, event: &'a Event, turn: Option<&str>) -> &'a [String] {
+        match &event.content {
+            EventContent::InputApplied(d) if !deferred_input(event, turn) => {
+                std::slice::from_ref(&d.input_id)
+            }
+            EventContent::InputConsumed(d) => std::slice::from_ref(&d.input_id),
+            EventContent::InputDeleted(d) if self.v2.activity.steering.contains(&d.input_id) => {
+                std::slice::from_ref(&d.input_id)
+            }
+            EventContent::TurnEnd(_) => &self.v2.activity.steering,
+            _ => &[],
         }
-        user.content
+    }
+
+    pub(in crate::gateway) fn live_images(
+        &self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Vec<(String, ImageRead)> {
+        self.image_inputs(event, turn)
             .iter()
-            .any(stored_image)
-            .then(|| (input.to_owned(), ImageRead::User(user.clone())))
+            .filter_map(|input| {
+                let user = self.projection.inputs.get(input)?;
+                if self.v2.delivery.shown.messages.contains(input)
+                    || self.v2.activity.inline.contains_key(input)
+                    || self.v2.pending.iter().any(|p| {
+                        p.input
+                            .as_ref()
+                            .is_some_and(|i| &i.id == input && i.origin != Origin::Replacement)
+                    })
+                {
+                    return None;
+                }
+                user.content
+                    .iter()
+                    .any(stored_image)
+                    .then(|| (input.clone(), ImageRead::User(user.clone())))
+            })
+            .collect()
     }
 
     pub(in crate::gateway) async fn hydrate_v2(
@@ -531,12 +574,31 @@ impl Session {
         id: &str,
         event: &Event,
     ) -> Result<(), Error> {
-        if let Some(input) = image_input(event)
-            && let Some(user) = self.projection.inputs.get_mut(input)
+        for input in self
+            .image_inputs(event, self.projection.turn.as_deref())
+            .to_vec()
         {
-            load_images(rpc, id, user, true).await?;
+            if let Some(user) = self.projection.inputs.get_mut(&input) {
+                load_images(rpc, id, user, true).await?;
+            }
         }
         Ok(())
+    }
+
+    pub(in crate::gateway) fn stop_waiting_for_images(&mut self) -> Option<Update> {
+        if self.images.waiting.is_empty() {
+            return None;
+        }
+        self.images.waiting.clear();
+        self.deferred_idle()
+    }
+
+    pub(in crate::gateway) fn deferred_idle(&mut self) -> Option<Update> {
+        if self.active_v2() {
+            return None;
+        }
+        let reason = self.v2.activity.deferred.take();
+        self.snapshot(reason)
     }
 
     pub(in crate::gateway) fn has_command_v2(&self) -> bool {
@@ -559,7 +621,7 @@ impl Session {
 
     pub(super) fn settle_v2(&mut self, reason: Reason) -> Option<Update> {
         let reason = Self::merge_reason(self.v2.activity.deferred.take(), Some(reason));
-        if self.active_v2() {
+        if self.active_v2() || !self.images.waiting.is_empty() {
             self.v2.activity.deferred = reason;
             None
         } else {
@@ -579,11 +641,12 @@ impl Session {
         self.v2.activity.ended_through = sequence;
         self.v2.activity.tools.clear();
         self.v2.activity.batches.clear();
-        self.v2.activity.requires_action = false;
+        let required_action = std::mem::take(&mut self.v2.activity.requires_action);
         let cancelled = std::mem::take(&mut self.v2.activity.interrupted)
             && self.projection.turn.as_deref() == Some(id);
         let mut updates = Vec::new();
         if !self.active_v2() {
+            updates.extend(self.stop_waiting_for_images());
             self.projection.turn = Some(id.into());
             updates.extend(self.snapshot(None));
         }
@@ -604,6 +667,15 @@ impl Session {
             outcome,
             self.turn_ids,
         ));
+        if self.v2.switching.is_none()
+            && self.config_delivery == resume::ConfigDelivery::Live
+            && self.removal.is_none()
+        {
+            self.images.wait_for_turn(id);
+            if required_action && !self.images.waiting.is_empty() {
+                updates.extend(self.snapshot(None));
+            }
+        }
         updates.extend(self.settle_v2(reason));
         updates
     }
@@ -743,7 +815,7 @@ impl Session {
         background
     }
     pub(in crate::gateway) fn snapshot(&mut self, reason: Option<Reason>) -> Option<Update> {
-        let running = self.active_v2();
+        let running = self.active_v2() || !self.images.waiting.is_empty();
         if let Some(reported) = &mut self.v2.close_report {
             if running || *reported != CloseReport::Running {
                 return None;
@@ -843,7 +915,43 @@ impl Session {
         let turn = self.projection.turn.clone();
         let mut updates = self.content_v2(event, turn.as_deref());
         updates.extend(self.activity_v2(event, images));
+        updates.extend(self.advance_preview_v2(event, turn.as_deref()));
         updates
+    }
+
+    pub(in crate::gateway) fn advance_preview_v2(
+        &mut self,
+        event: &Event,
+        turn: Option<&str>,
+    ) -> Option<Update> {
+        let (id, delta) = self.projection.advance_preview(event, turn)?;
+        chunk(id, delta, false, turn.filter(|_| self.turn_ids))
+    }
+
+    fn released_message(&mut self, input: &str, turn: Option<&str>) -> Option<Update> {
+        let user = self.projection.inputs.remove(input);
+        let activity = &mut self.v2.activity;
+        let blocks = activity.inline.remove(input);
+        let mut message = v2::UserMessage::new(input.to_owned());
+        let patch = turn.is_some() && activity.user_messages.remove(input);
+        if !patch {
+            if self.v2.delivery.shown.messages.contains(input) {
+                return None;
+            }
+            let content = blocks
+                .or_else(|| user.map(external))
+                .filter(|b| !b.is_empty())?;
+            message = message.content(content);
+            if self.turn_ids && turn.is_none() {
+                activity.user_messages.insert(input.to_owned());
+            }
+        }
+        if self.turn_ids
+            && let Some(turn) = turn
+        {
+            message = message.meta(crate::lody::turn_meta_v2(turn));
+        }
+        Some(Update::UserMessage(message))
     }
 
     pub(in crate::gateway) fn content_v2(
@@ -862,54 +970,38 @@ impl Session {
                 }
             }
             EventContent::InputConsumed(d) => {
-                let emitted = activity.user_messages.remove(&d.input_id);
-                let content = projection
-                    .inputs
-                    .remove(&d.input_id)
-                    .map(external)
-                    .filter(|b| !b.is_empty());
-                if emitted {
-                    if turn_ids && let Some(turn) = turn {
-                        updates.push(Update::UserMessage(
-                            v2::UserMessage::new(d.input_id.clone())
-                                .meta(crate::lody::turn_meta_v2(turn)),
-                        ));
-                    }
-                } else if let Some(content) = content {
-                    let mut message = v2::UserMessage::new(d.input_id.clone()).content(content);
-                    if turn_ids && let Some(turn) = turn {
-                        message = message.meta(crate::lody::turn_meta_v2(turn));
-                    }
-                    updates.push(Update::UserMessage(message));
-                }
+                activity.steering.retain(|id| *id != d.input_id);
+                updates.extend(self.released_message(&d.input_id, turn));
             }
             EventContent::InputDeleted(d) => {
-                projection.inputs.remove(&d.input_id);
-                activity.user_messages.remove(&d.input_id);
+                if let Some(i) = activity.steering.iter().position(|id| *id == d.input_id) {
+                    activity.steering.remove(i);
+                    updates.extend(self.released_message(&d.input_id, None));
+                } else {
+                    projection.inputs.remove(&d.input_id);
+                    activity.inline.remove(&d.input_id);
+                }
+                self.v2.activity.user_messages.remove(&d.input_id);
             }
             EventContent::InputApplied(d) => {
-                let user = projection.inputs.remove(&d.input_id);
-                if self.v2.delivery.shown.messages.contains(&d.input_id) {
-                    return updates;
-                }
-                let blocks = self
-                    .v2
-                    .pending
-                    .iter()
-                    .find(|p| {
-                        p.input.as_ref().is_some_and(|input| {
-                            input.id == d.input_id && input.origin != Origin::Replacement
-                        })
+                if let Some(p) = self.v2.pending.iter_mut().find(|p| {
+                    p.input.as_ref().is_some_and(|input| {
+                        input.id == d.input_id && input.origin != Origin::Replacement
                     })
-                    .map(|p| p.blocks.clone())
-                    .or_else(|| user.map(external));
-                if let Some(content) = blocks.filter(|b| !b.is_empty()) {
-                    if turn_ids {
-                        activity.user_messages.insert(d.input_id.clone());
-                    }
-                    updates.push(Update::UserMessage(
-                        v2::UserMessage::new(d.input_id.clone()).content(content),
-                    ));
+                }) {
+                    activity
+                        .inline
+                        .insert(d.input_id.clone(), std::mem::take(&mut p.blocks));
+                }
+                if deferred_input(event, turn) {
+                    activity.steering.push(d.input_id.clone());
+                } else {
+                    updates.extend(self.released_message(&d.input_id, None));
+                }
+            }
+            EventContent::TurnEnd(_) => {
+                for input in std::mem::take(&mut activity.steering) {
+                    updates.extend(self.released_message(&input, None));
                 }
             }
             EventContent::Text(d) => updates.extend(chunk(
@@ -924,7 +1016,6 @@ impl Session {
                 true,
                 turn_ids.then_some(d.turn_id.as_str()),
             )),
-            EventContent::ModelEnd(d) => projection.close_output(d.request_id.clone()),
             _ => {}
         }
         updates
@@ -937,6 +1028,22 @@ impl Session {
     ) -> Vec<Update> {
         let active = self.active_v2();
         let mut updates = Vec::new();
+        if !self.images.waiting.is_empty()
+            && !active
+            && match &event.content {
+                EventContent::TurnStart(_) => true,
+                EventContent::CompactionStart(data) => {
+                    data.trigger != CompactionTrigger::Manual
+                        || data
+                            .command
+                            .or(self.v2.activity.pending_manual)
+                            .is_none_or(|command| command >= self.v2.activity.ended_through)
+                }
+                _ => false,
+            }
+        {
+            updates.extend(self.stop_waiting_for_images());
+        }
         let mut settled = None;
         self.v2.track_tools(
             &self.projection.branch,
@@ -1053,7 +1160,7 @@ impl Session {
         }
         if let Some(reason) = settled {
             updates.extend(self.settle_v2(reason));
-        } else if !active && self.active_v2() {
+        } else if !active && self.active_v2() && self.images.waiting.is_empty() {
             updates.extend(self.snapshot(None));
         }
         updates

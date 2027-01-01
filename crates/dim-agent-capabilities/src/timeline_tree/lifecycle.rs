@@ -657,6 +657,7 @@ impl TimelineTree {
                 replacement,
                 started: false,
                 owed: VecDeque::new(),
+                writer: None,
             },
         );
         Ok(receiver)
@@ -1627,12 +1628,14 @@ impl TimelineTree {
         let (answer, wait) = oneshot::channel();
         self.settling.spawn(async move {
             let result = Self::published(&timeline, sequence).await;
+            let mut notes = Vec::new();
             if result.is_ok() {
                 #[cfg(feature = "testing")]
                 testing::default_published(&publication.tree, sequence).await;
-                publication.tree.apply_default(&change.to, change.from);
+                notes = publication.tree.apply_default(change.clone());
             }
             drop(publication);
+            join_all(notes).await;
             let _ = answer.send(result.map(|()| change.to));
         });
         drop(admitted);
@@ -1712,37 +1715,55 @@ impl TimelineTree {
     pub(super) async fn published(timeline: &Timeline, sequence: u64) -> Result<()> {
         timeline.published(sequence).await.map_err(AgentError::from)
     }
-    pub(super) fn apply_default(&self, id: &str, from: Option<String>) {
-        let transition = DefaultMove {
-            from,
-            to: id.to_owned(),
-        };
-        {
-            let mut state = self.state.lock().unwrap();
-            state.default = id.into();
-            state.default_from = transition.from.clone();
-            for line in [transition.from.clone(), Some(transition.to.clone())]
-                .into_iter()
-                .flatten()
+    pub(super) fn register_writer(&self, id: &str, writer: MoveWriter) {
+        if let Some(node) = self.state.lock().unwrap().nodes.get_mut(id) {
+            node.writer = Some(writer);
+        }
+    }
+    fn apply_default(&self, change: DefaultMove) -> Vec<impl Future<Output = ()> + use<>> {
+        let mut notes = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        state.default = change.to.clone();
+        state.default_from = change.from.clone();
+        for line in change.from.iter().chain([&change.to]) {
+            if line != ROOT_BRANCH_ID
+                && let Some(node) = state.nodes.get_mut(line)
             {
-                if line == ROOT_BRANCH_ID {
-                    continue;
+                let mut done = None;
+                if let Some(writer) = &node.writer
+                    && let Some(context) = &node.context
+                    && !node.info.replace
+                    && !writer.stop.is_cancelled()
+                    && writer.branch.phase() == dim_agent_runtime::BranchPhase::Active
+                    && writer.scope.phase() == dim_agent_runtime::SessionPhase::Active
+                {
+                    let writer = writer.clone();
+                    let timeline = context.timeline().clone();
+                    let (send, wait) = oneshot::channel();
+                    done = Some(send);
+                    notes.push(async move {
+                        tokio::select! {
+                            _ = async {
+                                if let Ok(sequence) = wait.await {
+                                    let _ = timeline.published(sequence).await;
+                                }
+                            } => {}
+                            _ = writer.stop.cancelled() => {}
+                            _ = writer.branch.closing() => {}
+                            _ = writer.session.closing() => {}
+                        }
+                    });
                 }
-                if let Some(node) = state.nodes.get_mut(&line) {
-                    node.owed.push_back(transition.clone());
-                }
+                node.owed.push_back((change.clone(), done));
             }
         }
+        drop(state);
         self.default_moved.send_modify(|epoch| *epoch += 1);
+        notes
     }
-    pub(super) fn next_move(&self, id: &str) -> Option<DefaultMove> {
-        self.state
-            .lock()
-            .unwrap()
-            .nodes
-            .get_mut(id)?
-            .owed
-            .pop_front()
+    pub(super) fn next_move(&self, id: &str) -> Option<OwedMove> {
+        let mut state = self.state.lock().unwrap();
+        state.nodes.get_mut(id)?.owed.pop_front()
     }
     pub(super) fn protected_chain(&self, state: &TreeState, id: &str) -> Result<()> {
         let mut line = Some(id.to_owned());
@@ -3446,7 +3467,7 @@ impl TimelineLifecycle for TimelineTree {
             }
             if let Some(default) = restored.filter(|default| self.selectable_now(default)) {
                 let from = self.recorded_default_from();
-                self.apply_default(&default, from);
+                self.apply_default(DefaultMove { from, to: default });
             } else {
                 self.state.lock().unwrap().default = ROOT_BRANCH_ID.into();
             }

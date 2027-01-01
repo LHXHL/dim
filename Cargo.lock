@@ -1146,6 +1146,7 @@ dependencies = [
  "dim-agent-types",
  "dim-client",
  "futures-util",
+ "http",
  "rutis",
  "serde",
  "serde_json",
@@ -1154,6 +1155,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

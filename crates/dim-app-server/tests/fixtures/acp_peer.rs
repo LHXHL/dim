@@ -85,7 +85,7 @@ impl Peer {
         init
     }
 
-    pub(super) async fn send(&mut self, method: &str, params: Value) -> u64 {
+    pub(crate) async fn send(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let frame = json!({"jsonrpc":"2.0","method":method,"id":self.next_id,"params":params});
         self.stream
@@ -96,7 +96,7 @@ impl Peer {
         self.next_id
     }
 
-    pub(super) async fn notify(&mut self, method: &str, params: Value) {
+    pub(crate) async fn notify(&mut self, method: &str, params: Value) {
         let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
         self.stream
             .get_mut()
@@ -121,7 +121,7 @@ impl Peer {
         self.updates.push(update.clone());
     }
 
-    pub(super) async fn reply(&mut self, id: u64) -> Value {
+    pub(crate) async fn reply(&mut self, id: u64) -> Value {
         loop {
             let frame = self.read().await;
             if frame["id"] == id {

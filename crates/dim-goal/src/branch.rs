@@ -749,6 +749,9 @@ impl Owner {
                     check_run(&lock)?;
                     let (attrs, op) = fold::change_of(&trigger.blocks)
                         .expect("a change carries its own trigger marker");
+                    if op == "blocked" && lock.fold.state.reason() == Some("user") {
+                        return Err(GoalLineFailure::RunNotActive(self.branch_id.clone()));
+                    }
                     let (objective, mut state, mut judge) = lock.fold.after_change(op, &attrs);
                     if objective.is_none() {
                         state = text::State::None;

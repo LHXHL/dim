@@ -130,6 +130,7 @@ async fn delayed_withdrawal_still_targets_the_original_turn() {
             )
             .await,
     );
+    f.queue_behind_compaction("main").await;
     let pending = f.send("withdraw me").await;
     f.inputs("main", 2).await;
     let sync = f.send("/usage help").await;
@@ -156,6 +157,7 @@ async fn delayed_withdrawal_still_targets_the_original_turn() {
     assert_eq!(params["branchId"], "main");
     resume.send(()).unwrap();
     assert_eq!(f.peer.reply(pending).await["error"]["code"], -32800);
+    f.queue_behind_compaction("main").await;
     let queued = f.send("after stop").await;
     f.inputs("main", 3).await;
     next.send(Ok(()))
@@ -926,6 +928,9 @@ async fn two_clients_cancelling_own_message_in_every_stage_spares_other_turn() {
         let other_call = f.call().await;
         f.peer.wait_update(|u| u["state"] == "running").await;
 
+        if stage != "steered" {
+            f.queue_behind_compaction("main").await;
+        }
         let req = f.send(stage).await;
         let (submit, release_submit) = relay.next("session.submit").await;
         match stage {
@@ -970,41 +975,29 @@ async fn two_clients_cancelling_own_message_in_every_stage_spares_other_turn() {
                     .expect("other client's turn must stay running");
             }
             "steered" => {
+                assert_eq!(submit["params"]["mode"], "steer");
+                f.peer
+                    .notify("$/cancel_request", json!({"requestId":req}))
+                    .await;
+                f.peer.ok("session/list", json!({})).await;
                 release_submit.send(()).unwrap();
                 let submit_reply = relay.response_for(&submit["id"]).await;
                 let input_id = submit_reply["result"]["event"]["id"]
                     .as_str()
                     .unwrap()
                     .to_owned();
-                f.peer.ok("session/list", json!({})).await;
-                f.peer
-                    .notify("$/cancel_request", json!({"requestId":req}))
-                    .await;
                 let (stop, release_stop) = relay.next("session.stop").await;
                 assert_eq!(
                     stop["params"]["submissionId"],
                     submit["params"]["submissionId"]
                 );
-                let steered = other
-                    .rpc(
-                        "session.input.withdraw",
-                        json!({
-                            "sessionId":f.id,"branchId":"main","inputId":input_id,
-                            "steer":{"content":[{"type":"text","text":"steered"}]}
-                        }),
-                    )
-                    .await;
-                assert_ok(&steered);
                 release_stop.send(()).unwrap();
                 let stop_reply = relay.response_for(&stop["id"]).await;
                 assert_eq!(
                     stop_reply["result"],
                     json!({"stopped":false,"outcome":"none"})
                 );
-                assert_eq!(
-                    f.peer.accepted(req).await,
-                    steered["result"]["steer"]["inputId"]
-                );
+                assert_eq!(f.peer.accepted(req).await, input_id);
                 other_call
                     .send(Ok(()))
                     .expect("other client's turn must stay running");
@@ -1028,6 +1021,10 @@ async fn two_clients_cancelling_own_message_in_every_stage_spares_other_turn() {
                 .iter()
                 .any(|e| matches!(e.kind, EventKind::StopInterrupt(_)))
         );
+        if stage != "steered" {
+            f.peer.compaction_unavailable().await;
+        }
+        drop(other);
         f.finish().await;
         relay.forward.await.unwrap();
     }
@@ -1452,6 +1449,7 @@ async fn close_timeout_refuses_the_submit_still_in_checks() {
 async fn same_key_retries_join_after_repeated_withdrawals_and_reconnect() {
     let mut f = Fixture::start().await;
     let hold = f.hold().await;
+    f.queue_behind_compaction("main").await;
     let mut deleted = Vec::new();
     for expected in 2..=4 {
         let req = f.send("one-key").await;
@@ -1508,6 +1506,7 @@ async fn repeated_in_flight_cancellations_deduplicate_after_unload() {
     relay.next("session.submit").await.1.send(()).unwrap();
     f.peer.accepted(first).await;
     let held = f.call().await;
+    f.queue_behind_compaction("main").await;
     let mut deleted = Vec::new();
     for _ in 0..2 {
         let (mut entered, proceed) = gate.hold();
@@ -1852,6 +1851,7 @@ async fn cancel_during_reconnect_lookup_stops_released_prompt_on_real_server() {
     );
     let first_call = f.call().await;
     f.peer.wait_update(|u| u["state"] == "running").await;
+    f.queue_behind_compaction("main").await;
     let queued_req = f.send("queued-b").await;
     let session = f.session();
     let mut dispatched = session.dispatch_watch("main").unwrap();
@@ -1861,7 +1861,7 @@ async fn cancel_during_reconnect_lookup_stops_released_prompt_on_real_server() {
                 .await
                 .unwrap()
                 .iter()
-                .filter(|e| matches!(&e.kind, EventKind::InputMessage(d) if d.user.is_some()))
+                .filter(|e| matches!(&e.kind, EventKind::InputMessage(d) if d.user.is_some() && d.mode != Some(dim_agent_types::InputMode::Append)))
                 .count()
                 >= 2
             {
@@ -1931,6 +1931,7 @@ async fn concurrent_queue_edit_keeps_single_in_flight_submission_stop() {
     let busy_call = f.call().await;
     f.peer.wait_update(|u| u["state"] == "running").await;
 
+    f.queue_behind_compaction("main").await;
     let req = f.send("original-queued").await;
     let (submit, send_submit) = relay.next("session.submit").await;
     send_submit.send(()).unwrap();
@@ -2073,6 +2074,7 @@ async fn two_queued_cancel_during_reconnect_stops_consumed_opener() {
     );
     let first_call = f.call().await;
     f.peer.wait_update(|u| u["state"] == "running").await;
+    f.queue_behind_compaction("main").await;
     let queued_req = f.send("queued-b").await;
     let trailing = f.send("queued-c").await;
     let ids = f.inputs("main", 2).await;
@@ -2364,17 +2366,19 @@ async fn ownership_retries_a_lost_stop_only_on_the_original_turn() {
             .wait_update(|u| u["sessionUpdate"] == "config_option_update")
             .await;
         let next = f.send("queued after reconnect").await;
-        if successor {
-            f.inputs("main", 3).await;
+        let mid = if successor {
+            let mid = f.peer.accepted(next).await;
+            assert_eq!(f.inputs("main", 3).await[2], mid);
             assert!(relay.calls.try_recv().is_err());
             call.send(Ok(())).expect("other client's turn stayed live");
+            mid
         } else {
             let (retry, release) = relay.next("session.stop").await;
             assert_eq!(retry, params);
             release.send(()).unwrap();
             settled("original turn stopped", call.closed()).await;
-        }
-        let mid = f.peer.accepted(next).await;
+            f.peer.accepted(next).await
+        };
         f.call().await.send(Ok(())).unwrap();
         f.peer.ended_after_message(&mid).await;
         let reasons: Vec<_> = f
@@ -2384,11 +2388,12 @@ async fn ownership_retries_a_lost_stop_only_on_the_original_turn() {
             .filter_map(|u| u["stopReason"].as_str())
             .collect();
         if successor {
-            assert_eq!(reasons, ["end_turn", "end_turn", "end_turn"]);
+            assert_eq!(reasons, ["end_turn", "end_turn"]);
         } else {
             assert_eq!(reasons, ["cancelled", "end_turn"]);
         }
         assert!(relay.calls.try_recv().is_err());
+        drop(native);
         f.finish().await;
         relay.forward.await.unwrap();
     }
@@ -2664,6 +2669,148 @@ async fn cancel_during_switch_only_stops_the_selected_turn() {
         EventKind::TurnEnd(end) if end.turn_id == b
             && matches!(end.outcome, dim_agent_types::TurnOutcome::Cancelled { .. })
     )));
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_across_turn_end_uses_the_turn_visible_when_submitting() {
+    for during_lookup in [false, true] {
+        let mut f = Fixture::start().await;
+        let first = f.hold().await;
+        f.peer.wait_update(|u| u["state"] == "running").await;
+        let mut relay = OrderedRelay::connect(&mut f).await;
+        let pause = during_lookup.then(|| dim_acp::lookup_gate::install(f.id.clone()));
+        let next = f.send("next").await;
+        let call = if let Some((paused, release)) = pause {
+            settled("lookup", paused).await.unwrap();
+            first.send(Ok(())).unwrap();
+            f.peer.ended(1).await;
+            release.send(()).unwrap();
+            relay.next("session.submit").await
+        } else {
+            let call = relay.next("session.submit").await;
+            first.send(Ok(())).unwrap();
+            f.peer.ended(1).await;
+            call
+        };
+        assert_eq!(
+            call.0["params"]["mode"],
+            if during_lookup { "queue" } else { "steer" }
+        );
+        call.1.send(()).unwrap();
+        let mid = f.peer.accepted(next).await;
+        f.call().await.send(Ok(())).unwrap();
+        f.peer.ended(2).await;
+        assert_eq!(f.peer.states(), ["idle", "running", "idle"]);
+        assert_eq!(
+            f.peer
+                .updates
+                .iter()
+                .filter(|u| u["messageId"] == mid)
+                .count(),
+            1
+        );
+        assert_eq!(f.inputs("main", 2).await.len(), 2);
+        f.finish().await;
+        relay.forward.await.unwrap();
+    }
+}
+
+async fn wait_for_queued_turn(peer: &mut Peer, message: &str) {
+    loop {
+        let mut replied = false;
+        for update in peer
+            .updates
+            .iter()
+            .skip_while(|u| u["messageId"] != message)
+        {
+            replied |= update["sessionUpdate"] == "agent_message_chunk";
+            if let Some(reason) = update.get("stopReason") {
+                assert_eq!(update["state"], "idle");
+                assert_eq!(reason, "end_turn");
+                if replied {
+                    return;
+                }
+            }
+        }
+        let frame = peer.read().await;
+        peer.update(frame);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steering_does_not_overtake_a_pipelined_manual_compaction() {
+    let (mut f, mut relay, other, gate) = before_compaction().await;
+    drop(other);
+    f.model.1.store(true, Ordering::SeqCst);
+    let opening = f.send("first").await;
+    relay.next("session.submit").await.1.send(()).unwrap();
+    f.peer.accepted(opening).await;
+    let call = f.call().await;
+    f.peer.wait_update(|u| u["state"] == "running").await;
+    let (paused, release) = dim_acp::lookup_gate::install(format!("compact:{}", f.id));
+    let compact = f.send("/compact").await;
+    let next = f.send("after").await;
+    f.peer.accepted(compact).await;
+    settled("compact dispatch", paused).await.unwrap();
+    f.peer.ok("session/list", json!({})).await;
+    release.send(()).unwrap();
+    let (submit, forward) = relay.next("session.submit").await;
+    assert_eq!(submit["params"]["mode"], "queue");
+    assert!(
+        branch_events(&f.session(), "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ContextCompact(_)))
+    );
+    forward.send(()).unwrap();
+    let ids = f.inputs("main", 5).await;
+    let events = branch_events(&f.session(), "main", ..).await.unwrap();
+    let submitted = events.iter().find(|e| e.id == ids[4]).unwrap();
+    assert!(matches!(&submitted.kind,EventKind::InputMessage(data)
+        if data.effective_mode()==dim_agent_types::InputMode::Queue));
+    call.send(Ok(())).unwrap();
+    settled("manual compaction", gate.ready.notified()).await;
+    gate.proceed.notify_one();
+    assert_eq!(f.peer.accepted(next).await, ids[4]);
+    f.call().await.send(Ok(())).unwrap();
+    wait_for_queued_turn(&mut f.peer, &ids[4]).await;
+    f.finish().await;
+    relay.forward.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_prompt_queues_before_manual_compaction_is_sent() {
+    let (mut f, mut relay, other, gate) = before_compaction().await;
+    drop(other);
+    let (paused, release) = dim_acp::lookup_gate::install(format!("compact:{}", f.id));
+    let compact = f.send("/compact").await;
+    f.peer.accepted(compact).await;
+    settled("compact dispatch", paused).await.unwrap();
+    let next = f.send("during").await;
+    let (submit, forward) = relay.next("session.submit").await;
+    assert_eq!(submit["params"]["mode"], "queue");
+    release.send(()).unwrap();
+    settled("manual compaction", gate.ready.notified()).await;
+    forward.send(()).unwrap();
+    let ids = f.inputs("main", 4).await;
+    let (result, deliver) = dim_acp::lookup_gate::install(format!("slash-result:{}", f.id));
+    let (reply, resume) = dim_acp::lookup_gate::install(format!("command-reply:{}", f.id));
+    let mut start =
+        dim_app_server::storage::timeline_testing::hold_publication(&f.id, "main", "turn/start");
+    gate.proceed.notify_one();
+    assert_eq!(f.peer.accepted(next).await, ids[3]);
+    f.peer.wait_update(|u| u["messageId"] == ids[3]).await;
+    settled("queued turn start", start.arrived()).await;
+    settled("compact result", result).await.unwrap();
+    deliver.send(()).unwrap();
+    settled("compact reply", reply).await.unwrap();
+    resume.send(()).unwrap();
+    start.release();
+    wait_for_queued_turn(&mut f.peer, &ids[3]).await;
+    assert!(f.peer.states().ends_with(&["idle", "running", "idle"]));
     f.finish().await;
     relay.forward.await.unwrap();
 }

@@ -10,6 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
+const SHARED_REPLAY_LIMIT: usize = super::FRAME_LIMIT - REPLAY_RESERVE;
 
 #[derive(Clone)]
 pub(crate) struct ClientRequest {
@@ -42,12 +43,27 @@ struct Pending {
     bytes: usize,
     frames: HashMap<String, VecDeque<usize>>,
 }
+struct PendingReply {
+    responder: Option<Responder>,
+    child: Option<ClientRequest>,
+    decision: Option<Box<Result<Value, Error>>>,
+}
+
+impl PendingReply {
+    fn take(&mut self) -> Option<Responder> {
+        if let Some(child) = self.child.take() {
+            child.cancel();
+        }
+        self.responder.take()
+    }
+}
+
 #[derive(Default)]
 struct Inflight {
     closing: bool,
     failure: Option<Error>,
     next: u64,
-    responders: HashMap<u64, Arc<Mutex<Option<Responder>>>>,
+    responders: HashMap<u64, Arc<Mutex<PendingReply>>>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Outbox {
@@ -79,12 +95,16 @@ fn key(value: &Value) -> String {
 }
 impl Outbox {
     fn reserve(&self, value: &Value) -> Result<(), Error> {
-        let size = serde_json::to_vec(value)
+        let frame_size = serde_json::to_vec(value)
             .map_err(|_| Error::internal_error())?
             .len()
             + 1;
+        let size = frame_size.min(SHARED_REPLAY_LIMIT);
         let mut pending = self.pending.lock().unwrap();
-        if self.failed.is_cancelled() || pending.bytes + size > super::FRAME_LIMIT {
+        if self.failed.is_cancelled()
+            || frame_size > super::FRAME_LIMIT
+            || pending.bytes + size > super::FRAME_LIMIT
+        {
             let error = overflow();
             self.fail(&error);
             self.failed.cancel();
@@ -127,7 +147,7 @@ impl Outbox {
     }
     pub(crate) fn replay_fits(&self, size: usize) -> bool {
         let pending = self.pending.lock().unwrap().bytes;
-        pending == 0 || pending + size <= super::FRAME_LIMIT - REPLAY_RESERVE
+        pending == 0 || pending + size <= SHARED_REPLAY_LIMIT
     }
     pub(crate) async fn wait_for_room(&self, method: &str, params: &Value) -> Result<(), Error> {
         let size = serde_json::to_vec(params)
@@ -184,7 +204,9 @@ impl Outbox {
             self.reserve(
                 &json!({"jsonrpc":"2.0","id":request.id(),"method":method,"params":params}),
             )?;
-            if cx.protocol_version() == Some(agent_client_protocol::schema::ProtocolVersion::V2) {
+            if cx.protocol_version() == Some(agent_client_protocol::schema::ProtocolVersion::V2)
+                || params.get("requestId").is_some()
+            {
                 *handle = Some(request.cancellation_handle());
             }
             let response = request.block_task();
@@ -193,13 +215,11 @@ impl Outbox {
         };
         response.await
     }
-    fn register(&self, responder: Arc<Mutex<Option<Responder>>>) -> Option<u64> {
+    fn register(&self, responder: Arc<Mutex<PendingReply>>) -> Option<u64> {
         let mut inflight = self.inflight.lock().unwrap();
         if inflight.closing {
             drop(inflight);
-            if let Some(responder) = responder.lock().unwrap().take() {
-                let _ = send_closing(responder, self);
-            }
+            let _ = send_closing(&responder, self);
             return None;
         }
         let id = inflight.next;
@@ -210,6 +230,21 @@ impl Outbox {
     fn unregister(&self, id: u64) {
         self.inflight.lock().unwrap().responders.remove(&id);
     }
+    pub(crate) fn withdraw_children(&self) {
+        let replies: Vec<_> = self
+            .inflight
+            .lock()
+            .unwrap()
+            .responders
+            .values()
+            .cloned()
+            .collect();
+        for reply in replies {
+            if let Some(child) = &reply.lock().unwrap().child {
+                child.cancel();
+            }
+        }
+    }
     pub(crate) fn close_inflight(&self) {
         let responders = {
             let mut inflight = self.inflight.lock().unwrap();
@@ -219,17 +254,15 @@ impl Outbox {
             entries
         };
         for (_, responder) in responders {
-            if let Some(responder) = responder.lock().unwrap().take() {
-                let _ = send_closing(responder, self);
-            }
+            let _ = send_closing(&responder, self);
         }
     }
 }
 
 pub(crate) struct Reply {
     id: Option<u64>,
-    responder: Arc<Mutex<Option<Responder>>>,
-    outbox: Outbox,
+    responder: Arc<Mutex<PendingReply>>,
+    pub(crate) outbox: Outbox,
     cancellation: RequestCancellation,
     done: CancellationToken,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -255,7 +288,11 @@ impl Reply {
                     | "_lody/rate_limits/get"
             );
         let cancellation = responder.cancellation();
-        let responder = Arc::new(Mutex::new(Some(responder)));
+        let responder = Arc::new(Mutex::new(PendingReply {
+            responder: Some(responder),
+            child: None,
+            decision: None,
+        }));
         let done = CancellationToken::new();
         let id = outbox.register(responder.clone());
         if read && let Some(id) = id {
@@ -268,7 +305,12 @@ impl Reply {
                     () = stop.cancelled()=>{},
                     () = done.cancelled()=>{},
                     () = cancellation.cancelled()=>{
-                        let _ = send(&responder, id, Err(Error::request_cancelled()), &outbox);
+                        let _ = send(
+                            &responder,
+                            id,
+                            Some(Err(Error::request_cancelled())),
+                            &outbox,
+                        );
                     }
                 }
             });
@@ -282,6 +324,38 @@ impl Reply {
             _permit: permit,
         }
     }
+    pub(crate) fn child(
+        &self,
+    ) -> Result<(agent_client_protocol::v2::schema::RequestId, ClientRequest), Error> {
+        let mut slot = self.responder.lock().unwrap();
+        let parent = slot.responder.as_ref().ok_or_else(closing_error)?;
+        let id = parent
+            .id()
+            .clone()
+            .try_into()
+            .map_err(|_| Error::invalid_request())?;
+        let child = ClientRequest::new(CancellationToken::new());
+        slot.child = Some(child.clone());
+        Ok((id, child))
+    }
+    pub(crate) fn decide(&self, result: impl FnOnce() -> Result<Value, Error>) {
+        let mut slot = self.responder.lock().unwrap();
+        if slot.responder.is_some() {
+            debug_assert!(slot.decision.is_none());
+            slot.decision = Some(Box::new(result()));
+            if let Some(child) = slot.child.take() {
+                child.cancel();
+            }
+        }
+    }
+
+    pub(crate) fn flush_decision(mut self) -> Result<(), Error> {
+        let Some(id) = self.id.take() else {
+            return Ok(());
+        };
+        send(&self.responder, id, None, &self.outbox)
+    }
+
     pub(crate) fn cancellation(&self) -> RequestCancellation {
         self.cancellation.clone()
     }
@@ -300,7 +374,7 @@ impl Reply {
         let Some(id) = self.id.take() else {
             return Ok(());
         };
-        send(&self.responder, id, result, &self.outbox)
+        send(&self.responder, id, Some(result), &self.outbox)
     }
 }
 impl Drop for Reply {
@@ -312,19 +386,17 @@ impl Drop for Reply {
     }
 }
 fn send(
-    slot: &Mutex<Option<Responder>>,
+    slot: &Mutex<PendingReply>,
     id: u64,
-    result: Result<Value, Error>,
+    result: Option<Result<Value, Error>>,
     outbox: &Outbox,
 ) -> Result<(), Error> {
     let mut slot = slot.lock().unwrap();
     let Some(responder) = slot.take() else {
         return Ok(());
     };
-    let frame = match &result {
-        Ok(value) => json!({"jsonrpc":"2.0","id":responder.id(),"result":value}),
-        Err(error) => json!({"jsonrpc":"2.0","id":responder.id(),"error":error}),
-    };
+    let result = result.unwrap_or_else(|| *slot.decision.take().expect("decided reply"));
+    let frame = response_frame(&responder, &result);
     let sent = outbox
         .reserve(&frame)
         .and_then(|()| responder.respond_with_result(result));
@@ -332,9 +404,22 @@ fn send(
     outbox.unregister(id);
     sent
 }
-fn send_closing(responder: Responder, outbox: &Outbox) -> Result<(), Error> {
-    let error = outbox.failure().unwrap_or_else(closing_error);
-    let frame = json!({"jsonrpc":"2.0","id":responder.id(),"error":error});
+fn send_closing(slot: &Mutex<PendingReply>, outbox: &Outbox) -> Result<(), Error> {
+    let mut slot = slot.lock().unwrap();
+    let Some(responder) = slot.take() else {
+        return Ok(());
+    };
+    let result = slot.decision.take().map_or_else(
+        || Err(outbox.failure().unwrap_or_else(closing_error)),
+        |decision| *decision,
+    );
+    let frame = response_frame(&responder, &result);
     let _ = outbox.reserve(&frame);
-    responder.respond_with_result(Err(error))
+    responder.respond_with_result(result)
+}
+fn response_frame(responder: &Responder, result: &Result<Value, Error>) -> Value {
+    match result {
+        Ok(value) => json!({"jsonrpc":"2.0","id":responder.id(),"result":value}),
+        Err(error) => json!({"jsonrpc":"2.0","id":responder.id(),"error":error}),
+    }
 }

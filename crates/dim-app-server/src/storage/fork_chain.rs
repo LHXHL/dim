@@ -11,6 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 const CUT_TURN_REASON: &str = "the fork cut off the turn";
 const HOST_ADOPTED: &str = "host-config/adopted";
 
+pub(crate) enum ForkPoint<'a> {
+    Root(u64),
+    Branch(&'a [(String, u64)], &'a ForkFacts),
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ForkFacts {
     pub(crate) consumed_inputs: BTreeSet<String>,
