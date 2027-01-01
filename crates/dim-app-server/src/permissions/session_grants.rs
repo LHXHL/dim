@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     environment::{LOCAL_TARGET, SessionEnvironments},
     file_storage::FileStorage,
     host_platform::{
-        self, HostPlatform, SensitiveDenylist, is_protected_product_home_grant_write,
+        HostPlatform, SensitiveDenylist, is_protected_product_home_grant_write,
         protected_workspace_paths,
     },
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
@@ -174,7 +174,6 @@ struct StoreGrants {
     tree: Option<Key<TimelineTree>>,
     scope: Arc<SessionScope>,
     platform: Option<Arc<HostPlatform>>,
-    directory: std::sync::Weak<crate::agents::AgentDirectory>,
     ctx: Ctx,
     environments: Option<Key<SessionEnvironments>>,
     store: Arc<SessionStore>,
@@ -221,9 +220,9 @@ impl StoreGrants {
         .map_err(directory_check_failed)?
         .map_err(|error| RpcError::invalid(error.to_string()))?;
         #[cfg(windows)]
-        let root = PathBuf::from(host_platform::strip_windows_verbatim(
-            root.to_str().unwrap(),
-        ));
+        let root = PathBuf::from(
+            dim_agent_capabilities::host_platform::strip_windows_verbatim(root.to_str().unwrap()),
+        );
         Ok(root)
     }
 
@@ -246,7 +245,7 @@ impl StoreGrants {
                 return Err(nonlocal());
             }
         }
-        if !self.replace(next).await {
+        if !self.replace(next) {
             return reply(crate::protocol::Empty {});
         }
         if let Some(tree) = self.tree.as_ref().and_then(|key| self.ctx.get_at(key)) {
@@ -263,28 +262,14 @@ impl StoreGrants {
         reply(crate::protocol::Empty {})
     }
 
-    async fn replace(&self, next: Vec<Directory>) -> bool {
-        let removed = {
-            let mut current = self.additional.roots.lock().unwrap();
-            if current
-                .iter()
-                .map(|(_, root)| root)
-                .eq(next.iter().map(|(_, root)| root))
-            {
-                *current = next;
-                return false;
-            }
-            current.retain(|(_, root)| !next.iter().any(|(_, keep)| root == keep));
-            std::mem::replace(&mut *current, next)
-        };
-        if let Some(platform) = &self.platform {
-            let directory = self.directory.upgrade();
-            for (_, path) in removed {
-                cleanup_revoked_write_grant(&self.store, platform, directory.as_deref(), path)
-                    .await;
-            }
-        }
-        true
+    fn replace(&self, next: Vec<Directory>) -> bool {
+        let mut current = self.additional.roots.lock().unwrap();
+        let changed = current
+            .iter()
+            .map(|(_, root)| root)
+            .ne(next.iter().map(|(_, root)| root));
+        *current = next;
+        changed
     }
 }
 
@@ -453,7 +438,6 @@ impl DynPlugin for SessionGrantsPlugin {
             let reader = Arc::new(StoreGrants {
                 external: ctx.get_at(&self.driver).is_some(),
                 platform: platform.clone(),
-                directory: directory.as_ref().map(Arc::downgrade).unwrap_or_default(),
                 additional: directory
                     .map(|directory| directory.additional_directories(&session_id))
                     .unwrap_or_default(),
@@ -472,7 +456,7 @@ impl DynPlugin for SessionGrantsPlugin {
             let cleanup = reader.clone();
             ctx.effect(move || async move {
                 if cleanup.scope.phase() >= dim_agent_runtime::SessionPhase::Closing {
-                    cleanup.replace(Vec::new()).await;
+                    cleanup.additional.roots.lock().unwrap().clear();
                 }
                 Ok(())
             })?;
@@ -628,7 +612,10 @@ pub(crate) async fn cleanup_revoked_write_grant(
         if retained {
             return;
         }
-        match host_platform::revoke_sandbox_write_root(&platform, &removed_path) {
+        match dim_agent_capabilities::host_platform::revoke_sandbox_write_root(
+            &platform,
+            &removed_path,
+        ) {
             Ok(true) => {
                 tracing::debug!(
                     path = %removed_path.display(),

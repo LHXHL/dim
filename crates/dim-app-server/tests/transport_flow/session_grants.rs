@@ -2459,7 +2459,7 @@ async fn additional_directories_follow_the_loaded_session_and_preserve_approvals
     }
     assert!(matches!(decide("write", &file).await, Decision::Ask { .. }));
     let platform = server.service::<HostPlatform>().unwrap();
-    assert!(take_revoked_write_roots(&platform).contains(&first));
+    assert!(take_revoked_write_roots(&platform).is_empty());
     for method in ["session.grants.add", "workspace.grants.add"] {
         let mut params = json!({"path":first,"mode":"write","kind":"dir"});
         if method.starts_with("session") {
@@ -2489,6 +2489,27 @@ async fn additional_directories_follow_the_loaded_session_and_preserve_approvals
         }
     }
     assert_ok(&client.rpc(set, replace(json!([second]))).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId":id,"path":second,"mode":"write","kind":"dir"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.remove",
+                json!({"sessionId":id,"path":second}),
+            )
+            .await,
+    );
+    assert!(take_revoked_write_roots(&platform).is_empty());
+    assert_eq!(
+        decide("write", &second.join("other")).await,
+        Decision::Allow
+    );
     server.restart("Agents").await.unwrap();
     assert_eq!(
         grants.additional_directories().await,
@@ -2503,7 +2524,8 @@ async fn additional_directories_follow_the_loaded_session_and_preserve_approvals
         }
     })
     .await;
-    assert_eq!(take_revoked_write_roots(&platform), [second]);
+    assert!(take_revoked_write_roots(&platform).is_empty());
+    assert!(grants.additional_directories().await.is_empty());
     assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
     let restored = server.agent().unwrap().get_session(id).unwrap();
     assert!(
@@ -3288,13 +3310,33 @@ async fn live_directories_timeout_keeps_only_verified_unchanged_entries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_directories_clear_does_not_change_an_admitted_command() {
-    use dim_agent_capabilities::shell::session::{CallContext, ShellCommandRequest, ShellSession};
+    clear_during_command(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_directories_another_client_clears_while_a_command_is_running() {
+    clear_during_command(true).await;
+}
+
+async fn clear_during_command(another_client: bool) {
+    use dim_agent_capabilities::{
+        host_platform::{HostPlatform, testing::take_revoked_write_roots},
+        shell::session::{CallContext, ShellCommandRequest, ShellSession},
+    };
     use std::io::Write;
     let (temp, server, mut client, id) = directory_pair().await;
     let backend = client.rpc("host.execution.backend", json!({})).await;
     assert_ok(&backend);
     if backend["result"]["available"] == true {
         let root = temp.path().canonicalize().unwrap();
+        let platform = server.service::<HostPlatform>().unwrap();
+        let mut other = if another_client {
+            let mut other = Client::new_version(&server, false, 4).await;
+            assert_ok(&other.rpc("session.attach", json!({"sessionId":id})).await);
+            Some(other)
+        } else {
+            None
+        };
         let gate = root.join("main/gate");
         let started = root.join("main/started");
         let target = root.join("slow/allowed");
@@ -3318,7 +3360,8 @@ async fn live_directories_clear_does_not_change_an_admitted_command() {
             .unwrap();
         let mut running = std::pin::pin!(shell.run_command(ShellCommandRequest {
             command: format!(
-                "printf started > '{}' && read value < '{}' && printf %s \"$value\" > '{}'",
+                "cd '{}' && printf started > '{}' && read value < '{}' && printf %s \"$value\" > '{}'",
+                root.join("slow").display(),
                 started.display(),
                 gate.display(),
                 target.display()
@@ -3343,13 +3386,16 @@ async fn live_directories_clear_does_not_change_an_admitted_command() {
             } => {}
         }
         assert_ok(
-            &client
+            &other
+                .as_mut()
+                .unwrap_or(&mut client)
                 .rpc(
                     "session.additional_directories.set",
                     json!({"sessionId":id,"directories":[]}),
                 )
                 .await,
         );
+        assert!(take_revoked_write_roots(&platform).is_empty());
         writeln!(pipe, "data").unwrap();
         let result = running.await.unwrap();
         assert_eq!(
