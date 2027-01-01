@@ -95,6 +95,7 @@ fn acp_protocol_selects_the_reply_and_initial_native_features() {
                             "session.turn.get",
                             "session.additionalDirectories",
                             "session.collaboration.cancel.appendReportFor",
+                            "session.collaboration.cancel.requestEventId",
                             "session.input.acrossBranches",
                             "session.stop.turnId",
                             "session.tool.live",

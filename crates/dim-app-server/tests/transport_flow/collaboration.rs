@@ -4970,11 +4970,13 @@ async fn a_delayed_cancel_does_not_stop_a_new_delegation_to_the_same_member() {
     let cancel = json!({
         "sessionId":lead,"branchId":"main","memberSessionId":member,"appendReportFor":old
     });
-    for invalid in [json!(""), Value::Null] {
-        let mut bad = cancel.clone();
-        bad["appendReportFor"] = invalid;
-        let error = client.rpc("session.collaboration.cancel", bad).await;
-        assert_eq!(error["error"]["code"], -32602, "{error}");
+    for field in ["appendReportFor", "requestEventId"] {
+        for invalid in [json!(""), Value::Null] {
+            let mut bad = cancel.clone();
+            bad[field] = invalid;
+            let error = client.rpc("session.collaboration.cancel", bad).await;
+            assert_eq!(error["error"]["code"], -32602, "{error}");
+        }
     }
     gate.add_permits(1);
     let result = fact(&session, "first delegation completed", |events| {
@@ -4993,14 +4995,33 @@ async fn a_delayed_cancel_does_not_stop_a_new_delegation_to_the_same_member() {
     next["sessionId"] = json!(member);
     say(&mut client, &lead, tool(next), "queue").await;
     wait_hold(2).await;
-    let reply = client.rpc("session.collaboration.cancel", cancel).await;
-    assert_ok(&reply);
-    assert_eq!(
-        reply["result"]["status"],
-        "idle",
-        "stops: {:?}",
-        stop_reasons(&child).await
-    );
+    let pending = client
+        .rpc(
+            "session.collaboration.pending",
+            json!({"sessionId":lead,"branchId":"main"}),
+        )
+        .await;
+    let current = pending["result"]["requests"][0]["eventId"]
+        .as_str()
+        .unwrap();
+    assert_ne!(old, current);
+    for (request, append) in [
+        (None, Some(old)),
+        (Some(old), None),
+        (Some(old), Some(current)),
+        (Some(current), Some(old)),
+    ] {
+        let mut params = json!({"sessionId":lead,"branchId":"main","memberSessionId":member});
+        if let Some(id) = request {
+            params["requestEventId"] = json!(id);
+        }
+        if let Some(id) = append {
+            params["appendReportFor"] = json!(id);
+        }
+        let reply = client.rpc("session.collaboration.cancel", params).await;
+        assert_ok(&reply);
+        assert_eq!(reply["result"]["status"], "idle", "{reply}");
+    }
     assert!(stop_reasons(&child).await.is_empty());
     gate.add_permits(1);
     fact(&session, "second delegation completed", |events| {
