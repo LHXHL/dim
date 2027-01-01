@@ -736,6 +736,10 @@ enum PlanMode {
         binding: String,
         explicit_position_order: bool,
     },
+    KindBatch {
+        sql: String,
+        seek: Option<(usize, u64)>,
+    },
     Records {
         sql: String,
         ordered: Option<bool>,
@@ -748,6 +752,55 @@ enum PlanMode {
 struct Plan {
     mode: PlanMode,
     params: Vec<Box<dyn ToSql + Sync + Send>>,
+}
+
+fn batch_kinds(filter: &QueryFilter) -> Option<(&[Value], &'static str)> {
+    let (kind, predicate) = match filter {
+        QueryFilter::And { conditions } => {
+            let [
+                kind,
+                QueryFilter::TextCandidate {
+                    field,
+                    partition_by,
+                    terms,
+                },
+                QueryFilter::Present {
+                    value: QueryOperand::Field { path },
+                },
+            ] = conditions.as_slice()
+            else {
+                return None;
+            };
+            if field != "data"
+                || !partition_by.is_empty()
+                || terms.as_slice() != ["creation_key"]
+                || path != "data.creation_key"
+            {
+                return None;
+            }
+            (
+                kind,
+                r#"AND position('"creation_key":'::bytea in p.body) > 0"#,
+            )
+        }
+        other => (other, ""),
+    };
+    let QueryFilter::In {
+        value: QueryOperand::Field { path },
+        values,
+    } = kind
+    else {
+        return None;
+    };
+    if path != "kind"
+        || !values
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| !s.contains('\0')))
+        || (!predicate.is_empty() && !values.iter().all(|v| v == "branch/create"))
+    {
+        return None;
+    }
+    Some((values, predicate))
 }
 
 impl Plan {
@@ -985,6 +1038,37 @@ impl Plan {
         let limit = page
             .filter(|_| !correlated && filter.exact && ungrouped_rows)
             .map(|p| p.limit.get().saturating_add(1).min(i64::MAX as u64));
+        if !scope.segments.is_empty()
+            && all_tails_empty
+            && ungrouped_rows
+            && query.order_by.is_empty()
+            && matches!(query.select, QuerySelect::Fields { .. })
+            && let Some(page) = page
+            && let Some((values, predicate)) = query.filter.as_ref().and_then(batch_kinds)
+            && (scope.segments.len() > 1 || !predicate.is_empty())
+        {
+            let limit = page.limit.get().saturating_add(1).min(i64::MAX as u64);
+            let kinds: Vec<_> = values
+                .iter()
+                .map(|value| value.as_str().expect("exact kind filter").to_owned())
+                .collect();
+            return Ok(Self {
+                mode: PlanMode::KindBatch {
+                    sql: format!(
+                        "SELECT r.*,s.ord FROM unnest($2::text[],$3::bigint[],$4::bigint[])
+                         WITH ORDINALITY AS s(branch,lo,hi,ord)
+                         CROSS JOIN (SELECT DISTINCT unnest($5::text[]) COLLATE \"C\" AS kind) k
+                         CROSS JOIN LATERAL (
+                             {RECORDS} WHERE e.session_id=$1 AND e.branch_id=s.branch
+                             AND e.sequence BETWEEN s.lo AND s.hi AND e.kind=k.kind {predicate}
+                             ORDER BY e.sequence LIMIT {limit}
+                         ) r ORDER BY s.ord,r.sequence LIMIT {limit}"
+                    ),
+                    seek,
+                },
+                params: vec![Box::new(kinds)],
+            });
+        }
         let newest_source = matches!(query.order_by.as_slice(), [first, then]
             if matches!(&first.key, QueryOrderKey::Field { path } if path == "data.current.at.sequence")
                 && first.direction == TimelineQueryDirection::Descending
@@ -1049,6 +1133,9 @@ pub(super) async fn execute(
         .start()
         .await
         .map_err(db_error)?;
+    if matches!(plan.mode, PlanMode::KindBatch { .. }) {
+        return execute_plan(tx, plan, scope, query, page).await;
+    }
     for segment in &scope.segments {
         let high = segment.stored_through.min(segment.through);
         let head: i64 = tx
@@ -1273,6 +1360,66 @@ async fn execute_plan(
                 },
                 next,
             })
+        }
+        PlanMode::KindBatch { sql, seek } => {
+            let session = &scope.key.session_id;
+            let branches: Vec<_> = scope
+                .segments
+                .iter()
+                .map(|s| s.branch_id.as_str())
+                .collect();
+            let heads = tx
+                .query(
+                    "SELECT b.sequence FROM unnest($2::text[]) WITH ORDINALITY AS s(branch,ord)
+                     LEFT JOIN timeline_branches b ON b.session_id=$1 AND b.branch_id=s.branch
+                     ORDER BY s.ord",
+                    &[session, &branches],
+                )
+                .await
+                .map_err(db_error)?;
+            let mut lows = Vec::with_capacity(branches.len());
+            let mut highs = Vec::with_capacity(branches.len());
+            for (ordinal, (segment, head)) in scope.segments.iter().zip(heads).enumerate() {
+                let high = segment.stored_through.min(segment.through);
+                if head
+                    .get::<_, Option<i64>>(0)
+                    .is_none_or(|h| high > h as u64)
+                {
+                    return Err(AgentError::Storage(
+                        "property read exceeds stored history".into(),
+                    ));
+                }
+                let mut low = segment.from;
+                if let Some((at, seq)) = seek
+                    && at == ordinal
+                {
+                    low = low.max(seq.saturating_add(1));
+                }
+                let skip = low > high || seek.is_some_and(|(at, _)| ordinal < at);
+                lows.push(if skip { 1 } else { integer(low)? });
+                highs.push(if skip { 0 } else { integer(high)? });
+            }
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![session, &branches, &lows, &highs];
+            params.extend(
+                plan.params
+                    .iter()
+                    .map(|p| p.as_ref() as &(dyn ToSql + Sync)),
+            );
+            let mut segments = vec![Vec::new(); branches.len()];
+            for row in tx.query(&sql, &params).await.map_err(db_error)? {
+                let ordinal = row.get::<_, i64>("ord") as usize - 1;
+                segments[ordinal].push(row);
+            }
+            let stored =
+                records(&*tx, session, &segments, needs_request(query, None), false).await?;
+            tx.commit().await.map_err(db_error)?;
+            evaluate_timeline_query_with_filter(
+                &stored.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                scope,
+                query,
+                None,
+                page,
+            )
         }
         PlanMode::Records {
             sql,
