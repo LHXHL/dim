@@ -44,12 +44,11 @@ fn different_store() -> dim_agent_runtime::AgentError {
     )
 }
 
-pub(super) fn check_import(database: &Path, id: &str) -> Result<()> {
+pub(super) fn check_import(database: &Path, id: &str) -> Result<bool> {
     let expected = Uuid::parse_str(id).map_err(storage)?;
     match read_binding(database)? {
-        None => Ok(()),
-        Some(Binding::Bound(stored)) if stored == expected => Ok(()),
-        Some(Binding::Pending(stored)) if stored == expected => Ok(()),
+        None => Ok(false),
+        Some(Binding::Bound(stored) | Binding::Pending(stored)) if stored == expected => Ok(true),
         Some(Binding::Pending(_)) => Err(pending_import()),
         Some(Binding::Bound(_)) => Err(different_store()),
     }
@@ -70,7 +69,8 @@ pub(super) fn require_empty_sessions(db: &Connection) -> Result<()> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents)
                  OR EXISTS(SELECT 1 FROM session_launch_keys) OR EXISTS(SELECT 1 FROM session_files)
-                 OR EXISTS(SELECT 1 FROM worktree_directories)",
+                 OR EXISTS(SELECT 1 FROM worktree_directories)
+                 OR EXISTS(SELECT 1 FROM plugin_records WHERE key='')",
             [],
             |row| row.get(0),
         )
@@ -163,6 +163,29 @@ mod tests {
         assert!(err.to_string().contains("PostgreSQL"));
         assert!(exported.is_empty());
         open(&id).unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_imported_scheduler_requires_transfer_even_after_all_jobs_are_deleted() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("dimcode.sqlite");
+        SqliteStorage::open(path.clone())
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO plugin_records VALUES ('scheduler','',4,'')",
+                [],
+            )
+            .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let error = SqliteStorage::open_reporting(path, None, None, Some(&id))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("--import-postgres"));
     }
 
     #[tokio::test]
