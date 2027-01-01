@@ -887,6 +887,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "follow or change the shown line's goal" => "표시된 라인의 목표 추적 또는 변경",
         "◎ goal active" => "◎ 목표 진행 중",
         "◎ goal paused" => "◎ 목표 일시정지",
+        "Context compacted without a new model summary" => {
+            "새 모델 요약 없이 컨텍스트를 압축했습니다"
+        }
         "missing sections: {parts}" => "누락된 섹션: {parts}",
         "insufficient space: {parts}" => "공간 부족: {parts}",
         "system prompt" => "시스템 프롬프트",

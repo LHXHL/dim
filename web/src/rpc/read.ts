@@ -763,7 +763,8 @@ function inputMode(value: unknown, at: string) {
   return fail(at, "an input mode")
 }
 
-function compacted(missing: unknown, at: string): EventContent {
+function compacted(strategy: unknown, missing: unknown, at: string): EventContent {
+  if (strategy === "fallback") return { kind: "context-compacted", fallback: true }
   if (missing === undefined) return { kind: "context-compacted" }
   const missingSections = arr(missing, at).map(item => typeof item === "string" ? item : fail(at, "section name"))
   return { kind: "context-compacted", missingSections }
@@ -916,12 +917,12 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       }
     }
     case "display/compaction":
-      return compacted(missingSections, `${at}.missingSections`)
+      return compacted(data.strategy, missingSections, `${at}.missingSections`)
     case "context/compaction": {
       if (data.status !== "completed") return { kind: "other" }
       const diagnostics = data.diagnostics === undefined ? undefined : obj(data.diagnostics, at)
       const strategy = diagnostics?.strategy === undefined ? undefined : obj(diagnostics.strategy, at)
-      return compacted(strategy?.missingSections, `${at}.diagnostics.strategy.missingSections`)
+      return compacted(data.strategy, strategy?.missingSections, `${at}.diagnostics.strategy.missingSections`)
     }
     case "context/configured": {
       const tools = data.tools === undefined || data.tools === null

@@ -747,7 +747,7 @@ impl Projection {
                     sequence,
                     data.start,
                     CompactionView {
-                        state: CompactionState::Completed,
+                        state: CompactionState::completed(&data.strategy),
                         detail: Some(CompactionDetail {
                             event_id: event.id.clone(),
                             sequence,
@@ -2803,6 +2803,7 @@ fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
     let mut missing_sections = Vec::new();
     let (state, text, insufficient) = match outcome {
         ContextCompactionResult::Completed {
+            strategy,
             replacement,
             diagnostics,
             replacement_parts,
@@ -2811,7 +2812,7 @@ fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
             let text = replacement_text(replacement, *replacement_parts);
             missing_sections = diagnostics.strategy.missing_sections();
             let insufficient = compaction_sizes(diagnostics.insufficient_space.as_ref());
-            (CompactionState::Completed, text, insufficient)
+            (CompactionState::completed(strategy), text, insufficient)
         }
         ContextCompactionResult::Skipped { reason, .. } => {
             (CompactionState::Skipped, reason.clone(), Vec::new())
@@ -5894,6 +5895,37 @@ mod tests {
                 insufficient: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn compaction_rows_distinguish_fallback_from_unfamiliar_and_legacy_strategies() {
+        for (strategy, state) in [
+            ("fallback", CompactionState::Fallback),
+            ("summary", CompactionState::Completed),
+            ("future", CompactionState::Completed),
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[
+                    compaction(
+                        2,
+                        None,
+                        serde_json::json!({
+                            "status":"completed", "retain_from":"event-1", "strategy":strategy,
+                            "replacement":[], "diagnostics":diagnostics(),
+                        }),
+                    ),
+                    serde_json::json!({"id":"event-3","sequence":3,"create_at":3,
+                    "type":"display","name":"compaction","data":{"strategy":strategy}}),
+                ],
+            );
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 2);
+            for row in rows.iter() {
+                assert_eq!(row.compaction.as_ref().unwrap().state, state);
+            }
+        }
     }
 
     #[test]

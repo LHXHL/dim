@@ -811,7 +811,7 @@ impl RunStep {
     }
     fn error(&self) -> Option<String> {
         match &self.outcome {
-            Ok(StrategyOutcome::Failed { error, .. }) => Some(error.clone()),
+            Ok(StrategyOutcome::Failed { error, .. }) => Some(error.to_string()),
             Err(HostError::Failed { message, .. }) => Some(message.clone()),
             Err(HostError::Cancelled(reason)) => Some(reason.clone()),
             Ok(_) => None,

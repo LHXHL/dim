@@ -3,7 +3,7 @@ mod sections;
 use crate::{
     history::{summary_message, truncate_middle},
     host::*,
-    model_provider::invoke_with_recovery,
+    model_provider::{RetryObserver, invoke_with_recovery},
     prompt::guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{Names, SessionScope};
@@ -381,7 +381,7 @@ impl CompactionStrategy for SummaryStrategy {
                 Ok(outcome) => Ok(outcome),
                 Err(HostError::Cancelled(reason)) => Err(HostError::Cancelled(reason)),
                 Err(error) => Ok(StrategyOutcome::Failed {
-                    error: error.to_string(),
+                    error,
                     diagnostics: diagnostics(&stats),
                 }),
             }
@@ -550,10 +550,21 @@ impl SummaryStrategy {
                     }
                     Ok(None) => {}
                     Err(HostError::Failed {
-                        model: Some(model),
+                        kind,
+                        model,
                         message,
                         ..
-                    }) if model.kind == ModelFailureKind::ContextTooLong => {
+                    }) if matches!(
+                        kind,
+                        HostErrorKind::RequestTooLarge
+                            | HostErrorKind::Http {
+                                status: Some(413),
+                                ..
+                            }
+                    ) || model
+                        .as_ref()
+                        .is_some_and(|facts| facts.kind == ModelFailureKind::ContextTooLong) =>
+                    {
                         if sent < stats.calls + SUMMARY_RETRY_LIMIT {
                             stats.calls -= 1;
                         }
@@ -648,6 +659,12 @@ impl SummaryStrategy {
                 }
             }
             Err(error @ HostError::Cancelled(_)) => return Err(error),
+            Err(error)
+                if input.provider_budget.is_some()
+                    && super::policy::terminal_summary_error(&error) =>
+            {
+                return Err(error);
+            }
             Ok(None) | Err(_) => {}
         }
         super::policy::check_cancel(cancel)
@@ -668,7 +685,8 @@ impl SummaryStrategy {
             .resolver
             .0
             .resolve(request.clone(), cancel.clone())
-            .await?;
+            .await
+            .map_err(|error| stats.preparation_error(error))?;
         let request = stats.apply_reasoning(request, &resolved.connection);
         let reserved_for_rejection = u64::from(!repair && stats.chunk_tokens.is_some());
         stats.budget.limit.store(
@@ -705,7 +723,16 @@ impl SummaryStrategy {
     }
 }
 
-impl crate::model_provider::RetryObserver for Stats {}
+impl RetryObserver for Stats {
+    fn preparation_error(&self, error: HostError) -> HostError {
+        match error {
+            HostError::Failed { message, .. } => {
+                HostError::classified(HostErrorKind::NoAvailableModel, message)
+            }
+            cancelled => cancelled,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Stats {

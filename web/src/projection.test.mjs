@@ -882,3 +882,9 @@ test("only incomplete compactions add a missing section notice", () => {
   projection.apply(event(2, { kind: "context-compacted", missingSections: ["Next Step"] }))
   assert.deepEqual(projection.rows, [{ kind: "compaction", key: "compaction-2", missingSections: ["Next Step"] }])
 })
+
+test("fallback compactions add a notice even without missing sections", () => {
+  const projection = new Projection()
+  projection.apply(event(1, { kind: "context-compacted", fallback: true }))
+  assert.deepEqual(projection.rows, [{ kind: "compaction", key: "compaction-1", fallback: true }])
+})
