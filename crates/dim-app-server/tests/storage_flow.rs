@@ -3024,6 +3024,12 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
         info,
         r#"{"id":"child","parent":"main","branch_point":2,"create_anchor":2,"title":"work"}"#
     );
+    connection
+        .execute(
+            "UPDATE timeline_branches SET info=json_remove(info,'$.title') WHERE branch_id='child'",
+            [],
+        )
+        .unwrap();
     drop(connection);
 
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -3037,6 +3043,7 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
         .restore_session("session".into(), Default::default())
         .await
         .unwrap();
+    assert_eq!(session.directory()[1].info.title.as_deref(), Some("work"));
     let restored = chain_events(&session, "main", ..=5).await.unwrap();
     assert!(
         restored

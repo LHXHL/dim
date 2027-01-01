@@ -17,6 +17,7 @@ use dim_app_server::storage::{
     THREAD_TARGET_DEFAULT_SQL,
 };
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
@@ -327,12 +328,18 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
     sqlite.close().await.unwrap();
 }
 
+#[derive(Default)]
+struct Traffic {
+    statements: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
 async fn proxy_connection(
     front: tokio::net::TcpStream,
     backend: (String, u16),
-    drop_commit: Arc<std::sync::atomic::AtomicBool>,
+    drop_commit: Arc<AtomicBool>,
+    traffic: Arc<Traffic>,
 ) -> std::io::Result<()> {
-    use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let back = tokio::net::TcpStream::connect(backend).await?;
     let (mut front_read, mut front_write) = front.into_split();
@@ -344,6 +351,10 @@ async fn proxy_connection(
             let mut data =
                 vec![0; len.checked_sub(4).ok_or(std::io::ErrorKind::InvalidData)? as usize];
             back_read.read_exact(&mut data).await?;
+            traffic.bytes.fetch_add(len as usize + 1, Ordering::Relaxed);
+            if kind == b'C' {
+                traffic.statements.fetch_add(1, Ordering::Relaxed);
+            }
             if kind == b'C' && data == b"COMMIT\0" && drop_commit.swap(false, Ordering::SeqCst) {
                 return Ok::<(), std::io::Error>(());
             }
@@ -355,10 +366,10 @@ async fn proxy_connection(
     tokio::select! {r=replies=>r,r=tokio::io::copy(&mut front_read,&mut back_write)=>r.map(|_|())}
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable loopback PostgreSQL database with sslmode=disable"]
-async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_reply() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+async fn postgres_proxy(
+    drop_commit: Arc<AtomicBool>,
+    traffic: Arc<Traffic>,
+) -> (url::Url, tokio::task::JoinHandle<()>) {
     let url_file =
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
     let secret = std::fs::read_to_string(url_file).unwrap();
@@ -376,13 +387,24 @@ async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_repl
     url.set_host(Some("127.0.0.1")).unwrap();
     url.set_port(Some(listener.local_addr().unwrap().port()))
         .unwrap();
-    let drop_commit = Arc::new(AtomicBool::new(false));
-    let armed = drop_commit.clone();
     let proxy = tokio::spawn(async move {
         while let Ok((front, _)) = listener.accept().await {
-            tokio::spawn(proxy_connection(front, backend.clone(), armed.clone()));
+            tokio::spawn(proxy_connection(
+                front,
+                backend.clone(),
+                drop_commit.clone(),
+                traffic.clone(),
+            ));
         }
     });
+    (url, proxy)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable loopback PostgreSQL database with sslmode=disable"]
+async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_reply() {
+    let drop_commit = Arc::new(AtomicBool::new(false));
+    let (url, proxy) = postgres_proxy(drop_commit.clone(), Arc::default()).await;
     let db = PostgresStorage::open(url.as_str()).await.unwrap();
     let pg = PostgresTimelineStore::new(db);
     let key = TimelineKey {
@@ -3567,3 +3589,5 @@ async fn check_approval_upgrade(from: i32) {
         .await
         .unwrap();
 }
+
+mod restore;

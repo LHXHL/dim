@@ -90,8 +90,9 @@ struct Node {
     owed: VecDeque<OwedMove>,
     writer: Option<MoveWriter>,
 }
+#[derive(Clone)]
 enum ChildTerminal {
-    Ended(u64),
+    Ended(QueryValue),
     CreateFailed,
 }
 
@@ -148,13 +149,7 @@ pub(crate) async fn creation_at(
                     ],
                 }),
                 select: QuerySelect::Fields {
-                    fields: vec![
-                        "data.prompt".into(),
-                        "data.title".into(),
-                        "data.source".into(),
-                        "data.creation_key".into(),
-                        "data.replace".into(),
-                    ],
+                    fields: CREATION_FIELDS.map(String::from).into(),
                 },
                 group_by: vec![],
                 pick: None,
@@ -172,7 +167,19 @@ pub(crate) async fn creation_at(
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
-    let [prompt, title, source, creation_key, replace] = row.values.as_slice() else {
+    recorded_creation(&row.values).map(Some)
+}
+
+const CREATION_FIELDS: [&str; 5] = [
+    "data.prompt",
+    "data.title",
+    "data.source",
+    "data.creation_key",
+    "data.replace",
+];
+
+fn recorded_creation(values: &[QueryValue]) -> Result<RecordedCreation> {
+    let [prompt, title, source, creation_key, replace] = values else {
         return Err(AgentError::Storage(
             "branch/create carries no creation content".into(),
         ));
@@ -212,13 +219,13 @@ pub(crate) async fn creation_at(
     let source = serde_json::from_value(source.clone()).map_err(|error| {
         AgentError::Storage(format!("branch/create source is invalid: {error}"))
     })?;
-    Ok(Some(RecordedCreation {
+    Ok(RecordedCreation {
         prompt: prompt.clone(),
         title,
         source,
         creation_key,
         replace,
-    }))
+    })
 }
 struct PendingEnd {
     sequence: u64,

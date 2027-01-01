@@ -324,21 +324,9 @@ impl StoredTree<'_> {
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("child terminal fields")
         };
-        Ok(rows.into_iter().next().map(|row| {
-            let [QueryValue::Value { value: kind }, end_event] =
-                <[_; 2]>::try_from(row.values).expect("child terminal fields")
-            else {
-                unreachable!("child terminal kind")
-            };
-            if kind == "branch/ended" {
-                let QueryValue::Value { value: end_event } = end_event else {
-                    unreachable!("ended child position")
-                };
-                ChildTerminal::Ended(end_event.as_u64().expect("ended child sequence"))
-            } else {
-                ChildTerminal::CreateFailed
-            }
-        }))
+        Ok(rows
+            .first()
+            .map(|row| ChildTerminal::from_fields(&row.values)))
     }
 
     pub(super) fn scope(
@@ -364,11 +352,163 @@ impl StoredTree<'_> {
     }
 }
 
-impl TimelineTree {
-    pub(super) fn stored_descendants(
+#[derive(Default)]
+struct RestoreFacts {
+    keyed: BTreeMap<String, RecordedCreation>,
+    terminals: BTreeMap<String, ChildTerminal>,
+    read_creation: BTreeSet<String>,
+    read_terminal: BTreeSet<String>,
+}
+
+enum RestoreRead {
+    Terminals,
+    KeyedCreations,
+}
+
+impl RestoreFacts {
+    async fn read(
+        &mut self,
+        tree: &TimelineTree,
+        branches: &BTreeMap<String, StoredBranch>,
+        scope: &dim_agent_runtime::TimelineReadScope,
+        read: RestoreRead,
+    ) -> Result<()> {
+        let mut fields = vec![
+            "position.branch_id".into(),
+            "position.sequence".into(),
+            "data.branch".into(),
+        ];
+        let kinds = |values| QueryFilter::In {
+            value: QueryOperand::Field {
+                path: "kind".into(),
+            },
+            values,
+        };
+        let filter = match read {
+            RestoreRead::Terminals => {
+                fields.extend(["kind".into(), "data.endEvent".into()]);
+                kinds(vec!["branch/ended".into(), "branch/create-failed".into()])
+            }
+            RestoreRead::KeyedCreations => {
+                fields.extend(CREATION_FIELDS.map(String::from));
+                QueryFilter::And {
+                    conditions: vec![
+                        kinds(vec!["branch/create".into()]),
+                        QueryFilter::TextCandidate {
+                            field: "data".into(),
+                            partition_by: vec![],
+                            terms: vec!["creation_key".into()],
+                        },
+                        QueryFilter::Present {
+                            value: QueryOperand::Field {
+                                path: "data.creation_key".into(),
+                            },
+                        },
+                    ],
+                }
+            }
+        };
+        let query = QuerySpec {
+            filter: Some(filter),
+            select: QuerySelect::Fields { fields },
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        };
+        let mut page = QueryPage {
+            limit: NonZeroU64::new(256).unwrap(),
+            after: None,
+        };
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = tree.cancel.cancelled() => return Err(AgentError::Cancelled("branch restore".into())),
+                result = tree.store.query(scope, &query, Some(&page)) => result,
+            };
+            tree.step_finished().await;
+            let reply = match result {
+                Err(AgentError::Storage(_)) => {
+                    let fallback = match read {
+                        RestoreRead::Terminals => &mut self.read_terminal,
+                        RestoreRead::KeyedCreations => &mut self.read_creation,
+                    };
+                    fallback.extend(scope.segments.iter().map(|s| s.branch_id.clone()));
+                    return Ok(());
+                }
+                result => result?,
+            };
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("branch facts")
+            };
+            for row in rows {
+                let [
+                    QueryValue::Value { value: parent },
+                    QueryValue::Value { value: at },
+                    QueryValue::Value { value: child },
+                    values @ ..,
+                ] = row.values.as_slice()
+                else {
+                    continue;
+                };
+                let Some(line) = child.as_str().and_then(|id| branches.get(id)) else {
+                    continue;
+                };
+                if line.info.parent.as_deref() != parent.as_str() {
+                    continue;
+                }
+                match read {
+                    RestoreRead::Terminals => {
+                        self.terminals
+                            .insert(line.info.id.clone(), ChildTerminal::from_fields(values));
+                    }
+                    RestoreRead::KeyedCreations => {
+                        if line.info.create_anchor == at.as_u64()
+                            && let Ok(recorded) = recorded_creation(values)
+                            && recorded.creation_key.is_some()
+                        {
+                            self.keyed.insert(line.info.id.clone(), recorded);
+                        }
+                    }
+                }
+            }
+            page.after = reply.next;
+            if page.after.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn terminal(
+        &self,
+        tree: &TimelineTree,
+        parent: &str,
         id: &str,
-        stored: &BTreeMap<String, StoredBranch>,
-    ) -> Vec<String> {
+        head: u64,
+    ) -> Result<Option<ChildTerminal>> {
+        if self.read_terminal.contains(parent) {
+            let terminal = tree.stored().child_terminal(parent, id, head).await?;
+            tree.step_finished().await;
+            return Ok(terminal);
+        }
+        Ok(self.terminals.get(id).cloned())
+    }
+}
+
+impl ChildTerminal {
+    fn from_fields(values: &[QueryValue]) -> Self {
+        let [QueryValue::Value { value: kind }, end_event] = values else {
+            unreachable!("child terminal fields")
+        };
+        if kind == "branch/ended" {
+            Self::Ended(end_event.clone())
+        } else {
+            Self::CreateFailed
+        }
+    }
+}
+
+impl TimelineTree {
+    fn stored_descendants(id: &str, stored: &BTreeMap<String, StoredBranch>) -> Vec<String> {
         let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for branch in stored.values() {
             if let Some(parent) = branch.info.parent.as_deref() {
@@ -386,10 +526,11 @@ impl TimelineTree {
         found.sort_by_key(|found| std::cmp::Reverse(found.1));
         found.into_iter().map(|(id, _)| id).collect()
     }
-    pub(super) async fn complete_stored_ends(
+    async fn complete_stored_ends(
         &self,
         line: &TimelineInfo,
         stored: &mut BTreeMap<String, StoredBranch>,
+        facts: &mut RestoreFacts,
     ) -> Result<()> {
         for id in Self::stored_descendants(&line.id, stored) {
             let parent = stored[&id]
@@ -397,14 +538,12 @@ impl TimelineTree {
                 .parent
                 .clone()
                 .expect("a stored descendant has a parent");
-            let ended = matches!(
-                self.stored()
-                    .child_terminal(&parent, &id, stored[&parent].sequence)
+            if matches!(
+                facts
+                    .terminal(self, &parent, &id, stored[&parent].sequence)
                     .await?,
                 Some(ChildTerminal::Ended(_))
-            );
-            self.step_finished().await;
-            if ended {
+            ) {
                 continue;
             }
             let head = stored[&id].sequence;
@@ -439,6 +578,12 @@ impl TimelineTree {
                 )
                 .await?;
             self.step_finished().await;
+            facts.terminals.insert(
+                id,
+                ChildTerminal::Ended(QueryValue::Value {
+                    value: end_event.into(),
+                }),
+            );
             stored
                 .get_mut(&parent)
                 .expect("the parent is stored")
@@ -3249,6 +3394,7 @@ impl TimelineLifecycle for TimelineTree {
                     pending.push_back(branch.info.id.clone());
                 }
             }
+            let parents: Vec<_> = children.keys().cloned().collect();
             let mut order = Vec::with_capacity(remaining.len());
             while let Some(id) = pending.pop_front() {
                 pending.extend(children.remove(&id).unwrap_or_default());
@@ -3259,6 +3405,29 @@ impl TimelineLifecycle for TimelineTree {
                     "branch directory contains a cycle".into(),
                 ));
             }
+            let mut facts = RestoreFacts::default();
+            for parents in parents.chunks(500) {
+                let mut scope =
+                    self.stored()
+                        .scope(&parents[0], 1, remaining[&parents[0]].sequence);
+                scope.segments.extend(parents[1..].iter().map(|id| {
+                    let through = remaining[id].sequence;
+                    dim_agent_runtime::TimelineReadSegment {
+                        branch_id: id.clone(),
+                        from: 1,
+                        through,
+                        stored_through: through,
+                        tail: vec![],
+                    }
+                }));
+
+                facts
+                    .read(self, &remaining, &scope, RestoreRead::Terminals)
+                    .await?;
+                facts
+                    .read(self, &remaining, &scope, RestoreRead::KeyedCreations)
+                    .await?;
+            }
             let mut inactive = BTreeSet::new();
             for id in order {
                 let stored = remaining
@@ -3266,33 +3435,48 @@ impl TimelineLifecycle for TimelineTree {
                     .expect("ordered branch directory")
                     .clone();
                 let mut next: TimelineInfo = stored.info.into();
-                let creation = if let (Some(parent), Some(anchor)) =
-                    (next.parent.clone(), next.create_anchor)
+                let terminal = if let Some(parent) = next.parent.as_deref()
+                    && let Some(head) = self.head(parent)
                 {
-                    let creation = self.recorded_creation(&parent, &next.id, anchor).await;
-                    self.step_finished().await;
-                    if let Ok(Some(recorded)) = &creation {
-                        next.creation_key = recorded.creation_key.clone();
-                        next.replace = recorded.replace;
-                        if next.creation_key.is_some() {
-                            next.creation_source = Some(recorded.source.clone());
-                            next.creation_prompt = Some(recorded.prompt.clone());
-                            next.creation_title = recorded.title.clone();
-                        }
-                    }
-                    creation
-                } else {
-                    Ok(None)
-                };
-                let terminal = if let Some(parent) = &next.parent {
-                    let head = self.head(parent).unwrap_or(0);
-                    let terminal = self.stored().child_terminal(parent, &next.id, head).await?;
-                    self.step_finished().await;
-                    terminal
+                    facts.terminal(self, parent, &id, head).await?
                 } else {
                     None
                 };
-                if let Some(ChildTerminal::Ended(end_event)) = terminal {
+                let creation =
+                    if let (Some(parent), Some(anchor)) = (&next.parent, next.create_anchor) {
+                        if facts.read_creation.contains(parent)
+                            || (!facts.keyed.contains_key(&id)
+                                && terminal.is_none()
+                                && !inactive.contains(parent))
+                        {
+                            let creation = self.recorded_creation(parent, &id, anchor).await;
+                            self.step_finished().await;
+                            creation
+                        } else {
+                            Ok(facts.keyed.remove(&id))
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                if let Ok(Some(recorded)) = &creation {
+                    next.creation_key = recorded.creation_key.clone();
+                    next.replace = recorded.replace;
+                    if next.creation_key.is_some() {
+                        next.creation_source = Some(recorded.source.clone());
+                        next.creation_prompt = Some(recorded.prompt.clone());
+                        next.creation_title = recorded.title.clone();
+                    }
+                }
+                if let Some(ChildTerminal::Ended(value)) = terminal {
+                    let end_event = match value {
+                        QueryValue::Value { value } => value.as_u64(),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        AgentError::Storage(format!(
+                            "branch/ended for {id} carries no valid endEvent"
+                        ))
+                    })?;
                     self.ensure_title(&mut next).await?;
                     self.state.lock().unwrap().ended.insert(
                         next.id.clone(),
@@ -3356,7 +3540,8 @@ impl TimelineLifecycle for TimelineTree {
                 };
                 if let Some((end_event, data)) = own_end {
                     self.ensure_title(&mut next).await?;
-                    self.complete_stored_ends(&next, &mut remaining).await?;
+                    self.complete_stored_ends(&next, &mut remaining, &mut facts)
+                        .await?;
                     self.step_finished().await;
                     let settled = crate::agent_loop::input_queue::settle_stored_line(
                         &self.store,
@@ -3463,6 +3648,15 @@ impl TimelineLifecycle for TimelineTree {
                 };
                 Self::await_branch(ready).await?;
                 self.step_finished().await;
+                if parents.binary_search(&id).is_ok()
+                    && let Some(head) = self.head(&id)
+                    && head > stored.sequence
+                {
+                    let scope = self.stored().scope(&id, stored.sequence + 1, head);
+                    facts
+                        .read(self, &remaining, &scope, RestoreRead::Terminals)
+                        .await?;
+                }
                 remaining.remove(&next.id);
             }
             if let Some(default) = restored.filter(|default| self.selectable_now(default)) {
