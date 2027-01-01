@@ -1666,6 +1666,7 @@ enum SummaryAttempt {
 
 #[derive(Default)]
 struct ShrinkRequest {
+    before_window: Option<tokio::sync::Barrier>,
     full_window: bool,
     summary: String,
     attempts: Vec<SummaryAttempt>,
@@ -1712,6 +1713,12 @@ impl ModelDriver for ShrinkRequest {
                     ])) as ModelStream);
                 }
                 return Err(error);
+            }
+            if let Some(gate) = &self.before_window
+                && self.sent.lock().unwrap().len() == 1
+            {
+                gate.wait().await;
+                gate.wait().await;
             }
             let mut sent = self.sent.lock().unwrap();
             sent.push(request);
@@ -3237,7 +3244,17 @@ async fn run_schedule(s: Schedule) {
         assert_eq!(turn.budgets.last(), Some(&Some(false)));
     }
     if s.manual == Phase::Draft {
-        assert_eq!(turn.start, Some(CompactionTrigger::Manual));
+        assert_eq!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::ContextCompact(_)))
+                .count(),
+            1
+        );
     }
     let next_turn =
         !s.reject_input && (s.offline || s.skipped) && steer.is_some() && s.stop == Phase::Never;
@@ -3393,6 +3410,10 @@ async fn window_recovery_shares_the_limit_with_preflight_tools_and_queued_compac
         Schedule {
             steer: Summary,
             offline: true,
+            ..Default::default()
+        },
+        Schedule {
+            manual: Draft,
             ..Default::default()
         },
         Schedule {
@@ -3658,9 +3679,19 @@ impl PrepareContext for LargerWindowForGeneration {
 }
 
 #[tokio::test]
-async fn a_full_window_ends_only_the_turn_when_the_replacement_or_section_repair_fails() {
-    for repair in [false, true] {
+async fn a_full_window_ends_only_the_turn_when_the_replacement_does_not_fit() {
+    check_window_failure(false).await;
+}
+
+#[tokio::test]
+async fn a_full_window_ends_only_the_turn_when_section_repair_loses_credentials() {
+    check_window_failure(true).await;
+}
+
+async fn check_window_failure(repair: bool) {
+    for manual in [true, false] {
         let driver = Arc::new(ShrinkRequest {
+            before_window: manual.then(|| tokio::sync::Barrier::new(2)),
             full_window: true,
             summary: "## Current Task\nship\n## Next Step\ntest".into(),
             ..Default::default()
@@ -3692,11 +3723,48 @@ async fn a_full_window_ends_only_the_turn_when_the_replacement_or_section_repair
         let input = step(if repair { 2_000 } else { 25_000 });
         expected.push(Message::text(Role::User, &input));
         let start = fed.seen;
-        let turn = fed.feed(input).await;
-        assert_eq!(turn.compactions, 1, "repair={repair}: {turn:?}");
-        assert_eq!(turn.result, Some("failed"), "repair={repair}: {turn:?}");
+        fed.session
+            .submit(input, InputMode::Queue, "main")
+            .await
+            .unwrap();
+        if let Some(gate) = &driver.before_window {
+            tokio::time::timeout(FLOW_GUARD, gate.wait()).await.unwrap();
+            let command = fed
+                .session
+                .line("main")
+                .unwrap()
+                .service::<AgentLoop>()
+                .unwrap()
+                .compact()
+                .unwrap();
+            manual_compaction::consumed(&fed.session, command).await;
+            gate.wait().await;
+        }
+        fed.session.idle("main").await.unwrap();
         let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        fed.seen = events.len();
         let events = &events[start..];
+        let turn = Turn::from(events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ContextCompact(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            turn.compactions, 1,
+            "manual={manual} repair={repair}: {turn:?}"
+        );
+        assert_eq!(
+            turn.result,
+            Some("failed"),
+            "manual={manual} repair={repair}: {turn:?}"
+        );
+        assert_eq!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
         assert_window_stop(events);
         let (error, diagnostics) = events
             .iter()

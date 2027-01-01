@@ -733,7 +733,10 @@ impl NativeAgentLoop {
         if self.ending.load(Ordering::Acquire) {
             return Err(AgentError::BranchEnded(self.branch.clone()));
         }
-        if let Some(command) = &compaction.command {
+        if let Some(command) = &mut compaction.command {
+            if command.running.is_none() && provider_budget.is_some() {
+                command.provider_budget = provider_budget;
+            }
             return Ok(command.sequence);
         }
         let sequence = self
