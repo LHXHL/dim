@@ -373,6 +373,7 @@ async fn pressure(n: u64) {
             ]),
         ),
     );
+    c.directory("main").await;
     let mut history = member_page(50, json!(conversation(0, 1)));
     history["done"] = json!(false);
     history["nextAfter"] = json!(10);
@@ -403,9 +404,6 @@ async fn pressure(n: u64) {
         h.cancel_request(3).await;
     }
     let serve = async {
-        if !cancel {
-            c.directory("main").await;
-        }
         head(&mut c, 51, json!([])).await;
         let tail = c.call("session.history.static").await;
         assert_eq!(tail["params"]["after"], 50);
@@ -546,8 +544,16 @@ async fn reconnect_rechecks_ownership_and_resumes_after_the_accepted_prefix() {
 
 #[tokio::test]
 async fn cold_resume_skips_old_member_history_without_a_replay_marker() {
+    cold_resume(true).await;
+}
+
+#[tokio::test]
+async fn cold_resume_fixes_the_member_cut_before_replying() {
+    cold_resume(false).await;
+}
+
+async fn cold_start() -> (Harness, Controls, Value) {
     let (mut h, mut c) = initialized_with(Daemon::ChildPending).await;
-    let child = child_session_id("m");
     h.request(
         2,
         "session/resume",
@@ -569,28 +575,46 @@ async fn cold_resume_skips_old_member_history_without_a_replay_marker() {
         }),
     )
     .await;
+    c.answer("session.catalog", ownership("m")).await;
+    let initial = c.call("session.history.static").await;
+    assert_eq!(initial["params"]["limit"], 1);
+    (h, c, initial)
+}
+
+async fn cold_resume(stall: bool) {
+    let (mut h, mut c, initial) = cold_start().await;
+    let child = child_session_id("m");
+    let old = member_page(
+        2,
+        json!([mail(1, "queue", "session", "old"), delta(2, "text", "past")]),
+    );
+    if !stall {
+        c.ok(&initial, old.clone());
+    } else {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+    }
     c.directory("main").await;
     for f in resume_updates(&mut h, 2).await {
         if f["sessionId"] == child {
             assert_eq!(f["update"]["sessionUpdate"], "state_update");
         }
     }
-    c.answer("session.catalog", ownership("m")).await;
-    let initial = c.call("session.history.static").await;
-    assert!(initial["params"].get("limit").is_none());
-    c.ok(
-        &initial,
-        member_page(
-            2,
-            json!([mail(1, "queue", "session", "old"), delta(2, "text", "past")]),
-        ),
-    );
+    if stall {
+        tokio::time::resume();
+        c.ok(&initial, old.clone());
+        let retry = c.call("session.history.static").await;
+        assert!(retry["params"].get("limit").is_none());
+        c.ok(&retry, old);
+    }
     session_update(&mut h, "session", "subagent_update").await;
-    c.event(
-        "main",
-        collab_result(11, "r", "m", json!({"status":"completed"})),
-    );
-    session_update(&mut h, "session", "state_update").await;
+    if stall {
+        c.event(
+            "main",
+            collab_result(11, "r", "m", json!({"status":"completed"})),
+        );
+        session_update(&mut h, "session", "state_update").await;
+    }
     let poll = c.call("session.history.static").await;
     assert_eq!(poll["params"]["limit"], 1);
     c.ok(&poll, member_page(3, json!([])));
@@ -601,6 +625,14 @@ async fn cold_resume_skips_old_member_history_without_a_replay_marker() {
         session_update(&mut h, &child, "session_message").await["content"][0]["text"],
         "new"
     );
+    if !stall {
+        c.event(
+            "main",
+            collab_result(11, "r", "m", json!({"status":"completed"})),
+        );
+        session_update(&mut h, "session", "state_update").await;
+        head(&mut c, 3, json!([])).await;
+    }
     assert_eq!(
         session_update(&mut h, &child, "state_update").await["state"],
         "idle"
@@ -616,25 +648,39 @@ async fn all_active_members_get_pages_and_no_local_capacity_warning() {
         let key = format!("peer-{i}");
         c.event("main", collab_request(&key, 9 + 2 * i, None));
         c.event("main", collab_delivered_ok(10 + 2 * i, &key, &key));
-        c.answer("session.catalog", ownership(&key)).await;
         if i < 4 {
+            c.answer("session.catalog", ownership(&key)).await;
             waiting.push(c.call("session.history.static").await);
         }
     }
     h.request(4, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     let mut expected = std::collections::HashSet::new();
-    for i in 0..7 {
-        let call = waiting.pop().unwrap();
+    for _ in 0..7 {
+        let call = if let Some(call) = waiting.pop() {
+            call
+        } else {
+            loop {
+                let call = timeout_at(c.deadline, c.native.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if call["method"] == "session.history.static" {
+                    break call;
+                }
+                assert_eq!(call["method"], "session.catalog");
+                c.ok(
+                    &call,
+                    ownership(call["params"]["sessionIds"][0].as_str().unwrap()),
+                );
+            }
+        };
         let member = call["params"]["sessionId"].as_str().unwrap();
         assert!(expected.insert(child_session_id(member)));
         c.ok(
             &call,
             member_page(1, json!([mail(1, "queue", "session", member)])),
         );
-        if i < 3 {
-            waiting.push(c.call("session.history.static").await);
-        }
     }
     while !expected.is_empty() {
         let f = h.frame().await;
@@ -792,7 +838,7 @@ impl BranchCase {
 #[tokio::test]
 async fn seeded_member_transcripts_agree_across_live_and_replay_page_boundaries() {
     let mut seed = 0x5eeda1u64;
-    let mut counts = [0usize; 8];
+    let mut counts = [0usize; 10];
     for _ in 0..18 {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let thought = seed & 8 != 0;
@@ -805,9 +851,36 @@ async fn seeded_member_transcripts_agree_across_live_and_replay_page_boundaries(
         let fixture = BranchCase::generate(seed, thought, withdrawn);
         let (mut h, mut c) = running("session").await;
         let child = child_session_id("m");
-        fixture.serve(&mut c, width).await;
-        session_update(&mut h, "session", "subagent_update").await;
         let mut live = Transcript::default();
+        if seed & 1 != 0 {
+            head(&mut c, 2, json!(&fixture.root[..2])).await;
+            session_update(&mut h, "session", "subagent_update").await;
+            for _ in 0..2 {
+                live.apply(&session_update(&mut h, &child, "session_message").await);
+            }
+            boundaries::replay_one(&mut h, &mut c, 4).await;
+            let start = boundaries::prefix(member_page(2, json!(&fixture.root[..1])), 1);
+            c.answer("session.history.static", start).await;
+            let stalled = c.call("session.history.static").await;
+            loop {
+                let f = h.frame().await;
+                if f["params"]["sessionId"] == child {
+                    let update = &f["params"]["update"];
+                    assert_eq!(update["messageId"], "mail-1");
+                    live.apply(update);
+                    break;
+                }
+            }
+            h.cancel_request(4).await;
+            assert_eq!(h.frame().await["error"]["code"], -32800);
+            c.ok(&stalled, page(2, json!(&fixture.root[1..2])));
+            counts[8] += 1;
+        }
+        fixture.serve(&mut c, width).await;
+        counts[9] += 1;
+        if seed & 1 == 0 {
+            session_update(&mut h, "session", "subagent_update").await;
+        }
         loop {
             let f = h.frame().await;
             assert_eq!(f["params"]["sessionId"], child);
@@ -829,8 +902,8 @@ async fn seeded_member_transcripts_agree_across_live_and_replay_page_boundaries(
                 ]),
             ),
         );
-        fixture.serve(&mut c, 6 - width).await;
         c.directory("main").await;
+        fixture.serve(&mut c, 6 - width).await;
         let frames = resume_updates(&mut h, 3).await;
         let mut blank = Transcript::default();
         let mut marked = false;
@@ -877,7 +950,7 @@ async fn seeded_member_transcripts_agree_across_live_and_replay_page_boundaries(
     eprintln!(
         "18 inherited paths with direct input and paired views. \
          No thoughts / thoughts, applied / deleted, wide / singleton pages, \
-         completed / cancelled turns {counts:?}"
+         completed / cancelled turns, cancelled replays, multi-page live reads {counts:?}"
     );
     assert!(counts.iter().all(|n| *n > 0));
 }
@@ -1017,6 +1090,7 @@ async fn failed_parent_after_member_marker_continues_the_new_reader() {
             ]),
         ),
     );
+    let verify = c.call("session.branches").await;
     let busy = c.call("session.history.static").await;
     c.reject(&busy, "connection_busy");
     head(
@@ -1029,8 +1103,6 @@ async fn failed_parent_after_member_marker_continues_the_new_reader() {
         ]),
     )
     .await;
-    let verify = c.call("session.branches").await;
-    c.reject(&verify, "fixture_error");
     let mut marked = false;
     loop {
         let f = h.frame().await;
@@ -1044,6 +1116,7 @@ async fn failed_parent_after_member_marker_continues_the_new_reader() {
             if u["sessionUpdate"] == "replay_complete" {
                 assert_eq!(text, "AB");
                 marked = true;
+                c.reject(&verify, "fixture_error");
             } else {
                 fold_reply(&mut text, u);
             }
@@ -1142,7 +1215,7 @@ async fn missing_turn_end_or_permanent_read_failure_releases_both_idle_updates()
 }
 
 #[tokio::test]
-async fn replay_orders_members_by_announcement_and_keeps_unverified_cards_empty() {
+async fn replay_preserves_announcements_and_keeps_unverified_cards_empty() {
     let (mut h, mut c) = initialized_with(Daemon::ChildHistory).await;
     let first = begin(&mut h, &mut c, 2).await;
     let members = ["z", "a", "remote", "missing"];
@@ -1158,6 +1231,7 @@ async fn replay_orders_members_by_announcement_and_keeps_unverified_cards_empty(
         events.push(collab_result(seq, id, id, json!({"status":"completed"})));
     }
     c.ok(&first, page(10, json!(events)));
+    c.directory("main").await;
     for m in members {
         let lookup = c.call("session.catalog").await;
         assert_eq!(lookup["params"]["sessionIds"], json!([m]));
@@ -1168,16 +1242,15 @@ async fn replay_orders_members_by_announcement_and_keeps_unverified_cards_empty(
             _ => {}
         }
         c.ok(&lookup, result);
-        if matches!(m, "z" | "a") {
-            let call = c.call("session.history.static").await;
-            assert_eq!(call["params"]["sessionId"], m);
-            c.ok(
-                &call,
-                member_page(1, json!([mail(1, "queue", "session", m)])),
-            );
-        }
     }
-    c.directory("main").await;
+    for m in ["z", "a"] {
+        let call = c.call("session.history.static").await;
+        assert_eq!(call["params"]["sessionId"], m);
+        c.ok(
+            &call,
+            member_page(1, json!([mail(1, "queue", "session", m)])),
+        );
+    }
     let mut announced = Vec::new();
     let mut marked = Vec::new();
     let mut bodies = Vec::new();
@@ -1219,8 +1292,10 @@ async fn replay_orders_members_by_announcement_and_keeps_unverified_cards_empty(
         }
     }
     assert_eq!(announced, members.map(child_session_id));
-    assert_eq!(marked, announced);
-    assert_eq!(bodies, announced[..2]);
+    assert_eq!(marked.len(), announced.len());
+    assert!(announced.iter().all(|id| marked.contains(id)));
+    assert_eq!(bodies.len(), 2);
+    assert!(announced[..2].iter().all(|id| bodies.contains(id)));
     assert_eq!(idle.len(), 2);
     assert!(announced[2..].iter().all(|id| idle.contains(id)));
     h.finish().await;
@@ -1256,6 +1331,7 @@ async fn cancellation_before_a_child_marker_releases_held_delivery_and_result_st
         }
         c.event("main", parent.last().unwrap().clone());
         c.ok(&first, page(if delivered { 11 } else { 10 }, json!(parent)));
+        c.directory("main").await;
         if !delivered {
             c.answer("session.catalog", ownership("m")).await;
         }
@@ -1340,3 +1416,9 @@ async fn cancellation_before_a_child_marker_releases_held_delivery_and_result_st
         h.finish().await;
     }
 }
+
+#[path = "content/boundaries.rs"]
+mod boundaries;
+
+#[path = "content/progress.rs"]
+mod progress;

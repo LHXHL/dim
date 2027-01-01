@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
-use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) enum Native {
@@ -207,7 +207,7 @@ pub(crate) fn report_new_instance() {
     );
 }
 
-type PageSlot = (OwnedMutexGuard<()>, OwnedSemaphorePermit);
+const CHILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const STATIC: &str = "session.history.static";
 
 #[derive(Default)]
@@ -217,7 +217,7 @@ pub(crate) struct Member {
 }
 
 struct Call {
-    slot: Option<PageSlot>,
+    page_lock: Option<OwnedMutexGuard<()>>,
     generation: u64,
     method: &'static str,
     params: Value,
@@ -228,6 +228,7 @@ struct Call {
 #[derive(Clone)]
 pub(crate) struct Rpc {
     pages: Arc<tokio::sync::Semaphore>,
+    tasks: TaskTracker,
     calls: mpsc::Sender<Call>,
     state: Arc<RwLock<State>>,
     pinned: Option<(u64, Arc<[String]>)>,
@@ -314,6 +315,7 @@ impl Rpc {
                 calls,
                 state,
                 pinned: None,
+                tasks: tasks.clone(),
                 pages: Arc::new(tokio::sync::Semaphore::new(4)),
             },
             failed,
@@ -408,12 +410,12 @@ impl Rpc {
         method: &'static str,
         params: Value,
         sent: Option<oneshot::Sender<()>>,
-        slot: Option<PageSlot>,
+        page_lock: Option<OwnedMutexGuard<()>>,
     ) -> Result<oneshot::Receiver<Result<Value, Error>>, Error> {
         let (reply, result) = oneshot::channel();
         self.calls
             .send(Call {
-                slot,
+                page_lock,
                 generation,
                 method,
                 params,
@@ -478,18 +480,38 @@ impl Rpc {
         member: &Member,
         params: Value,
     ) -> Result<T, Error> {
-        let slot = (
-            member.page.clone().lock_owned().await,
-            self.pages.clone().acquire_owned().await.unwrap(),
-        );
-        let response = self
-            .request(generation, STATIC, params, None, Some(slot))
+        let lock = member
+            .page
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| unavailable())?;
+        let rpc = self.clone();
+        let value = self
+            .child_request(async move {
+                rpc.request(generation, STATIC, params, None, Some(lock))
+                    .await?
+                    .await
+                    .map_err(|_| unavailable())?
+            })
             .await?;
-        let value = tokio::time::timeout(Duration::from_secs(30), response)
+        serde_json::from_value(value).map_err(|_| Error::internal_error())
+    }
+
+    pub(crate) async fn child_request<T: Send + 'static>(
+        &self,
+        request: impl Future<Output = Result<T, Error>> + Send + 'static,
+    ) -> Result<T, Error> {
+        let permit = self.pages.clone().acquire_owned().await.unwrap();
+        let deadline = tokio::time::Instant::now() + CHILD_REQUEST_TIMEOUT;
+        self.tasks
+            .spawn(async move {
+                let _permit = permit;
+                tokio::time::timeout_at(deadline, request)
+                    .await
+                    .map_err(|_| unavailable())?
+            })
             .await
             .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())??;
-        serde_json::from_value(value).map_err(|_| Error::internal_error())
     }
 
     pub(crate) fn child_owner(&self, child: &str) -> Arc<Member> {
@@ -528,7 +550,7 @@ impl Rpc {
 }
 
 struct PendingCall {
-    _slot: Option<PageSlot>,
+    page_lock: Option<OwnedMutexGuard<()>>,
     reply: oneshot::Sender<Result<Value, Error>>,
     detach: Option<String>,
 }
@@ -592,7 +614,7 @@ async fn drive(
                             pending.insert(id, PendingCall {
                                 reply: call.reply,
                                 detach,
-                                _slot: call.slot,
+                                page_lock: call.page_lock,
                             });
                             if let Some(sent) = call.sent {
                                 let _ = sent.send(());
@@ -609,6 +631,7 @@ async fn drive(
                 message = client.next() => match message {
                     Ok(Message::Response { id, result }) => {
                         let Some(call) = pending.remove(&id) else { break 'connection };
+                        drop(call.page_lock);
                         if result.is_ok() && let Some(session) = call.detach {
                             state.write().unwrap().delivery.forget_live(&session);
                         }

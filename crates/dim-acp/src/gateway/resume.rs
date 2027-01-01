@@ -7,6 +7,7 @@ use std::{collections::VecDeque, time::Duration};
 use v2::SessionUpdate as Update;
 
 pub(super) const UPDATE_OVERHEAD_BYTES: usize = 128;
+const HELD_COUNT: usize = 4096;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(PartialEq, Default)]
@@ -24,6 +25,7 @@ pub(super) struct Pending {
     reply: Responder,
     phase: Phase,
     stop: CancellationToken,
+    child_stop: CancellationToken,
     pub(super) held: Held,
     replay: bool,
     changing_prompt: bool,
@@ -316,7 +318,7 @@ impl Held {
     }
 
     fn fits(&self, bytes: usize, count: usize) -> bool {
-        self.bytes + bytes <= HELD_BYTES && self.output.len() + count <= 4096
+        self.bytes + bytes <= HELD_BYTES && self.output.len() + count <= HELD_COUNT
     }
 
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
@@ -779,6 +781,7 @@ enum ResumeState {
 }
 
 pub(crate) struct Snapshot {
+    cold_readers: HashMap<String, Box<children::Reader>>,
     states: Vec<(u64, Update)>,
     session: Box<Session>,
     updates: Vec<Update>,
@@ -1468,6 +1471,8 @@ async fn prepare(
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
     prompt: Option<String>,
+    children: children::Resume,
+    staged: &crate::mcp::Bindings,
     active: Option<ActiveResume>,
     mut receipts: prompts::State,
     goals: bool,
@@ -1624,29 +1629,22 @@ async fn prepare(
     } else {
         None
     };
-    let mut snapshot = snapshot(
+    let (mut snapshot, goal) = snapshot(
         rpc,
         id,
         branch,
         cwd,
         config,
-        (replay, Some(&tree)),
+        (replay, Some(&tree), Some(children)),
+        Some((goals, staged)),
         receipts,
         turn_ids,
         reads,
     )
     .await?;
-    if snapshot.default.as_deref().is_some_and(|b| b != branch) {
-        return Err(busy());
-    }
     snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
         && attached.parent_session_id.is_none();
     snapshot.session.agent_id = attached.agent_id.clone();
-    let goal = if goals && snapshot.session.config.methods.contains("session.goal.get") {
-        super::read_goal_optional(rpc, id, branch, snapshot.session.projection.through).await
-    } else {
-        None
-    };
     Ok(Box::new(Ready {
         state: ResumeState::Snapshot(snapshot),
         attached,
@@ -1726,11 +1724,16 @@ async fn snapshot(
     branch: &str,
     cwd: String,
     config: Config,
-    (replay, tree): (Option<Replay>, Option<&BranchDirectory>),
+    (replay, tree, children): (
+        Option<Replay>,
+        Option<&BranchDirectory>,
+        Option<children::Resume>,
+    ),
+    finish: Option<(bool, &crate::mcp::Bindings)>,
     v2: prompts::State,
     turn_ids: bool,
     reads: &LiveReads,
-) -> Result<Snapshot, Error> {
+) -> Result<(Snapshot, Option<GoalRead>), Error> {
     let mut session = Box::new(Session {
         followers: children::enabled(rpc).then(HashMap::new),
         v2,
@@ -1800,21 +1803,57 @@ async fn snapshot(
         )
         .await?;
     }
-    if let Some((publisher, order)) = replay_output
-        && session.followers.is_some()
-    {
-        publisher
-            .replay_children(rpc, id, &mut session, order, &mut replayed_children)
-            .await?;
-    }
-    let verified = directory(rpc, id).await?;
+    let through = session.projection.through;
+    let can_read_goal = session.config.methods.contains("session.goal.get");
+    let verify = async {
+        let directory = directory(rpc, id).await?;
+        let mut goal = None;
+        if let Some((goals, staged)) = finish {
+            if directory
+                .default_branch_id
+                .as_deref()
+                .is_some_and(|b| b != branch)
+            {
+                return Err(busy());
+            }
+            if goals && can_read_goal {
+                goal = super::read_goal_optional(rpc, id, branch, through).await;
+            }
+            step(staged.ensure(id)).await?;
+        }
+        Ok((directory, goal))
+    };
+    let mut cold_readers = HashMap::new();
+    let (verified, goal) = match (
+        children.filter(|_| session.followers.is_some()),
+        replay_output,
+    ) {
+        (Some(children), Some((publisher, order))) => {
+            session.v2.subagents.include_previous(id, children.previous);
+            let (verified, ()) = tokio::try_join!(
+                biased;
+                verify,
+                publisher.replay_children(
+                    rpc, id, &mut session, order, &mut replayed_children, children.stop,
+                ),
+            )?;
+            verified
+        }
+        (children, _) => {
+            if let Some(children) = children {
+                cold_readers = children.cold(rpc, id, &session).await;
+            }
+            verify.await?
+        }
+    };
     for branch in &verified.branches {
         if branch.state == "ended" {
             session.v2.end_branch(&branch.branch_id);
         }
     }
     session.v2.default_through = default_through(&verified);
-    Ok(Snapshot {
+    let snapshot = Snapshot {
+        cold_readers,
         states,
         session,
         updates,
@@ -1822,7 +1861,8 @@ async fn snapshot(
         replayed_children,
         checked_subagent_branches,
         default: verified.default_branch_id,
-    })
+    };
+    Ok((snapshot, goal))
 }
 
 #[derive(Clone)]
@@ -2428,7 +2468,7 @@ impl Gateway {
                             .output
                             .push_back(Output::Image(stop.clone(), frame.data));
                         let _ = frame.ack.send(Ok(None));
-                        return Ok(());
+                        return self.check_resume_buffer(id).await;
                     }
                     let token = pending.token;
                     self.finish_resume(id.to_owned(), token, Err(busy()))
@@ -2653,13 +2693,14 @@ impl Gateway {
                             &branch,
                             cwd,
                             config,
-                            (None, None),
+                            (None, None, None),
+                            None,
                             receipts,
                             turn_ids,
                             &reads,
                         )
                         .await
-                        .map(SyncResult::Snapshot)
+                        .map(|(snapshot, _)| SyncResult::Snapshot(snapshot))
                     }
                 }
             }
@@ -3143,6 +3184,7 @@ impl Gateway {
         let token = self.next_preparation;
         let cancel = reply.cancellation();
         let stop = CancellationToken::new();
+        let mut children = children::Resume::default();
         self.resumes.insert(
             id.clone(),
             Pending {
@@ -3150,6 +3192,7 @@ impl Gateway {
                 reply,
                 phase: Phase::Preparing(staged.clone()),
                 stop: stop.clone(),
+                child_stop: children.stop.clone(),
                 held: Held::default(),
                 replay: args.replay_from.is_some(),
                 changing_prompt,
@@ -3164,6 +3207,9 @@ impl Gateway {
                     s.send_update(&self.cx, &self.outbox, &id, idle)?;
                 }
                 s.config_delivery = ConfigDelivery::Held;
+                if children::enabled(&self.rpc) {
+                    children.previous = s.v2.subagents.previous_members();
+                }
                 let branch = s.projection.branch.as_str();
                 (
                     Some(ActiveResume {
@@ -3193,9 +3239,12 @@ impl Gateway {
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
                     let ready = prepare(
-                        &rpc, &id, args, replay, prompt, active, receipts, goals, turn_ids, &reads,
+                        &rpc, &id, args, replay, prompt, children, &staged, active, receipts,
+                        goals, turn_ids, &reads,
                     ).await?;
-                    step(staged.ensure(&id)).await?;
+                    if matches!(ready.state, ResumeState::Live(..)) {
+                        step(staged.ensure(&id)).await?;
+                    }
                     Ok(ready)
                 }=>result,
             };
@@ -3228,9 +3277,13 @@ impl Gateway {
     }
 
     pub(super) async fn check_resume_buffer(&mut self, id: &str) -> Result<(), Error> {
-        if let Some(pending) = self.resumes.get(id)
-            && !pending.held.fits(0, 0)
-        {
+        let Some(pending) = self.resumes.get(id) else {
+            return Ok(());
+        };
+        if pending.held.bytes >= HELD_BYTES / 2 || pending.held.output.len() >= HELD_COUNT / 2 {
+            pending.child_stop.cancel();
+        }
+        if !pending.held.fits(0, 0) {
             let token = pending.token;
             self.finish_resume(id.to_owned(), token, Err(busy()))
                 .await?;
@@ -3644,6 +3697,9 @@ impl Gateway {
             ResumeState::Live(..) => HashMap::new(),
         };
         let mut markers_sent = pending.held.readers.keys().cloned().collect();
+        if let ResumeState::Snapshot(snapshot) = &mut state {
+            pending.held.readers.extend(snapshot.cold_readers.drain());
+        }
         let replay = pending.replay;
         if replay {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
@@ -3809,6 +3865,7 @@ impl Gateway {
                     )
             }),
         };
+        let goal = goal.filter(|read| read.through >= s.goal.dirty);
         let commands = crate::commands::v2_commands(&s.config);
         s.v2.available_commands = commands.clone();
         let response = v2::ResumeSessionResponse::new()

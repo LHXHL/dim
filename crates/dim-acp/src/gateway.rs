@@ -4897,7 +4897,7 @@ impl Gateway {
                 return self.drive_v2(id);
             }
             if pending.held.push(&method, &params)? {
-                return Ok(());
+                return self.check_resume_buffer(&id).await;
             }
             let token = pending.token;
             self.finish_resume(id.clone(), token, Err(busy())).await?;

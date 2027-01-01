@@ -69,6 +69,7 @@ enum Daemon {
     Script,
     SystemPrompt(&'static str),
     ChildHistory,
+    ChildGoal,
     ChildPending,
     GoalRuns(bool),
     PendingInputs,
@@ -153,6 +154,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ChildHistory
+            | Daemon::ChildGoal
             | Daemon::ChildPending
             | Daemon::Login { .. }
             | Daemon::SystemPrompt(_)
@@ -181,6 +183,7 @@ async fn greeted(
         Daemon::Script
         | Daemon::SystemPrompt(_)
         | Daemon::ChildHistory
+        | Daemon::ChildGoal
         | Daemon::ChildPending
         | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
@@ -220,11 +223,16 @@ async fn greeted(
                     features.retain(|name| *name != "session.fork.appendSystemPrompt");
                 }
             }
-            if matches!(daemon, Daemon::ChildHistory | Daemon::ChildPending) {
+            if matches!(
+                daemon,
+                Daemon::ChildHistory | Daemon::ChildPending | Daemon::ChildGoal
+            ) {
                 features.extend([
                     "session.catalog.sessionIds",
                     "session.catalog",
                     "session.history.static",
+                    "session.host_config.get",
+                    "session.host_config.update",
                 ]);
             }
             if daemon == Daemon::Subagents {
@@ -261,6 +269,9 @@ async fn greeted(
                     "account.providers",
                     "account.usage",
                 ]);
+            }
+            if daemon == Daemon::ChildGoal {
+                features.push("session.goal");
             }
             if let Daemon::GoalRuns(runs) = daemon {
                 features.push("session.goal");
@@ -391,6 +402,7 @@ async fn start_at(
             daemon,
             Daemon::Script
                 | Daemon::ChildHistory
+                | Daemon::ChildGoal
                 | Daemon::ChildPending
                 | Daemon::Login { .. }
                 | Daemon::SystemPrompt(_)
@@ -443,7 +455,7 @@ async fn start_at(
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_)) {
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal) {
                             let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
                                 .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;

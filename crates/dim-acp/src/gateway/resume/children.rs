@@ -2,9 +2,10 @@ use super::*;
 use dim_agent_types::{ContentBlock, InputBlock, InputMode, ToolContent, ToolContentBlock};
 use prompts::subagents::Sent;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 use v2::{ContentBlock as Block, StateUpdate};
 
+const BUFFER: usize = 4 * 1024 * 1024;
 const LIMIT: usize = 1024 * 1024;
 const MISSING: &str = "Part of this child session's history is unavailable.";
 const CHANGED: &str = "This conversation changed. Reopen the parent session with a full replay.";
@@ -40,6 +41,7 @@ pub(super) struct Reader {
     texts: HashMap<String, Text>,
     mail: HashMap<String, v2::SessionMessage>,
     silent: bool,
+    refresh: bool,
     shown: bool,
     failures: u8,
     stopped: bool,
@@ -145,8 +147,12 @@ impl Reader {
                     let t = self.texts.entry(key).or_default();
                     if let Block::Text(b) = &c.content
                         && !t.truncated
+                        && t.body.len() <= LIMIT
                     {
-                        t.body.push_str(&b.text);
+                        let end = b
+                            .text
+                            .ceil_char_boundary((LIMIT + 1 - t.body.len()).min(b.text.len()));
+                        t.body.push_str(&b.text[..end]);
                     }
                     if t.truncated || std::mem::replace(&mut t.queued, true) {
                         continue;
@@ -164,7 +170,17 @@ impl Reader {
                         continue;
                     }
                 }
-                Update::UserMessage(_) | Update::SessionMessage(_) => {}
+                Update::UserMessage(m) => {
+                    if m.content.value().is_none()
+                        && let Some(Update::UserMessage(first)) = self.queue.iter_mut().find(
+                            |u| matches!(u, Update::UserMessage(x) if x.message_id == m.message_id),
+                        )
+                    {
+                        first.meta = m.meta.clone();
+                        continue;
+                    }
+                }
+                Update::SessionMessage(_) => {}
                 _ => continue,
             }
             self.queue.push_back(update);
@@ -176,6 +192,7 @@ impl Reader {
         rpc: &Rpc,
         generation: u64,
         member: &rpc::Member,
+        freeze: bool,
     ) -> Result<(), Error> {
         let mut first = None;
         if self.target.is_empty() {
@@ -188,7 +205,7 @@ impl Reader {
             }
             let id = Start {
                 session_id: &self.member,
-                limit: (!self.path.is_empty()).then_some(1),
+                limit: (freeze || !self.path.is_empty()).then_some(1),
             };
             let head: Head = rpc
                 .child_page(generation, member, encode_native(id)?)
@@ -217,6 +234,7 @@ impl Reader {
             }
             self.view.projection.cwd = self.view.cwd.clone().into();
             self.target = head.chain;
+            self.refresh = false;
         }
         let i = self.path.len() - 1;
         let segment = &self.target[i];
@@ -283,15 +301,30 @@ impl Reader {
         }
     }
 
-    async fn flush(&mut self, publisher: &Publisher, replay: bool) -> Result<(), Error> {
+    async fn flush(&mut self, publisher: &Publisher) -> Result<(), Error> {
+        let mut buffered = if !self.refresh && self.target.is_empty() {
+            0
+        } else {
+            size(&self.queue)?
+                + self
+                    .texts
+                    .values()
+                    .filter(|t| t.queued)
+                    .map(|t| t.body.len())
+                    .sum::<usize>()
+        };
         while let Some(mut update) = self.queue.front().cloned() {
             let cwd = matches!(update, Update::SubagentUpdate(_));
             let thought = matches!(update, Update::AgentThoughtChunk(_));
-            let pending = replay && !self.target.is_empty();
+            let pending = (self.refresh || !self.target.is_empty()) && buffered <= BUFFER;
+            if buffered > BUFFER {
+                buffered = buffered.saturating_sub(size(&update)?);
+            }
             let mut text = None;
             match &mut update {
                 Update::AgentThoughtChunk(c) | Update::AgentMessageChunk(c) => {
                     let t = self.texts.get_mut(c.message_id.0.as_ref()).unwrap();
+                    buffered = buffered.saturating_sub(t.body.len());
                     if pending && !t.ended {
                         break;
                     }
@@ -373,40 +406,65 @@ impl Reader {
         Ok(())
     }
 
-    async fn scan(&mut self, rpc: &Rpc, p: &Publisher, replay: bool) -> Result<(), Error> {
-        let mut fresh = false;
+    async fn scan(&mut self, rpc: &Rpc, pass: Pass<'_>) -> Result<(), Error> {
+        let mut fresh = matches!(pass, Pass::Replay(_));
         let owner = rpc.child_owner(&self.child);
         loop {
+            if self.stopped {
+                return match pass {
+                    Pass::Live(p) => self.flush(p).await,
+                    _ => Ok(()),
+                };
+            }
             let result = match owner.owned.get() {
-                _ if self.stopped => return self.flush(p, replay).await,
                 Some(false) => {
                     self.stop(None);
                     return Ok(());
                 }
                 Some(true) => {
-                    self.flush(p, replay).await?;
-                    if self.target.is_empty() && !self.path.is_empty() {
-                        self.silent = false;
-                    }
-                    if fresh && self.target.is_empty() {
-                        return Ok(());
-                    }
+                    let generation = match pass {
+                        Pass::Head(generation) => {
+                            if !self.path.is_empty() {
+                                return Ok(());
+                            }
+                            generation
+                        }
+                        Pass::Replay(p) | Pass::Live(p) => {
+                            self.flush(p).await?;
+                            if !self.refresh {
+                                if self.target.is_empty() && !self.path.is_empty() {
+                                    self.silent = false;
+                                }
+                                if fresh && self.target.is_empty() {
+                                    return Ok(());
+                                }
+                            }
+                            p.generation
+                        }
+                    };
                     let head = self.target.is_empty();
-                    let page = self.read(rpc, p.generation, &owner).await;
+                    let page = self
+                        .read(rpc, generation, &owner, matches!(pass, Pass::Head(_)))
+                        .await;
                     fresh |= head && page.is_ok();
                     page
                 }
                 None => {
-                    step(async {
-                        let owned = enabled(rpc)
-                            && close::record(rpc, &self.member).await?.is_some_and(|r| {
+                    if !enabled(rpc) {
+                        self.stop(None);
+                        return Ok(());
+                    }
+                    let connection = rpc.clone();
+                    let member = self.member.clone();
+                    rpc.child_request(async move { close::record(&connection, &member).await })
+                        .await
+                        .map(|record| {
+                            let owned = record.is_some_and(|r| {
                                 r.origin.as_deref() == Some("internal")
                                     && r.parent_session_id.as_ref() == Some(&self.root)
                             });
-                        let _ = owner.owned.set(owned);
-                        Ok(())
-                    })
-                    .await
+                            let _ = owner.owned.set(owned);
+                        })
                 }
             };
             if let Err(e) = result {
@@ -577,6 +635,10 @@ impl Reader {
             let mode = *rx.borrow_and_update();
             if replay != mode.replay {
                 replay = mode.replay;
+                if !self.silent {
+                    self.target.clear();
+                    self.refresh = !self.path.is_empty() && !self.stopped;
+                }
                 for text in self.texts.values_mut() {
                     text.sent = 0;
                 }
@@ -589,7 +651,7 @@ impl Reader {
                     return false;
                 };
                 let before = self.path.last().cloned();
-                if self.scan(&rpc, &p, false).await.is_err() {
+                if self.scan(&rpc, Pass::Live(&p)).await.is_err() {
                     return true;
                 }
                 self.silent = false;
@@ -626,6 +688,64 @@ impl Reader {
     }
 }
 
+enum Pass<'a> {
+    Head(u64),
+    Replay(&'a Publisher),
+    Live(&'a Publisher),
+}
+
+#[derive(Default)]
+pub(super) struct Resume {
+    pub(super) previous: HashMap<String, Option<String>>,
+    pub(super) stop: CancellationToken,
+}
+
+impl Reader {
+    async fn scan_until(
+        &mut self,
+        rpc: &Rpc,
+        pass: Pass<'_>,
+        stop: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, Error> {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Ok(false),
+            () = sleep_until(deadline) => Ok(false),
+            result = self.scan(rpc,pass) => result.map(|()|true),
+        }
+    }
+}
+
+impl Resume {
+    pub(super) async fn cold(
+        self,
+        rpc: &Rpc,
+        root: &str,
+        s: &Session,
+    ) -> HashMap<String, Box<Reader>> {
+        let mut readers: Vec<_> =
+            s.v2.subagents
+                .member_ids()
+                .filter(|id| !self.previous.contains_key(*id))
+                .map(|id| Box::new(Reader::new(root, id.clone(), s.cwd.clone(), s.turn_ids)))
+                .collect();
+        tokio::select! {
+            _ = self.stop.cancelled() => {}
+            _ = sleep(Duration::from_secs(2)) => {}
+            _ = futures_util::future::join_all(readers.iter_mut()
+                .map(|reader|reader.scan(rpc, Pass::Head(rpc.generation())))) => {}
+        }
+        readers
+            .into_iter()
+            .map(|mut r| {
+                r.silent = true;
+                (r.child.clone(), r)
+            })
+            .collect()
+    }
+}
+
 impl Publisher {
     pub(super) async fn replay_children(
         &self,
@@ -634,37 +754,57 @@ impl Publisher {
         s: &mut Session,
         order: HashMap<String, usize>,
         replayed: &mut HashMap<String, Option<String>>,
+        stop: CancellationToken,
     ) -> Result<(), Error> {
-        use tokio::time::{Instant, timeout_at};
         let deadline = Instant::now() + Duration::from_secs(15);
         for update in s.v2.subagents.announce_pending(replayed) {
             self.emit(root, update, None).await?;
         }
-        let mut members: Vec<_> = s.v2.subagents.announced().collect();
-        members.sort_by_key(|(_, child)| order.get(*child).copied().unwrap_or(usize::MAX));
-        for (member, child) in members {
-            let mut reader = Box::new(Reader::new(root, member.clone(), s.cwd.clone(), s.turn_ids));
-            let result = if Instant::now() >= deadline {
-                None
-            } else {
-                timeout_at(deadline, reader.scan(rpc, self, true))
-                    .await
-                    .ok()
-            };
-            if let Some(result) = result {
-                result?;
-            } else {
-                reader.silent = true;
-                reader.queue.push_front(Update::Notice(v2::Notice::new(
-                    v2::NoticeSeverity::Warning,
-                    MISSING,
-                )));
+        let mut readers: Vec<_> =
+            s.v2.subagents
+                .announced()
+                .map(|(member, _)| {
+                    Box::new(Reader::new(root, member.clone(), s.cwd.clone(), s.turn_ids))
+                })
+                .collect();
+        readers.sort_by_key(|r| order.get(&r.child).copied().unwrap_or(usize::MAX));
+        let count = readers.len();
+        let (tx, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let start = futures_util::future::try_join_all(readers.into_iter().map(|mut reader| {
+            let tx = &tx;
+            let stop = &stop;
+            async move {
+                reader
+                    .scan_until(rpc, Pass::Head(self.generation), stop, deadline)
+                    .await?;
+                let _ = tx.send(reader);
+                Ok::<_, Error>(())
             }
-            let mut marker =
-                Encoded::child(child, Update::ReplayComplete(v2::ReplayComplete::new()))?;
-            marker.handoff = Some(reader);
-            self.send(root, marker, None).await?;
-        }
+        }));
+        let deliver = async {
+            for _ in 0..count {
+                let mut reader = ready.recv().await.ok_or_else(Error::internal_error)?;
+                if !reader
+                    .scan_until(rpc, Pass::Replay(self), &stop, deadline)
+                    .await?
+                    && !reader.stopped
+                {
+                    reader.silent = true;
+                    reader.queue.push_front(Update::Notice(v2::Notice::new(
+                        v2::NoticeSeverity::Warning,
+                        MISSING,
+                    )));
+                }
+                let mut marker = Encoded::child(
+                    &reader.child,
+                    Update::ReplayComplete(v2::ReplayComplete::new()),
+                )?;
+                marker.handoff = Some(reader);
+                self.send(root, marker, None).await?;
+            }
+            Ok(())
+        };
+        tokio::try_join!(start, deliver)?;
         Ok(())
     }
 }
