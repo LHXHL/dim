@@ -583,7 +583,13 @@ async fn inherited_member_append_is_delivered_once_live_and_on_replay() {
             )
             .await;
         assert_eq!(deleted["result"]["status"], "deleted", "{deleted}");
+        let mirrored_idle = |params: &Value| {
+            params["sessionId"] == lead
+                && params["update"]["sessionId"] == child
+                && params["update"]["state"]["state"] == "idle"
+        };
         approve(&mut live, approval, &child).await;
+        while !mirrored_idle(&live.read().await["params"]) {}
         let idle = async |native: &mut Client, session: &str, branch: &str| {
             assert_ok(
                 &native
@@ -637,8 +643,8 @@ async fn inherited_member_append_is_delivered_once_live_and_on_replay() {
                 assert_eq!(frame["method"], "session/update", "{frame}");
                 let params = &frame["params"];
                 let u = &params["update"];
+                mirrored |= mirrored_idle(params);
                 if params["sessionId"] == lead {
-                    mirrored |= u["sessionId"] == child && u["state"]["state"] == "idle";
                     reported |= u["sessionUpdate"] == "agent_message_chunk"
                         && u["content"]["text"]
                             .as_str()
