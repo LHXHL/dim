@@ -390,7 +390,7 @@ pub(super) async fn loaded_result(
         + resume::UPDATE_OVERHEAD_BYTES;
     available = available.min(crate::FRAME_LIMIT.saturating_sub(overhead));
     for (index, file, media) in files {
-        let data = if attachments.generation.is_some() {
+        let data = if attachments.static_read.is_some() {
             attachments.data(id, &file).await?
         } else {
             if tokio::time::Instant::now() >= deadline {

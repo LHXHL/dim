@@ -115,6 +115,13 @@ impl Update {
 }
 
 impl Gateway {
+    pub(super) fn interrupt_history(&mut self, id: &str) -> Result<(), Error> {
+        if let Some(stream) = self.history_reads.remove(id) {
+            stream.respond_with_error(&self.outbox, busy())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reading_history(&self, id: &str) -> bool {
         self.history_reads.get(id).is_some_and(Stream::pending)
     }
@@ -157,7 +164,7 @@ impl Gateway {
                 };
                 let reader = ReplayReader {
                     rpc: &rpc,
-                    generation: Some(generation),
+                    static_read: Some((generation, &stream)),
                 };
                 let first = reader.read(METHOD, encode_native(args)?).await?;
                 if v2 {

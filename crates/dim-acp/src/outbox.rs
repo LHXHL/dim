@@ -282,9 +282,16 @@ impl Outbox {
 }
 
 #[derive(Clone)]
-pub(crate) struct Stream(Arc<Mutex<PendingReply>>);
+pub(crate) struct Stream(Arc<Mutex<PendingReply>>, Option<u64>);
 
 impl Stream {
+    pub(crate) fn respond_with_error(&self, outbox: &Outbox, error: Error) -> Result<(), Error> {
+        if let Some(id) = self.1 {
+            send(&self.0, id, Some(Err(error)), outbox)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.0.lock().unwrap().responder.is_some()
     }
@@ -396,7 +403,7 @@ impl Reply {
     }
 
     pub(crate) fn stream(&self) -> Stream {
-        Stream(self.responder.clone())
+        Stream(self.responder.clone(), self.id)
     }
     pub(crate) fn cancellation(&self) -> RequestCancellation {
         self.cancellation.clone()

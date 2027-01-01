@@ -55,7 +55,7 @@ impl Gateway {
     ) -> Result<(), Error> {
         let update = ReplayReader {
             rpc: &self.rpc,
-            generation: None,
+            static_read: None,
         }
         .attach_update(id, update)
         .await?;

@@ -22,12 +22,16 @@ async fn handshake(v2: bool, daemon: Daemon, meta: Value) -> (Harness, Controls,
 }
 
 async fn client(v2: bool) -> (Harness, Controls) {
+    history_client(v2, Daemon::Script).await
+}
+
+async fn history_client(v2: bool, daemon: Daemon) -> (Harness, Controls) {
     let meta = if v2 {
         json!({"ai.lody/session_history":{"version":1}})
     } else {
         json!({"lody":{"sessionHistory":{"version":1}}})
     };
-    let (h, c, history) = handshake(v2, Daemon::Script, meta).await;
+    let (h, c, history) = handshake(v2, daemon, meta).await;
     assert_eq!(history, json!({"version":1}));
     (h, c)
 }
@@ -1063,4 +1067,156 @@ async fn image_budget_accepts_the_last_base64_group_that_fits() {
     assert_eq!(blocks[1]["content"]["data"].as_str().unwrap().len(), second);
     assert_eq!(h.frame().await["result"], json!({}));
     h.finish().await;
+}
+
+async fn generated_read(v2: bool, fork: bool) -> (Harness, Controls, Value, Value) {
+    let (mut h, mut c) = history_client(v2, Daemon::SystemPrompt("")).await;
+    let cwd = h._home.path().canonicalize().unwrap();
+    let create = system_prompt::begin_creation(&mut h, &mut c, &cwd, fork).await;
+    let opening = if v2 && fork {
+        c.ok(&create, json!({"sessionId":"session"}));
+        c.call("session.attach").await
+    } else {
+        create
+    };
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([{"sessionId":"session","cwd":cwd}]))
+        .await;
+    let listed = h.frame().await;
+    assert_eq!(
+        listed["result"]["sessions"][0]["sessionId"], "session",
+        "{listed}"
+    );
+    let mut start = first(
+        4,
+        json!([message("saved", 1), terminal("saved", 2, "consumed")]),
+    );
+    start["nextAfter"] = json!(2);
+    start["done"] = json!(false);
+    read(&mut h, &mut c, 4, start).await;
+    let next = c.call(STATIC).await;
+    let update = h.frame().await;
+    assert_eq!(update["method"], "session/update", "{update}");
+    assert!(
+        update["params"]["update"].to_string().contains("saved"),
+        "{update}"
+    );
+    (h, c, opening, next)
+}
+
+fn last_page(c: &Controls, next: &Value) {
+    c.ok(
+        next,
+        json!({"branchId":"main","through":4,"nextAfter":4,"done":true,
+        "events":[message("late",3),terminal("late",4,"consumed")]}),
+    );
+}
+
+async fn finish_generated(h: &mut Harness, c: &mut Controls, opening: &Value, pending: bool) {
+    let attaching = opening["method"] == "session.attach";
+    if attaching {
+        c.ok(opening, json!({"sequence":8}));
+        for _ in 0..3 {
+            c.directory("main").await;
+        }
+    } else {
+        c.ok(opening, json!({"sessionId":"session"}));
+        c.attach("main").await;
+    }
+    if pending {
+        let reply = h.frame().await;
+        assert_eq!(reply["id"], 4, "{reply}");
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+        assert_eq!(reply["error"]["data"]["code"], "session_busy", "{reply}");
+    }
+    let reply = h.reply(2).await;
+    assert_eq!(reply["result"]["sessionId"], "session", "{reply}");
+    if attaching {
+        c.attach("main").await;
+    }
+}
+
+async fn generated_open_interrupts_read(v2: bool, fork: bool) {
+    let (mut h, mut c, opening, next) = generated_read(v2, fork).await;
+    finish_generated(&mut h, &mut c, &opening, true).await;
+    last_page(&c, &next);
+    receive_live(&mut h, &c, v2, 9).await;
+    expect_busy(&mut h, &mut c, 5, READ, json!({"sessionId":"session"})).await;
+    h.shutdown().await;
+    assert!(h.read_until_close().await.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn generated_v1_new_interrupts_pending_history_before_success() {
+    generated_open_interrupts_read(false, false).await;
+}
+
+#[tokio::test]
+async fn generated_v1_fork_interrupts_pending_history_before_success() {
+    generated_open_interrupts_read(false, true).await;
+}
+
+#[tokio::test]
+async fn generated_v2_new_interrupts_pending_history_before_success() {
+    generated_open_interrupts_read(true, false).await;
+}
+
+#[tokio::test]
+async fn generated_v2_fork_interrupts_pending_history_before_success() {
+    generated_open_interrupts_read(true, true).await;
+}
+
+#[tokio::test]
+async fn generated_sessions_leave_completed_reads_and_failed_openings_independent() {
+    for v2 in [false, true] {
+        for fork in [false, true] {
+            for failed in [false, true] {
+                let (mut h, mut c, opening, next) = generated_read(v2, fork).await;
+                if failed {
+                    c.reject(&opening, "storage_failed");
+                    let reply = h.frame().await;
+                    assert_eq!(reply["id"], 2, "{reply}");
+                    assert!(reply["error"].is_object(), "{reply}");
+                }
+                last_page(&c, &next);
+                let updates = complete(&mut h, 4).await;
+                assert_eq!(updates.len(), 1);
+                assert!(updates[0].to_string().contains("late"));
+                if !failed {
+                    finish_generated(&mut h, &mut c, &opening, false).await;
+                }
+                h.finish().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn generated_sessions_allow_unrelated_reads_and_opens() {
+    for v2 in [false, true] {
+        for fork in [false, true] {
+            let (mut h, mut c, opening, next) = generated_read(v2, fork).await;
+            h.request(5, READ, json!({"sessionId":"other"})).await;
+            c.answer(STATIC, first(0, json!([]))).await;
+            assert!(complete(&mut h, 5).await.is_empty());
+            let mut args = open_args(v2);
+            args["sessionId"] = json!("other");
+            h.request(6, if v2 { "session/resume" } else { "session/load" }, args)
+                .await;
+            c.attach("main").await;
+            if v2 {
+                c.directory("main").await;
+            }
+            assert!(h.reply(6).await["result"].is_object());
+            finish_generated(&mut h, &mut c, &opening, true).await;
+            c.ok(
+                &next,
+                json!({"branchId":"main","through":4,"nextAfter":3,"done":false,"events":[]}),
+            );
+            receive_live(&mut h, &c, v2, 9).await;
+            expect_busy(&mut h, &mut c, 7, READ, json!({"sessionId":"session"})).await;
+            h.finish().await;
+        }
+    }
 }

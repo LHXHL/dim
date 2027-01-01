@@ -916,7 +916,7 @@ fn history(through: u64, before: Option<u64>, complete: bool, replace: bool) -> 
 #[derive(Clone, Copy)]
 struct ReplayReader<'a> {
     rpc: &'a Rpc,
-    generation: Option<u64>,
+    static_read: Option<(u64, &'a crate::outbox::Stream)>,
 }
 
 impl ReplayReader<'_> {
@@ -925,8 +925,9 @@ impl ReplayReader<'_> {
         method: &'static str,
         params: Value,
     ) -> Result<T, Error> {
-        match self.generation {
-            Some(generation) => {
+        match self.static_read {
+            Some((_, stream)) if !stream.pending() => Err(Error::request_cancelled()),
+            Some((generation, _)) => {
                 decode_native(resume::step(self.rpc.call_at(generation, method, params)).await?)
             }
             None => self.rpc.typed(method, params).await,
@@ -957,7 +958,7 @@ impl ReplayReader<'_> {
         mut update: acp::SessionUpdate,
     ) -> Result<acp::SessionUpdate, Error> {
         let mut remaining = None;
-        if self.generation.is_some()
+        if self.static_read.is_some()
             && Self::blocks(&mut update).any(|b| matches!(b, acp::ContentBlock::Image(_)))
         {
             let mut empty = update.clone();
@@ -983,7 +984,7 @@ impl ReplayReader<'_> {
                     }
                     image.data = data;
                 }
-                Err(error) if self.generation.is_some() || !is_native_error(&error) => {
+                Err(error) if self.static_read.is_some() || !is_native_error(&error) => {
                     return Err(error);
                 }
                 _ => {
@@ -1012,7 +1013,7 @@ impl ReplayReader<'_> {
     ) -> Result<Option<String>, Error> {
         match image_data(*self, id, file, remaining).await {
             Err(error)
-                if self.generation.is_some()
+                if self.static_read.is_some()
                     && error
                         .data
                         .as_ref()
@@ -1577,7 +1578,7 @@ impl Gateway {
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
         let update = ReplayReader {
             rpc: &self.rpc,
-            generation: None,
+            static_read: None,
         }
         .attach_update(id, update)
         .await?;
@@ -3574,6 +3575,7 @@ impl Gateway {
                             Ok(added) => added,
                             Err(error) => return reply.respond_with_error(error),
                         };
+                        self.interrupt_history(&created.session_id)?;
                         self.prepare(
                             created.session_id,
                             cwd,

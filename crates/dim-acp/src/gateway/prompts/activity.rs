@@ -523,7 +523,7 @@ impl ImageRead {
     ) -> Result<Update, Error> {
         match self {
             Self::User(mut user) => {
-                load_images(files, id, &mut user, files.generation.is_some()).await?;
+                load_images(files, id, &mut user, files.static_read.is_some()).await?;
                 Ok(Update::UserMessage(
                     v2::UserMessage::new(input).content(external(user)),
                 ))

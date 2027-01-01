@@ -2263,11 +2263,14 @@ impl Replay {
         } = self;
         let mut states = Vec::new();
         let mut bytes = 0;
-        let standalone = first.is_some();
         let files = ReplayReader {
             rpc,
-            generation: standalone.then_some(publisher.generation),
+            static_read: match &publisher.source {
+                Source::Static(stream, _) => Some((publisher.generation, stream)),
+                _ => None,
+            },
         };
+        let standalone = files.static_read.is_some();
         let mut queue = ReplayQueue::default();
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
@@ -2597,7 +2600,7 @@ impl Gateway {
                     if publisher.generation != rpc.generation() {
                         return;
                     }
-                    let update=read.load(ReplayReader{rpc:&rpc,generation:None},&id,input.clone()).await.expect("live images use placeholders");
+                    let update=read.load(ReplayReader{rpc:&rpc,static_read:None},&id,input.clone()).await.expect("live images use placeholders");
                     if publisher.emit(&id,update,None).await.is_err()
                         && publisher.generation==rpc.generation()
                     {
@@ -4178,6 +4181,7 @@ impl Gateway {
                     .config_options(session.config.v2_options())
                     .available_commands(commands)
                     .meta(meta);
+                self.interrupt_history(&id)?;
                 self.sessions.insert(id.clone(), Slot::Ready(session));
                 reply.respond(response)?;
                 self.reconnect(id.clone(), true);
