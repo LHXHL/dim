@@ -2657,6 +2657,33 @@ fn recovery_overflow(
     recovery_failure(&message, request, model)
 }
 
+pub(super) fn terminal_summary_error(error: &HostError) -> bool {
+    let HostError::Failed { kind, model, .. } = error else {
+        return true;
+    };
+    match model.as_deref().map(|failure| failure.kind) {
+        Some(ModelFailureKind::Unknown) | None => matches!(
+            kind,
+            HostErrorKind::Transport
+                | HostErrorKind::OwnerClosed
+                | HostErrorKind::NoAvailableModel
+                | HostErrorKind::Http {
+                    status: Some(401..=404 | 408 | 429 | 500..=599),
+                    ..
+                }
+        ),
+        Some(kind) => matches!(
+            kind,
+            ModelFailureKind::Network
+                | ModelFailureKind::RateLimited
+                | ModelFailureKind::ServerError
+                | ModelFailureKind::AuthRejected
+                | ModelFailureKind::QuotaExhausted
+                | ModelFailureKind::NotFound
+        ),
+    }
+}
+
 fn recovery_failure(message: &str, request: &ModelRequest, model: &dyn ContextModel) -> HostError {
     let mut reason = "Context recovery failed.".to_owned();
     let mut message = message.to_owned();

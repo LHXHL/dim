@@ -1971,5 +1971,66 @@ async fn forced_fallback_resumes_after_an_unusable_summary_response() {
     }
 }
 
+#[tokio::test]
+async fn forced_repair_keeps_the_draft_only_after_nonterminal_errors() {
+    for (kind, terminal) in [
+        (ModelFailureKind::Network, true),
+        (ModelFailureKind::QuotaExhausted, true),
+        (ModelFailureKind::RateLimited, true),
+        (ServerError, true),
+        (ContextTooLong, false),
+        (ModelFailureKind::MalformedResponse, false),
+    ] {
+        let (agent, session, provider) = seeded(
+            32_000,
+            8_000,
+            move |n, text| {
+                if n == 0 {
+                    Summary("## Current Task\nship\n## Next Step\ntest".into())
+                } else {
+                    assert!(text.contains("<earlier-summary>"));
+                    Reject(kind)
+                }
+            },
+            &[&"x".repeat(104_000)],
+        )
+        .await;
+        assert_eq!(provider.requests.lock().unwrap().len(), 2, "{kind:?}");
+        let outcomes = compaction_outcomes(&session).await;
+        let diagnostics = match &outcomes[0].outcome {
+            ContextCompactionResult::Failed {
+                diagnostics: Some(d),
+                ..
+            } if terminal => d,
+            ContextCompactionResult::Completed {
+                diagnostics: d,
+                replacement,
+                strategy,
+                ..
+            } if !terminal => {
+                assert_ne!(strategy, "fallback");
+                assert!(
+                    serde_json::to_string(&replacement[0])
+                        .unwrap()
+                        .contains("ship")
+                );
+                d
+            }
+            result => panic!("{kind:?} unexpected result {result:?}"),
+        };
+        assert_eq!(diagnostics.model_call_count, 2);
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ModelCall(_)))
+                .count(),
+            usize::from(!terminal),
+            "{kind:?}"
+        );
+        agent.close().await.unwrap();
+    }
+}
+
 #[path = "path_recovery.rs"]
 mod path_recovery;

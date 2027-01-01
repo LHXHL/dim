@@ -659,6 +659,12 @@ impl SummaryStrategy {
                 }
             }
             Err(error @ HostError::Cancelled(_)) => return Err(error),
+            Err(error)
+                if input.provider_budget.is_some()
+                    && super::policy::terminal_summary_error(&error) =>
+            {
+                return Err(error);
+            }
             Ok(None) | Err(_) => {}
         }
         super::policy::check_cancel(cancel)

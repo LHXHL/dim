@@ -2210,3 +2210,44 @@ async fn an_unfit_final_replacement_preserves_history_on_replay_and_reopen() {
         agent.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_credential_failure_during_forced_repair_stops_before_replacing_history() {
+    let driver = Arc::new(ShrinkRequest {
+        summary: "## Current Task\nship\n## Next Step\ntest".into(),
+        ..Default::default()
+    });
+    let resolver = Arc::new(RejectSetup {
+        error: "credential read failed",
+        fail_at: 1,
+        credential: true,
+        resolutions: AtomicUsize::new(0),
+        rejected: Default::default(),
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Connection(resolver.clone()),
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let original = step(26_000);
+    let turn = fed.feed(original.clone()).await;
+    let request = resolver.rejected.lock().unwrap().clone().unwrap();
+    assert!(matches!(request.system.as_deref(),
+        Some(SystemPrompt::Text(text)) if text.contains("Add only these missing sections")));
+    assert_eq!(turn.ended, Some("failed"), "{turn:?}");
+    assert_eq!(turn.result, Some("failed"));
+    assert_eq!(turn.completed_compactions, 0);
+    assert!(turn.error.as_deref().unwrap().contains(resolver.error));
+    assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 2);
+    assert!(driver.sent.lock().unwrap().is_empty());
+    assert_eq!(
+        manual_compaction::projected(&fed.session, "main").await,
+        [Message::text(Role::User, original)]
+    );
+    agent.close().await.unwrap();
+}

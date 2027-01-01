@@ -4,30 +4,7 @@ impl StepOutcome {
     pub(super) fn needs_fallback(&self, model: &dyn ContextModel) -> bool {
         match self {
             Self::Completed { composed, .. } => composed.tokens > input_budget(model),
-            Self::Failed {
-                error: HostError::Failed { kind, model, .. },
-                ..
-            } => match model.as_deref().map(|failure| failure.kind) {
-                Some(ModelFailureKind::Unknown) | None => !matches!(
-                    kind,
-                    HostErrorKind::Transport
-                        | HostErrorKind::OwnerClosed
-                        | HostErrorKind::NoAvailableModel
-                        | HostErrorKind::Http {
-                            status: Some(401..=404 | 408 | 429 | 500..=599),
-                            ..
-                        }
-                ),
-                Some(kind) => !matches!(
-                    kind,
-                    ModelFailureKind::Network
-                        | ModelFailureKind::RateLimited
-                        | ModelFailureKind::ServerError
-                        | ModelFailureKind::AuthRejected
-                        | ModelFailureKind::QuotaExhausted
-                        | ModelFailureKind::NotFound
-                ),
-            },
+            Self::Failed { error, .. } => !terminal_summary_error(error),
             _ => false,
         }
     }
