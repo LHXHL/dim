@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
     context::model::ProductContextModel,
     context::summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
@@ -360,7 +360,7 @@ enum Strategy {
     Product,
     Connection(Arc<dyn ResolveModelConnection>),
     Custom(Arc<dyn CompactionStrategy>),
-    Counting(Arc<CountResolutions>),
+    Resolver(Arc<dyn ResolveContextModel>),
 }
 
 async fn session_with(
@@ -372,7 +372,7 @@ async fn session_with(
     tools: SessionTools,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let resolver: Arc<dyn ResolveContextModel> = match &strategy {
-        Strategy::Counting(counter) => counter.clone(),
+        Strategy::Resolver(resolver) => resolver.clone(),
         _ => Arc::new(ProductContextModel),
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -389,7 +389,7 @@ async fn session_with(
         _ => Arc::new(Local),
     };
     match strategy {
-        Strategy::Product | Strategy::Connection(_) | Strategy::Counting(_) => {
+        Strategy::Product | Strategy::Connection(_) | Strategy::Resolver(_) => {
             builder.require_feature(Feature::new("ProductSummaryStrategy").session(
                 "ProductSummaryStrategy",
                 move |names| {
@@ -1131,7 +1131,7 @@ async fn a_final_rejection_needs_no_new_context_resolution() {
     let driver = Arc::new(CountResolutions::default());
     let (agent, session) = session_with(
         driver.clone(),
-        Strategy::Counting(driver.clone()),
+        Strategy::Resolver(driver.clone()),
         Arc::new(BigSystem(160_000)),
         60_000,
         8_000,
@@ -1570,6 +1570,11 @@ async fn forced_fallback_keeps_previous_rules_recent_messages_and_replays_exactl
             .count(),
         2
     );
+    assert_replay_restore_and_fork(&agent, session).await;
+    agent.close().await.unwrap();
+}
+
+async fn assert_replay_restore_and_fork(agent: &MinimalHost, session: Session) -> Session {
     let through = session.sequence("main").unwrap();
     let messages = manual_compaction::projected(&session, "main").await;
     let context = HistoryRenderer::default()
@@ -1611,7 +1616,7 @@ async fn forced_fallback_keeps_previous_rules_recent_messages_and_replays_exactl
         manual_compaction::projected(&restored, "main").await,
         messages
     );
-    agent.close().await.unwrap();
+    restored
 }
 
 #[tokio::test]
@@ -1661,6 +1666,9 @@ enum SummaryAttempt {
 
 #[derive(Default)]
 struct ShrinkRequest {
+    warm_usage: Option<f64>,
+    before_window: Option<tokio::sync::Barrier>,
+    full_window: bool,
     summary: String,
     attempts: Vec<SummaryAttempt>,
     summaries: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
@@ -1707,10 +1715,28 @@ impl ModelDriver for ShrinkRequest {
                 }
                 return Err(error);
             }
+            if let Some(gate) = &self.before_window
+                && self.sent.lock().unwrap().len() == 1
+            {
+                gate.wait().await;
+                gate.wait().await;
+            }
             let mut sent = self.sent.lock().unwrap();
             sent.push(request);
             if sent.len() == 1 {
-                return Ok(stream("previous reply", usage(1.)));
+                return Ok(stream(
+                    "previous reply",
+                    usage(self.warm_usage.unwrap_or(1.)),
+                ));
+            }
+            if sent.len() == 2 && self.full_window {
+                return Ok(Box::pin(futures_util::stream::iter([
+                    Ok(ModelChunk::MessageStart {
+                        message_id: "draft".into(),
+                    }),
+                    Ok(ModelChunk::Text("partial".into())),
+                    Err(window_error()),
+                ])) as ModelStream);
             }
             if sent.len() == 2 {
                 return Err(context_too_long());
@@ -2134,7 +2160,7 @@ impl PrepareContext for LargeSystemOnSecondTurn {
     }
 }
 
-struct KeepLatest;
+struct KeepLatest(String);
 
 impl CompactionStrategy for KeepLatest {
     fn name(&self) -> &str {
@@ -2150,6 +2176,10 @@ impl CompactionStrategy for KeepLatest {
         input: CompactionInput,
         cancel: CancellationToken,
     ) -> HostFuture<'_, StrategyOutcome> {
+        if let Some(budget) = &input.provider_budget {
+            assert_eq!(input.model.context_window(), budget.context_window);
+            assert_eq!(input.model.output_tokens(), budget.requested_max_tokens);
+        }
         let Some(cut) = input
             .cuts
             .iter()
@@ -2162,7 +2192,7 @@ impl CompactionStrategy for KeepLatest {
         Box::pin(async move {
             Ok(StrategyOutcome::Completed {
                 retain_from,
-                replacement: vec![dim_agent_capabilities::history::summary_message("short")],
+                replacement: vec![dim_agent_capabilities::history::summary_message(&self.0)],
                 diagnostics: StrategyDiagnostics {
                     model_usage: Some(usage(23.)),
                     ..test_diagnostics()
@@ -2178,7 +2208,7 @@ async fn an_unfit_final_replacement_preserves_history_on_replay_and_reopen() {
         let driver = Arc::new(ShrinkRequest::default());
         let (agent, session) = session_with(
             driver.clone(),
-            Strategy::Custom(Arc::new(KeepLatest)),
+            Strategy::Custom(Arc::new(KeepLatest("short".into()))),
             Arc::new(LargeSystemOnSecondTurn(AtomicUsize::new(0))),
             32_000,
             8_000,
@@ -2254,19 +2284,23 @@ async fn an_unfit_final_replacement_preserves_history_on_replay_and_reopen() {
     }
 }
 
+fn reject_section_repair() -> Arc<RejectSetup> {
+    Arc::new(RejectSetup {
+        error: "credential read failed",
+        fail_at: 1,
+        credential: true,
+        resolutions: AtomicUsize::new(0),
+        rejected: Default::default(),
+    })
+}
+
 #[tokio::test]
 async fn a_credential_failure_during_forced_repair_stops_before_replacing_history() {
     let driver = Arc::new(ShrinkRequest {
         summary: "## Current Task\nship\n## Next Step\ntest".into(),
         ..Default::default()
     });
-    let resolver = Arc::new(RejectSetup {
-        error: "credential read failed",
-        fail_at: 1,
-        credential: true,
-        resolutions: AtomicUsize::new(0),
-        rejected: Default::default(),
-    });
+    let resolver = reject_section_repair();
     let (agent, session) = session_with(
         driver.clone(),
         Strategy::Connection(resolver.clone()),
@@ -2630,5 +2664,1511 @@ async fn exhausted_summary(attempts: Vec<SummaryAttempt>, reports: u32) {
         manual_compaction::projected(&fed.session, "main").await,
         expected
     );
+    agent.close().await.unwrap();
+}
+
+struct LimitOnStop(Arc<tokio::sync::Notify>);
+
+impl ModelDriver for LimitOnStop {
+    fn invoke(
+        &self,
+        _: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let entered = self.0.clone();
+        Box::pin(async move {
+            let start = futures_util::stream::iter([
+                Ok(ModelChunk::MessageStart {
+                    message_id: "answer".into(),
+                }),
+                Ok(ModelChunk::Text("unfinished".into())),
+            ]);
+            Ok(Box::pin(start.chain(futures_util::stream::once(async move {
+                entered.notify_one();
+                cancel.cancelled().await;
+                Ok(ModelChunk::MessageStop {
+                    message_id: "answer".into(),
+                    reason: ModelStopReason::MaxTokens,
+                })
+            }))) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_stop_wins_when_the_provider_reports_the_output_limit_during_shutdown() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (agent, session) = session_with(
+        Arc::new(LimitOnStop(entered.clone())),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    session
+        .submit("question".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, entered.notified())
+        .await
+        .unwrap();
+    session.stop("main", "user stop".into()).await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let turn = Turn::from(&events);
+    assert_eq!(turn.failures[0].kind, ModelFailureKind::OutputLimit);
+    assert_eq!(turn.ended, Some("cancelled"), "{turn:?}");
+    assert_eq!(turn.compactions, 0);
+    agent.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct InterruptedReply(std::sync::Mutex<Vec<Arc<ModelRequest>>>);
+
+impl ModelDriver for InterruptedReply {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let messages = serde_json::to_string(&request.messages).unwrap();
+        assert_ne!(request.messages.last().unwrap().role, Role::Assistant);
+        for draft in [
+            "partial answer",
+            "private reasoning",
+            "unfinished proposal",
+            "later fragment",
+            "Tool was not executed",
+        ] {
+            assert!(!messages.contains(draft), "{draft}");
+        }
+        let mut sent = self.0.lock().unwrap();
+        let summary = summarizer(&request);
+        sent.push(request);
+        if summary {
+            return Box::pin(async { Ok(stream(" ", usage(1.))) });
+        }
+        if sent.len() == 1 {
+            return Box::pin(async { Ok(echo_step()) });
+        }
+        if sent.len() > 2 {
+            return Box::pin(async { Ok(stream("complete answer", usage(1.))) });
+        }
+        Box::pin(async {
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelChunk::MessageStart {
+                    message_id: "reply".into(),
+                }),
+                Ok(ModelChunk::Thinking("private reasoning".into())),
+                Ok(ModelChunk::Text("partial answer".into())),
+                Ok(ModelChunk::ToolStart {
+                    id: "cut".into(),
+                    name: "echo".into(),
+                }),
+                Ok(ModelChunk::ToolUse(ToolCall {
+                    id: "cut".into(),
+                    name: "echo".into(),
+                    input: serde_json::from_value(
+                        serde_json::json!({"text":"unfinished proposal"}),
+                    )
+                    .unwrap(),
+                })),
+                Ok(ModelChunk::Text("later fragment".into())),
+                Err(window_error()),
+            ])) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_window_draft_and_its_unexecuted_tool_stay_out_of_the_new_answer() {
+    let driver = Arc::new(InterruptedReply::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(BigSystem(512)),
+        32_000,
+        8_000,
+        SessionTools::All,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed(format!("please continue {}", step(12_000))).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    {
+        let sent = driver.0.lock().unwrap();
+        assert_eq!(sent.iter().filter(|r| !summarizer(r)).count(), 3);
+        let original = &sent[1];
+        let handover = &sent[2];
+        assert!(handover.metadata.as_ref().unwrap().handover);
+        assert_eq!(handover.system, original.system);
+        assert_eq!(handover.tools, original.tools);
+        assert_eq!(handover.config, original.config);
+        let (instruction, prefix) = handover.messages.split_last().unwrap();
+        assert_eq!(prefix, original.messages);
+        assert_eq!(instruction.role, Role::User);
+        assert!(sent[2..].iter().any(|r| {
+            serde_json::to_string(&r.messages)
+                .unwrap()
+                .contains("confirmed")
+        }));
+        assert!(
+            serde_json::to_string(&sent[1].messages)
+                .unwrap()
+                .contains("confirmed")
+        );
+        let messages = serde_json::to_string(&sent.last().unwrap().messages).unwrap();
+        for marker in ["please continue", "Recall"] {
+            assert_eq!(messages.matches(marker).count(), 1, "{marker}");
+        }
+    }
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::ToolCall(_)))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|event| {
+        matches!(&event.kind, EventKind::ToolResult(data)
+            if data.call_event_id.is_some()
+                && data.results[0].call_id == "executed"
+                && data.results[0].result.content == "confirmed".into())
+    }));
+    for marker in ["partial answer", "later fragment"] {
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::Text(data) if data.delta==marker))
+        );
+    }
+    let closed = events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::ToolResult(data)
+                if data.call_event_id.is_none() && data.results[0].call_id == "cut"
+                    && data.results[0].result.is_error == Some(true)
+            )
+        })
+        .map(|event| event.sequence)
+        .collect::<Vec<_>>();
+    assert_eq!(closed.len(), 1);
+    let cut = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompactionStart(data) => Some(data.through),
+            _ => None,
+        })
+        .unwrap();
+    assert!(closed[0] < cut);
+    let timeline = fed.session.line_of("main").unwrap().timeline().clone();
+    let renderer = HistoryRenderer::default();
+    let prefix = renderer
+        .rendered_stream_incremental(&timeline, closed[0] - 1, 1, None)
+        .await
+        .unwrap();
+    let streamed = renderer
+        .rendered_stream_incremental(&timeline, cut, 1, Some(prefix))
+        .await
+        .unwrap();
+    let (_, history) = renderer.rendered_context(&timeline, cut).await.unwrap();
+    assert_eq!(streamed.context().history, history);
+    assert_eq!(history.last().unwrap().message.role, Role::ToolResult);
+    let original = serde_json::to_string(
+        &history
+            .iter()
+            .map(|entry| &entry.message)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(original.contains("confirmed"));
+    assert!(!original.contains("partial answer") && !original.contains("later fragment"));
+    use dim_agent_capabilities::context::preparation::ContextPreparation;
+    let usage = fed
+        .session
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    let restored = assert_replay_restore_and_fork(&agent, fed.session).await;
+    let restored_usage = restored
+        .line("main")
+        .unwrap()
+        .service::<ContextPreparation>()
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    assert_eq!(
+        usage.estimated_input_tokens,
+        restored_usage.estimated_input_tokens
+    );
+    agent.close().await.unwrap();
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Never,
+    Draft,
+    Summary,
+    Preparing,
+    Answer,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    #[default]
+    Complete,
+    Full,
+    Throttled,
+    Unauthorized,
+    ToolThenFull,
+    TooLong,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Schedule {
+    steer: Phase,
+    manual: Phase,
+    stop: Phase,
+    large: bool,
+    near_limit: bool,
+    offline: bool,
+    skipped: bool,
+    reload: bool,
+    reply: Reply,
+    usage_only: bool,
+    precompact: bool,
+    reject_input: bool,
+}
+
+impl Schedule {
+    fn expected(self) -> (&'static str, usize) {
+        if self.stop == Phase::Summary {
+            ("cancelled", 1)
+        } else if self.offline || self.skipped || self.precompact {
+            ("output_limit", 1)
+        } else if self.large && self.steer != Phase::Never {
+            ("failed", 1)
+        } else if self.stop == Phase::Answer {
+            ("cancelled", 2)
+        } else {
+            match self.reply {
+                Reply::Complete => ("end_turn", 2),
+                Reply::Throttled => ("end_turn", 3),
+                Reply::Full => ("output_limit", 2),
+                Reply::ToolThenFull => ("output_limit", 3),
+                Reply::Unauthorized | Reply::TooLong => ("failed", 2),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct WindowDriver {
+    schedule: Schedule,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    preparations: AtomicUsize,
+    summaries: AtomicUsize,
+    sent: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
+}
+
+impl WindowDriver {
+    async fn pause(&self, cancel: CancellationToken) -> std::result::Result<(), HostError> {
+        self.entered.notify_one();
+        tokio::select! {
+            _ = self.release.notified() => Ok(()),
+            _ = cancel.cancelled() => Err(HostError::Cancelled("stopped".into())),
+        }
+    }
+}
+
+impl PrepareContext for WindowDriver {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ContextSource,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        Box::pin(async move {
+            if self.preparations.fetch_add(1, Ordering::SeqCst) == 1
+                && self.schedule.steer == Phase::Preparing
+            {
+                self.pause(cancel).await?;
+            }
+            Ok(request)
+        })
+    }
+}
+
+fn window_error() -> HostError {
+    HostError::Failed {
+        message: "full".into(),
+        kind: HostErrorKind::Other,
+        budget: None,
+        model: Some(Box::new(ModelFailureFacts {
+            kind: ModelFailureKind::OutputLimit,
+            provider_code: Some("model_context_window_exceeded".into()),
+            ..ModelFailureFacts::unknown(None)
+        })),
+        presentation: None,
+    }
+}
+
+fn echo_step() -> ModelStream {
+    Box::pin(futures_util::stream::iter([
+        Ok(ModelChunk::MessageStart {
+            message_id: "tool".into(),
+        }),
+        Ok(ModelChunk::ToolStart {
+            id: "executed".into(),
+            name: "echo".into(),
+        }),
+        Ok(ModelChunk::ToolUse(ToolCall {
+            id: "executed".into(),
+            name: "echo".into(),
+            input: serde_json::from_value(serde_json::json!({"text":"confirmed"})).unwrap(),
+        })),
+        Ok(ModelChunk::MessageStop {
+            message_id: "tool".into(),
+            reason: ModelStopReason::ToolUse,
+        }),
+    ]))
+}
+
+impl ModelDriver for WindowDriver {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            let s = self.schedule;
+            let messages = serde_json::to_string(&request.messages).unwrap();
+            assert!(!messages.contains("DRAFT-MARKER"));
+            assert_ne!(request.messages.last().unwrap().role, Role::Assistant);
+            if summarizer(&request) {
+                if self.summaries.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if !s.precompact {
+                        assert!(request.metadata.as_ref().is_some_and(|m| m.handover));
+                    }
+                    if s.reload || [s.manual, s.steer, s.stop].contains(&Phase::Summary) {
+                        self.pause(cancel).await?;
+                    }
+                    if s.offline {
+                        return Err(HostError::classified(
+                            HostErrorKind::NoAvailableModel,
+                            "offline",
+                        ));
+                    }
+                }
+                return Ok(stream(super::product_summary::COMPLETE, usage(1.)));
+            }
+            let index = {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(request);
+                sent.len() - 1
+            };
+            if index == 0 {
+                if [s.manual, s.steer].contains(&Phase::Draft) {
+                    self.pause(cancel).await?;
+                }
+                if s.reject_input {
+                    return Err(context_too_long());
+                }
+            } else if s.offline || s.skipped {
+                return Ok(stream("follow-up received", usage(1.)));
+            } else {
+                if s.stop == Phase::Answer {
+                    self.pause(cancel).await?;
+                }
+                match (s.reply, index) {
+                    (Reply::Unauthorized | Reply::Throttled, 1) => {
+                        let denied = s.reply == Reply::Unauthorized;
+                        return Err(HostError::Failed {
+                            message: "request rejected".into(),
+                            kind: HostErrorKind::Other,
+                            budget: None,
+                            model: Some(Box::new(ModelFailureFacts {
+                                kind: if denied {
+                                    ModelFailureKind::AuthRejected
+                                } else {
+                                    ModelFailureKind::RateLimited
+                                },
+                                status: Some(if denied { 401 } else { 429 }),
+                                ..ModelFailureFacts::unknown(None)
+                            })),
+                            presentation: None,
+                        });
+                    }
+                    (Reply::TooLong, 1) => return Err(context_too_long()),
+                    (Reply::ToolThenFull, 1) => return Ok(echo_step()),
+                    (Reply::Full, 1) | (Reply::ToolThenFull, 2) => {}
+                    _ => return Ok(stream("DO NOT DEPLOY", usage(1.))),
+                }
+            }
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: "reply".into(),
+            })];
+            if !s.usage_only {
+                chunks.push(Ok(ModelChunk::Text(format!("DRAFT-MARKER {}", step(7000)))));
+            }
+            chunks.push(Ok(ModelChunk::Usage(usage(1.))));
+            chunks.push(Err(window_error()));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+async fn run_schedule(s: Schedule) {
+    let driver = Arc::new(WindowDriver {
+        schedule: s,
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        if s.skipped {
+            Strategy::Custom(Arc::new(Skipping))
+        } else {
+            Strategy::Product
+        },
+        driver.clone(),
+        32_000,
+        8_000,
+        SessionTools::All,
+    )
+    .await;
+    session
+        .submit(
+            step(if s.precompact { 26_000 } else { 12_000 }),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    let mut steer = None;
+    for phase in [
+        Phase::Draft,
+        Phase::Summary,
+        Phase::Preparing,
+        Phase::Answer,
+    ] {
+        if !([s.steer, s.manual, s.stop].contains(&phase) || s.reload && phase == Phase::Summary) {
+            continue;
+        }
+        driver.entered.notified().await;
+        if s.manual == phase {
+            let command = session
+                .line("main")
+                .unwrap()
+                .service::<AgentLoop>()
+                .unwrap()
+                .compact()
+                .unwrap();
+            manual_compaction::consumed(&session, command).await;
+        }
+        if s.steer == phase {
+            let text = if s.large || s.near_limit {
+                format!(
+                    "STEER-MARKER {}",
+                    step(if s.large { 21_500 } else { 21_000 })
+                )
+            } else {
+                "STEER-MARKER".to_owned()
+            };
+            let input = session
+                .submit(text, InputMode::Steer, "main")
+                .await
+                .unwrap();
+            let applied = manual_compaction::until(&session, |events| {
+                events.iter().any(|event| {
+                    matches!(&event.kind, EventKind::InputApplied(data)
+                        if data.input_id == input.id)
+                })
+            })
+            .await;
+            manual_compaction::consumed(&session, applied.last().unwrap().sequence).await;
+            steer = Some(input.id.clone());
+        }
+        if s.reload && phase == Phase::Summary {
+            agent.loader().restart("ModelProvider").await.unwrap();
+        }
+        if s.stop == phase {
+            session.stop("main", "user stop".into()).await.unwrap();
+        }
+        driver.release.notify_one();
+    }
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let first_end = events
+        .iter()
+        .position(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+        .unwrap();
+    let first = &events[..=first_end];
+    let turn = Turn::from(first);
+    let (outcome, calls) = if s.reject_input {
+        ("end_turn", 2)
+    } else {
+        s.expected()
+    };
+    let EventKind::TurnEnd(end) = &first[first_end].kind else {
+        unreachable!()
+    };
+    let observed = match &end.outcome {
+        TurnOutcome::Completed { reason } => reason.as_str(),
+        TurnOutcome::Cancelled { .. } => "cancelled",
+        TurnOutcome::Failed { .. } => "failed",
+    };
+    assert_eq!(observed, outcome, "{s:?}: {turn:?}");
+    assert_eq!(turn.compactions, 1, "{s:?}: {turn:?}");
+    assert_eq!(
+        driver.summaries.load(Ordering::SeqCst),
+        usize::from(!s.skipped),
+        "{s:?}"
+    );
+    if outcome == "output_limit" {
+        assert_eq!(turn.budgets.last(), Some(&Some(false)), "{s:?}");
+        assert_eq!(
+            turn.failures.last().unwrap().provider_code.as_deref(),
+            Some("model_context_window_exceeded")
+        );
+    }
+    if s.large && s.stop == Phase::Never {
+        assert_eq!(
+            turn.failures.last().unwrap().kind,
+            ModelFailureKind::ContextTooLong
+        );
+        assert_eq!(turn.budgets.last(), Some(&Some(false)));
+    }
+    if s.manual == Phase::Draft {
+        assert_eq!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::ContextCompact(_)))
+                .count(),
+            1
+        );
+    }
+    let next_turn =
+        !s.reject_input && (s.offline || s.skipped) && steer.is_some() && s.stop == Phase::Never;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnEnd(_)))
+            .count(),
+        1 + usize::from(next_turn),
+        "{s:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+            .count(),
+        1 + usize::from(next_turn),
+        "{s:?}"
+    );
+    {
+        let sent = driver.sent.lock().unwrap();
+        assert_eq!(sent.len(), calls + usize::from(next_turn), "{s:?}");
+        if let Some(id) = steer
+            && s.stop == Phase::Never
+        {
+            let consumed = events
+                .iter()
+                .filter(|e| matches!(&e.kind,EventKind::InputConsumed(data) if data.input_id==id))
+                .collect::<Vec<_>>();
+            assert_eq!(consumed.len(), 1, "{s:?}");
+            assert_eq!(
+                consumed[0].sequence > first[first_end].sequence,
+                next_turn,
+                "{s:?}"
+            );
+            if !s.large {
+                for request in &sent[1..] {
+                    assert_eq!(
+                        serde_json::to_string(&request.messages)
+                            .unwrap()
+                            .matches("STEER-MARKER")
+                            .count(),
+                        1,
+                        "{s:?}"
+                    );
+                }
+            }
+        }
+    }
+    if outcome == "end_turn" && !s.reject_input {
+        assert_eq!(
+            first
+                .iter()
+                .filter(
+                    |e| matches!(&e.kind, EventKind::Text(text) if text.delta == "DO NOT DEPLOY")
+                )
+                .count(),
+            1,
+            "{s:?}"
+        );
+    }
+    if s.near_limit {
+        session
+            .submit(step(26_000), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let next = Turn::from(&events[first_end + 1..]);
+        assert_eq!(next.completed_compactions, 1, "{next:?}");
+        let sent = driver.sent.lock().unwrap();
+        assert_eq!(sent.len(), calls + 1);
+        let input = serde_json::to_string(&sent.last().unwrap().messages).unwrap();
+        assert_eq!(input.matches("DO NOT DEPLOY").count(), 1);
+    }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn window_recovery_matches_the_turn_contract_across_seeded_schedules() {
+    use Phase::*;
+    use Reply::*;
+    for seed in 1..=48u32 {
+        let mut n = seed;
+        let mut next = |limit| {
+            n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+            (n >> 12) as usize % limit
+        };
+        let skipped = next(8) == 0;
+        let offline = !skipped && next(5) == 0;
+        let steer = [Never, Draft, Summary, Preparing][next(if skipped {
+            2
+        } else if offline {
+            3
+        } else {
+            4
+        })];
+        let large = !skipped && !offline && steer != Never && next(5) == 0;
+        let stop = if skipped || large || steer == Preparing {
+            Never
+        } else {
+            [Never, Never, Never, Summary, Answer][next(if offline { 4 } else { 5 })]
+        };
+        let s = Schedule {
+            steer,
+            manual: [Never, Draft, Summary][next(if skipped { 2 } else { 3 })],
+            stop,
+            large,
+            offline,
+            skipped,
+            reload: !skipped && next(3) == 0,
+            reply: [Complete, Full, Throttled, Unauthorized][next(4)],
+            ..Default::default()
+        };
+        tokio::time::timeout(FLOW_GUARD, run_schedule(s))
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed}: {s:?}"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn window_recovery_shares_the_limit_with_preflight_tools_and_queued_compaction() {
+    use Phase::*;
+    use Reply::*;
+    for s in [
+        Schedule {
+            precompact: true,
+            usage_only: true,
+            ..Default::default()
+        },
+        Schedule {
+            usage_only: true,
+            ..Default::default()
+        },
+        Schedule {
+            reply: ToolThenFull,
+            ..Default::default()
+        },
+        Schedule {
+            reload: true,
+            ..Default::default()
+        },
+        Schedule {
+            reload: true,
+            reply: Full,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Draft,
+            offline: true,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Summary,
+            offline: true,
+            ..Default::default()
+        },
+        Schedule {
+            manual: Draft,
+            ..Default::default()
+        },
+        Schedule {
+            manual: Draft,
+            offline: true,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Summary,
+            near_limit: true,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Summary,
+            large: true,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Summary,
+            manual: Draft,
+            large: true,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Summary,
+            manual: Draft,
+            reply: TooLong,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Summary,
+            offline: true,
+            reject_input: true,
+            ..Default::default()
+        },
+        Schedule {
+            steer: Preparing,
+            reply: Throttled,
+            ..Default::default()
+        },
+        Schedule {
+            reply: Unauthorized,
+            ..Default::default()
+        },
+        Schedule {
+            stop: Summary,
+            ..Default::default()
+        },
+        Schedule {
+            stop: Answer,
+            ..Default::default()
+        },
+    ] {
+        tokio::time::timeout(FLOW_GUARD, run_schedule(s))
+            .await
+            .unwrap_or_else(|_| panic!("{s:?}"));
+    }
+}
+
+fn close_source() -> BranchSource {
+    BranchSource::Host {
+        operation_id: "close-during-output".into(),
+    }
+}
+
+async fn child_paused_at(phase: Phase) -> (MinimalHost, Session, String, Arc<WindowDriver>) {
+    let driver = Arc::new(WindowDriver {
+        schedule: Schedule {
+            steer: phase,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let branch = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                prompt: step(12_000),
+                source: close_source(),
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, driver.entered.notified())
+        .await
+        .unwrap();
+    (agent, session, branch, driver)
+}
+
+#[tokio::test]
+async fn a_full_window_handover_is_cancelled_when_the_child_closes() {
+    let (agent, session, branch, driver) = child_paused_at(Phase::Summary).await;
+    tokio::time::timeout(FLOW_GUARD, session.end_branch(&branch, close_source()))
+        .await
+        .unwrap()
+        .unwrap();
+    let through = session.sequence(&branch).unwrap();
+    let events = session
+        .session_service::<TimelineTree>()
+        .unwrap()
+        .line_page(branch, 0, through as usize, through)
+        .await
+        .unwrap();
+    let turn = Turn::from(&events);
+    assert_eq!(turn.ended, Some("cancelled"), "{turn:?}");
+    assert_eq!(turn.result, Some("cancelled"), "{turn:?}");
+    assert_eq!(turn.compactions, 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnEnd(_)))
+            .count(),
+        1
+    );
+    assert_eq!(driver.summaries.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.sent.lock().unwrap().len(), 1);
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed("next".into()).await.ended, Some("completed"));
+    assert_eq!(driver.sent.lock().unwrap().len(), 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_while_a_child_closes_leaves_the_main_line_usable() {
+    let (agent, session, branch, driver) = child_paused_at(Phase::Draft).await;
+    let mut dispatch = session.dispatch_watch(&branch).unwrap();
+    let mut held = dim_agent_runtime::testing::hold_close(session.id(), &branch);
+    let closing = {
+        let session = session.clone();
+        let branch = branch.clone();
+        tokio::spawn(async move { session.end_branch(&branch, close_source()).await })
+    };
+    tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .unwrap();
+    driver.release.notify_one();
+    let events = tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(&session, &branch, ..).await.unwrap();
+            if events
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::TurnEnd(_)))
+            {
+                break events;
+            }
+            assert!(
+                dispatch.borrow().failure.is_none(),
+                "{:?}",
+                *dispatch.borrow()
+            );
+            dispatch.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    held.release();
+    closing.await.unwrap().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ContextCompact(_)))
+    );
+    assert_window_stop_and_next_input(&session, &events, &driver).await;
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_when_compaction_cannot_start_only_ends_the_current_turn() {
+    let driver = Arc::new(WindowDriver::default());
+    let history = HistoryRenderer {
+        render: |context| {
+            if matches!(context.events.last().map(|e| &e.kind),
+                Some(EventKind::ModelOutputEnd(data)) if data.outcome.window_recovery().is_some())
+            {
+                return Err("cannot render recovery history".into());
+            }
+            project_context_history(context)
+        },
+        ..HistoryRenderer::default()
+    };
+    let agent = MinimalHost::start(&builder_with_context(
+        driver.clone(),
+        history,
+        Context::default(),
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    session
+        .submit("first".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let turn = Turn::from(&events);
+    assert_eq!(turn.start, None, "{turn:?}");
+    assert_eq!(turn.result, Some("failed"), "{turn:?}");
+    assert_window_stop_and_next_input(&session, &events, &driver).await;
+    agent.close().await.unwrap();
+}
+
+fn assert_window_stop(events: &[Arc<AgentEvent>]) {
+    let turn = Turn::from(events);
+    assert_eq!(turn.budgets, [Some(true), Some(false)]);
+    assert_eq!(
+        turn.failures.last().unwrap().provider_code.as_deref(),
+        Some("model_context_window_exceeded")
+    );
+    assert!(events.iter().any(|event| {
+        matches!(&event.kind, EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { reason }, ..
+        }) if reason == "output_limit")
+    }));
+}
+
+async fn assert_window_stop_and_next_input(
+    session: &Session,
+    events: &[Arc<AgentEvent>],
+    driver: &WindowDriver,
+) {
+    assert_window_stop(events);
+    assert_eq!(driver.sent.lock().unwrap().len(), 1);
+    assert_eq!(driver.summaries.load(Ordering::SeqCst), 0);
+    session
+        .submit("next".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(driver.sent.lock().unwrap().len(), 2);
+}
+
+struct LiveWindow(AtomicUsize);
+
+impl ResolveContextModel for LiveWindow {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let window = self.0.load(Ordering::SeqCst) as u64;
+        Box::pin(async move {
+            Ok(dim_agent_capabilities::context::model::window_facts(
+                window, 8_000., &request,
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_uses_the_original_model_when_capacity_grows() {
+    check_live_window(32_000, 64_000).await;
+}
+
+#[tokio::test]
+async fn a_full_window_uses_the_original_model_when_capacity_shrinks() {
+    check_live_window(64_000, 32_000).await;
+    check_live_window(64_000, 40_000).await;
+}
+
+async fn check_live_window(original: usize, updated: usize) {
+    for manual in [true, false] {
+        let window = Arc::new(LiveWindow(AtomicUsize::new(original)));
+        let driver = Arc::new(ShrinkRequest {
+            before_window: Some(tokio::sync::Barrier::new(2)),
+            warm_usage: Some(7_000.),
+            full_window: true,
+            summary: super::product_summary::COMPLETE.replace("摘要", &"S".repeat(25_600)),
+            ..Default::default()
+        });
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Resolver(window.clone()),
+            Arc::new(BigSystem(64_000)),
+            original as u64,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        assert_eq!(fed.feed("a".repeat(6_000)).await.ended, Some("completed"));
+        fed.session
+            .submit("b".repeat(44_000), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let gate = driver.before_window.as_ref().unwrap();
+        tokio::time::timeout(FLOW_GUARD, gate.wait()).await.unwrap();
+        if manual {
+            let command = fed
+                .session
+                .line("main")
+                .unwrap()
+                .service::<AgentLoop>()
+                .unwrap()
+                .compact()
+                .unwrap();
+            manual_compaction::consumed(&fed.session, command).await;
+        }
+        window.0.store(updated, Ordering::SeqCst);
+        gate.wait().await;
+        fed.session.idle("main").await.unwrap();
+        let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        let events = &events[fed.seen..];
+        let turn = Turn::from(events);
+        assert_eq!(turn.compactions, 1, "{turn:?}");
+        assert_eq!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
+        let budgets: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ContextBudget(data) => Some(data.context_window - data.output_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(budgets, [original as f64 - 8_000., updated as f64 - 8_000.]);
+        let diagnostics = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Completed { diagnostics, .. },
+                    ..
+                }) => Some(diagnostics),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{turn:?}"));
+        let tokens = diagnostics.estimated_output_tokens.unwrap();
+        assert!(
+            tokens < diagnostics.estimated_input_tokens && tokens <= budgets[0],
+            "manual={manual} budgets={budgets:?} tokens={tokens}"
+        );
+        if original == 64_000 {
+            assert!(tokens > 24_000., "manual={manual} tokens={tokens}");
+        }
+        if tokens > budgets[1] {
+            assert_window_stop(events);
+            assert_eq!(driver.sent.lock().unwrap().len(), 2);
+        } else {
+            assert_eq!(turn.ended, Some("completed"));
+            assert_eq!(driver.sent.lock().unwrap().len(), 3);
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+struct GenerationWindow(u64);
+
+impl PrepareContext for GenerationWindow {
+    fn prepare(
+        &self,
+        mut request: Arc<ModelRequest>,
+        source: ContextSource,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        Arc::make_mut(&mut request)
+            .capability_snapshot
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .context_window = self.0;
+        IdentityContext.prepare(request, source, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_ends_only_the_turn_when_the_replacement_does_not_fit() {
+    check_window_failure(WindowFailure::SmallerWindow).await;
+}
+
+#[tokio::test]
+async fn a_full_window_keeps_the_interrupted_budget_when_configuration_changes() {
+    check_window_failure(WindowFailure::ChangedConfiguration).await;
+}
+
+#[tokio::test]
+async fn a_full_window_ends_only_the_turn_when_section_repair_loses_credentials() {
+    check_window_failure(WindowFailure::SectionRepair).await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowFailure {
+    SmallerWindow,
+    ChangedConfiguration,
+    SectionRepair,
+}
+
+async fn check_window_failure(case: WindowFailure) {
+    let repair = case == WindowFailure::SectionRepair;
+    let change = case == WindowFailure::ChangedConfiguration;
+    for manual in [true, false] {
+        let driver = Arc::new(ShrinkRequest {
+            before_window: (manual || change).then(|| tokio::sync::Barrier::new(2)),
+            full_window: true,
+            summary: "## Current Task\nship\n## Next Step\ntest".into(),
+            ..Default::default()
+        });
+        let resolver = reject_section_repair();
+        let (agent, session) = session_with(
+            driver.clone(),
+            if repair {
+                Strategy::Connection(resolver.clone())
+            } else {
+                Strategy::Custom(Arc::new(KeepLatest(step(10_000))))
+            },
+            if change {
+                Arc::new(IdentityContext)
+            } else {
+                Arc::new(GenerationWindow(32_000))
+            },
+            if change { 32_000 } else { 64_000 },
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        if !repair {
+            seed_checkpoint(
+                &session,
+                "import",
+                vec![Message::text(Role::User, "import")],
+            );
+        }
+        let mut fed = Fed::new(session);
+        let warm = if case == WindowFailure::SmallerWindow {
+            2_000
+        } else {
+            15_000
+        };
+        assert_eq!(fed.feed(step(warm)).await.ended, Some("completed"));
+        let mut expected = manual_compaction::projected(&fed.session, "main").await;
+        let input = step(if repair { 2_000 } else { 15_000 });
+        expected.push(Message::text(Role::User, &input));
+        let start = fed.seen;
+        fed.session
+            .submit(input, InputMode::Queue, "main")
+            .await
+            .unwrap();
+        if let Some(gate) = &driver.before_window {
+            tokio::time::timeout(FLOW_GUARD, gate.wait()).await.unwrap();
+            let line = fed.session.line("main").unwrap();
+            if change {
+                let mut snapshot = driver.sent.lock().unwrap()[0]
+                    .capability_snapshot
+                    .clone()
+                    .unwrap();
+                snapshot.capabilities.context_window = 64_000;
+                line.service::<dim_agent_capabilities::prompt::Prompt>()
+                    .unwrap()
+                    .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(ModelSelection {
+                            provider_id: "local".into(),
+                            model_id: "small".into(),
+                            capability_snapshot: Some(snapshot),
+                            config: None,
+                            metadata: None,
+                        }),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            if manual {
+                let command = line.service::<AgentLoop>().unwrap().compact().unwrap();
+                manual_compaction::consumed(&fed.session, command).await;
+            }
+            gate.wait().await;
+        }
+        fed.session.idle("main").await.unwrap();
+        let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        fed.seen = events.len();
+        let events = &events[start..];
+        let turn = Turn::from(events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ContextCompact(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            turn.compactions, 1,
+            "manual={manual} case={case:?}: {turn:?}"
+        );
+        assert_eq!(
+            turn.result,
+            Some("failed"),
+            "manual={manual} case={case:?}: {turn:?}"
+        );
+        assert_eq!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
+        assert_window_stop(events);
+        let (error, diagnostics) = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Failed { error, diagnostics },
+                    ..
+                }) => Some((error, diagnostics)),
+                _ => None,
+            })
+            .unwrap();
+        if repair {
+            assert!(error.contains(resolver.error), "{error}");
+            let request = resolver.rejected.lock().unwrap().clone().unwrap();
+            assert!(matches!(request.system.as_deref(),
+                Some(SystemPrompt::Text(text)) if text.contains("Add only these missing sections")));
+            assert_eq!(
+                request
+                    .capability_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .capabilities
+                    .context_window,
+                32_000
+            );
+            assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 2);
+        } else {
+            let diagnostics = diagnostics.as_ref().unwrap();
+            let tokens = diagnostics
+                .estimated_output_tokens
+                .unwrap_or_else(|| panic!("{error}"));
+            assert!(tokens > 24_000. && tokens < 56_000., "{tokens}");
+            if change {
+                assert!(error.contains("24000"), "{error}");
+                assert!(tokens < diagnostics.estimated_input_tokens);
+            } else {
+                assert!(error.contains("does not reduce input"), "{error}");
+            }
+            assert_eq!(diagnostics.entries_replaced, 0);
+        }
+        assert_eq!(
+            manual_compaction::projected(&fed.session, "main").await,
+            expected
+        );
+        assert_eq!(driver.sent.lock().unwrap().len(), 2);
+        assert_eq!(fed.feed("next".into()).await.ended, Some("completed"));
+        assert_eq!(driver.sent.lock().unwrap().len(), 3);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_skips_the_handover_when_its_instruction_would_overflow() {
+    let driver = Arc::new(ShrinkRequest {
+        full_window: true,
+        summary: super::product_summary::COMPLETE.into(),
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(BigSystem(79_000)),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    seed_checkpoint(&session, "prior", vec![]);
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(2_000)).await.ended, Some("completed"));
+    let turn = fed.feed(step(2_000)).await;
+    assert_eq!(
+        turn.start,
+        Some(CompactionTrigger::ProviderOutputBudgetExhausted),
+        "{turn:?}"
+    );
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let summaries = driver.summaries.lock().unwrap().clone();
+    assert!(!summaries.is_empty());
+    assert!(
+        summaries
+            .iter()
+            .all(|r| !r.metadata.as_ref().is_some_and(|m| m.handover))
+    );
+    assert!(
+        serde_json::to_string(&summaries[0].messages)
+            .unwrap()
+            .contains("<transcript>")
+    );
+    assert_eq!(driver.sent.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_window_reports_the_last_handover_or_chunk_error_and_keeps_the_session_usable() {
+    use ModelFailureKind::{AuthRejected, Network};
+    use SummaryAttempt::{Reject, Reply};
+    for (attempts, kind, calls) in [
+        (vec![Reject(AuthRejected)], AuthRejected, 1),
+        (vec![Reply, Reply, Reject(Network)], Network, 9),
+    ] {
+        let driver = Arc::new(ShrinkRequest {
+            full_window: true,
+            attempts,
+            ..Default::default()
+        });
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Product,
+            Arc::new(IdentityContext),
+            32_000,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        assert_eq!(fed.feed(step(13_000)).await.ended, Some("completed"));
+        let start = fed.seen;
+        let turn = fed.feed("continue".into()).await;
+        assert_eq!(turn.compactions, 1, "{turn:?}");
+        let summaries = driver.summaries.lock().unwrap().clone();
+        assert_eq!(summaries.len(), calls, "{turn:?}");
+        for (index, request) in summaries.iter().enumerate() {
+            assert_eq!(
+                request.metadata.as_ref().is_some_and(|m| m.handover),
+                index < 2
+            );
+        }
+        let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        let events = &events[start..];
+        assert_window_stop(events);
+        let last = format!("summary unavailable: {kind:?} on call {calls}");
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome: ContextCompactionResult::Failed { error, diagnostics: Some(d) }, ..
+            }) if error == &last && d.model_call_count == calls as u64 && d.entries_replaced == 0
+        )), "{last}");
+        assert_eq!(driver.sent.lock().unwrap().len(), 2);
+        assert_eq!(fed.feed("next".into()).await.ended, Some("completed"));
+        assert_eq!(driver.sent.lock().unwrap().len(), 3);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_uses_the_larger_prepared_window_for_recovery() {
+    let driver = Arc::new(ShrinkRequest {
+        full_window: true,
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Custom(Arc::new(KeepLatest("short".into()))),
+        Arc::new(GenerationWindow(64_000)),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    seed_checkpoint(
+        &session,
+        "import",
+        vec![Message::text(Role::User, "import")],
+    );
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(10_000)).await.ended, Some("completed"));
+    let start = fed.seen;
+    let turn = fed.feed(step(25_000)).await;
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert!(events[start..].iter().any(|e| matches!(&e.kind,
+        EventKind::ContextCompaction(ContextCompactionData {
+            outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
+        }) if diagnostics.estimated_output_tokens.is_some_and(|n| n > 24_000. && n <= 56_000.)
+    )));
+    assert_eq!(driver.sent.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_counts_host_appends_without_summarizing_them() {
+    let driver = Arc::new(ShrinkRequest {
+        full_window: true,
+        summary: super::product_summary::COMPLETE.into(),
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        appended_messages::append_to_request(16_000),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(10_000)).await.ended, Some("completed"));
+    let turn = fed.feed("continue".into()).await;
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let summaries = driver.summaries.lock().unwrap().clone();
+    assert!(summaries[0].metadata.as_ref().unwrap().handover);
+    assert!(!serde_json::to_string(&summaries).unwrap().contains("zzzz"));
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let sent = driver.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    let model = ProductContextModel
+        .resolve(sent[1].clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let before = model.count_tokens(&sent[1]);
+    let after = model.count_tokens(&sent[2]);
+    assert!(after >= 4_000. && after < before);
+    assert!(
+        events.iter().any(|e| matches!(&e.kind,
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
+            }) if diagnostics.estimated_input_tokens == before
+                && diagnostics.estimated_output_tokens == Some(after)
+        )),
+        "before={before}, after={after}"
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_stops_if_host_preparation_outgrows_the_compacted_request() {
+    let driver = Arc::new(WindowDriver::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(LargeSystemOnSecondTurn(AtomicUsize::new(0))),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed(step(12_000)).await;
+    assert_eq!(turn.compactions, 1, "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert_window_stop(&events);
+    assert_eq!(driver.sent.lock().unwrap().len(), 1);
     agent.close().await.unwrap();
 }

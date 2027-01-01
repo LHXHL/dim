@@ -831,6 +831,13 @@ impl ContextUsage {
                 .expect("output settlement fields");
                 let request: String = decode(request)?;
                 let status: String = decode(status)?;
+                if status == "failed" {
+                    let end: ModelOutputEndData =
+                        decode(self.fields(id, through, &["data"]).await?.remove(0))?;
+                    if end.outcome.window_recovery().is_some() {
+                        return Ok(());
+                    }
+                }
                 if let Some(output) = settled_request_output(
                     &self.timeline,
                     &request,
@@ -866,7 +873,28 @@ impl ContextUsage {
                 )
                 .expect("tool result properties");
                 let request: String = decode(request)?;
-                if optional::<String>(call)?.is_none()
+                let unexecuted = optional::<String>(call)?.is_none();
+                if unexecuted {
+                    let end = self.timeline.batch_end_at(position.sequence).await?;
+                    if end > position.sequence {
+                        let mut query = super::request(
+                            TimelineQueryScope::Branch,
+                            end,
+                            &["step/model-output-end"],
+                            &["data"],
+                        );
+                        query.from = Some(position.clone());
+                        if let Some(mut row) = self.newest(query).await? {
+                            let data: ModelOutputEndData = decode(row.remove(0))?;
+                            if data.request_id == request
+                                && data.outcome.window_recovery().is_some()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                if unexecuted
                     && let Some(output) = settled_request_output(
                         &self.timeline,
                         &request,

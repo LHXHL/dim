@@ -493,7 +493,7 @@ export class Projection {
       }
       case "context-compacted":
         if (content.fallback) this.push({ kind: "compaction", key: `compaction-${event.sequence}`, fallback: true })
-        else if (content.missingSections?.length) this.push({ kind: "compaction", key: `compaction-${event.sequence}`, missingSections: content.missingSections })
+        else this.push({ kind: "compaction", key: `compaction-${event.sequence}`, missingSections: content.missingSections ?? [] })
         break
       case "context-configured":
         this.model = content.model

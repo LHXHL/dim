@@ -240,7 +240,7 @@ impl NativeModelProvider {
     }
 
     fn classify_overflow(&self, call: &ModelCallData, error: &mut HostError, committed: bool) {
-        let empty_window_stop = !committed && error.is_context_window_stop();
+        let window_stop = error.is_context_window_stop();
         let HostError::Failed {
             message,
             budget,
@@ -250,7 +250,11 @@ impl NativeModelProvider {
         else {
             return;
         };
-        if empty_window_stop && let Some(facts) = model.as_deref_mut() {
+        if window_stop && committed {
+            *budget = self.context.recovery_budget(&call.request_id);
+            return;
+        }
+        if window_stop && let Some(facts) = model.as_deref_mut() {
             facts.kind = ModelFailureKind::ContextTooLong;
         }
         let too_long = model

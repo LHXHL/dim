@@ -489,7 +489,7 @@ async fn overflow_turn(
     responses: Vec<Response>,
     input: &str,
 ) -> (Vec<Value>, usize, usize) {
-    use axum::http::Uri;
+    use axum::{http::Uri, response::IntoResponse};
     let requests = Arc::new(std::sync::Mutex::new((0, 0, responses.into_iter())));
     let app = Router::new().fallback(post({
         let requests = requests.clone();
@@ -509,6 +509,17 @@ async fn overflow_turn(
                 }
             };
             async move {
+                if body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .is_some_and(|m| m["role"] == "assistant")
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"unexpected assistant prefill"}})),
+                    )
+                        .into_response();
+                }
                 response
                     .unwrap_or_else(|| stream(&super::model_startup::startup_frames(&uri, &body)))
             }
@@ -763,9 +774,10 @@ async fn assert_window_stop(format: &str, frames: &[Value], text: &str) {
     let (events, requests, _) = overflow_turn(format, vec![stream(frames)], &big(2, 8_000.)).await;
     let end = last_turn_end(&events);
     assert_eq!(end["data"]["status"], "completed", "{end}");
-    assert_eq!(end["data"]["reason"], "output_limit", "{end}");
-    assert_eq!(requests, 3);
-    assert!(compaction_starts(&events).is_empty());
+    assert_eq!(end["data"]["reason"], "end_turn", "{end}");
+    assert_eq!(requests, 4);
+    assert_eq!(compaction_starts(&events).len(), 1);
+    assert_eq!(completed_compactions(&events), 1);
     let failures = failed_outputs(&events);
     assert_eq!(failures.len(), 1);
     let data = &failures[0]["data"];
@@ -776,7 +788,7 @@ async fn assert_window_stop(format: &str, frames: &[Value], text: &str) {
     );
     assert_eq!(data["failure"]["providerCode"], FULL);
     assert!(data["presentation"].is_null());
-    assert!(data["budget"].is_null());
+    assert!(!data["budget"].is_null());
     if text.is_empty() {
         assert!(
             events.iter().any(|event| is(event, "model/usage")
@@ -831,7 +843,7 @@ async fn assert_tool_window_stop(arguments: &str, after_recovery: bool) {
         json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":FULL}]}),
     ]);
     let responses = if after_recovery {
-        vec![rejection(), reply, rejection()]
+        vec![rejection(), reply]
     } else {
         vec![reply]
     };
@@ -867,20 +879,20 @@ async fn assert_tool_window_stop(arguments: &str, after_recovery: bool) {
         "Tool was not executed: the model output ended before its arguments were complete"
     };
     assert_eq!(result["content"], expected);
-    assert_eq!(
-        compaction_starts(&events).len(),
-        compactions,
-        "{requests} requests"
-    );
-    assert_eq!(completed_compactions(&events), compactions);
-    assert_eq!(
-        requests,
-        3 + compactions,
-        "no continuation after the window fills"
-    );
+    assert_eq!(compaction_starts(&events).len(), 1);
+    assert_eq!(completed_compactions(&events), 1);
+    assert_eq!(requests, 4);
+    assert_eq!(stop["budget"].is_null(), after_recovery);
     let end = last_turn_end(&events);
     assert_eq!(end["data"]["status"], "completed");
-    assert_eq!(end["data"]["reason"], "output_limit");
+    assert_eq!(
+        end["data"]["reason"],
+        if after_recovery {
+            "output_limit"
+        } else {
+            "end_turn"
+        }
+    );
 }
 
 #[tokio::test]
@@ -889,11 +901,119 @@ async fn window_stop_closes_a_cut_call_after_recovery() {
 }
 
 #[tokio::test]
-async fn window_stop_closes_a_cut_call_without_recovery() {
+async fn window_stop_closes_a_cut_call_before_restarting() {
     assert_tool_window_stop(r#"{"path":"note"#, false).await;
 }
 
 #[tokio::test]
 async fn window_stop_closes_a_complete_call_without_execution() {
     assert_tool_window_stop(r#"{"path":"note.txt"}"#, false).await;
+}
+
+#[tokio::test]
+async fn a_second_window_stop_ends_the_same_turn_with_both_partial_replies() {
+    let partial = |text: &str| {
+        stream(&[
+            json!({"id":"x","choices":[{"index":0,"delta":{"content":text},"finish_reason":FULL}]}),
+        ])
+    };
+    let (events, requests, _) =
+        overflow_turn(CHAT, vec![partial("one"), partial("two")], &big(2, 8_000.)).await;
+    assert_eq!(requests, 4);
+    assert_eq!(compaction_starts(&events).len(), 1);
+    assert_eq!(completed_compactions(&events), 1);
+    let failures = failed_outputs(&events);
+    assert_eq!(failures.len(), 2);
+    assert!(!failures[0]["data"]["budget"].is_null());
+    assert!(failures[1]["data"]["budget"].is_null());
+    assert_eq!(last_turn_end(&events)["data"]["reason"], "output_limit");
+    let replies: Vec<_> = events
+        .iter()
+        .filter(|event| is(event, "step/text"))
+        .filter_map(|event| event["data"]["delta"].as_str())
+        .collect();
+    assert!(replies.ends_with(&["one", "two"]), "{replies:?}");
+}
+
+#[tokio::test]
+async fn a_member_returns_only_the_new_complete_report_after_a_window_stop() {
+    use axum::http::Uri;
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| {
+        let attempts = attempts.clone();
+        async move {
+            let messages = body["messages"].to_string();
+            assert!(!messages.contains("unfinished report"));
+            if messages.contains(SUMMARIZER) {
+                return stream(&super::model_startup::startup_frames(&uri, &body));
+            }
+            if last_text(&body).contains("delegate-startup") {
+                let mut frames = super::model_startup::startup_frames(&uri, &body);
+                let function = &mut frames[0]["choices"][0]["delta"]["tool_calls"][0]["function"];
+                let mut args: Value =
+                    serde_json::from_str(function["arguments"].as_str().unwrap()).unwrap();
+                args["prompt"] = big(7, 12_000.).into();
+                function["arguments"] = args.to_string().into();
+                return stream(&frames);
+            }
+            let (text, reason) = if !messages.contains("delegate-startup") {
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ("unfinished report", FULL)
+                } else {
+                    ("DEPLOYMENT BLOCKER. End of report.", "stop")
+                }
+            } else {
+                ("received", "stop")
+            };
+            stream(&[json!({"id":"x","choices":[{
+                "index":0,"delta":{"content":text},"finish_reason":reason
+            }]})])
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = directory("dim-member-window-");
+    let mut server = launch(temp.path()).await;
+    let mut client = connect(&temp.path().join("ipc/server.sock")).await;
+    let mut model = startup(endpoint, CHAT);
+    model["contextWindow"] = 32_000.into();
+    model["autoCompactWindow"] = 24_000.into();
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":temp.path(),"model":{"modelId":"startup-fixture"},"startup":model,
+                "tools":["agent"],"permissionPolicy":{"allowedTools":["agent"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    turn(&mut client, sid, "delegate-startup").await;
+    let report = loop {
+        let notice = client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if is(event, "collaboration/result") {
+            break event["data"].clone();
+        }
+    };
+    let events = history(&mut client, report["session_id"].as_str().unwrap()).await;
+    assert_eq!(
+        completed_compactions(&events),
+        1,
+        "{report:?} {:?}",
+        events
+            .iter()
+            .filter(|event| is(event, "context/compaction"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["text"], "DEPLOYMENT BLOCKER. End of report.");
+    assert_ok(&client.rpc("daemon.shutdown", json!({"force":true})).await);
+    settled("server shutdown", server.child.wait())
+        .await
+        .unwrap();
+    http.abort();
 }

@@ -51,7 +51,7 @@ function page(path: string, method?: string): Binding {
   return ({ settings }) => !method || connection.supports(method) ? () => settings(path) : undefined
 }
 
-function onLine(method: string, run: (session: Session, words: string) => Promise<string>): Binding {
+function onLine(method: string, run: (session: Session, words: string) => Promise<string | void>): Binding {
   return ({ session }) => session?.methods.includes(method) ? words => run(session, words) : undefined
 }
 
@@ -287,10 +287,10 @@ export function CommandPalette({ id, choices, selected, skillsOnly, choose }: {
   </div>
 }
 
-async function contextCommand(name: "compact" | "usage", { sessionId, branchId }: Session): Promise<string> {
+async function contextCommand(name: "compact" | "usage", { sessionId, branchId }: Session): Promise<string | void> {
   if (name === "compact") {
     const result = await chat.compact(sessionId, branchId)
-    return result.status === "completed" ? translate("command.compacted") : `${translate("command.compactSkipped")} · ${result.reason}`
+    return result.status === "completed" ? undefined : `${translate("command.compactSkipped")} · ${result.reason}`
   }
   const [reading, totals] = await Promise.all([
     chat.usage(sessionId, branchId),

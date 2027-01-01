@@ -1522,39 +1522,69 @@ fn exec_keeps_exit_two_for_a_failure_with_no_calls() {
     assert_eq!(output.status.code(), Some(2));
 }
 
+fn completed_recovery(wire: &mut Wire) {
+    wire.notice("session.event", json!({
+        "sessionId":"session","branchId":"main","event":{
+            "id":"compaction-start","sequence":13,"create_at":1,
+            "type":"context","name":"compaction-start",
+            "data":{"through":9,"trigger":"provider_output_budget_exhausted","strategy":"summary"}
+        }
+    }));
+    wire.notice(
+        "session.event",
+        json!({
+            "sessionId":"session","branchId":"main","event":{
+                "id":"compaction","sequence":14,"create_at":1,"type":"context","name":"compaction",
+                "data":{
+                    "through":9,"start":13,"status":"completed","retain_from":"dim-2",
+                    "strategy":"summary","replacement":[{
+                        "role":"user","content":"<dim-summary>\nEarlier turns.\n</dim-summary>"
+                    }],
+                    "diagnostics":{
+                        "reason":"auto","trigger":"provider_output_budget_exhausted",
+                        "estimatedInputTokens":300.0,"entriesReplaced":3,"modelCallCount":1,
+                        "durationMs":10,"strategy":{"kind":"summary"}
+                    }
+                }
+            }
+        }),
+    );
+}
+
 #[test]
 fn exec_hides_a_recovery_failure_and_keeps_the_answer() {
     let home = Home::new();
-    let daemon = home.daemon(|wire| {
-        wire.start(false);
-        let submit = wire.read("session.submit");
-        wire.reply(&submit, json!({"event":{"id":"input"}}));
-        let idle = wire.read("session.idle");
-        open_turn(wire, "turn", "input");
-        let budget = json!({"inputTokens":34153.0,"contextWindow":1000000.0,
+    let daemon =
+        home.daemon(|wire| {
+            wire.start(false);
+            let submit = wire.read("session.submit");
+            wire.reply(&submit, json!({"event":{"id":"input"}}));
+            let idle = wire.read("session.idle");
+            open_turn(wire, "turn", "input");
+            let budget = json!({"inputTokens":34153.0,"contextWindow":1000000.0,
             "requestedMaxTokens":8000.0,"allowedMaxTokens":0.0,"ratio":1.0});
-        wire.event(12, "model-output-end", json!({
+            wire.event(12, "model-output-end", json!({
             "turn_id":"turn","request_id":"rejected","status":"failed",
             "error":"The conversation is longer than the model accepts",
             "failure":{"kind":"context_too_long","reason":"too long","attempts":1,"waitedMs":0},
             "budget":budget,
         }));
-        wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":
-            {"id":"compaction-start","sequence":13,"create_at":1,"type":"context","name":"compaction-start",
-             "data":{"through":9,"trigger":"provider_output_budget_exhausted","strategy":"summary"}}}));
-        wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":
-            {"id":"compaction","sequence":14,"create_at":1,"type":"context","name":"compaction",
-             "data":{"through":9,"start":13,"status":"completed","retain_from":"dim-2","strategy":"summary",
-                     "replacement":[{"role":"user","content":"<dim-summary>\nEarlier turns.\n</dim-summary>"}],
-                     "diagnostics":{"reason":"auto","trigger":"provider_output_budget_exhausted","estimatedInputTokens":300.0,
-                                    "entriesReplaced":3,"modelCallCount":1,"durationMs":10,"strategy":{"kind":"summary"}}}}}));
-        wire.event(15, "text", json!({"turn_id":"turn","request_id":"retry","delta":"the answer"}));
-        wire.event(16, "model-output-end", json!({"turn_id":"turn","request_id":"retry",
-            "status":"completed","finish_reason":"end_turn"}));
-        wire.end(json!({"turn_id":"turn","status":"completed","reason":"end_turn"}));
-        wire.reply(&idle, json!({"sequence":20}));
-        wire.detach();
-    });
+            completed_recovery(wire);
+            wire.event(
+                15,
+                "text",
+                json!({"turn_id":"turn","request_id":"retry","delta":"the answer"}),
+            );
+            wire.event(
+                16,
+                "model-output-end",
+                json!({"turn_id":"turn","request_id":"retry",
+            "status":"completed","finish_reason":"end_turn"}),
+            );
+            wire.end(json!({"turn_id":"turn","status":"completed","reason":"end_turn"}));
+            wire.reply(&idle, json!({"sequence":20}));
+            wire.detach();
+        });
     let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
     daemon.join().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1763,6 +1793,7 @@ fn exec_writes_only_the_final_reply_to_stdout() {
         stdout, "The service listens on port 8080.\n",
         "stdout carries the run's final reply alone; stderr was {stderr:?}"
     );
+    assert!(stderr.find("I will read the config.").unwrap() < stderr.find("[tool] read").unwrap());
     assert!(
         stderr.contains("I will read the config."),
         "the words before the tool call go to stderr: {stderr:?}"
@@ -4258,4 +4289,150 @@ fn daemon_log_records_connection_closes_without_rust_log() {
     assert!(stopped.status.success(), "{stopped:?}");
     let log = fs::read_to_string(filtered.0.join("rust/daemon.log")).unwrap_or_default();
     assert!(!log.contains("App Server connection closed"), "{log}");
+}
+
+#[test]
+fn exec_publishes_only_the_complete_answer_after_window_recovery() {
+    for result in [
+        "success",
+        "second limit",
+        "failed compaction",
+        "broken tool stream",
+    ] {
+        let home = Home::new();
+        let daemon =
+            home.daemon(move |wire| {
+                wire.start(false);
+                let submit = wire.read("session.submit");
+                wire.reply(&submit, json!({"event":{"id":"input"}}));
+                let idle = wire.read("session.idle");
+                open_turn(wire, "turn", "input");
+                if result == "broken tool stream" {
+                    wire.event(
+                        11,
+                        "tool-use",
+                        json!({
+                            "turn_id":"turn","request_id":"first",
+                            "call":{"id":"cut","name":"read","input":{}}
+                        }),
+                    );
+                    wire.event(
+                        12,
+                        "text",
+                        json!({"turn_id":"turn","request_id":"first","delta":"EVER"}),
+                    );
+                    wire.event(13, "tool-result", json!({
+                    "turn_id":"turn","request_id":"first",
+                    "results":[{"call_id":"cut","result":{"content":"not executed","isError":true}}]
+                }));
+                    wire.event(14, "model-output-end", json!({
+                    "turn_id":"turn","request_id":"first","status":"failed","error":"network"
+                }));
+                    wire.end(json!({"turn_id":"turn","status":"failed","error":"network"}));
+                } else {
+                    wire.event(
+                        11,
+                        "text",
+                        json!({
+                            "turn_id":"turn","request_id":"first","delta":"draft fragment"
+                        }),
+                    );
+                    let mut limit = json!({
+                        "turn_id":"turn","request_id":"first","status":"failed","error":"full",
+                        "failure":{
+                            "kind":"output_limit","providerCode":"model_context_window_exceeded",
+                            "attempts":1,"waitedMs":0
+                        }
+                    });
+                    let mut recovery = limit.clone();
+                    recovery["budget"] = json!({
+                        "inputTokens":30000.0,"contextWindow":32000.0,
+                        "requestedMaxTokens":8000.0,"allowedMaxTokens":0.0,"ratio":1.0
+                    });
+                    wire.event(12, "model-output-end", recovery);
+                    if result != "failed compaction" {
+                        completed_recovery(wire);
+                    } else {
+                        wire.notice(
+                            "session.event",
+                            json!({
+                                "sessionId":"session","branchId":"main","event":{
+                                    "id":"compaction","sequence":14,"create_at":1,
+                                    "type":"context","name":"compaction",
+                                    "data":{"through":12,"status":"failed","error":"offline"}
+                                }
+                            }),
+                        );
+                    }
+                    wire.event(
+                        15,
+                        "model-start",
+                        json!({"turn_id":"turn","request_id":"second"}),
+                    );
+                    if result == "success" {
+                        wire.event(
+                            16,
+                            "text",
+                            json!({
+                                "turn_id":"turn","request_id":"second","delta":"DO NOT DEPLOY"
+                            }),
+                        );
+                        wire.event(
+                            17,
+                            "model-output-end",
+                            json!({
+                                "turn_id":"turn","request_id":"second",
+                                "status":"completed","finish_reason":"end_turn"
+                            }),
+                        );
+                        wire.end(
+                            json!({"turn_id":"turn","status":"completed","reason":"end_turn"}),
+                        );
+                    } else {
+                        if result == "second limit" {
+                            wire.event(
+                                16,
+                                "text",
+                                json!({
+                                    "turn_id":"turn","request_id":"second","delta":"other fragment"
+                                }),
+                            );
+                        }
+                        limit["request_id"] = "second".into();
+                        wire.event(17, "model-output-end", limit);
+                        wire.end(
+                            json!({"turn_id":"turn","status":"completed","reason":"output_limit"}),
+                        );
+                    }
+                }
+                wire.reply(&idle, json!({"sequence":30}));
+                wire.detach();
+            });
+        let output = home.command().args(["exec", "-p", "go"]).output().unwrap();
+        daemon.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if result == "broken tool stream" {
+            assert!(!output.status.success() && output.stdout.is_empty());
+            let words = stderr.find("EVER").unwrap();
+            assert!(
+                stderr.find("[tool] read").unwrap() < words
+                    && words < stderr.find("[failed] read").unwrap(),
+                "{stderr}"
+            );
+            continue;
+        }
+        assert!(
+            output.status.success() && stderr.contains("draft fragment"),
+            "{stderr}"
+        );
+        if result == "success" {
+            assert_eq!(output.stdout, b"DO NOT DEPLOY\n");
+            assert!(stderr.contains("Compacted"), "{stderr}");
+        } else {
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let warning =
+                "The context window is full. Compact the conversation or start a new session.";
+            assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        }
+    }
 }
