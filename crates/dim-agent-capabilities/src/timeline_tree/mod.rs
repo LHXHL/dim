@@ -43,6 +43,7 @@ mod branch_line;
 mod branch_tool;
 mod lifecycle;
 mod plugins;
+mod restore;
 #[cfg(feature = "testing")]
 pub mod testing;
 #[cfg(test)]
@@ -79,6 +80,23 @@ struct MoveWriter {
     session: Arc<dim_agent_runtime::SessionLifecycle>,
     stop: CancellationToken,
 }
+#[derive(Clone, Copy)]
+enum Phase {
+    Reserved,
+    Stored(u64),
+    Resuming(u64),
+    Started,
+}
+
+impl Phase {
+    fn head(self) -> Option<u64> {
+        match self {
+            Self::Stored(head) | Self::Resuming(head) => Some(head),
+            _ => None,
+        }
+    }
+}
+
 struct Node {
     info: TimelineInfo,
     opening_idle_notice: IdleNotice,
@@ -86,7 +104,7 @@ struct Node {
     ready: Ready,
     turn_end: watch::Sender<u64>,
     replacement: Option<InputMessageData>,
-    started: bool,
+    phase: Phase,
     owed: VecDeque<OwedMove>,
     writer: Option<MoveWriter>,
 }
@@ -396,7 +414,7 @@ impl TimelineTree {
             .get(id)
             .and_then(|node| match &*node.ready.borrow() {
                 Some(Ok(branch)) => Some(branch.dispatch().sequence),
-                _ => None,
+                _ => node.phase.head(),
             })
             .ok_or_else(|| AgentError::UnknownBranch(id.into()))
     }
@@ -692,12 +710,7 @@ impl TimelineTree {
         if let Some(ready) = ready {
             Self::await_branch(ready).await?;
         }
-        let Some(context) = self.owned_context(&info.id) else {
-            if self.state.lock().unwrap().ended.contains_key(&info.id) {
-                return Err(AgentError::BranchEnded(info.id));
-            }
-            return Err(AgentError::UnknownBranch(info.id));
-        };
+        let context = self.ensure_published(&info.id).await?;
         Self::published(context.timeline(), context.timeline().committed()).await?;
         let Some(event) = context.face().lookup(creation_key.to_owned()).await? else {
             return Err(AgentError::Storage(

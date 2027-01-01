@@ -522,7 +522,30 @@ impl SessionScope {
     }
 
     pub async fn line_call(&self, call: LineCall) -> Routed<Option<serde_json::Value>> {
-        let line = self.line_context(&call.line_id)?;
+        let session = self.live()?;
+        let line = match session.published_result(&call.line_id) {
+            Err(AgentError::Reloading(_)) => {
+                session
+                    .tree()
+                    .map_err(owner)?
+                    .ensure_published(&call.line_id)
+                    .await
+            }
+            result => result,
+        }
+        .map_err(|error| match error {
+            AgentError::UnknownBranch(_) | AgentError::BranchEnded(_) => {
+                unselectable(&self.session_id, &call.line_id, error)
+            }
+            error => owner(error),
+        })?;
+        self.live()?;
+        if line.is_closing() {
+            return Err(RouteError::LineEnded {
+                session: self.session_id.clone(),
+                line: call.line_id,
+            });
+        }
         face(
             line.catalog(),
             line.faces(),

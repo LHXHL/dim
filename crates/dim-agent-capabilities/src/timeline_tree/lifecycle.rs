@@ -24,7 +24,7 @@ pub(super) struct StoredTree<'a> {
 }
 
 impl TimelineTree {
-    fn stored(&self) -> StoredTree<'_> {
+    pub(super) fn stored(&self) -> StoredTree<'_> {
         StoredTree {
             store: self.store.as_ref(),
             session_id: &self.session_id,
@@ -354,6 +354,7 @@ impl StoredTree<'_> {
 
 #[derive(Default)]
 struct RestoreFacts {
+    sources: BTreeMap<String, (BranchSource, bool)>,
     keyed: BTreeMap<String, RecordedCreation>,
     terminals: BTreeMap<String, ChildTerminal>,
     read_creation: BTreeSet<String>,
@@ -363,6 +364,7 @@ struct RestoreFacts {
 enum RestoreRead {
     Terminals,
     KeyedCreations,
+    Sources,
 }
 
 impl RestoreFacts {
@@ -388,6 +390,10 @@ impl RestoreFacts {
             RestoreRead::Terminals => {
                 fields.extend(["kind".into(), "data.endEvent".into()]);
                 kinds(vec!["branch/ended".into(), "branch/create-failed".into()])
+            }
+            RestoreRead::Sources => {
+                fields.extend(["data.source".into(), "data.replace".into()]);
+                kinds(vec!["branch/create".into()])
             }
             RestoreRead::KeyedCreations => {
                 fields.extend(CREATION_FIELDS.map(String::from));
@@ -430,7 +436,9 @@ impl RestoreFacts {
                 Err(AgentError::Storage(_)) => {
                     let fallback = match read {
                         RestoreRead::Terminals => &mut self.read_terminal,
-                        RestoreRead::KeyedCreations => &mut self.read_creation,
+                        RestoreRead::Sources | RestoreRead::KeyedCreations => {
+                            &mut self.read_creation
+                        }
                     };
                     fallback.extend(scope.segments.iter().map(|s| s.branch_id.clone()));
                     return Ok(());
@@ -460,6 +468,16 @@ impl RestoreFacts {
                     RestoreRead::Terminals => {
                         self.terminals
                             .insert(line.info.id.clone(), ChildTerminal::from_fields(values));
+                    }
+                    RestoreRead::Sources => {
+                        if line.info.create_anchor == at.as_u64()
+                            && let [QueryValue::Value { value }, replace] = values
+                            && let Ok(source) = serde_json::from_value(value.clone())
+                        {
+                            let replace =
+                                matches!(replace,QueryValue::Value {value} if value == true);
+                            self.sources.insert(line.info.id.clone(), (source, replace));
+                        }
                     }
                     RestoreRead::KeyedCreations => {
                         if line.info.create_anchor == at.as_u64()
@@ -800,7 +818,7 @@ impl TimelineTree {
                 ready,
                 turn_end,
                 replacement,
-                started: false,
+                phase: Phase::Reserved,
                 owed: VecDeque::new(),
                 writer: None,
             },
@@ -814,12 +832,20 @@ impl TimelineTree {
         ancestors: Vec<(String, u64)>,
         validate: Option<(Timeline, u64)>,
         opening: Opening,
-    ) {
+    ) -> Result<()> {
         let node = state.nodes.get_mut(&id).expect("reserved branch");
-        node.started = true;
+        let resume = matches!(opening, Opening::Resume);
+        let hold = if let Phase::Stored(head) = node.phase {
+            let hold = self.factory.hold_session()?;
+            node.phase = Phase::Resuming(head);
+            Some((hold, head))
+        } else {
+            node.phase = Phase::Started;
+            None
+        };
         let ready = node.ready.clone();
         let info = node.info.clone();
-        let parent_ready = info.parent.as_ref().map(|parent| {
+        let parent_ready = info.parent.as_ref().filter(|_| !resume).map(|parent| {
             state
                 .nodes
                 .get(parent)
@@ -829,6 +855,7 @@ impl TimelineTree {
         });
         let owner = self.weak.upgrade().expect("tree owns branch creation");
         self.builds.spawn(async move {
+            let _hold = hold;
             let mut acquired = None;
             let mut cleanup_failure = None;
             let mut started = false;
@@ -857,9 +884,23 @@ impl TimelineTree {
                     };
                     boundary.map_err(AgentError::InvalidInput)?;
                 }
+                if _hold.is_some()
+                    && info.creation_key.is_none()
+                    && let (Some(parent), Some(anchor)) = (&info.parent, info.create_anchor)
+                {
+                    tokio::select! {
+                        result = owner.recorded_creation(parent, &id, anchor) => { result?; }
+                        _ = owner.cancel.cancelled() => return Err(AgentError::Cancelled("branch resume".into())),
+                    }
+                }
                 let built = owner
                     .factory
-                    .build(id.clone(), ancestors, owner.cancel.child_token())
+                    .build(
+                        id.clone(),
+                        ancestors,
+                        owner.cancel.child_token(),
+                        _hold.as_ref().map(|(_, head)| *head),
+                    )
                     .await;
                 let context = match built {
                     Err(error) => {
@@ -965,8 +1006,9 @@ impl TimelineTree {
                 ))
             });
             if let Ok(branch) = &outcome {
-                let state = owner.state.lock().unwrap();
+                let mut state = owner.state.lock().unwrap();
                 if !state.closing {
+                    state.nodes.get_mut(&id).expect("building branch").phase = Phase::Started;
                     if let Some(context) = &acquired {
                         context.activate();
                     }
@@ -981,7 +1023,7 @@ impl TimelineTree {
             } else {
                 CreationPhase::Running
             };
-            if let (Err(error), Some(context)) = (&outcome, acquired) {
+            if let (Err(error), Some(context)) = (&outcome, &acquired) {
                 let cleanup = AssertUnwindSafe(async { context.close().await })
                     .catch_unwind()
                     .await
@@ -996,7 +1038,7 @@ impl TimelineTree {
                     outcome = Err(error.clone().with_cleanup(cleanup));
                 }
             }
-            if info.parent.is_some()
+            if !resume && info.parent.is_some()
                 && !started
                 && let Err(error) = &outcome
             {
@@ -1006,9 +1048,19 @@ impl TimelineTree {
             if let Some(error) = cleanup_failure {
                 state.cleanup_errors.push(error);
             }
-            state.nodes.remove(&id);
+            let node = state.nodes.get_mut(&id).expect("building branch");
+            if let Phase::Resuming(head) = node.phase {
+                let head = node.context.take()
+                    .map_or(head, |context| context.timeline().sequence());
+                node.phase = Phase::Stored(head);
+                node.writer = None;
+                node.ready = watch::channel(None).0;
+            } else {
+                state.nodes.remove(&id);
+            }
             ready.send_replace(Some(outcome));
         });
+        Ok(())
     }
     pub(super) async fn page(
         &self,
@@ -1096,7 +1148,7 @@ impl TimelineTree {
             return context.timeline().query(query).await;
         }
         let head = self
-            .ended_head(id)
+            .head(id)
             .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
         query.query.validate(query.page.as_ref())?;
         if query.through.is_none() && query.page.as_ref().is_some_and(|page| page.after.is_some()) {
@@ -1113,7 +1165,11 @@ impl TimelineTree {
         let mut scope = self.stored().scope(id, 1, through);
         if query.scope == TimelineQueryScope::Chain {
             let state = self.state.lock().unwrap();
-            let mut info = &state.ended.get(id).expect("the line ended").info;
+            let mut info = state
+                .nodes
+                .get(id)
+                .map(|node| &node.info)
+                .unwrap_or_else(|| &state.ended[id].info);
             let mut ancestors = Vec::new();
             while let Some(parent) = &info.parent {
                 let cut = info
@@ -1163,7 +1219,7 @@ impl TimelineTree {
         if let Some(context) = self.owned_context(id) {
             return context.timeline().batch_end(sequence).await;
         }
-        if self.ended_head(id).is_none() {
+        if self.head(id).is_none() {
             return Err(AgentError::UnknownBranch(id.into()));
         }
         let key = TimelineKey {
@@ -1301,11 +1357,15 @@ impl TimelineTree {
         Ok(false)
     }
     pub(super) fn head(&self, id: &str) -> Option<u64> {
-        if let Some(ended) = self.state.lock().unwrap().ended.get(id) {
+        let state = self.state.lock().unwrap();
+        if let Some(ended) = state.ended.get(id) {
             return Some(ended.head);
         }
-        self.owned_context(id)
+        let node = state.nodes.get(id)?;
+        node.context
+            .as_ref()
             .map(|context| context.timeline().sequence())
+            .or_else(|| node.phase.head())
     }
     pub(super) fn turn_ends(&self, id: &str) -> Option<watch::Receiver<u64>> {
         self.state
@@ -1563,14 +1623,89 @@ impl TimelineTree {
             .map(|node| node.info.clone())
             .or_else(|| state.ended.get(id).map(|ended| ended.info.clone()))
     }
+    async fn resume(&self, id: &str) -> Result<Arc<BranchRuntime>> {
+        let (ready, stored) = {
+            let state = self.state.lock().unwrap();
+            let node = state.open_node(id)?;
+            if node.phase.head().is_none() {
+                return node.published();
+            }
+            (
+                node.ready.subscribe(),
+                matches!(node.phase, Phase::Stored(_)),
+            )
+        };
+        if stored {
+            let _operations = self.operations.lock().await;
+            let mut state = self.state.lock().unwrap();
+            if state.closing {
+                return Err(AgentError::Closed("TimelineTree".into()));
+            }
+            if let Some(result) = ready.borrow().clone() {
+                return result;
+            }
+            let node = state.open_node(id)?;
+            let mut ancestors = Vec::new();
+            let mut current = node;
+            loop {
+                if current.ending() {
+                    return Err(AgentError::BranchEnded(id.into()));
+                }
+                let Some(parent) = current.info.parent.as_ref() else {
+                    break;
+                };
+                let point = current
+                    .info
+                    .branch_point
+                    .ok_or_else(|| AgentError::Storage(format!("line {id} has no branch point")))?;
+                ancestors.push((parent.clone(), point));
+                current = state.open_node(parent)?;
+            }
+            if matches!(node.phase, Phase::Stored(_)) {
+                ancestors.reverse();
+                self.launch(&mut state, id.to_owned(), ancestors, None, Opening::Resume)?;
+            }
+        }
+        Self::await_branch(ready).await
+    }
+
     pub(super) async fn end_with_final(
         &self,
         id: &str,
         source: BranchSource,
         final_message: Option<String>,
     ) -> Result<()> {
-        let _operations = self.operations.lock().await;
-        let context = self.end_admission(id)?;
+        let parent = self
+            .state
+            .lock()
+            .unwrap()
+            .open_node(id)?
+            .info
+            .parent
+            .clone();
+        if let Some(parent) = parent {
+            self.resume(&parent).await?;
+        }
+        self.resume(id).await?;
+        let (operations, context) = loop {
+            let operations = self.operations.lock().await;
+            let context = self.end_admission(id)?;
+            let pending = {
+                let state = self.state.lock().unwrap();
+                Self::descendants(&state, id)
+                    .into_iter()
+                    .rev()
+                    .filter(|child| state.nodes[child].phase.head().is_some())
+                    .collect::<Vec<_>>()
+            };
+            if pending.is_empty() {
+                break (operations, context);
+            }
+            drop(operations);
+            for child in pending {
+                self.resume(&child).await?;
+            }
+        };
         let data = BranchEndData {
             source,
             ancestor: None,
@@ -1580,7 +1715,7 @@ impl TimelineTree {
         if let Err(AgentError::BranchEnded(_) | AgentError::Closed(_)) = &appended
             && self.undelivered(id)
         {
-            drop(_operations);
+            drop(operations);
             let owner = self
                 .weak
                 .upgrade()
@@ -1597,7 +1732,7 @@ impl TimelineTree {
                 .map_err(|_| AgentError::Closed("TimelineTree settling".into()))?;
         }
         appended?;
-        drop(_operations);
+        drop(operations);
         loop {
             let notified = self.end_notify.notified();
             tokio::pin!(notified);
@@ -1723,6 +1858,7 @@ impl TimelineTree {
         source: BranchSource,
         only_from: Option<&str>,
     ) -> Result<String> {
+        self.ensure_published(id).await?;
         let operations = self.operations.clone().lock_owned().await;
         let owner = self
             .weak
@@ -1797,11 +1933,8 @@ impl TimelineTree {
         let _admitted = self.admit()?;
         {
             let state = self.state.lock().unwrap();
-            let exists = state.ended.contains_key(id)
-                || state
-                    .nodes
-                    .get(id)
-                    .is_some_and(|node| matches!(&*node.ready.borrow(), Some(Ok(_))));
+            let exists =
+                state.ended.contains_key(id) || state.nodes.get(id).is_some_and(Node::visible);
             if !exists {
                 return Err(AgentError::UnknownBranch(id.to_owned()));
             }
@@ -1913,11 +2046,7 @@ impl TimelineTree {
     pub(super) fn protected_chain(&self, state: &TreeState, id: &str) -> Result<()> {
         let mut line = Some(id.to_owned());
         while let Some(current) = line {
-            let ending = state
-                .nodes
-                .get(&current)
-                .and_then(|node| node.context.as_ref())
-                .is_some_and(|context| context.ended());
+            let ending = state.nodes.get(&current).is_some_and(Node::ending);
             if state.ended.contains_key(&current) || ending {
                 return Err(AgentError::refused(
                     BranchRefusal::Protected,
@@ -1984,8 +2113,7 @@ impl TimelineTree {
             });
         }
     }
-    pub(super) fn descendants(&self, id: &str) -> Vec<String> {
-        let state = self.state.lock().unwrap();
+    fn descendants(state: &TreeState, id: &str) -> Vec<String> {
         let mut found = Vec::new();
         let mut pending = vec![(id.to_owned(), 0usize)];
         while let Some((parent, depth)) = pending.pop() {
@@ -2008,7 +2136,8 @@ impl TimelineTree {
         data: BranchEndData,
     ) -> Result<()> {
         let mut errors = Vec::new();
-        for child in self.descendants(id) {
+        let descendants = Self::descendants(&self.state.lock().unwrap(), id);
+        for child in descendants {
             if let Err(error) = self.end_descendant(&child, id, &data.source).await {
                 errors.push(error);
             }
@@ -2033,7 +2162,7 @@ impl TimelineTree {
                 .nodes
                 .get(id)
                 .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
-            (!matches!(&*node.ready.borrow(), Some(Ok(_)))).then(|| node.ready.subscribe())
+            (!node.visible()).then(|| node.ready.subscribe())
         };
         if let Some(ready) = ready {
             tokio::select! {
@@ -2690,7 +2819,10 @@ impl TimelineTree {
             .values()
             .find(|node| node.info.creation_key.as_deref() == Some(key))
         {
-            return Some((node.info.clone(), Some(node.ready.subscribe())));
+            return Some((
+                node.info.clone(),
+                node.phase.head().is_none().then(|| node.ready.subscribe()),
+            ));
         }
         state
             .ended
@@ -2786,22 +2918,7 @@ impl TimelineTree {
                     .await
                     .map(Creation::Reused);
             }
-            if self.state.lock().unwrap().ended.contains_key(&parent) {
-                return Err(AgentError::BranchEnded(parent.clone()));
-            }
-            if !self
-                .state
-                .lock()
-                .unwrap()
-                .nodes
-                .get(&parent)
-                .is_some_and(|node| matches!(&*node.ready.borrow(), Some(Ok(_))))
-            {
-                return Err(AgentError::UnknownBranch(parent.clone()));
-            }
-            let parent_context = self
-                .owned_context(&parent)
-                .ok_or_else(|| AgentError::UnknownBranch(parent.clone()))?;
+            let parent_context = self.ensure_published(&parent).await?;
             let timeline = parent_context.timeline();
             let parent_length = timeline.sequence();
             if at > parent_length {
@@ -2892,7 +3009,7 @@ impl TimelineTree {
                         .nodes
                         .get(&id)
                         .ok_or_else(|| AgentError::UnknownBranch(id.clone()))?;
-                    if node.context.as_ref().is_some_and(|context| context.ended()) {
+                    if node.ending() {
                         return Err(AgentError::BranchEnded(id));
                     }
                     above = node.info.parent.clone();
@@ -2976,7 +3093,7 @@ impl TimelineTree {
         let Some(node) = state
             .nodes
             .get_mut(&data.branch)
-            .filter(|node| !node.started)
+            .filter(|node| matches!(node.phase, Phase::Reserved))
         else {
             return Ok(());
         };
@@ -2996,8 +3113,7 @@ impl TimelineTree {
                 },
                 first: replacement.or_else(|| first_input(parent, data, idle_notice)),
             },
-        );
-        Ok(())
+        )
     }
     pub(super) async fn await_branch(mut ready: ReadyWait) -> Result<Arc<BranchRuntime>> {
         loop {
@@ -3016,7 +3132,7 @@ impl TimelineTree {
     ) -> Vec<(TimelineInfo, Ready)> {
         let mut cancelled = Vec::new();
         state.nodes.retain(|_, node| {
-            if !node.started
+            if matches!(node.phase, Phase::Reserved)
                 && parent.is_none_or(|parent| node.info.parent.as_deref() == Some(parent))
             {
                 cancelled.push((node.info.clone(), node.ready.clone()));
@@ -3225,6 +3341,7 @@ impl TimelineTree {
                 .context
                 .as_ref()
                 .map(|context| context.timeline().sequence())
+                .or_else(|| node.phase.head())
                 .unwrap_or(0),
             state: match end_event {
                 Some(_) => BranchDirectoryState::Ending,
@@ -3237,7 +3354,7 @@ impl TimelineTree {
         let mut entries: Vec<BranchDirectoryEntry> = state
             .nodes
             .values()
-            .filter(|node| matches!(&*node.ready.borrow(), Some(Ok(_))))
+            .filter(|node| node.visible())
             .map(Self::node_record)
             .collect();
         for ended in state.ended.values() {
@@ -3290,6 +3407,42 @@ impl StoredPaths {
     }
 }
 
+impl TreeState {
+    fn open_node(&self, id: &str) -> Result<&Node> {
+        if self.ended.contains_key(id) {
+            return Err(AgentError::BranchEnded(id.into()));
+        }
+        let node = self
+            .nodes
+            .get(id)
+            .ok_or_else(|| AgentError::UnknownBranch(id.into()))?;
+        Ok(node)
+    }
+}
+
+impl Node {
+    fn published(&self) -> Result<Arc<BranchRuntime>> {
+        if self.phase.head().is_some() {
+            return Err(AgentError::Reloading(format!(
+                "unstarted branch {}",
+                self.info.id
+            )));
+        }
+        self.ready
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| Err(AgentError::UnknownBranch(self.info.id.clone())))
+    }
+
+    fn visible(&self) -> bool {
+        self.phase.head().is_some() || matches!(&*self.ready.borrow(), Some(Ok(_)))
+    }
+
+    fn ending(&self) -> bool {
+        self.context.as_ref().is_some_and(|context| context.ended())
+    }
+}
+
 impl TimelineLifecycle for TimelineTree {
     fn begin_close(&self) {
         let mut state = self.state.lock().unwrap();
@@ -3333,7 +3486,7 @@ impl TimelineLifecycle for TimelineTree {
                         },
                         first: None,
                     },
-                );
+                )?;
                 ready
             };
             Self::await_branch(ready).await.map(|_| ())
@@ -3428,6 +3581,69 @@ impl TimelineLifecycle for TimelineTree {
                     .read(self, &remaining, &scope, RestoreRead::KeyedCreations)
                     .await?;
             }
+            let recovery = if self.factory.requires_all_branches_on_open() {
+                BTreeMap::new()
+            } else {
+                let segments = remaining
+                    .values()
+                    .filter(|line| {
+                        line.info.parent.is_some() && !facts.terminals.contains_key(&line.info.id)
+                    })
+                    .flat_map(|line| {
+                        self.stored()
+                            .scope(&line.info.id, 1, line.sequence)
+                            .segments
+                    })
+                    .collect();
+                match self.recovery(segments, &order, &remaining).await {
+                    Ok(recovery) => recovery,
+                    Err(AgentError::Storage(_)) => BTreeMap::new(),
+                    Err(error) => return Err(error),
+                }
+            };
+            let mut anchors = BTreeMap::new();
+            for (id, work) in &recovery {
+                let info = &remaining[id].info;
+                if work.created
+                    && !work.ended
+                    && !facts.keyed.contains_key(id)
+                    && let (Some(parent), Some(at)) = (&info.parent, info.create_anchor)
+                {
+                    let (from, through) = anchors.entry(parent).or_insert((at, at));
+                    *from = (*from).min(at);
+                    *through = (*through).max(at);
+                }
+            }
+            let ranges = anchors.into_iter().collect::<Vec<_>>();
+            for batch in ranges.chunks(500) {
+                let (parent, (from, through)) = batch[0];
+                let mut scope = self.stored().scope(parent, from, through);
+                scope
+                    .segments
+                    .extend(batch[1..].iter().flat_map(|(parent, (from, through))| {
+                        self.stored().scope(parent, *from, *through).segments
+                    }));
+                facts
+                    .read(self, &remaining, &scope, RestoreRead::Sources)
+                    .await?;
+            }
+            let mut active_parents = BTreeSet::new();
+            for (id, work) in &recovery {
+                let Some(parent) = remaining[id].info.parent.as_ref() else {
+                    continue;
+                };
+                let source = facts
+                    .keyed
+                    .get(id)
+                    .map(|record| &record.source)
+                    .or_else(|| facts.sources.get(id).map(|(source, _)| source));
+                if !work.created
+                    || work.ended
+                    || matches!(source, None | Some(BranchSource::Host { .. }))
+                {
+                    active_parents.insert(parent.clone());
+                }
+            }
             let mut inactive = BTreeSet::new();
             for id in order {
                 let stored = remaining
@@ -3442,10 +3658,16 @@ impl TimelineLifecycle for TimelineTree {
                 } else {
                     None
                 };
+                let work = recovery.get(&id);
+                let dormant = work.is_some_and(|w| w.created && !w.ended && !w.needs_start())
+                    && !active_parents.contains(&id)
+                    && id != self.state.lock().unwrap().default
+                    && (facts.keyed.contains_key(&id) || facts.sources.contains_key(&id));
                 let creation =
                     if let (Some(parent), Some(anchor)) = (&next.parent, next.create_anchor) {
                         if facts.read_creation.contains(parent)
-                            || (!facts.keyed.contains_key(&id)
+                            || (!dormant
+                                && !facts.keyed.contains_key(&id)
                                 && terminal.is_none()
                                 && !inactive.contains(parent))
                         {
@@ -3525,16 +3747,19 @@ impl TimelineLifecycle for TimelineTree {
                     inactive.insert(next.id);
                     continue;
                 }
-                let own_end = if next.parent.is_some() {
-                    let ended = self.stored().lifecycle(&next.id, stored.sequence).await?;
-                    self.step_finished().await;
-                    if ended.1.is_some() {
-                        let own_end = self.own_end(&next.id, stored.sequence).await?;
+                let ended = match work {
+                    Some(work) => work.ended,
+                    None if next.parent.is_some() => {
+                        let (_, event) = self.stored().lifecycle(&next.id, stored.sequence).await?;
                         self.step_finished().await;
-                        own_end
-                    } else {
-                        None
+                        event.is_some()
                     }
+                    None => false,
+                };
+                let own_end = if ended {
+                    let own_end = self.own_end(&next.id, stored.sequence).await?;
+                    self.step_finished().await;
+                    own_end
                 } else {
                     None
                 };
@@ -3585,8 +3810,14 @@ impl TimelineLifecycle for TimelineTree {
                     continue;
                 }
                 if next.parent.is_some() {
-                    let created = self.stored().created(&next.id, stored.sequence).await?;
-                    self.step_finished().await;
+                    let created = match work {
+                        Some(work) => work.created,
+                        None => {
+                            let created = self.stored().created(&next.id, stored.sequence).await?;
+                            self.step_finished().await;
+                            created
+                        }
+                    };
                     if !created {
                         let forked = match forked {
                             Some(forked) => forked,
@@ -3628,10 +3859,24 @@ impl TimelineLifecycle for TimelineTree {
                 }
                 self.ensure_title(&mut next).await?;
                 next.source = creation?.map(|recorded| recorded.source);
-                let ancestors = paths.ancestors(&next.id)?;
+                if dormant && next.source.is_none() {
+                    let (source, replace) = facts.sources.remove(&id).expect("stored source");
+                    next.source = Some(source);
+                    next.replace = replace;
+                }
                 let ready = {
                     let mut state = self.state.lock().unwrap();
                     let ready = self.reserve(&mut state, next.clone(), IdleNotice::Steer, None)?;
+                    if dormant {
+                        state
+                            .nodes
+                            .get_mut(&next.id)
+                            .expect("reserved branch")
+                            .phase = Phase::Stored(stored.sequence);
+                        remaining.remove(&next.id);
+                        continue;
+                    }
+                    let ancestors = paths.ancestors(&next.id)?;
                     let opening = if next.parent.is_none() && stored.sequence == 0 {
                         Opening::Start {
                             start: BranchStartData {
@@ -3643,7 +3888,7 @@ impl TimelineLifecycle for TimelineTree {
                     } else {
                         Opening::Resume
                     };
-                    self.launch(&mut state, next.id.clone(), ancestors, None, opening);
+                    self.launch(&mut state, next.id.clone(), ancestors, None, opening)?;
                     ready
                 };
                 Self::await_branch(ready).await?;
@@ -3669,20 +3914,10 @@ impl TimelineLifecycle for TimelineTree {
         })
     }
     fn published(&self, id: &str) -> Result<Arc<BranchRuntime>> {
-        let state = self.state.lock().unwrap();
-        if state.ended.contains_key(id) {
-            return Err(AgentError::BranchEnded(id.into()));
-        }
-        state
-            .nodes
-            .get(id)
-            .and_then(|node| {
-                node.ready
-                    .borrow()
-                    .as_ref()
-                    .and_then(|result| result.as_ref().ok().cloned())
-            })
-            .ok_or_else(|| AgentError::UnknownBranch(id.into()))
+        self.state.lock().unwrap().open_node(id)?.published()
+    }
+    fn ensure_published<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Arc<BranchRuntime>>> {
+        Box::pin(self.resume(id))
     }
     fn ended_head(&self, id: &str) -> Option<u64> {
         TimelineTree::ended_head(self, id)

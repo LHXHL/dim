@@ -183,6 +183,8 @@ pub async fn submission(
                     publishing.insert(segment.branch_id.clone(), timeline.clone());
                 }
                 segments.push(segment);
+            } else if let Some(head) = node.phase.head() {
+                segments.extend(tree.stored().scope(&node.info.id, 1, head).segments);
             }
         }
         for line in state.ended.values() {
