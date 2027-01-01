@@ -308,9 +308,9 @@ async fn releasing_images_keeps_the_pending_commands_outcome() {
             "disconnect" => {
                 let gap = reconnect_read(&mut c, "fixture", 12).await;
                 assert_eq!(update(&mut h, "state_update").await["stopReason"], "error");
+                mark_history_end("session");
                 c.ok(&gap, page(12, json!([])));
-                let updates =
-                    updates_until(&mut h, |u| u["sessionUpdate"] == "config_option_update").await;
+                let updates = h.updates_before_history_end().await;
                 assert!(updates.iter().all(|u| u["state"] != "idle"), "{updates:?}");
                 let retry = c.call("attachment.read").await;
                 read_result(&mut h, &mut c, &retry).await;

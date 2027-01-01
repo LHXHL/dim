@@ -457,13 +457,14 @@ async fn steering_matches_seeded_conversation_history() {
                     .iter()
                     .filter(|e| e["sequence"].as_u64().unwrap() > after)
                     .collect();
+                mark_history_end("session");
                 c.ok(&read, page(model.next() - 1, json!(missing)));
                 loop {
                     let frame = h.frame().await;
-                    live.observe(&frame);
-                    if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                    if history_complete(&frame) {
                         break;
                     }
+                    live.observe(&frame);
                 }
             }
             if cancel_in_flight || pick(2) == 0 {

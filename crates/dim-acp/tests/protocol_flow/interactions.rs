@@ -1347,6 +1347,7 @@ async fn reconnect_reports_running_before_replayed_progress_only_when_work_resum
             chunk["data"]["request_id"] = json!("next");
             events.extend([result(11, "ask"), model, chunk]);
         }
+        mark_history_end("session");
         active_history(&mut c, events, false).await;
         let mut updates = Vec::new();
         loop {
@@ -1358,7 +1359,7 @@ async fn reconnect_reports_running_before_replayed_progress_only_when_work_resum
             {
                 updates.push(value.to_owned());
             }
-            if update["sessionUpdate"] == "config_option_update" {
+            if history_complete(&frame) {
                 break;
             }
         }
@@ -1584,6 +1585,9 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
         c.directory("main").await;
         let read = c.call("session.history").await;
         assert_eq!(read["params"]["after"], 9);
+        if !reissued {
+            mark_history_end("session");
+        }
         c.ok(&read, page(9, json!([])));
 
         loop {
@@ -1594,7 +1598,7 @@ async fn reconnect_only_keeps_waiting_for_a_reissued_permission() {
                 assert_ne!(first["id"], frame["id"]);
                 break;
             }
-            if !reissued && frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+            if !reissued && history_complete(&frame) {
                 break;
             }
         }

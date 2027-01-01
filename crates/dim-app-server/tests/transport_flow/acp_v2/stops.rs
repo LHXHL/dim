@@ -286,11 +286,12 @@ async fn disconnect_during_failure(failure: Failure) {
     } else {
         session.idle("main").await.unwrap();
     }
+    let pending = end.map(|end| (end, next_switch(&f.id)));
     let forward = rejoin(&f, &relay.listener).await;
-    if let Some(end) = end {
-        f.peer
-            .wait_update(|u| u["sessionUpdate"] == "config_option_update")
-            .await;
+    if let Some((end, switched)) = pending {
+        switched.await;
+        f.peer.ok("session/list", json!({})).await;
+        assert_eq!(f.peer.config_updates(), 0);
         assert!(!f.peer.updates.iter().any(|u| u["state"] == "idle"));
         end.release();
     }
@@ -2361,10 +2362,9 @@ async fn ownership_retries_a_lost_stop_only_on_the_original_turn() {
             assert_ok(&native.rpc("session.submit", json!({"sessionId":f.id,"branchId":"main","text":"other","submissionId":uuid::Uuid::new_v4().to_string()})).await);
             call = f.call().await;
         }
+        let switched = next_switch(&f.id);
         let mut relay = Relay::listen(&f.server, relay._dir, relay.listener, false);
-        f.peer
-            .wait_update(|u| u["sessionUpdate"] == "config_option_update")
-            .await;
+        switched.await;
         let next = f.send("queued after reconnect").await;
         let mid = if successor {
             let mid = f.peer.accepted(next).await;

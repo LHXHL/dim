@@ -283,13 +283,15 @@ async fn offline_round_trip_keeps_the_current_window() {
         )
         .await;
     settled("return to root", published).await.unwrap();
+    let switched = next_switch(id);
     let relay = Relay::listen(&f.server, relay._dir, relay.listener, false);
-    peer.wait_update(config_update).await;
+    switched.await;
     release.send(()).unwrap();
     assert_ok(&f.native.response(back).await);
     let request = peer.send("session/prompt", prompt(id, "same window")).await;
     peer.accepted(request).await;
     peer.ended(1).await;
+    assert!(!peer.updates.iter().any(config_update));
     assert!(!peer.updates.iter().any(reload_warning));
     f.finish(peer).await;
     relay.forward.await.unwrap();

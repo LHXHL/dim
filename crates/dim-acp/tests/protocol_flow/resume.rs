@@ -3222,6 +3222,7 @@ async fn offline_cancel_stops_the_visible_turn_once_after_withdrawal() {
 async fn offline_cancel_cannot_follow_a_successor_found_during_recovery() {
     let (mut h, mut c) = open(false).await;
     cancel_offline_during_replay(&mut h, &mut c, turn("active", 10, None)).await;
+    mark_history_end("session");
     c.answer(
         "session.history",
         page(
@@ -3241,7 +3242,7 @@ async fn offline_cancel_cannot_follow_a_successor_found_during_recovery() {
     let mut output = delta(13, "text", "still running");
     output["data"]["turn_id"] = json!("new");
     c.event("main", output);
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     assert_eq!(
         update(&mut h, "agent_message_chunk").await["content"]["text"],
         "still running"
@@ -3383,9 +3384,10 @@ async fn close_publishes_the_buffered_turn_end_after_a_retried_page() {
     h.barrier(&mut c, 4).await;
     c.event("main", delta(11, "text", "last fragment"));
     c.event("main", turn("t", 12, Some("cancelled")));
+    mark_history_end("session");
     c.ok(&retry, page(10, json!([])));
     c.close_alone().await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     assert_eq!(
         update(&mut h, "agent_message_chunk").await["content"]["text"],
         "last fragment"
@@ -3553,11 +3555,12 @@ async fn restart_retires_only_the_stop_for_the_old_manual_compaction() {
             h.cancel().await;
         }
         assert!(collect_stops(&mut h, &mut c, 4).await.is_empty());
+        mark_history_end("session");
         c.ok(&tail, page(12, json!([])));
         let retired = update(&mut h, "compaction_update").await;
         assert_eq!(retired["compactionId"], r#"["compaction",9]"#);
         assert_eq!(retired["status"], "cancelled");
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
         let stops = collect_stops(&mut h, &mut c, 6).await;
         assert_eq!(stops, if cancel_new { vec!["main"] } else { vec![] });
         c.event("main", compacted(13, 11, "completed"));
@@ -3570,9 +3573,10 @@ async fn restart_retires_only_the_stop_for_the_old_manual_compaction() {
 async fn restart_preserves_compaction_started_in_the_gap() {
     let (mut h, mut c) = open(false).await;
     let first = reconnect_read(&mut c, "replacement", 10).await;
+    mark_history_end("session");
     c.ok(&first, page(10, json!([compacting(10)])));
     h.state("running").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     h.cancel().await;
     c.answer("session.stop", json!({})).await;
     c.event("main", compacted(11, 10, "cancelled"));
@@ -3607,6 +3611,7 @@ async fn overflow_during_reconnect_continues_from_the_delivered_page() {
     update(&mut h, "session_info_update").await;
     assert_eq!(update(&mut h, "user_message").await["messageId"], "offline");
     h.state("running").await;
+    mark_history_end("session");
     for start in [12, 55, 98] {
         let current = if start == 12 {
             follow.clone()
@@ -3627,7 +3632,7 @@ async fn overflow_during_reconnect_continues_from_the_delivered_page() {
             );
         }
     }
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     h.finish().await;
 }
 
@@ -3664,6 +3669,7 @@ async fn reconnect_waits_for_output_space_without_losing_another_session() {
     let events = (185..=296)
         .map(|n| delta(n, "text", &part))
         .collect::<Vec<_>>();
+    mark_history_end("session");
     c.ok(&read, page(296, json!(events)));
     for _ in 9..=296 {
         assert_eq!(
@@ -3671,7 +3677,7 @@ async fn reconnect_waits_for_output_space_without_losing_another_session() {
             part
         );
     }
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     h.request(4, "session/close", json!({"sessionId":"other"}))
         .await;
     c.directory("main").await;
@@ -3691,6 +3697,7 @@ async fn a_pending_image_is_retried_after_reconnect_even_if_consumed() {
     let old = c.call("attachment.read").await;
     let gap = reconnect_read(&mut c, "fixture", 4).await;
     assert_eq!(gap["params"]["after"], 2);
+    mark_history_end("session");
     c.ok(
         &gap,
         page(
@@ -3699,7 +3706,7 @@ async fn a_pending_image_is_retried_after_reconnect_even_if_consumed() {
         ),
     );
     h.state("running").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let retry = c.call("attachment.read").await;
     assert_eq!(retry["params"], old["params"]);
     c.reject(&retry, "storage_failed");
@@ -5496,6 +5503,7 @@ async fn reconnect_skips_overlap_when_the_previous_batch_boundary_is_pages_away(
     let page_two = c.call("session.history").await;
     assert_eq!(page_two["params"]["after"], 11);
     assert_eq!(page_two["params"]["through"], 17);
+    mark_history_end("session");
     c.ok(
         &page_two,
         page(
@@ -5516,7 +5524,7 @@ async fn reconnect_skips_overlap_when_the_previous_batch_boundary_is_pages_away(
         update(&mut h, "state_update").await["stopReason"],
         "end_turn"
     );
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     h.finish().await;
 }
 
@@ -5918,10 +5926,11 @@ async fn reconnect_keeps_same_instance_compaction_and_cancels_restarted_compacti
             10,
         )
         .await;
+        mark_history_end("session");
         c.ok(&read, page(10, json!([])));
         update(&mut h, "session_info_update").await;
         if same_instance {
-            update(&mut h, "config_option_update").await;
+            h.history_complete().await;
             c.event("main", compacted(11, 10, "completed"));
             let done = update(&mut h, "compaction_update").await;
             assert_eq!(done["compactionId"], r#"["compaction",10]"#);
@@ -5938,7 +5947,7 @@ async fn reconnect_keeps_same_instance_compaction_and_cancels_restarted_compacti
             let idle = update(&mut h, "state_update").await;
             assert_eq!(idle["state"], "idle");
             assert_eq!(idle["stopReason"], "cancelled");
-            update(&mut h, "config_option_update").await;
+            h.history_complete().await;
         }
         h.finish().await;
     }
@@ -6429,6 +6438,46 @@ async fn open_quota_session() -> (Harness, Controls, String, Value) {
 }
 
 #[tokio::test]
+async fn v2_config_updates_only_replace_changed_options_across_reconnect_and_restart() {
+    for instance in ["fixture", "replacement"] {
+        let (mut h, mut c) = configured_session().await;
+        c.event("main", permission(10, "full-access"));
+        c.event("main", permission(11, "read-only"));
+        let live = update(&mut h, "config_option_update").await;
+        assert_eq!(live["configOptions"][0]["currentValue"], "read-only");
+
+        let read = reconnect_read(&mut c, instance, 14).await;
+        mark_history_end("session");
+        c.ok(
+            &read,
+            page(
+                14,
+                json!([
+                    permission(12, "read-only"),
+                    permission(13, "workspace-write"),
+                    permission(14, "workspace-write")
+                ]),
+            ),
+        );
+        update(&mut h, "session_info_update").await;
+        let recovered = update(&mut h, "config_option_update").await;
+        assert_eq!(
+            recovered["configOptions"][0]["currentValue"],
+            "workspace-write"
+        );
+        h.history_complete().await;
+
+        c.event("main", permission(15, "workspace-write"));
+        c.event("main", permission(16, "read-only"));
+        assert_eq!(update(&mut h, "config_option_update").await, live);
+        h.request(3, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 3);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn v2_available_commands_update_tracks_quota_provider_and_skips_unchanged() {
     let (mut h, mut c, _, models) = open_quota_session().await;
 
@@ -6449,18 +6498,24 @@ async fn v2_available_commands_update_tracks_quota_provider_and_skips_unchanged(
     )
     .await;
     c.answer("provider.models.query", models.clone()).await;
-    assert_eq!(h.frame().await["id"], 3);
-    update(&mut h, "config_option_update").await;
+    let reply = h.frame().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(
+        reply["result"]["configOptions"][1]["currentValue"],
+        "plain/beta"
+    );
     let dropped = update(&mut h, "available_commands_update").await;
     assert!(!command_names(&dropped).contains(&"usage"));
 
-    c.event("main", configured_event(7, "plain", "gamma"));
-    update(&mut h, "config_option_update").await;
+    c.event("main", configured_event(7, "plain", "beta"));
+    c.event("main", configured_event(8, "plain", "gamma"));
+    let changed = update(&mut h, "config_option_update").await;
+    assert_eq!(changed["configOptions"][1]["currentValue"], "plain/gamma");
     h.request(4, "session/list", json!({})).await;
     c.answer("session.summaries", json!([])).await;
     assert_eq!(h.frame().await["id"], 4);
 
-    c.event("main", configured_event(8, "quota", "alpha"));
+    c.event("main", configured_event(9, "quota", "alpha"));
     update(&mut h, "config_option_update").await;
     let restored = update(&mut h, "available_commands_update").await;
     assert!(command_names(&restored).contains(&"usage"));
@@ -6561,9 +6616,10 @@ async fn v2_available_commands_update_defers_during_replay_switch_and_reconnect(
         ),
     );
     update(&mut h, "session_info_update").await;
-    update(&mut h, "config_option_update").await;
-    update(&mut h, "config_option_update").await;
-    update(&mut h, "config_option_update").await;
+    let first = update(&mut h, "config_option_update").await;
+    assert_eq!(first["configOptions"][1]["currentValue"], "plain/beta");
+    let second = update(&mut h, "config_option_update").await;
+    assert_eq!(second["configOptions"][1]["currentValue"], "plain/gamma");
     let after_reconnect = update(&mut h, "available_commands_update").await;
     assert!(!command_names(&after_reconnect).contains(&"usage"));
     h.finish().await;
@@ -7192,17 +7248,23 @@ async fn v2_fork_reconciles_model_change_during_mcp_bind() {
     assert_eq!(attach["params"]["sessionId"], "forked");
     c.ok(
         &attach,
-        json!({"sequence":6,"model":{"providerId":"plain","modelId":"beta"}}),
+        json!({"sequence":7,"model":{"providerId":"plain","modelId":"beta"}}),
     );
     let tree =
-        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]});
+        json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":7}]});
     c.answer("session.branches", tree).await;
     c.answer("session.mcp_temporary.renew", json!({})).await;
     let history = c.call("session.history").await;
     assert_eq!(history["params"]["after"], 5);
     c.ok(
         &history,
-        page(6, json!([configured_event(6, "plain", "beta")])),
+        page(
+            7,
+            json!([
+                configured_event(6, "plain", "beta"),
+                configured_event(7, "plain", "beta")
+            ]),
+        ),
     );
 
     let config = update(&mut h, "config_option_update").await;
@@ -7995,7 +8057,6 @@ async fn v2_fork_queues_resume_and_config_until_catchup_settles() {
         .find(|o| o["configId"] == "model")
         .unwrap();
     assert_eq!(model["currentValue"], "plain/beta");
-    update(&mut h, "config_option_update").await;
     let commands = update(&mut h, "available_commands_update").await;
     assert!(!command_names(&commands).contains(&"usage"));
     h.finish().await;
@@ -8158,8 +8219,9 @@ async fn v2_fork_queued_requests_reply_on_cancel_and_close() {
     )
     .await;
     c.answer("session.branches", tree).await;
+    mark_history_end("forked");
     c.answer("session.history", page(5, json!([]))).await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let update_call = c.call("session.model.update").await;
     assert_eq!(update_call["params"]["modelId"], "beta");
     c.ok(
@@ -8815,9 +8877,10 @@ async fn cancellation_survives_a_write_failure_before_disconnect() {
     fail.send(()).unwrap();
     assert_eq!(cancellation_effects(&mut h, &mut c).await, (vec![], vec![]));
     let read = reconnect_read(&mut c, "fixture", 9).await;
+    mark_history_end("session");
     c.ok(&read, page(9, json!([])));
     update(&mut h, "session_info_update").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
     assert!(notices.is_empty());
     assert_eq!(
@@ -9308,9 +9371,10 @@ async fn named_cancel_retries_if_disconnected_while_handling_an_error() {
         c.frames.send(json!("fixture")).unwrap();
         resume.send(()).unwrap();
         assert_eq!(c.next_method().await, "reconnected");
+        mark_history_end(id);
         c.attach("main").await;
         update(&mut h, "session_info_update").await;
-        update(&mut h, "config_option_update").await;
+        h.history_complete().await;
         let (stops, notices) = cancellation_effects(&mut h, &mut c).await;
         assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(stops, [stop["params"].clone()]);

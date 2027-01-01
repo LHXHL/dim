@@ -741,9 +741,10 @@ async fn reconnect_retries_the_pending_tool_image_once() {
     let read = pending_photo(&mut h, &mut c).await;
     let gap = reconnect_read(&mut c, "fixture", 10).await;
     assert_eq!(gap["params"]["after"], 10);
+    mark_history_end("session");
     c.ok(&gap, page(10, json!([])));
     update(&mut h, "session_info_update").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let retry = c.call("attachment.read").await;
     assert_eq!(retry["params"], read["params"]);
     c.ok(&retry, json!({"data":"AQID","eof":false}));
@@ -1507,6 +1508,7 @@ async fn interrupted_replay_releases_received_submission_warnings_once() {
         assert_eq!(h.frame().await["id"], 5);
         if disconnected {
             let gap = reconnect_read(&mut c, "fixture", 10).await;
+            mark_history_end("session");
             c.ok(&gap, page(10, json!([])));
         } else {
             close_externally(&c);
@@ -1520,7 +1522,7 @@ async fn interrupted_replay_releases_received_submission_warnings_once() {
         warnings(&mut h).await;
         if disconnected {
             update(&mut h, "session_info_update").await;
-            update(&mut h, "config_option_update").await;
+            h.history_complete().await;
         }
         h.request(6, "session/list", json!({})).await;
         c.answer("session.list", json!([])).await;
@@ -1737,9 +1739,10 @@ async fn reconnect_then_close_keeps_the_final_patch_while_an_image_is_loading() 
     );
     let read = c.call("attachment.read").await;
     let gap = reconnect_read(&mut c, "fixture", 10).await;
+    mark_history_end("session");
     c.ok(&gap, page(10, json!([])));
     update(&mut h, "session_info_update").await;
-    update(&mut h, "config_option_update").await;
+    h.history_complete().await;
     let retry = c.call("attachment.read").await;
     assert_eq!(retry["params"], read["params"]);
     h.request(3, "session/close", json!({"sessionId":"session"}))

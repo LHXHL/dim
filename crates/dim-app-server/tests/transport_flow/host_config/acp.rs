@@ -637,9 +637,19 @@ async fn temporary_servers_expand_variables_with_system_instructions() {
         let mut params = setup(home.path(), Some(&id), Some(text));
         params["mcpServers"] = json!([{"name":"template","type":"http","url":url,
             "headers":[{"name":"X-Check","value":"${DIM_TEST_ACP_HEADER:-expanded}"}]}]);
-        peer.ok("session/resume", params).await;
+        let resumed = peer.ok("session/resume", params).await;
+        let at_resume = peer.config_updates();
+        if v2 {
+            assert!(at_resume <= 1, "{at_resume} updates before resume reply");
+            if let Some(options) = peer.config_update_options().next() {
+                assert_eq!(options, &resumed["configOptions"]);
+            }
+        }
         assert_eq!(stored(&mut client, &id).await["appendSystemPrompt"], text);
         peer.ok("session/list", json!({})).await;
+        if v2 {
+            assert_eq!(peer.config_updates(), at_resume);
+        }
         peer.finish().await;
     }
     task.abort();

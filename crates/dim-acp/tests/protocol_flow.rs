@@ -772,7 +772,39 @@ async fn send(writer: &mut (impl AsyncWriteExt + Unpin), value: Value) {
     writer.flush().await.unwrap();
 }
 
+fn mark_history_end(id: &str) {
+    drop(dim_acp::lookup_gate::install(format!(
+        "history:{}:{id}",
+        tokio::runtime::Handle::current().id()
+    )));
+}
+
+fn history_complete(frame: &Value) -> bool {
+    assert_ne!(
+        frame["params"]["update"]["sessionUpdate"], "config_option_update",
+        "{frame}"
+    );
+    frame["method"] == "_test/history_complete"
+}
+
 impl Harness {
+    async fn history_complete(&mut self) {
+        let frame = self.frame().await;
+        assert!(history_complete(&frame), "{frame}");
+    }
+
+    async fn updates_before_history_end(&mut self) -> Vec<Value> {
+        let mut updates = Vec::new();
+        loop {
+            let frame = self.frame().await;
+            if history_complete(&frame) {
+                return updates;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+            updates.push(frame["params"]["update"].clone());
+        }
+    }
+
     async fn frame(&mut self) -> Value {
         self.read_frame()
             .await

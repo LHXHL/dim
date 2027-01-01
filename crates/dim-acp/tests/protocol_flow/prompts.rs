@@ -982,13 +982,16 @@ async fn reconnect_finds_compaction_outside_the_window_and_releases_stop() {
             .map(|status| compacted(14, 9, status))
             .into_iter()
             .collect();
+        if ongoing {
+            mark_history_end("session");
+        }
         c.ok(&history, page(20, json!(events)));
         if ongoing {
             loop {
                 let frame = h.frame().await;
                 let update = &frame["params"]["update"]["sessionUpdate"];
                 assert_ne!(update, "state_update", "{frame}");
-                if update == "config_option_update" {
+                if history_complete(&frame) {
                     break;
                 }
             }
@@ -3495,9 +3498,12 @@ async fn lost_turn_stop_retries_once_only_if_the_same_turn_is_still_running() {
         };
         let read = c.call("session.history").await;
         assert_eq!(read["params"]["after"], 9);
+        if same {
+            mark_history_end("session");
+        }
         c.ok(&read, page(14, json!(events)));
         if same {
-            while h.frame().await["params"]["update"]["sessionUpdate"] != "config_option_update" {}
+            while !history_complete(&h.frame().await) {}
             let retry = c.call("session.stop").await;
             assert_eq!(retry["params"], stop["params"]);
             c.ok(&retry, json!({"stopped":false}));
