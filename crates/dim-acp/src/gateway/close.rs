@@ -151,9 +151,14 @@ async fn members(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
         #[serde(flatten)]
         target: &'a Target<'a>,
         member_session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        append_report_for: Option<String>,
     }
+    let mut rpc = rpc.clone();
+    rpc.pin_connection()?;
+    let append = rpc.supports("session.collaboration.cancel.appendReportFor");
     let mut read = Read::new(target.session_id, target.branch_id);
-    let mut members = HashSet::new();
+    let mut members = HashMap::new();
     loop {
         let page: PendingDelegations = rpc
             .typed("session.collaboration.pending", encode_native(&read)?)
@@ -162,17 +167,18 @@ async fn members(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
             if let Some(dim_agent_types::CollaborationDelivery::Ok { session_id, .. }) =
                 request.delivery
             {
-                members.insert(session_id);
+                members.insert(session_id, request.event_id);
             }
         }
         if !read.advance(page.branch_id, page.through, page.next)? {
             break;
         }
     }
-    for member_session_id in members {
+    for (member_session_id, event_id) in members {
         let args = encode_native(Cancel {
             target,
             member_session_id,
+            append_report_for: append.then_some(event_id),
         })?;
         settled(rpc.call("session.collaboration.cancel", args).await)?;
     }
@@ -312,6 +318,8 @@ async fn stop(
     {
         for target in &open {
             settled(members(rpc, target).await)?;
+            #[cfg(feature = "testing")]
+            crate::lookup_gate::pause(&format!("members-cancelled:{id}")).await;
         }
     }
     if methods.contains("session.exec.pending") && rpc.supports("session.exec.stop") {
