@@ -139,6 +139,11 @@ async fn greeted(
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
     let mut features = FEATURES.to_vec();
+    if matches!(daemon, Daemon::Script | Daemon::SystemPrompt(""))
+        && instance != "without-static-history"
+    {
+        features.push("session.history.static");
+    }
     let offered_tool_live = hello["params"]["features"].as_array().is_some_and(|list| {
         list.iter()
             .any(|item| item == dim_agent_types::TOOL_LIVE_FEATURE)

@@ -541,18 +541,19 @@ fn render_compaction(
 ) -> Vec<String> {
     let (mark, color) = match state {
         CompactionState::Running => (RUNNING_MARK, &p.accent),
-        CompactionState::Completed => (DONE_MARK, &p.success),
+        CompactionState::Completed | CompactionState::Fallback => (DONE_MARK, &p.success),
         CompactionState::Skipped | CompactionState::Cancelled => (STATUS_MARK, &p.muted),
         CompactionState::Failed => (FAILED_MARK, &p.danger),
     };
     let mut header = match state {
         CompactionState::Running => t("Compacting context…").to_owned(),
         CompactionState::Completed => t("Context compacted").to_owned(),
+        CompactionState::Fallback => t("Context compacted without a new model summary").to_owned(),
         CompactionState::Skipped => t("Context compaction skipped").to_owned(),
         CompactionState::Failed => t("Context compaction failed").to_owned(),
         CompactionState::Cancelled => t("Context compaction cancelled").to_owned(),
     };
-    if state == CompactionState::Completed {
+    if state.is_completed() {
         if !missing_sections.is_empty() {
             header.push_str(" · ");
             header.push_str(&tf(
@@ -588,7 +589,7 @@ fn render_compaction(
         header.push_str(text);
     }
     let mut rows = gutter_text(mark, &header, width, color);
-    if state == CompactionState::Completed && expanded {
+    if state.is_completed() && expanded {
         let text = text.trim();
         let summary = text.strip_prefix("<dim-summary>\n").map_or(text, |body| {
             let body = body.split_once("</dim-summary>")
@@ -705,7 +706,7 @@ pub(crate) fn render_block(
             ..
         } => {
             use crate::model::view::CompactionDetailState;
-            let shown = if *state == CompactionState::Completed && !expanded {
+            let shown = if state.is_completed() && !expanded {
                 String::new()
             } else {
                 match detail.as_ref().map(|detail| &detail.state) {

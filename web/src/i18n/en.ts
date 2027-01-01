@@ -111,6 +111,7 @@ const en = {
   "composer.command.language": "Switch language",
   "command.basisEstimated": "estimated",
   "command.basisProvider": "counted by the provider",
+  "chat.compactionFallback": "Context compacted without a new model summary",
   "chat.compactionMissing": "Context compacted · Missing sections: {sections}",
   "command.compactSkipped": "Compaction skipped",
   "command.compacted": "Context compacted",

@@ -630,7 +630,7 @@ async fn a_compaction_whose_resident_parts_exceed_half_the_budget_is_marked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
+async fn a_summary_that_overshoots_the_budget_is_replaced_before_commit() {
     let budget = 8_192. - 2_048.;
     let agent = MinimalHost::start(&builder_with_context(
         Arc::new(EchoModel),
@@ -659,76 +659,45 @@ async fn a_summary_that_overshoots_the_budget_fails_the_recovery_request() {
         .filter(|event| matches!(event.kind, EventKind::ContextCompactionStart(_)))
         .count();
     assert_eq!(starts, 1, "budget recovery compacts once, and never again");
-    let mark = completed_mark(&events).expect("the completed compaction is marked");
-    assert_eq!(mark.parts[0].part, InsufficientSpacePartName::Summary);
-    let tokens = mark.parts[0].tokens;
-    assert!(tokens > budget / 2., "{tokens}");
-    let error = events
+    assert!(completed_mark(&events).is_none());
+    let diagnostics = events
         .iter()
-        .rev()
         .find_map(|event| match &event.kind {
-            EventKind::TurnEnd(data) => match &data.outcome {
-                TurnOutcome::Failed { error } => Some(error.clone()),
-                _ => None,
-            },
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome:
+                    ContextCompactionResult::Completed {
+                        diagnostics,
+                        strategy,
+                        ..
+                    },
+                ..
+            }) if strategy == "fallback" => Some(diagnostics),
             _ => None,
         })
-        .expect("the turn failed");
-    assert!(
-        error.contains("Context recovery could not fit the request"),
-        "{error}"
-    );
-    assert!(
-        error.contains(&format!("summary {tokens:.0} tokens")),
-        "{error}"
-    );
+        .unwrap();
+    assert_eq!(diagnostics.model_call_count, 1);
+    assert!(diagnostics.estimated_output_tokens.unwrap() < budget / 2.);
     let kept = manual_compaction::projected(&session, "main").await;
-    let messages = serde_json::to_vec(&kept).unwrap().len() - 2;
-    assert!(
-        error.contains(&format!("messages {messages} tokens")),
-        "{error}"
-    );
-    let failure = events
+    let text = serde_json::to_string(&kept).unwrap();
+    assert!(text.contains("Recall") && !text.contains("ssss"), "{text}");
+    let outcomes: Vec<_> = events
         .iter()
-        .find_map(|event| match &event.kind {
-            EventKind::ModelOutputEnd(data) => match &data.outcome {
-                ModelOutputOutcome::Failed { failure, .. } => failure.as_deref(),
-                _ => None,
-            },
+        .filter_map(|event| match &event.kind {
+            EventKind::ModelOutputEnd(data) => Some(&data.outcome),
             _ => None,
         })
-        .expect("a local overflow has a safe display reason");
-    assert_eq!(failure.kind, ModelFailureKind::ContextTooLong);
-    assert_eq!((failure.attempts, failure.waited_ms), (0, 0));
-    let (failed, facts) = events
-        .iter()
-        .rev()
-        .find_map(|event| match &event.kind {
-            EventKind::ModelOutputEnd(data) => match &data.outcome {
-                ModelOutputOutcome::Failed { error, budget, .. } => {
-                    Some((error.clone(), budget.clone()))
-                }
-                _ => None,
-            },
-            _ => None,
+        .collect();
+    assert!(
+        matches!(&outcomes[..], [ModelOutputOutcome::Completed { .. }]),
+        "{outcomes:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { .. },
+            ..
         })
-        .expect("the recovered request failed");
-    assert!(
-        failed.contains("Context recovery could not fit"),
-        "{failed}"
-    );
-    assert!(
-        facts.is_none(),
-        "terminal recovery failure must not request another recovery"
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event.kind, EventKind::ModelOutputEnd(_)))
-            .count(),
-        1,
-        "only the terminal recovery failure is published"
-    );
+    )));
     agent.close().await.unwrap();
 }
 

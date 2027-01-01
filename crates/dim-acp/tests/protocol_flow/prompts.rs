@@ -6212,3 +6212,25 @@ async fn v1_goal_cancel_during_start_waits_for_consumption_or_disarm() {
         finish_cancelled_goal(h, c, get).await;
     }
 }
+
+#[tokio::test]
+async fn fallback_compaction_reports_that_no_new_summary_was_written() {
+    let (mut h, c) = open(false).await;
+    let mut start = compacting(10);
+    start["data"]["trigger"] = json!("provider_output_budget_exhausted");
+    start["data"].as_object_mut().unwrap().remove("command");
+    c.event("main", start);
+    h.state("running").await;
+    let mut finished = compacted(11, 10, "completed");
+    finished["data"]["strategy"] = json!("fallback");
+    c.event("main", finished);
+    let mut frame = h.frame().await;
+    if frame["params"]["update"]["status"] == "in_progress" {
+        frame = h.frame().await;
+    }
+    let update = &frame["params"]["update"];
+    assert_eq!(update["status"], "completed", "{frame}");
+    assert_eq!(update["_meta"]["lody"]["fallback"], true, "{frame}");
+    assert_eq!(h.state("idle").await["stopReason"], "end_turn");
+    h.finish().await;
+}

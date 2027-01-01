@@ -1206,6 +1206,21 @@ mod tests {
                 assert_eq!(compaction_rows(&rows, detail), ["✓ Context compacted"]);
             }
         }
+        let mut fallback = row(RowKind::Compaction, "");
+        fallback.compaction = Some(CompactionView {
+            detail: None,
+            state: CompactionState::completed("fallback"),
+            text: "Earlier summary".into(),
+            missing_sections: Vec::new(),
+            insufficient: Vec::new(),
+        });
+        let rows = shared(&[fallback]);
+        let label = "✓ Context compacted without a new model summary";
+        assert_eq!(compaction_rows(&rows, Detail::Collapsed), [label]);
+        assert_eq!(
+            compaction_rows(&rows, Detail::Expanded),
+            [label, "│ Earlier summary"]
+        );
         for text in [
             "Keep <dim-summary> literal.",
             "End of recorded background. The live conversation governs.",

@@ -23,6 +23,7 @@ pub(crate) struct Declarations {
     pub(crate) subagents: bool,
     pub(crate) elicitation: bool,
     pub(crate) history: bool,
+    pub(crate) static_history: bool,
     pub(crate) suggestions: bool,
 }
 impl Declarations {
@@ -50,6 +51,7 @@ impl Declarations {
                     .and_then(Value::as_object)
                     .and_then(|capability| capability.get("version"))
                     == Some(&json!(1)),
+            static_history: version("sessionHistory") == Some(&json!(1)),
             history: version("sessionHistory") == Some(&json!(2)),
             suggestions: version(crate::protocol::PROMPT_SUGGESTIONS) == Some(&json!(1)),
         }
@@ -92,6 +94,7 @@ impl Declarations {
             subagents: false,
             elicitation: feature(crate::protocol::ELICITATION_NAME, "elicitation", false),
             history: false,
+            static_history: feature(crate::protocol::SESSION_HISTORY, "sessionHistory", false),
             suggestions: feature(
                 crate::protocol::PROMPT_SUGGESTIONS_V2,
                 crate::protocol::PROMPT_SUGGESTIONS,
@@ -488,6 +491,9 @@ pub(crate) fn capabilities_v2(
             json!({"version":1,"query":true}),
         ));
     }
+    if declarations.static_history {
+        entries.push((crate::protocol::SESSION_HISTORY, json!({"version":1})));
+    }
     if declarations.suggestions {
         entries.push((crate::protocol::PROMPT_SUGGESTIONS_V2, json!({"version":1})));
     }
@@ -513,6 +519,9 @@ pub(crate) fn capabilities(
     }
     if declarations.suggestions {
         value[crate::protocol::PROMPT_SUGGESTIONS] = json!({"version":1});
+    }
+    if declarations.static_history {
+        value["sessionHistory"] = json!({"version":1});
     }
     if declarations.history {
         value["sessionHistory"] = json!({"version":2});

@@ -1011,6 +1011,7 @@ impl ToolHost {
 
 #[derive(Clone)]
 pub struct CompactionInput {
+    pub handover: Option<(Arc<ModelRequest>, usize)>,
     pub replacement_limit: f64,
     pub history: Vec<HistoryEntry>,
     pub checkpoint: Option<CompactionCheckpoint>,
@@ -1150,7 +1151,7 @@ pub enum StrategyOutcome {
         diagnostics: StrategyDiagnostics,
     },
     Failed {
-        error: String,
+        error: HostError,
         diagnostics: StrategyDiagnostics,
     },
 }

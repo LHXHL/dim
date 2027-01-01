@@ -913,6 +913,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "follow or change the shown line's goal" => "表示中のラインのゴールを追従または変更",
         "◎ goal active" => "◎ ゴール実行中",
         "◎ goal paused" => "◎ ゴール一時停止",
+        "Context compacted without a new model summary" => {
+            "モデルによる新しい要約なしでコンテキストを圧縮しました"
+        }
         "missing sections: {parts}" => "不足している項目：{parts}",
         "insufficient space: {parts}" => "空き不足：{parts}",
         "system prompt" => "システムプロンプト",

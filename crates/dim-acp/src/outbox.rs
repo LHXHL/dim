@@ -10,6 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const REPLAY_RESERVE: usize = 4 * 1024 * 1024;
+const HISTORY_LIMIT: usize = 4 * 1024 * 1024;
 const SHARED_REPLAY_LIMIT: usize = super::FRAME_LIMIT - REPLAY_RESERVE;
 
 #[derive(Clone)]
@@ -38,10 +39,17 @@ impl ClientRequest {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Budget {
+    #[default]
+    Shared,
+    History,
+}
+
 #[derive(Default)]
 struct Pending {
-    bytes: usize,
-    frames: HashMap<String, VecDeque<usize>>,
+    bytes: [usize; 2],
+    frames: HashMap<String, VecDeque<(Budget, usize)>>,
 }
 struct PendingReply {
     responder: Option<Responder>,
@@ -67,6 +75,7 @@ struct Inflight {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Outbox {
+    budget: Budget,
     pending: Arc<Mutex<Pending>>,
     inflight: Arc<Mutex<Inflight>>,
     failed: CancellationToken,
@@ -94,28 +103,37 @@ fn key(value: &Value) -> String {
     }
 }
 impl Outbox {
+    pub(crate) fn history(&self) -> Self {
+        Self {
+            budget: Budget::History,
+            ..self.clone()
+        }
+    }
     fn reserve(&self, value: &Value) -> Result<(), Error> {
         let frame_size = serde_json::to_vec(value)
             .map_err(|_| Error::internal_error())?
             .len()
             + 1;
-        let size = frame_size.min(SHARED_REPLAY_LIMIT);
+        let size = match self.budget {
+            Budget::Shared => frame_size.min(SHARED_REPLAY_LIMIT),
+            Budget::History => frame_size,
+        };
         let mut pending = self.pending.lock().unwrap();
         if self.failed.is_cancelled()
             || frame_size > super::FRAME_LIMIT
-            || pending.bytes + size > super::FRAME_LIMIT
+            || pending.bytes[self.budget as usize] + size > super::FRAME_LIMIT
         {
             let error = overflow();
             self.fail(&error);
             self.failed.cancel();
             return Err(error);
         }
-        pending.bytes += size;
+        pending.bytes[self.budget as usize] += size;
         pending
             .frames
             .entry(key(value))
             .or_default()
-            .push_back(size);
+            .push_back((self.budget, size));
         Ok(())
     }
     pub(crate) fn fail(&self, error: &Error) {
@@ -149,11 +167,11 @@ impl Outbox {
         self.fits(size, false)
     }
     pub(crate) fn fits(&self, size: usize, child: bool) -> bool {
-        let pending = self.pending.lock().unwrap().bytes;
-        let limit = if child {
-            1024 * 1024
-        } else {
-            SHARED_REPLAY_LIMIT
+        let pending = self.pending.lock().unwrap().bytes[self.budget as usize];
+        let limit = match self.budget {
+            _ if child => 1024 * 1024,
+            Budget::Shared => SHARED_REPLAY_LIMIT,
+            Budget::History => HISTORY_LIMIT,
         };
         pending == 0 || pending + size <= limit
     }
@@ -178,12 +196,12 @@ impl Outbox {
         let key = key(&value);
         let mut pending = self.pending.lock().unwrap();
         if let Some(queue) = pending.frames.get_mut(&key)
-            && let Some(size) = queue.pop_front()
+            && let Some((budget, size)) = queue.pop_front()
         {
             if queue.is_empty() {
                 pending.frames.remove(&key);
             }
-            pending.bytes -= size;
+            pending.bytes[budget as usize] -= size;
             self.flushed.notify_waiters();
         }
     }
@@ -264,6 +282,30 @@ impl Outbox {
         for (_, responder) in responders {
             let _ = send_closing(&responder, self);
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Stream(Arc<Mutex<PendingReply>>, Option<u64>);
+
+impl Stream {
+    pub(crate) fn respond_with_error(&self, outbox: &Outbox, error: Error) -> Result<(), Error> {
+        if let Some(id) = self.1 {
+            send(&self.0, id, Some(Err(error)), outbox)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.lock().unwrap().responder.is_some()
+    }
+
+    pub(crate) fn publish(&self, send: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+        let pending = self.0.lock().unwrap();
+        if pending.responder.is_none() {
+            return Err(Error::request_cancelled());
+        }
+        send()
     }
 }
 
@@ -364,6 +406,9 @@ impl Reply {
         send(&self.responder, id, None, &self.outbox)
     }
 
+    pub(crate) fn stream(&self) -> Stream {
+        Stream(self.responder.clone(), self.id)
+    }
     pub(crate) fn cancellation(&self) -> RequestCancellation {
         self.cancellation.clone()
     }

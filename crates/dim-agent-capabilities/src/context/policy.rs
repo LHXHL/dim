@@ -1,3 +1,4 @@
+mod fallback;
 mod running;
 
 use crate::{
@@ -101,6 +102,7 @@ pub(crate) struct ContextPolicy {
 }
 
 pub(crate) struct CompactionStep {
+    pub handover_request: Option<Arc<ModelRequest>>,
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
     pub command: Option<u64>,
@@ -298,7 +300,7 @@ enum StepOutcome {
     Failed {
         retain_from: Option<String>,
         estimated_output_tokens: Option<f64>,
-        error: String,
+        error: HostError,
         diagnostics: Option<StrategyDiagnostics>,
     },
     Cancelled {
@@ -341,24 +343,40 @@ impl Pass<'_> {
             return Err("Compaction cut lies inside the retained tail.");
         }
         let kept = self.offset + cut.entry;
+        Ok(self.rule.compose(
+            kept,
+            retain_from,
+            strategy_messages,
+            input_budget(self.rule.model),
+        ))
+    }
+}
+
+impl Retention<'_> {
+    fn compose(
+        &self,
+        kept: usize,
+        retain_from: String,
+        strategy_messages: Vec<Message>,
+        limit: f64,
+    ) -> Composed {
         let strategy = strategy_messages.len();
         let Retained {
             messages: replacement,
             ids,
             digest,
             fits,
-        } = self.rule.retained(kept, strategy_messages, 0.);
+        } = self.retained(kept, strategy_messages, limit);
         let parts = ReplacementParts {
             strategy: strategy as u64,
             digest: (replacement.len() - strategy - ids.len() - 1) as u64,
         };
-        let baseline = self.rule.view.history[kept - 1].baseline.clone();
+        let baseline = self.view.history[kept - 1].baseline.clone();
         let tokens = self
-            .rule
             .view
-            .compacted(self.rule.model, kept, &replacement, &ids, &baseline)
+            .compacted(self.model, kept, &replacement, &ids, &baseline)
             .1;
-        Ok(Composed {
+        Composed {
             latest_fits: fits,
             retain_from,
             replacement,
@@ -368,7 +386,7 @@ impl Pass<'_> {
             baseline,
             kept,
             tokens,
-        })
+        }
     }
 }
 
@@ -1037,6 +1055,7 @@ impl ContextPolicy {
                 });
             }
             let step = CompactionStep {
+                handover_request: Some(view.prepared.clone()),
                 turn_id: Some(source.turn_id.clone()),
                 request_id: Some(source.request_id.clone()),
                 command: None,
@@ -1208,6 +1227,10 @@ impl ContextPolicy {
             history,
             checkpoint,
             request: view.prepared.clone(),
+            handover: step.handover_request.as_ref().map(|request| {
+                let appended = view.request.messages.len() - view.prefix_len;
+                (request.clone(), request.messages.len() - appended)
+            }),
             model: model.clone(),
             retain_limit,
             cuts,
@@ -1221,24 +1244,23 @@ impl ContextPolicy {
             summary_prompt: Arc::clone(&summary_prompt),
             replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
         };
-        let first_input = input(
-            view.history.clone(),
-            view.checkpoint.clone().map(|mut checkpoint| {
-                if let Some((ids, _, offset)) = view
-                    .reused_compaction
-                    .as_ref()
-                    .or_else(|| view.context.compaction())
-                    .and_then(saved_pins)
-                    && checkpoint.replacement.len() == offset + ids.len() + 1
-                {
-                    checkpoint.replacement = checkpoint.replacement[..offset + ids.len()].into();
-                }
-                checkpoint
-            }),
-            limit_from.clone(),
-            cuts.clone(),
-            None,
-        );
+        let first_input = |prior| {
+            input(
+                view.history.clone(),
+                view.checkpoint.clone().map(|mut checkpoint| {
+                    if let Some((ids, _, offset)) = view.compaction().and_then(saved_pins)
+                        && checkpoint.replacement.len() == offset + ids.len() + 1
+                    {
+                        checkpoint.replacement =
+                            checkpoint.replacement[..offset + ids.len()].into();
+                    }
+                    checkpoint
+                }),
+                limit_from.clone(),
+                cuts.clone(),
+                prior,
+            )
+        };
         let record = |retain_from: Option<String>,
                       retain_limit: Option<String>,
                       output: Option<f64>,
@@ -1263,39 +1285,60 @@ impl ContextPolicy {
                 strategy: diagnostics.record,
             })
         };
-        let completed =
-            |composed: Composed, diagnostics: StrategyDiagnostics, retain_limit: Option<String>| {
-                let mark = insufficient_space(
-                    resident_parts(
-                        view,
-                        model.as_ref(),
-                        &composed.baseline,
-                        &composed.replacement,
-                        Some(composed.parts),
+        let completed = |composed: Composed,
+                         diagnostics: StrategyDiagnostics,
+                         retain_limit: Option<String>,
+                         strategy: &str| {
+            if rule.recovery && composed.tokens > rule.recovery_ceiling() {
+                return ContextCompactionResult::Failed {
+                    error: format!(
+                        "Context recovery requires a smaller request within the input budget. \
+                         Compacted input: {} tokens. Input budget: {} tokens.",
+                        composed.tokens,
+                        input_budget(model.as_ref()),
                     ),
-                    composed.tokens,
-                    BOUND_SHARE * budget,
-                );
-                ContextCompactionResult::Completed {
-                    retain_from: composed.retain_from.clone(),
-                    replacement: composed.replacement,
-                    strategy: name.clone(),
-                    diagnostics: record(
+                    diagnostics: Some(record(
                         Some(composed.retain_from),
                         retain_limit,
                         Some(composed.tokens),
-                        composed.kept,
+                        0,
                         diagnostics,
-                        mark,
-                    ),
-                    context_baseline: composed.baseline.to_vec(),
-                    replacement_parts: Some(composed.parts),
-                    pinned_inputs: composed.ids,
-                    digest_entries: composed.digest,
-                }
-            };
+                        None,
+                    )),
+                };
+            }
+            let mark = insufficient_space(
+                resident_parts(
+                    view,
+                    model.as_ref(),
+                    &composed.baseline,
+                    &composed.replacement,
+                    Some(composed.parts),
+                ),
+                composed.tokens,
+                BOUND_SHARE * budget,
+            );
+            ContextCompactionResult::Completed {
+                retain_from: composed.retain_from.clone(),
+                replacement: composed.replacement,
+                strategy: strategy.into(),
+                diagnostics: record(
+                    Some(composed.retain_from),
+                    retain_limit,
+                    Some(composed.tokens),
+                    composed.kept,
+                    diagnostics,
+                    mark,
+                ),
+                context_baseline: composed.baseline.to_vec(),
+                replacement_parts: Some(composed.parts),
+                pinned_inputs: composed.ids,
+                digest_entries: composed.digest,
+            }
+        };
+        let initial = first_input(None);
         if step.trigger == CompactionTrigger::Threshold
-            && first_input.cut().is_some_and(|cut| {
+            && initial.cut().is_some_and(|cut| {
                 rule.planned(cut.entry, replacement_size) >= model.count_tokens(&view.prepared)
             })
         {
@@ -1319,119 +1362,187 @@ impl ContextPolicy {
             };
             return self.commit(step, view, model, start, outcome).await;
         }
-        let first = self
-            .pass(
-                &Pass {
-                    rule: &rule,
-                    history: &view.history,
-                    offset: 0,
-                    cuts: &cuts,
-                },
-                first_input,
-                &cancel,
-                cancelled,
-            )
-            .await;
-        let outcome = match first {
+        if rule.recovery
+            && let Some(error) = rule.fixed_overflow()
+        {
+            return self
+                .commit(
+                    step,
+                    view,
+                    model,
+                    start,
+                    ContextCompactionResult::Failed {
+                        error,
+                        diagnostics: None,
+                    },
+                )
+                .await;
+        }
+        let allow_fallback = rule.recovery
+            && !matches!(
+                view.compaction().map(|data| &data.outcome),
+                Some(ContextCompactionResult::Completed { diagnostics, .. })
+                    if diagnostics.strategy.details.contains_key("tokenEstimateUnavailable")
+            );
+        let pass = Pass {
+            rule: &rule,
+            history: &view.history,
+            offset: 0,
+            cuts: &cuts,
+        };
+        let mut first = self.pass(&pass, initial, &cancel, cancelled).await;
+        if let StepOutcome::Failed {
+            estimated_output_tokens: Some(tokens),
+            diagnostics: Some(rejected),
+            ..
+        } = &mut first
+            && *tokens >= model.count_tokens(&view.prepared)
+            && super::summary_strategy::discard_handover(rejected)
+        {
+            let mut retry = self
+                .pass(
+                    &pass,
+                    first_input(Some(rejected.clone())),
+                    &cancel,
+                    cancelled,
+                )
+                .await;
+            match &mut retry {
+                StepOutcome::Completed { diagnostics, .. }
+                | StepOutcome::Skipped { diagnostics, .. }
+                | StepOutcome::Failed {
+                    diagnostics: Some(diagnostics),
+                    ..
+                } => {
+                    *diagnostics = rejected.sum(diagnostics);
+                }
+                StepOutcome::Failed { diagnostics, .. } => *diagnostics = Some(rejected.clone()),
+                StepOutcome::Cancelled { .. } => {}
+            }
+            first = retry;
+        }
+        let (result, limit) = match first {
             StepOutcome::Completed {
                 composed,
                 diagnostics,
-            } => {
-                let redo = (composed.tokens > BOUND_SHARE * budget)
-                    .then(|| replanned(&rule, &composed))
-                    .flatten();
-                match redo {
-                    None => completed(composed, diagnostics, limit_from),
-                    Some(redo) => {
-                        let redo_limit =
-                            redo.limit.map(|index| redo.cuts[index].retain_from.clone());
-                        let second = self
-                            .pass(
-                                &Pass {
-                                    rule: &rule,
-                                    history: &redo.history,
-                                    offset: composed.kept,
-                                    cuts: &redo.cuts,
-                                },
-                                input(
-                                    redo.history.clone(),
-                                    Some(CompactionCheckpoint {
-                                        retain_from: composed.retain_from.clone(),
-                                        replacement: composed.replacement
-                                            [..composed.replacement.len() - 1]
-                                            .into(),
-                                        context_baseline: composed.baseline.clone(),
-                                        replacement_parts: Some(composed.parts),
-                                    }),
-                                    redo_limit.clone(),
-                                    redo.cuts.clone(),
-                                    Some(diagnostics.clone()),
-                                ),
-                                &cancel,
-                                cancelled,
-                            )
-                            .await;
-                        match second {
-                            StepOutcome::Completed {
-                                composed,
-                                diagnostics: second,
-                            } => completed(composed, diagnostics.sum(&second), redo_limit),
-                            StepOutcome::Skipped { .. } => {
-                                completed(composed, diagnostics, limit_from)
-                            }
-                            StepOutcome::Failed {
-                                retain_from,
-                                estimated_output_tokens,
-                                error,
-                                diagnostics: second,
-                            } => {
-                                let diagnostics = second
-                                    .map_or(diagnostics.clone(), |second| diagnostics.sum(&second));
-                                ContextCompactionResult::Failed {
-                                    error,
-                                    diagnostics: Some(record(
-                                        retain_from,
-                                        redo_limit,
-                                        estimated_output_tokens,
-                                        0,
-                                        diagnostics,
-                                        None,
-                                    )),
-                                }
-                            }
-                            StepOutcome::Cancelled { reason } => {
-                                ContextCompactionResult::Cancelled { reason }
-                            }
+            } if composed.tokens > BOUND_SHARE * budget
+                && let Some(redo) = replanned(&rule, &composed) =>
+            {
+                let redo_limit = redo.limit.map(|index| redo.cuts[index].retain_from.clone());
+                let mut second = self
+                    .pass(
+                        &Pass {
+                            rule: &rule,
+                            history: &redo.history,
+                            offset: composed.kept,
+                            cuts: &redo.cuts,
+                        },
+                        input(
+                            redo.history.clone(),
+                            Some(CompactionCheckpoint {
+                                retain_from: composed.retain_from.clone(),
+                                replacement: composed.replacement[..composed.replacement.len() - 1]
+                                    .into(),
+                                context_baseline: composed.baseline.clone(),
+                                replacement_parts: Some(composed.parts),
+                            }),
+                            redo_limit.clone(),
+                            redo.cuts.clone(),
+                            Some(diagnostics.clone()),
+                        ),
+                        &cancel,
+                        cancelled,
+                    )
+                    .await;
+                let keep_first = matches!(second, StepOutcome::Skipped { .. })
+                    || (allow_fallback
+                        && !cancel.is_cancelled()
+                        && composed.tokens <= input_budget(model.as_ref())
+                        && second.needs_fallback(model.as_ref()));
+                if keep_first {
+                    let diagnostics = match second {
+                        StepOutcome::Completed {
+                            diagnostics: next, ..
                         }
+                        | StepOutcome::Failed {
+                            diagnostics: Some(next),
+                            ..
+                        } => next.sum(&diagnostics),
+                        _ => diagnostics,
+                    };
+                    (
+                        StepOutcome::Completed {
+                            composed,
+                            diagnostics,
+                        },
+                        limit_from,
+                    )
+                } else {
+                    match &mut second {
+                        StepOutcome::Completed {
+                            diagnostics: next, ..
+                        } => {
+                            *next = diagnostics.sum(next);
+                        }
+                        StepOutcome::Failed {
+                            diagnostics: next, ..
+                        } => {
+                            *next = Some(match next {
+                                Some(next) => diagnostics.sum(next),
+                                None => diagnostics,
+                            });
+                        }
+                        StepOutcome::Cancelled { .. } | StepOutcome::Skipped { .. } => {}
                     }
+                    (second, redo_limit)
                 }
             }
-            StepOutcome::Skipped {
-                reason,
-                diagnostics,
-            } => ContextCompactionResult::Skipped {
-                reason,
-                diagnostics: record(None, limit_from.clone(), None, 0, diagnostics, None),
-            },
-            StepOutcome::Failed {
-                retain_from,
-                estimated_output_tokens,
-                error,
-                diagnostics,
-            } => ContextCompactionResult::Failed {
-                error,
-                diagnostics: diagnostics.map(|diagnostics| {
-                    record(
-                        retain_from,
-                        limit_from.clone(),
-                        estimated_output_tokens,
-                        0,
-                        diagnostics,
-                        None,
-                    )
-                }),
-            },
-            StepOutcome::Cancelled { reason } => ContextCompactionResult::Cancelled { reason },
+            other => (other, limit_from),
+        };
+        let outcome = if cancel.is_cancelled() && matches!(result, StepOutcome::Failed { .. }) {
+            ContextCompactionResult::Cancelled {
+                reason: cancelled(),
+            }
+        } else if allow_fallback
+            && !cancel.is_cancelled()
+            && result.needs_fallback(model.as_ref())
+            && let Some(composed) = rule.fallback(&cuts)
+        {
+            let diagnostics = result.fallback_diagnostics();
+            completed(composed, diagnostics, None, "fallback")
+        } else {
+            match result {
+                StepOutcome::Completed {
+                    composed,
+                    diagnostics,
+                } => completed(composed, diagnostics, limit, &name),
+                StepOutcome::Skipped {
+                    reason,
+                    diagnostics,
+                } => ContextCompactionResult::Skipped {
+                    reason,
+                    diagnostics: record(None, limit, None, 0, diagnostics, None),
+                },
+                StepOutcome::Failed {
+                    retain_from,
+                    estimated_output_tokens,
+                    error,
+                    diagnostics,
+                } => ContextCompactionResult::Failed {
+                    error: error.to_string(),
+                    diagnostics: diagnostics.map(|diagnostics| {
+                        record(
+                            retain_from,
+                            limit,
+                            estimated_output_tokens,
+                            0,
+                            diagnostics,
+                            None,
+                        )
+                    }),
+                },
+                StepOutcome::Cancelled { reason } => ContextCompactionResult::Cancelled { reason },
+            }
         };
         self.commit(step, view, model, start, outcome).await
     }
@@ -1556,12 +1667,14 @@ impl ContextPolicy {
                             &composed.replacement,
                             Some(composed.parts),
                         );
+                        let error =
+                            resident_overflow(parts, pass.rule.model).unwrap_or_else(|| {
+                                "Compacted context too large: the latest request cannot fit.".into()
+                            });
                         StepOutcome::Failed {
                             retain_from: Some(retain_from),
                             estimated_output_tokens: Some(composed.tokens),
-                            error: resident_overflow(parts, pass.rule.model).unwrap_or_else(|| {
-                                "Compacted context too large: the latest request cannot fit.".into()
-                            }),
+                            error: HostError::failed(error),
                             diagnostics: Some(diagnostics),
                         }
                     }
@@ -1572,14 +1685,14 @@ impl ContextPolicy {
                     Err(error) => StepOutcome::Failed {
                         retain_from: Some(retain_from),
                         estimated_output_tokens: Some(composed.tokens),
-                        error: error.into(),
+                        error: HostError::failed(error),
                         diagnostics: Some(diagnostics),
                     },
                 },
                 Err(error) => StepOutcome::Failed {
                     retain_from: Some(retain_from),
                     estimated_output_tokens: None,
-                    error: error.into(),
+                    error: HostError::classified(HostErrorKind::InvalidRequest, error),
                     diagnostics: Some(diagnostics),
                 },
             },
@@ -1596,13 +1709,13 @@ impl ContextPolicy {
                 error,
                 diagnostics: Some(diagnostics),
             },
-            Err(_) if cancel.is_cancelled() => StepOutcome::Cancelled {
+            Err(HostError::Cancelled(_)) => StepOutcome::Cancelled {
                 reason: cancelled(),
             },
             Err(error) => StepOutcome::Failed {
                 retain_from: None,
                 estimated_output_tokens: None,
-                error: error.to_string(),
+                error,
                 diagnostics: None,
             },
         }
@@ -1638,6 +1751,12 @@ impl ContextPolicy {
 }
 
 impl View {
+    fn compaction(&self) -> Option<&ContextCompactionData> {
+        self.reused_compaction
+            .as_ref()
+            .or_else(|| self.context.compaction())
+    }
+
     fn compacted(
         &self,
         model: &dyn ContextModel,
@@ -1832,9 +1951,7 @@ pub(crate) fn saved_pins(data: &ContextCompactionData) -> Option<(&[String], &[M
 }
 
 fn prior_pins(view: &View) -> impl Iterator<Item = (&str, &Message)> {
-    view.reused_compaction
-        .as_ref()
-        .or_else(|| view.context.compaction())
+    view.compaction()
         .and_then(saved_pins)
         .into_iter()
         .flat_map(|(ids, messages, _)| ids.iter().map(String::as_str).zip(messages))
@@ -2029,9 +2146,7 @@ impl<'a> Retention<'a> {
         };
         let same_turn = step.turn_id.is_some()
             && view
-                .reused_compaction
-                .as_ref()
-                .or_else(|| view.context.compaction())
+                .compaction()
                 .is_some_and(|data| data.turn_id == step.turn_id);
         let mut pins = Vec::new();
         for (id, message) in prior_pins(view) {
@@ -2152,7 +2267,7 @@ impl<'a> Retention<'a> {
         build(low)
     }
 
-    fn retained(&self, kept: usize, mut messages: Vec<Message>, reserved: f64) -> Retained {
+    fn retained(&self, kept: usize, mut messages: Vec<Message>, limit: f64) -> Retained {
         messages.push(Message::text(Role::User, HANDOFF));
         let mut ids = Vec::new();
         let frame = self
@@ -2171,7 +2286,7 @@ impl<'a> Retention<'a> {
             RETAINED_SHARE
         };
         let cap = (share * self.budget).min(32_000.);
-        let available = input_budget(self.model) - frame - reserved;
+        let available = limit - frame;
         let source_cost = |pin: &Pin| pin.source.as_ref().map_or(0., |source| self.cost(source));
         let latest = self
             .pins
@@ -2201,9 +2316,7 @@ impl<'a> Retention<'a> {
         let mut requests_fit = true;
         for pin in pins.iter().rev() {
             let reply = pin.message.role == Role::Assistant;
-            if reply {
-                reply_floor = 0.;
-            } else if !requests_fit {
+            if !reply && !requests_fit {
                 continue;
             }
             let source = source_cost(pin);
@@ -2211,12 +2324,24 @@ impl<'a> Retention<'a> {
                 && ids.is_empty()
                 && let Some(user) = latest
             {
-                remaining - self.cost(&user.message) - source_cost(user)
-            } else if latest.is_none_or(|user| user.id != pin.id) && remaining >= reply_floor {
+                let space = remaining - self.cost(&user.message) - source_cost(user);
+                if self.recovery && remaining >= minimum + reply_floor {
+                    space.max(reply_floor)
+                } else {
+                    space
+                }
+            } else if !reply
+                && remaining >= reply_floor
+                && (latest.is_none_or(|user| user.id != pin.id)
+                    || (self.recovery && remaining >= minimum + reply_floor))
+            {
                 remaining - source - reply_floor
             } else {
                 remaining - source
             };
+            if reply {
+                reply_floor = 0.;
+            }
             let message = self.excerpt(pin, share);
             let cost = self.cost(&message);
             if cost > share {
@@ -2251,11 +2376,7 @@ impl<'a> Retention<'a> {
     }
 
     fn digest(&self, kept: usize, space: f64) -> (Option<DigestEntries>, Option<Message>) {
-        let previous = self
-            .view
-            .reused_compaction
-            .as_ref()
-            .or_else(|| self.view.context.compaction());
+        let previous = self.view.compaction();
         let prior = match previous.map(|data| &data.outcome) {
             Some(ContextCompactionResult::Completed { digest_entries, .. }) => {
                 digest_entries.as_ref()
@@ -2352,7 +2473,11 @@ impl<'a> Retention<'a> {
     }
 
     fn planned(&self, kept: usize, replacement_size: f64) -> f64 {
-        let retained = self.retained(kept, Vec::new(), replacement_size);
+        let retained = self.retained(
+            kept,
+            Vec::new(),
+            input_budget(self.model) - replacement_size,
+        );
         self.view
             .compacted(
                 self.model,
@@ -2492,7 +2617,7 @@ fn resident_parts(
         ),
         (
             InsufficientSpacePartName::PinnedInputs,
-            count(replacement[after_digest..replacement.len() - 1].to_vec()) - base,
+            count(replacement[after_digest..replacement.len().saturating_sub(1)].to_vec()) - base,
         ),
     ]
 }
@@ -2524,15 +2649,18 @@ fn resident_overflow(
     model: &dyn ContextModel,
 ) -> Option<String> {
     let resident = parts.iter().map(|(_, tokens)| tokens).sum();
-    let mark = insufficient_space(parts, resident, input_budget(model))?;
-    Some(format!(
+    insufficient_space(parts, resident, input_budget(model)).map(overflow_message)
+}
+
+fn overflow_message(mark: InsufficientSpace) -> String {
+    format!(
         "Context recovery could not fit the request; too large: {}",
         mark.parts
             .iter()
             .map(|part| format!("{} {:.0} tokens", part.part.name(), part.tokens))
             .collect::<Vec<_>>()
             .join(", ")
-    ))
+    )
 }
 
 fn recovery_overflow(
@@ -2561,6 +2689,33 @@ fn recovery_overflow(
         _ => "Context recovery could not fit the request.".into(),
     };
     recovery_failure(&message, request, model)
+}
+
+pub(super) fn terminal_summary_error(error: &HostError) -> bool {
+    let HostError::Failed { kind, model, .. } = error else {
+        return true;
+    };
+    match model.as_deref().map(|failure| failure.kind) {
+        Some(ModelFailureKind::Unknown) | None => matches!(
+            kind,
+            HostErrorKind::Transport
+                | HostErrorKind::OwnerClosed
+                | HostErrorKind::NoAvailableModel
+                | HostErrorKind::Http {
+                    status: Some(401..=404 | 408 | 429 | 500..=599),
+                    ..
+                }
+        ),
+        Some(kind) => matches!(
+            kind,
+            ModelFailureKind::Network
+                | ModelFailureKind::RateLimited
+                | ModelFailureKind::ServerError
+                | ModelFailureKind::AuthRejected
+                | ModelFailureKind::QuotaExhausted
+                | ModelFailureKind::NotFound
+        ),
+    }
 }
 
 fn recovery_failure(message: &str, request: &ModelRequest, model: &dyn ContextModel) -> HostError {

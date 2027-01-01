@@ -728,11 +728,19 @@ impl PreparedStep {
     }
     fn input(&self, checkpoint: Option<CompactionCheckpoint>) -> CompactionInput {
         let retain_from = format!("m{}", self.retain_from);
+        let mut request = self.request.clone();
+        if let Some(checkpoint) = &checkpoint {
+            Arc::make_mut(&mut request)
+                .messages
+                .splice(..0, checkpoint.replacement.iter().cloned().map(Arc::new));
+        }
+        let estimated_input_tokens = self.model.count_tokens(&request);
         CompactionInput {
-            replacement_limit: self.model.count_tokens(&self.request),
+            handover: Some((request.clone(), request.messages.len())),
+            replacement_limit: estimated_input_tokens,
             history: self.history.clone(),
             checkpoint,
-            request: self.request.clone(),
+            request,
             model: self.model.clone(),
             retain_limit: Some(retain_from.clone()),
             cuts: vec![CompactionCut {
@@ -741,7 +749,7 @@ impl PreparedStep {
                 within_limit: true,
             }],
             trigger: CompactionTrigger::Manual,
-            estimated_input_tokens: self.model.count_tokens(&self.request),
+            estimated_input_tokens,
             baseline_source: BaselineSource::FullEstimate,
             baseline_prompt_tokens: None,
             delta_tokens: None,
@@ -811,7 +819,7 @@ impl RunStep {
     }
     fn error(&self) -> Option<String> {
         match &self.outcome {
-            Ok(StrategyOutcome::Failed { error, .. }) => Some(error.clone()),
+            Ok(StrategyOutcome::Failed { error, .. }) => Some(error.to_string()),
             Err(HostError::Failed { message, .. }) => Some(message.clone()),
             Err(HostError::Cancelled(reason)) => Some(reason.clone()),
             Ok(_) => None,
@@ -2614,7 +2622,7 @@ mod tests {
             run.steps.iter().map(RunStep::label).collect::<Vec<_>>()
         );
         let requests = driver.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), CHAIN_STEPS, "one chunk per step");
+        assert_eq!(requests.len(), CHAIN_STEPS, "one handover per step");
         for (index, request) in requests.iter().enumerate() {
             let text = request
                 .messages
@@ -2623,8 +2631,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             let previous_count = usize::from(index > 0);
-            assert_envelope(&text, "dim-summary", 0);
-            assert_envelope(&text, "earlier-summary", previous_count);
+            assert_envelope(&text, "dim-summary", previous_count);
+            assert_envelope(&text, "earlier-summary", 0);
             assert_eq!(
                 text.matches("summary-of-step-").count(),
                 previous_count,
@@ -2640,8 +2648,7 @@ mod tests {
                 "step {} does not carry {marker} exactly once:\n{text}",
                 index + 1
             );
-            let body = Markers::summary(index);
-            let earlier = format!("<earlier-summary>\n{body}\n</earlier-summary>");
+            let earlier = render(&[summary_message(&Markers::summary(index))]);
             assert_eq!(text.matches(&earlier).count(), 1, "{text}");
         }
         for (index, step) in run.steps.iter().enumerate() {

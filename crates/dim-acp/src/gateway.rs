@@ -3,6 +3,7 @@ mod fork;
 mod history_tools;
 mod prompts;
 mod resume;
+mod static_history;
 mod system_prompt;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
 use crate::{
@@ -86,6 +87,7 @@ pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
     Caught(String, String, resume::Signal, bool),
+    HistoryUpdate(static_history::Update),
     ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
@@ -856,6 +858,7 @@ struct Closing {
 pub(crate) struct Gateway {
     closing: HashMap<String, Closing>,
     resumes: HashMap<String, resume::Pending>,
+    history_reads: HashMap<String, crate::outbox::Stream>,
     rpc: Rpc,
     cx: ConnectionTo<Client>,
     protocol: ProtocolVersion,
@@ -913,9 +916,139 @@ fn history(through: u64, before: Option<u64>, complete: bool, replace: bool) -> 
     meta
 }
 
+#[derive(Clone, Copy)]
+struct ReplayReader<'a> {
+    rpc: &'a Rpc,
+    static_read: Option<(u64, &'a crate::outbox::Stream)>,
+}
+
+impl ReplayReader<'_> {
+    async fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, Error> {
+        match self.static_read {
+            Some((_, stream)) if !stream.pending() => Err(Error::request_cancelled()),
+            Some((generation, _)) => {
+                decode_native(resume::step(self.rpc.call_at(generation, method, params)).await?)
+            }
+            None => self.rpc.typed(method, params).await,
+        }
+    }
+
+    fn blocks(update: &mut acp::SessionUpdate) -> impl Iterator<Item = &mut acp::ContentBlock> {
+        use acp::SessionUpdate::*;
+        let (chunk, content) = match update {
+            UserMessageChunk(chunk) | AgentMessageChunk(chunk) | AgentThoughtChunk(chunk) => {
+                (Some(&mut chunk.content), None)
+            }
+            ToolCall(call) => (None, Some(&mut call.content)),
+            ToolCallUpdate(call) => (None, call.fields.content.as_mut()),
+            _ => (None, None),
+        };
+        chunk
+            .into_iter()
+            .chain(content.into_iter().flatten().filter_map(|item| match item {
+                acp::ToolCallContent::Content(block) => Some(&mut block.content),
+                _ => None,
+            }))
+    }
+
+    async fn attach_update(
+        &self,
+        id: &str,
+        mut update: acp::SessionUpdate,
+    ) -> Result<acp::SessionUpdate, Error> {
+        let mut remaining = None;
+        if self.static_read.is_some()
+            && Self::blocks(&mut update).any(|b| matches!(b, acp::ContentBlock::Image(_)))
+        {
+            let mut empty = update.clone();
+            for block in Self::blocks(&mut empty) {
+                if let acp::ContentBlock::Image(image) = block {
+                    Self::take_file(image);
+                }
+            }
+            let size = resume::update_size(&crate::projection::notification(id, empty))?;
+            remaining = Some(crate::FRAME_LIMIT - size);
+        }
+        for block in Self::blocks(&mut update) {
+            let acp::ContentBlock::Image(image) = block else {
+                continue;
+            };
+            let Some(file_id) = Self::take_file(image) else {
+                continue;
+            };
+            match self.read_image(id, &file_id, remaining).await {
+                Ok(Some(data)) => {
+                    if let Some(room) = &mut remaining {
+                        *room -= data.len();
+                    }
+                    image.data = data;
+                }
+                Err(error) if self.static_read.is_some() || !is_native_error(&error) => {
+                    return Err(error);
+                }
+                _ => {
+                    let omitted = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
+                    if let Some(room) = &mut remaining {
+                        *room = (*room + resume::size(block)?)
+                            .checked_sub(resume::size(&omitted)?)
+                            .ok_or_else(resume::oversized_update)?;
+                    }
+                    *block = omitted;
+                }
+            }
+        }
+        Ok(update)
+    }
+
+    async fn data(&self, id: &str, file: &str) -> Result<Option<String>, Error> {
+        self.read_image(id, file, None).await
+    }
+
+    async fn read_image(
+        &self,
+        id: &str,
+        file: &str,
+        remaining: Option<usize>,
+    ) -> Result<Option<String>, Error> {
+        match image_data(*self, id, file, remaining).await {
+            Err(error)
+                if self.static_read.is_some()
+                    && error
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d["nativeAppError"] == "session_closed") =>
+            {
+                static_history::page(*self, id, ROOT_BRANCH_ID, 0, 0, None).await?;
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn take_file(image: &mut acp::ImageContent) -> Option<String> {
+        let meta = image.meta.as_mut()?;
+        let Value::String(file) = meta.remove("fileId")? else {
+            return None;
+        };
+        if meta.is_empty() {
+            image.meta = None;
+        }
+        Some(file)
+    }
+}
+
 const UNAVAILABLE_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
 
-async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error> {
+async fn image_data(
+    files: ReplayReader<'_>,
+    id: &str,
+    file_id: &str,
+    remaining: Option<usize>,
+) -> Result<String, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Read<'a> {
@@ -931,8 +1064,8 @@ async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error>
     }
     let mut bytes = Vec::new();
     loop {
-        let chunk: Chunk = rpc
-            .typed(
+        let chunk: Chunk = files
+            .read(
                 "attachment.read",
                 encode_native(Read {
                     session_id: id,
@@ -944,11 +1077,13 @@ async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error>
         if chunk.eof {
             break;
         }
-        bytes.extend(
-            STANDARD
-                .decode(chunk.data)
-                .map_err(|_| Error::internal_error())?,
-        );
+        let decoded = STANDARD
+            .decode(chunk.data)
+            .map_err(|_| Error::internal_error())?;
+        if remaining.is_some_and(|room| (bytes.len() + decoded.len()).div_ceil(3) * 4 > room) {
+            return Err(resume::oversized_update());
+        }
+        bytes.extend(decoded);
         if bytes.len() > 16 * 1024 * 1024 {
             return Err(Error::internal_error());
         }
@@ -1169,6 +1304,7 @@ impl Gateway {
             version,
             closing: HashMap::new(),
             resumes: HashMap::new(),
+            history_reads: HashMap::new(),
             initialized: false,
             provider_routes_used: false,
             pending_provider_routes: 0,
@@ -1443,58 +1579,17 @@ impl Gateway {
     }
 
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
-        let update = self.attach_update(id, update).await?;
+        let update = ReplayReader {
+            rpc: &self.rpc,
+            static_read: None,
+        }
+        .attach_update(id, update)
+        .await?;
         self.outbox.notify(
             &self.cx,
             "session/update",
             crate::projection::notification(id, update),
         )
-    }
-
-    async fn attach_update(
-        &self,
-        id: &str,
-        update: acp::SessionUpdate,
-    ) -> Result<acp::SessionUpdate, Error> {
-        let update = match update {
-            acp::SessionUpdate::UserMessageChunk(mut chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                acp::SessionUpdate::UserMessageChunk(chunk)
-            }
-            acp::SessionUpdate::AgentMessageChunk(mut chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                acp::SessionUpdate::AgentMessageChunk(chunk)
-            }
-            acp::SessionUpdate::AgentThoughtChunk(mut chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                acp::SessionUpdate::AgentThoughtChunk(chunk)
-            }
-            acp::SessionUpdate::ToolCall(mut call) => {
-                self.attach_all(id, &mut call.content).await?;
-                acp::SessionUpdate::ToolCall(call)
-            }
-            acp::SessionUpdate::ToolCallUpdate(mut call) => {
-                if let Some(content) = &mut call.fields.content {
-                    self.attach_all(id, content).await?;
-                }
-                acp::SessionUpdate::ToolCallUpdate(call)
-            }
-            update => update,
-        };
-        Ok(update)
-    }
-
-    async fn attach_all(
-        &self,
-        id: &str,
-        content: &mut Vec<acp::ToolCallContent>,
-    ) -> Result<(), Error> {
-        for content in content {
-            if let acp::ToolCallContent::Content(block) = content {
-                self.attach(id, &mut block.content).await?;
-            }
-        }
-        Ok(())
     }
 
     async fn update_configured(&mut self, id: &str) -> Result<(), Error> {
@@ -1519,36 +1614,6 @@ impl Gateway {
             acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
         )
         .await
-    }
-
-    async fn attach(&self, id: &str, block: &mut acp::ContentBlock) -> Result<(), Error> {
-        let acp::ContentBlock::Image(image) = block else {
-            return Ok(());
-        };
-        let Some(file_id) = image
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("fileId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            return Ok(());
-        };
-        image.data = match image_data(&self.rpc, id, &file_id).await {
-            Ok(data) => data,
-            Err(error) if is_native_error(&error) => {
-                *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(meta) = &mut image.meta {
-            meta.remove("fileId");
-            if meta.is_empty() {
-                image.meta = None;
-            }
-        }
-        Ok(())
     }
 
     fn prepare(
@@ -1726,6 +1791,7 @@ impl Gateway {
                         .is_some_and(|support| support.supports_url()),
                 )
             };
+            self.declarations.static_history &= self.rpc.supports(static_history::METHOD);
             self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
             let rpc = self.rpc.clone();
@@ -1746,6 +1812,13 @@ impl Gateway {
         }
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
+        }
+        if request.method == "_lody/session/history/read" && self.declarations.static_history {
+            let args = read!(static_history::Request);
+            if args.session_id.trim().is_empty() || v2 && self.is_child_session(&args.session_id) {
+                return reply.respond_with_error(Error::invalid_params());
+            }
+            return self.read_static_history(args.session_id, reply);
         }
         let mut rpc = self.rpc.clone();
         if request.method == "session/fork"
@@ -2230,6 +2303,9 @@ impl Gateway {
                     return reply.respond_with_error(error);
                 }
                 let id = session_id.to_string();
+                if self.reading_history(&id) {
+                    return reply.respond_with_error(busy());
+                }
                 if prompt.is_some() && self.is_child_session(&id) {
                     return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
                 }
@@ -3273,6 +3349,7 @@ impl Gateway {
             Work::Caught(root, child, signal, stopped) => {
                 return self.caught(root, child, signal, stopped);
             }
+            Work::HistoryUpdate(update) => update.publish(self),
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::ImageFailed(id, key, stop) => {
                 if !stop.is_cancelled()
@@ -3504,6 +3581,7 @@ impl Gateway {
                             Ok(added) => added,
                             Err(error) => return reply.respond_with_error(error),
                         };
+                        self.interrupt_history(&created.session_id)?;
                         self.prepare(
                             created.session_id,
                             cwd,

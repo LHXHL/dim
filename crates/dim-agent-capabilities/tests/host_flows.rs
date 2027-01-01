@@ -1610,6 +1610,11 @@ impl RecoverModelConnection for RecoveryProbe {
         _: &'a ModelRequest,
         _: CancellationToken,
     ) -> Option<HostFuture<'a, ()>> {
+        if self.mode == 37 {
+            return Some(Box::pin(async {
+                Err(HostError::failed("credential read failed"))
+            }));
+        }
         if self.mode == 36 {
             self.refreshed_attempts.fetch_add(1, Ordering::SeqCst);
         }
@@ -2100,6 +2105,33 @@ async fn a_continuation_waits_no_longer_than_the_chain_budget_left() {
         (299_800..=300_000).contains(&failure.waited_ms),
         "{failure:?}"
     );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_credential_read_stops_the_conversation_before_the_first_attempt() {
+    let (agent, session, probe) = recovery_agent(37, None).await;
+    session
+        .submit("continue".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.recovered.load(Ordering::SeqCst), 0);
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::ModelOutputEnd(ModelOutputEndData {
+            outcome: ModelOutputOutcome::Failed {
+                error, failure: Some(failure), budget: None, ..
+            }, ..
+        }) if error == "credential read failed" && failure.kind == ModelFailureKind::Unknown
+            && failure.attempts == 1 && failure.waited_ms == 0
+    )));
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Failed { error }, ..
+        }) if error == "credential read failed"
+    )));
     agent.close().await.unwrap();
 }
 
@@ -4447,7 +4479,16 @@ type SessionFileFuture<'a, T> =
     Pin<Box<dyn Future<Output = std::result::Result<T, SessionFileError>> + Send + 'a>>;
 
 #[derive(Default)]
-pub(super) struct StoredImages(Mutex<HashMap<(String, String), Vec<u8>>>);
+pub(super) struct StoredImages(
+    Mutex<HashMap<(String, String), Vec<u8>>>,
+    std::sync::atomic::AtomicBool,
+);
+
+impl StoredImages {
+    pub(super) fn fail_reads(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl SessionFilesService for StoredImages {
     fn put(
@@ -4473,6 +4514,14 @@ impl SessionFilesService for StoredImages {
         offset: u64,
         _: CancellationToken,
     ) -> SessionFileFuture<'_, Vec<u8>> {
+        if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            return Box::pin(async {
+                Err(SessionFileError {
+                    code: SessionFileErrorCode::Storage,
+                    message: "image store offline".into(),
+                })
+            });
+        }
         let files = self.0.lock().unwrap();
         let result = files
             .get(&(session_id, file_id))

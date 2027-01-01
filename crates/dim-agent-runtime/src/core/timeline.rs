@@ -126,19 +126,28 @@ pub(crate) enum AppendedBatch {
     Existing(Vec<u64>),
 }
 #[derive(Default)]
+enum WriteState {
+    #[default]
+    Open,
+    Frozen,
+    Closing,
+}
+#[derive(Default)]
 struct Data {
     hot: VecDeque<StoredEvent>,
     allocated: u64,
     published: u64,
     last_input_sequence: u64,
-    closing: bool,
+    writes: WriteState,
     closed: bool,
     failure: Option<AgentError>,
     reader_active: bool,
 }
 impl Data {
     fn accepts_appends(&self) -> bool {
-        !self.closing && self.failure.is_none() && self.allocated == self.published
+        matches!(self.writes, WriteState::Open)
+            && self.failure.is_none()
+            && self.allocated == self.published
     }
 
     fn pending_turn_interrupt(&self) -> Option<&str> {
@@ -578,7 +587,7 @@ impl Timeline {
             if let Some(error) = &data.failure {
                 return Err(error.clone());
             }
-            if data.closing {
+            if !matches!(data.writes, WriteState::Open) {
                 return Err(AgentError::Closed(self.0.key.branch_id.clone()));
             }
             data.allocated + 1
@@ -677,7 +686,7 @@ impl Timeline {
             if let Some(error) = &data.failure {
                 return Err(error.clone());
             }
-            if data.closing {
+            if !matches!(data.writes, WriteState::Open) {
                 return Err(AgentError::Closed(self.0.key.branch_id.clone()));
             }
             data.allocated = last_sequence;
@@ -728,7 +737,8 @@ impl Timeline {
             return;
         }
         data.published = sequence;
-        data.closed = data.closing && data.published == data.allocated;
+        data.closed =
+            matches!(data.writes, WriteState::Closing) && data.published == data.allocated;
         if data.closed && !data.reader_active {
             data.hot.clear();
         }
@@ -1093,14 +1103,18 @@ impl Timeline {
     }
     pub(crate) fn thaw(&self) {
         let _commit = self.0.commit.lock().unwrap();
-        self.0.data.lock().unwrap().closing = false;
+        let mut data = self.0.data.lock().unwrap();
+        if matches!(data.writes, WriteState::Frozen) {
+            data.writes = WriteState::Open;
+            self.0.changed.send_modify(|_| {});
+        }
     }
     pub(crate) fn close(&self) -> BoxFuture<'static, Result<()>> {
         let mut changed = self.watch();
         {
             let _commit = self.0.commit.lock().unwrap();
             let mut data = self.0.data.lock().unwrap();
-            data.closing = true;
+            data.writes = WriteState::Closing;
             data.closed = data.failure.is_some() || data.published == data.allocated;
             if data.closed && !data.reader_active {
                 data.hot.clear();
@@ -1332,7 +1346,30 @@ impl TailLock<'_> {
         self.sequence
     }
     pub(crate) fn freeze(self) {
-        self.timeline.0.data.lock().unwrap().closing = true;
+        self.timeline.0.data.lock().unwrap().writes = WriteState::Frozen;
+    }
+}
+
+pub async fn append_while_active(
+    timeline: &Timeline,
+    branch: &crate::BranchLifecycle,
+    mut drafts: Vec<EventDraft>,
+) -> Result<Arc<AgentEvent>> {
+    inherit_parent(&mut drafts);
+    loop {
+        let mut changed = {
+            let _append = AppendGuard::enter()?;
+            let _commit = timeline.0.commit.lock().unwrap();
+            if branch.phase() >= crate::BranchPhase::Closing {
+                return Err(AgentError::Closed(timeline.branch_id()));
+            }
+            if !matches!(timeline.0.data.lock().unwrap().writes, WriteState::Frozen) {
+                let mut written = timeline.commit(drafts, None, |_| Ok(()))?;
+                return Ok(written.pop().expect("a committed batch is nonempty"));
+            }
+            timeline.watch()
+        };
+        changed.changed().await.expect("timeline owns the sender");
     }
 }
 

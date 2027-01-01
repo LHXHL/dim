@@ -19,7 +19,7 @@ fn child_session_id(member: &str) -> String {
     json!(["subagent", "session", member]).to_string()
 }
 
-fn collab_request(id: &str, seq: u64, title: Option<&str>) -> Value {
+pub(super) fn collab_request(id: &str, seq: u64, title: Option<&str>) -> Value {
     let mut data = json!({
         "turn_id": "turn",
         "request_id": "request",
@@ -40,7 +40,7 @@ fn collab_request(id: &str, seq: u64, title: Option<&str>) -> Value {
     })
 }
 
-fn collab_delivered_ok(seq: u64, op_event_id: &str, member: &str) -> Value {
+pub(super) fn collab_delivered_ok(seq: u64, op_event_id: &str, member: &str) -> Value {
     json!({
         "id": format!("del-{seq}"),
         "sequence": seq,
@@ -1218,7 +1218,7 @@ async fn open_subagents_session(h: &mut Harness, c: &mut Controls) {
     resume_updates(h, 2).await;
 }
 
-async fn start_running_member(h: &mut Harness, c: &Controls) {
+pub(super) async fn start_running_member(h: &mut Harness, c: &Controls) {
     c.event("main", collab_request("r", 9, None));
     c.event("main", collab_delivered_ok(10, "r", "m"));
     session_update(h, "session", "subagent_update").await;

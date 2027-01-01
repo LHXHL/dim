@@ -2,6 +2,10 @@ use super::*;
 use tokio::sync::Notify;
 
 enum Reply {
+    ToolStart,
+    ToolStop,
+    ThinkingOnly,
+    NoStop,
     Reject(ModelFailureKind),
     CutOff,
     FullWindow,
@@ -29,7 +33,9 @@ impl ModelDriver for Provider {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         let text = transcript(&request);
-        let reply = if text.contains("<transcript>\n") {
+        let reply = if request.metadata.as_ref().is_some_and(|m| m.handover)
+            || text.contains("<transcript>\n")
+        {
             let mut requests = self.requests.lock().unwrap();
             let reply = (self.respond)(requests.len(), &text);
             let rejected = matches!(reply, Reject(ContextTooLong)).then(|| {
@@ -61,6 +67,31 @@ impl ModelDriver for Provider {
                         presentation: None,
                     });
                 }
+                ToolStart => {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelChunk::Text("discard me".into())),
+                        Ok(ModelChunk::ToolStart {
+                            id: "call".into(),
+                            name: "echo".into(),
+                        }),
+                        Err(HostError::failed("the stream must stop at tool start")),
+                    ])) as ModelStream);
+                }
+                ThinkingOnly => {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelChunk::Thinking("discard me".into())),
+                        Ok(ModelChunk::MessageStop {
+                            message_id: "reply".into(),
+                            reason: ModelStopReason::EndTurn,
+                        }),
+                    ])) as ModelStream);
+                }
+                NoStop => {
+                    return Ok(Box::pin(futures_util::stream::iter([Ok(ModelChunk::Text(
+                        "discard me".into(),
+                    ))])) as ModelStream);
+                }
+                ToolStop => ("discard me".into(), Ok(ModelStopReason::ToolUse)),
                 Wait => {
                     self.waiting.notify_one();
                     cancel.cancelled().await;
@@ -122,6 +153,17 @@ async fn with_summary(
     texts: &[&str],
     system_prompt: Option<Arc<str>>,
 ) -> (MinimalHost, Session, Arc<Provider>) {
+    scenario(ChunkWindow, window, output, respond, texts, system_prompt).await
+}
+
+async fn scenario(
+    model: impl ResolveContextModel,
+    window: u64,
+    output: u64,
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+    texts: &[&str],
+    system_prompt: Option<Arc<str>>,
+) -> (MinimalHost, Session, Arc<Provider>) {
     let provider = Arc::new(Provider {
         failures: Default::default(),
         rejected_sizes: Default::default(),
@@ -130,7 +172,7 @@ async fn with_summary(
         waiting: Notify::new(),
     });
     let (agent, session) = product_session_on(
-        window,
+        model, window,
         Arc::new(MockTools),
         provider.clone(),
         output,
@@ -140,8 +182,8 @@ async fn with_summary(
         },
         SessionConfig::default(),
         None,
-        Arc::new(Local),
-        None,
+        Arc::new(Compatible),
+        Some(serde_json::json!({"supported":true, "off":{"kind":"thinking_type","value":"disabled"}})),
         None,
     )
     .await;
@@ -270,7 +312,7 @@ async fn interruption_stops_the_split_before_the_next_piece() {
     tokio::pin!(attempt);
     tokio::select! {
         result = &mut attempt => panic!("no smaller request: {result:?}"),
-        _ = provider.waiting.notified() => session.interrupt("main", "user stop".into()).unwrap(),
+        _ = provider.waiting.notified() => { session.interrupt("main", "user stop".into()).unwrap(); },
     };
     assert!(matches!(
         attempt.await,
@@ -548,12 +590,12 @@ async fn a_long_summary_cannot_force_the_remaining_history_into_minimum_pieces()
 }
 
 #[tokio::test]
-async fn recovery_stops_when_the_earlier_summary_fills_the_window() {
+async fn recovery_falls_back_when_the_earlier_summary_fills_the_window() {
     recovery_pressure::<63_100>().await;
 }
 
 #[tokio::test]
-async fn recovery_stops_even_when_a_few_hundred_more_bytes_fit() {
+async fn recovery_falls_back_when_only_a_few_hundred_more_bytes_fit() {
     recovery_pressure::<62_880>().await;
 }
 
@@ -573,17 +615,29 @@ async fn recovery_pressure<const BYTES: usize>() {
     )
     .await;
     let facts = compaction_outcomes(&session).await;
-    let ContextCompactionResult::Failed {
-        error,
-        diagnostics: Some(d),
+    let ContextCompactionResult::Completed {
+        strategy,
+        diagnostics: d,
+        ..
     } = &facts.last().unwrap().outcome
     else {
-        panic!("expected recovery to stop")
+        panic!("expected one fallback without a further summary request")
     };
-    assert_eq!(
-        projected(&session, "main").await,
-        [Message::text(Role::User, input)]
-    );
+    assert_eq!(strategy, "fallback");
+    let error = d.strategy.details["summaryError"].as_str().unwrap();
+    let messages = projected(&session, "main").await;
+    assert!(serde_json::to_string(&messages).unwrap().contains("Recall"));
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::InputMessage(data) if data.blocks == transcript_input(&input).blocks
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::TurnEnd(TurnEndData {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        })
+    )));
     assert_eq!(provider.requests.lock().unwrap().len(), 2, "{error}");
     assert_eq!(d.model_call_count, 2);
     assert!(
@@ -748,7 +802,7 @@ async fn a_retry_after_seven_rejections_cannot_send_a_ninth_failure() {
         *provider.failures.lock().unwrap(),
         [vec![ContextTooLong; 7], vec![ServerError]].concat()
     );
-    assert!(error.contains("request budget"), "{error}");
+    assert_eq!(error, "fixture context length exceeded");
     assert_eq!(d.model_call_count, 8);
     assert_eq!(projected(&session, "main").await, before);
     agent.close().await.unwrap();
@@ -787,7 +841,7 @@ async fn retries_in_the_second_pass_share_the_first_pass_budget() {
         [vec![ServerError; 6], vec![ContextTooLong, ServerError]].concat()
     );
     assert_eq!(provider.requests.lock().unwrap().len(), 11);
-    assert!(error.contains("request budget"), "{error}");
+    assert_eq!(error, "fixture context length exceeded");
     assert_eq!(d.model_call_count, 11);
     assert_eq!(projected(&session, "main").await, before);
     agent.close().await.unwrap();
@@ -1864,6 +1918,902 @@ async fn repair_never_turns_a_successful_primary_summary_into_a_failure() {
                 agent.close().await.unwrap();
             }
         }
+    }
+}
+
+async fn handover_session(
+    respond: impl Fn(usize, &str) -> Reply + Send + Sync + 'static,
+) -> (MinimalHost, Session, Arc<Provider>) {
+    scenario(
+        ProductContextModel,
+        32000,
+        8000,
+        respond,
+        &[&"seed".repeat(1500), "tail"],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn handover_retries_tool_output_once_without_running_or_recording_it() {
+    for retry in [Some(COMPLETE), Some(""), None] {
+        let retry_succeeds = retry == Some(COMPLETE);
+        let (agent, session, provider) = handover_session(move |n, text| match n {
+            0 => ToolStart,
+            1 => {
+                assert!(text.contains("summary text only") && !text.contains("discard me"));
+                retry.map_or(ToolStop, |text| Summary(text.into()))
+            }
+            2 if !retry_succeeds => {
+                assert!(piece(text).contains("seed"));
+                Summary(COMPLETE.into())
+            }
+            _ => panic!("unexpected retry"),
+        })
+        .await;
+        let through = session.sequence("main").unwrap();
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        let calls = if retry_succeeds { 2 } else { 3 };
+        assert_eq!(diagnostics.model_call_count, calls);
+        assert_eq!(provider.requests.lock().unwrap().len(), calls as usize);
+        assert_eq!(
+            diagnostics.strategy.details["route"],
+            if retry_succeeds {
+                "handover"
+            } else {
+                "handover_then_chunks"
+            }
+        );
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        for event in events.iter().filter(|e| e.sequence > through) {
+            assert!(
+                matches!(
+                    event.kind.key(),
+                    "context/compact"
+                        | "context/compaction"
+                        | "context/compaction-start"
+                        | "context-usage/recovered"
+                ),
+                "{:?}",
+                event.kind
+            );
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_rejection_or_cutoff_discards_the_draft_and_shares_the_retry_budget() {
+    for failure in 0..3 {
+        let (agent, session, provider) = handover_session(move |n, text| match n {
+            0 => match failure {
+                0 => Reject(ContextTooLong),
+                1 => CutOff,
+                _ => FullWindow,
+            },
+            1 => {
+                assert!(piece(text).contains("seed") && !text.contains("discard me"));
+                Summary(COMPLETE.into())
+            }
+            _ => panic!("unexpected retry"),
+        })
+        .await;
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(diagnostics.model_call_count, 2);
+        assert_eq!(
+            diagnostics.strategy.details["route"],
+            "handover_then_chunks"
+        );
+        assert_eq!(diagnostics.strategy.details["reasoning"], "off");
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        agent.close().await.unwrap();
+    }
+    let (agent, session, provider) = handover_session(|n, _| match n {
+        0 => ToolStart,
+        1 => ToolStop,
+        _ => Reject(ServerError),
+    })
+    .await;
+    let result = compact(&session).await;
+    let ContextCompactionResult::Failed {
+        diagnostics: Some(diagnostics),
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(diagnostics.model_call_count, 9);
+    assert_eq!(provider.requests.lock().unwrap().len(), 9);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_handover_stops_without_a_chunk_request() {
+    let (agent, session, provider) = handover_session(|_, _| Wait).await;
+    let before = projected(&session, "main").await;
+    let attempt = compact(&session);
+    tokio::pin!(attempt);
+    tokio::select! {
+        result = &mut attempt => panic!("no handover: {result:?}"),
+        _ = provider.waiting.notified() => { session.interrupt("main", "user stop".into()).unwrap(); },
+    }
+    assert!(matches!(
+        attempt.await,
+        ContextCompactionResult::Cancelled { .. }
+    ));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(projected(&session, "main").await, before);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_repairs_once_and_carries_omitted_items_from_the_checkpoint() {
+    let (agent, session, provider) = handover_session(|n, text| match n {
+        0 => Summary(
+            COMPLETE
+                .replace("## User Rules\nNone.", "## User Rules\n- [R7] Keep API")
+                .replace("## Next Step\n继续", ""),
+        ),
+        1 => {
+            assert!(text.contains("Keep API") && piece(text).contains("seed"));
+            Summary("## Next Step\nverify".into())
+        }
+        2 => {
+            assert_eq!(text.matches("Keep API").count(), 1);
+            assert!(text.contains("verify"));
+            Summary(COMPLETE.into())
+        }
+        _ => panic!("unexpected repair"),
+    })
+    .await;
+    assert!(matches!(
+        compact(&session).await,
+        ContextCompactionResult::Completed { .. }
+    ));
+    for text in ["work".repeat(1500), "latest".into()] {
+        session.input(transcript_input(text), "main").await.unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let result = compact(&session).await;
+    let ContextCompactionResult::Completed { replacement, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert!(format!("{replacement:?}").contains("[R7] Keep API"));
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_skips_the_network_when_only_chunks_fit() {
+    let (agent, session, provider) = scenario(
+        ProductContextModel,
+        32_000,
+        8_000,
+        |_, text| {
+            assert!(text.contains("<transcript>\n"));
+            Summary("short".into())
+        },
+        &[&"seed".repeat(12_000), "tail"],
+        Some("summary ".repeat(6500).into()),
+    )
+    .await;
+    let result = compact(&session).await;
+    let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(diagnostics.strategy.details["route"], "chunks");
+    assert_eq!(diagnostics.strategy.details["reasoning"], "off");
+    assert!(!provider.requests.lock().unwrap().is_empty());
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_handover_without_completed_text_gets_one_text_only_attempt() {
+    for (first, succeeds) in [(0, true), (1, false), (2, false), (3, true)] {
+        let (agent, session, provider) = handover_session(move |n, text| match n {
+            0 => match first {
+                0 => ThinkingOnly,
+                1 => NoStop,
+                2 => Summary(" ".into()),
+                _ => Summary("## Current Task".into()),
+            },
+            1 => {
+                assert!(text.contains("summary text only") && !text.contains("discard me"));
+                if succeeds {
+                    Summary(COMPLETE.into())
+                } else {
+                    ThinkingOnly
+                }
+            }
+            2 if !succeeds => {
+                assert!(piece(text).contains("seed"));
+                Summary(COMPLETE.into())
+            }
+            _ => panic!("extra handover request"),
+        })
+        .await;
+        let result = compact(&session).await;
+        let ContextCompactionResult::Completed { diagnostics, .. } = result else {
+            panic!("{result:?}")
+        };
+        let calls = if succeeds { 2 } else { 3 };
+        assert_eq!(diagnostics.model_call_count, calls);
+        assert_eq!(provider.requests.lock().unwrap().len(), calls as usize);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_request_specific_handover_failures_can_retry_as_chunks() {
+    use ModelFailureKind::*;
+    for (kind, text_only, attempts, fallback) in [
+        (InvalidRequest, false, 1, true),
+        (MalformedResponse, false, 2, true),
+        (ContentFiltered, false, 1, true),
+        (Unknown, false, 1, true),
+        (Network, false, 8, false),
+        (ServerError, false, 8, false),
+        (RateLimited, false, 8, false),
+        (NotFound, false, 1, false),
+        (QuotaExhausted, false, 1, false),
+        (AuthRejected, false, 1, false),
+        (AuthRejected, true, 1, false),
+        (Network, true, 1, true),
+        (ServerError, true, 1, true),
+        (RateLimited, true, 1, false),
+    ] {
+        let (agent, session, provider) = handover_session(move |n, text| {
+            if text_only && n == 0 {
+                ToolStart
+            } else if text.contains("<transcript>\n") {
+                Summary(COMPLETE.into())
+            } else {
+                Reject(kind)
+            }
+        })
+        .await;
+        let before = projected(&session, "main").await;
+        let result = compact(&session).await;
+        let calls = attempts + usize::from(text_only) + usize::from(fallback);
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            calls,
+            "{kind:?} {text_only}"
+        );
+        let diagnostics = match result {
+            ContextCompactionResult::Completed { diagnostics, .. } if fallback => {
+                assert_eq!(
+                    diagnostics.strategy.details["route"],
+                    "handover_then_chunks"
+                );
+                diagnostics
+            }
+            ContextCompactionResult::Failed {
+                diagnostics: Some(diagnostics),
+                ..
+            } if !fallback => {
+                assert_eq!(projected(&session, "main").await, before);
+                diagnostics
+            }
+            _ => panic!("{kind:?}: {result:?}"),
+        };
+        assert_eq!(diagnostics.model_call_count, calls as u64);
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_with_only_placeholders_after_a_tool_uses_chunks() {
+    let (agent, session, provider) = handover_session(|n, text| match n {
+        0 => ToolStart,
+        1 => Summary("## Current Task\nNone.\n## Next Step\nN/A".into()),
+        2 => {
+            assert!(piece(text).contains("seed"));
+            Summary(COMPLETE.into())
+        }
+        _ => panic!("unexpected retry"),
+    })
+    .await;
+    let outcome = compact(&session).await;
+    let ContextCompactionResult::Completed { diagnostics, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        diagnostics.strategy.details["route"],
+        "handover_then_chunks"
+    );
+    assert_eq!(diagnostics.model_call_count, 3);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_that_grows_the_compacted_context_uses_chunks() {
+    let (agent, session, provider) = handover_session(|n, text| match n {
+        0 => Summary(COMPLETE.replace("摘要", &"notes ".repeat(1200))),
+        1 => {
+            assert!(piece(text).contains("seed"));
+            Summary(COMPLETE.into())
+        }
+        _ => panic!("unexpected retry"),
+    })
+    .await;
+    let outcome = compact(&session).await;
+    let ContextCompactionResult::Completed { diagnostics, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        diagnostics.strategy.details["route"],
+        "handover_then_chunks"
+    );
+    assert_eq!(diagnostics.strategy.details["chunkCount"], 1);
+    assert_eq!(diagnostics.model_call_count, 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_resolution_failure_is_not_a_provider_rejection() {
+    struct Unavailable;
+    impl ResolveModelConnection for Unavailable {
+        fn resolve(
+            &self,
+            request: Arc<ModelRequest>,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ResolvedModelConnection> {
+            if request.metadata.as_ref().is_some_and(|m| m.handover) {
+                return Box::pin(async {
+                    Err(HostError::classified(
+                        HostErrorKind::InvalidRequest,
+                        "model is unavailable",
+                    ))
+                });
+            }
+            Local.resolve(request, cancel)
+        }
+    }
+
+    let driver = Arc::new(Recorder::default());
+    let (agent, session) = product_session_on(
+        ProductContextModel,
+        32_000,
+        Arc::new(MockTools),
+        driver.clone(),
+        8_000,
+        Default::default(),
+        Default::default(),
+        None,
+        Arc::new(Unavailable),
+        None,
+        None,
+    )
+    .await;
+    for text in ["seed".repeat(1500), "tail".into()] {
+        session.input(transcript_input(text), "main").await.unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let before = projected(&session, "main").await;
+    let outcome = compact(&session).await;
+    assert!(driver.requests.lock().unwrap().is_empty());
+    let ContextCompactionResult::Failed {
+        error,
+        diagnostics: Some(diagnostics),
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(error, "model is unavailable");
+    assert_eq!(diagnostics.model_call_count, 0);
+    assert_eq!(projected(&session, "main").await, before);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_distinguishes_failed_refresh_from_an_unknown_driver_error() {
+    struct Refresh;
+    impl ResolveModelConnection for Refresh {
+        fn resolve(
+            &self,
+            _: Arc<ModelRequest>,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ResolvedModelConnection> {
+            Box::pin(async {
+                Ok(ResolvedModelConnection {
+                    connection: ModelConnection::Local,
+                    failure_policy: None,
+                    recovery: Some(Arc::new(Refresh)),
+                })
+            })
+        }
+    }
+    impl RecoverModelConnection for Refresh {
+        fn rejection(&self, error: &HostError, _: CredentialRecoveryPhase) -> CredentialRejection {
+            if matches!(
+                error,
+                HostError::Failed {
+                    kind: HostErrorKind::Http {
+                        status: Some(401),
+                        ..
+                    },
+                    ..
+                }
+            ) {
+                CredentialRejection::Recoverable
+            } else {
+                CredentialRejection::Unrelated
+            }
+        }
+        fn recover(&self, _: CancellationToken) -> HostFuture<'_, RecoveredModelConnection> {
+            Box::pin(async { Err(HostError::failed("credential refresh failed")) })
+        }
+        fn finish_rejected(&self, _: CancellationToken) -> HostFuture<'_, ()> {
+            unreachable!()
+        }
+    }
+    struct Driver {
+        unauthorized: bool,
+        recorder: Recorder,
+    }
+    impl ModelDriver for Driver {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            if request.metadata.as_ref().is_some_and(|m| m.handover) {
+                self.recorder.requests.lock().unwrap().push(request);
+                let error = if self.unauthorized {
+                    HostError::classified(
+                        HostErrorKind::Http {
+                            status: Some(401),
+                            code: None,
+                        },
+                        "rejected",
+                    )
+                } else {
+                    HostError::failed("unknown driver failure")
+                };
+                return Box::pin(async move { Err(error) });
+            }
+            self.recorder.invoke(request, connection, cancel)
+        }
+    }
+
+    for unauthorized in [false, true] {
+        let driver = Arc::new(Driver {
+            unauthorized,
+            recorder: Recorder::default(),
+        });
+        let (agent, session) = product_session_on(
+            ProductContextModel,
+            32_000,
+            Arc::new(MockTools),
+            driver.clone(),
+            8_000,
+            Default::default(),
+            Default::default(),
+            None,
+            Arc::new(Refresh),
+            None,
+            None,
+        )
+        .await;
+        session
+            .input(transcript_input("seed".repeat(2000)), "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let before = projected(&session, "main").await;
+        let outcome = compact(&session).await;
+        let requests = driver.recorder.requests.lock().unwrap().clone();
+        if unauthorized {
+            assert_eq!(requests.len(), 1);
+            let ContextCompactionResult::Failed {
+                error,
+                diagnostics: Some(diagnostics),
+            } = outcome
+            else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(error, "credential refresh failed");
+            assert_eq!(diagnostics.model_call_count, 1);
+            assert_eq!(projected(&session, "main").await, before);
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert!(transcript(&requests[1]).contains("<transcript>"));
+            assert!(matches!(outcome, ContextCompactionResult::Completed { .. }));
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn handover_respects_the_same_terminal_failures_as_direct_chunks() {
+    use CredentialRejection::*;
+    use HostErrorKind::*;
+    use ModelFailureKind::{AuthRejected, Network, NotFound, QuotaExhausted, RateLimited, Unknown};
+    use dim_agent_capabilities::context::{model::window_facts, summary_strategy::SummaryStrategy};
+
+    #[derive(Clone, Copy)]
+    struct Credentials(CredentialRejection, CredentialRejection);
+    impl ResolveModelConnection for Credentials {
+        fn resolve(
+            &self,
+            _: Arc<ModelRequest>,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ResolvedModelConnection> {
+            Box::pin(async {
+                Ok(ResolvedModelConnection {
+                    connection: ModelConnection::Local,
+                    failure_policy: None,
+                    recovery: Some(Arc::new(*self)),
+                })
+            })
+        }
+    }
+    impl RecoverModelConnection for Credentials {
+        fn rejection(&self, _: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
+            match phase {
+                CredentialRecoveryPhase::Initial => self.0,
+                CredentialRecoveryPhase::Recovered => self.1,
+            }
+        }
+        fn recover(&self, _: CancellationToken) -> HostFuture<'_, RecoveredModelConnection> {
+            Box::pin(async {
+                Ok(RecoveredModelConnection {
+                    connection: ModelConnection::Local,
+                    recovery: Arc::new(*self),
+                })
+            })
+        }
+        fn finish_rejected(&self, _: CancellationToken) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct Driver {
+        error: HostError,
+        calls: AtomicUsize,
+    }
+    impl ModelDriver for Driver {
+        fn invoke(
+            &self,
+            _: Arc<ModelRequest>,
+            _: ModelConnection,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(self.error.clone()) })
+        }
+    }
+
+    let request = Arc::new(ModelRequest::new(
+        "local",
+        "test",
+        vec![Message::text(Role::User, "seed")],
+    ));
+    let input = CompactionInput {
+        handover: None,
+        replacement_limit: 4000.,
+        history: vec![HistoryEntry {
+            operator: true,
+            web_search: None,
+            id: "seed".into(),
+            input_id: None,
+            message: request.messages[0].clone(),
+            tool_context: false,
+            baseline: Arc::from([]),
+            event_id: "seed".into(),
+            position: TimelinePosition {
+                branch_id: "main".into(),
+                sequence: 1,
+            },
+        }],
+        checkpoint: None,
+        model: window_facts(32000, 8000., &request),
+        request: request.clone(),
+        retain_limit: None,
+        cuts: vec![CompactionCut {
+            retain_from: "end".into(),
+            entry: 1,
+            within_limit: true,
+        }],
+        trigger: CompactionTrigger::Manual,
+        estimated_input_tokens: 0.,
+        baseline_source: BaselineSource::FullEstimate,
+        baseline_prompt_tokens: None,
+        delta_tokens: None,
+        provider_budget: None,
+        prior: None,
+        tool_effects: vec![],
+        summary_prompt: Default::default(),
+        replan_chunk_tokens: Default::default(),
+    };
+    let http = |status| Http {
+        status: Some(status),
+        code: None,
+    };
+    for (kind, classification, allow_chunks) in [
+        (http(401), AuthRejected, false),
+        (http(402), QuotaExhausted, false),
+        (http(403), AuthRejected, false),
+        (http(404), NotFound, false),
+        (http(408), Network, false),
+        (http(429), RateLimited, false),
+        (http(500), ServerError, false),
+        (http(503), ServerError, false),
+        (http(599), ServerError, false),
+        (Transport, Network, false),
+        (OwnerClosed, Unknown, false),
+        (NoAvailableModel, Unknown, false),
+        (http(400), ModelFailureKind::InvalidRequest, true),
+        (http(413), ModelFailureKind::InvalidRequest, true),
+        (Other, Unknown, true),
+    ] {
+        for model in [None, Some(classification)] {
+            for (rejection, after_refresh) in [
+                (Unrelated, Unrelated),
+                (Terminal, Terminal),
+                (Recoverable, Terminal),
+                (Recoverable, Recoverable),
+            ] {
+                let driver = Arc::new(Driver {
+                    error: HostError::Failed {
+                        kind: kind.clone(),
+                        message: "rejected".into(),
+                        budget: None,
+                        presentation: None,
+                        model: model.map(|kind| {
+                            Box::new(ModelFailureFacts {
+                                kind,
+                                retry_after: Some(Duration::ZERO),
+                                ..ModelFailureFacts::unknown(None)
+                            })
+                        }),
+                    },
+                    calls: AtomicUsize::new(0),
+                });
+                let strategy = SummaryStrategy::new(
+                    Arc::new(ModelHost(driver.clone())),
+                    Arc::new(ProviderConnectionResolver(Arc::new(Credentials(
+                        rejection,
+                        after_refresh,
+                    )))),
+                    Default::default(),
+                );
+
+                let case = format!("{kind:?} {model:?} {rejection:?} {after_refresh:?}");
+                let mut counts = vec![];
+                for handover in [None, Some((request.clone(), 1))] {
+                    let input = CompactionInput {
+                        handover,
+                        ..input.clone()
+                    };
+                    let result = strategy
+                        .compact(input, CancellationToken::new())
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(result, StrategyOutcome::Failed { .. }),
+                        "{case}: {result:?}"
+                    );
+                    counts.push(driver.calls.swap(0, Ordering::SeqCst));
+                }
+                let attempts = match rejection {
+                    Recoverable => 2,
+                    Unrelated if model.is_some_and(|kind| kind.retried()) => 8,
+                    _ => 1,
+                };
+                let extra = usize::from(allow_chunks && rejection == Unrelated);
+                assert_eq!(counts, [attempts, attempts + extra], "{case}");
+            }
+        }
+    }
+    let driver = Arc::new(Driver {
+        error: HostError::failed("credential rejected"),
+        calls: AtomicUsize::new(0),
+    });
+    let strategy = SummaryStrategy::new(
+        Arc::new(ModelHost(driver.clone())),
+        Arc::new(ProviderConnectionResolver(Arc::new(Credentials(
+            Recoverable,
+            Terminal,
+        )))),
+        Default::default(),
+    );
+    for remaining in [2, 1, 0] {
+        let input = CompactionInput {
+            prior: Some(StrategyDiagnostics {
+                model_call_count: 9 - remaining,
+                ..test_diagnostics()
+            }),
+            ..input.clone()
+        };
+        let result = strategy
+            .compact(input, CancellationToken::new())
+            .await
+            .unwrap();
+        let StrategyOutcome::Failed { error, diagnostics } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(driver.calls.swap(0, Ordering::SeqCst) as u64, remaining);
+        assert_eq!(diagnostics.model_call_count, remaining);
+        if remaining == 0 {
+            assert_eq!(
+                error.to_string(),
+                "The summarizer exceeded its request budget"
+            );
+        } else {
+            assert_eq!(error.to_string(), "credential rejected");
+            assert!(matches!(
+                error,
+                HostError::Failed {
+                    kind: NoAvailableModel,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_fallback_does_not_retry_the_conversation_on_provider_failures() {
+    for kind in [
+        ModelFailureKind::Network,
+        ModelFailureKind::RateLimited,
+        ModelFailureKind::QuotaExhausted,
+        ModelFailureKind::AuthRejected,
+        ModelFailureKind::NotFound,
+        ServerError,
+    ] {
+        let (agent, session, provider) = seeded(
+            32_000,
+            16_000,
+            move |_, _| Reject(kind),
+            &[&"x".repeat(70_000)],
+        )
+        .await;
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+            EventKind::TurnEnd(TurnEndData {outcome: TurnOutcome::Failed {error}, ..})
+            if error.contains("fixture context length exceeded"))),
+            "{kind:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::ModelCall(_)))
+        );
+        let requests = provider.requests.lock().unwrap().len();
+        assert_eq!(
+            requests,
+            if matches!(
+                kind,
+                ModelFailureKind::Network | ModelFailureKind::RateLimited | ServerError
+            ) {
+                8
+            } else {
+                1
+            },
+            "{kind:?}"
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_fallback_resumes_after_an_unusable_summary_response() {
+    for (kind, attempts) in [
+        (ModelFailureKind::ContentFiltered, 1),
+        (ModelFailureKind::Unknown, 1),
+        (ModelFailureKind::MalformedResponse, 2),
+    ] {
+        let (agent, session, provider) = seeded(
+            32_000,
+            16_000,
+            move |_, _| Reject(kind),
+            &[&"x".repeat(70_000)],
+        )
+        .await;
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            attempts,
+            "{kind:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Completed { strategy, .. }, ..
+                }) if strategy == "fallback"
+            )),
+            "{kind:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::ModelCall(_)))
+                .count(),
+            1
+        );
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::TurnEnd(TurnEndData {outcome: TurnOutcome::Completed {reason}, ..})
+                if reason == "end_turn"
+            )),
+            "{kind:?}"
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forced_repair_keeps_the_draft_only_after_nonterminal_errors() {
+    for (kind, terminal) in [
+        (ModelFailureKind::Network, true),
+        (ModelFailureKind::QuotaExhausted, true),
+        (ModelFailureKind::RateLimited, true),
+        (ServerError, true),
+        (ContextTooLong, false),
+        (ModelFailureKind::MalformedResponse, false),
+    ] {
+        let (agent, session, provider) = seeded(
+            32_000,
+            8_000,
+            move |n, text| {
+                if n == 0 {
+                    Summary("## Current Task\nship\n## Next Step\ntest".into())
+                } else {
+                    assert!(text.contains("<earlier-summary>"));
+                    Reject(kind)
+                }
+            },
+            &[&"x".repeat(104_000)],
+        )
+        .await;
+        assert_eq!(provider.requests.lock().unwrap().len(), 2, "{kind:?}");
+        let outcomes = compaction_outcomes(&session).await;
+        let diagnostics = match &outcomes[0].outcome {
+            ContextCompactionResult::Failed {
+                diagnostics: Some(d),
+                ..
+            } if terminal => d,
+            ContextCompactionResult::Completed {
+                diagnostics: d,
+                replacement,
+                strategy,
+                ..
+            } if !terminal => {
+                assert_ne!(strategy, "fallback");
+                assert!(
+                    serde_json::to_string(&replacement[0])
+                        .unwrap()
+                        .contains("ship")
+                );
+                d
+            }
+            result => panic!("{kind:?} unexpected result {result:?}"),
+        };
+        assert_eq!(diagnostics.model_call_count, 2);
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ModelCall(_)))
+                .count(),
+            usize::from(!terminal),
+            "{kind:?}"
+        );
+        agent.close().await.unwrap();
     }
 }
 

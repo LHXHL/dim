@@ -321,3 +321,98 @@ fn reconnect_at_consumption_answers_a_completed_turn() {
 fn reconnect_at_consumption_answers_a_failed_turn() {
     reconnect_at_consumption(true);
 }
+
+#[test]
+fn static_read_keeps_its_original_view_when_a_queued_message_is_rewritten() {
+    let home = Home::new();
+    let model = Model::new(&home);
+    let (mut host, id, question) = waiting_question(&home, &model);
+    let mut client = observer(&home, &model, &id);
+    let queued = native(
+        &model,
+        &mut client,
+        "session.submit",
+        &id,
+        json!({"mode":"queue","text":"Original question"}),
+    );
+    let proxy = Home::new();
+    let session = id.clone();
+    let daemon = proxy.daemon(move |wire| {
+        const METHOD: &str = "session.history.static";
+        let mut features = METHODS.to_vec();
+        features.push(METHOD);
+        wire.hello(&features);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = |client: &mut dim_client::Client, params: Value| -> Value {
+            runtime.block_on(client.typed(METHOD, params)).unwrap()
+        };
+        let before = wire.read(METHOD);
+        let mut params = before["params"].clone();
+        params["limit"] = json!(1);
+        let start = page(&mut client, params);
+        assert_eq!(start["done"], false);
+        let mut original = start.clone();
+        let full = page(&mut client, json!({
+            "sessionId":session,"branchId":start["branchId"],"display":true,
+            "after":0,"through":start["through"]
+        }));
+        assert_eq!(full["through"], start["through"]);
+        for field in ["events", "nextAfter", "done"] {
+            original[field] = full[field].clone();
+        }
+        assert_eq!(original["done"], true);
+        wire.reply(&before, original.clone());
+
+        let during = wire.read(METHOD);
+        assert_eq!(during["params"], before["params"]);
+        let after_first = start["nextAfter"].as_u64().unwrap();
+        wire.reply(&during, start);
+        let next = wire.read(METHOD);
+        assert_eq!(next["params"]["after"], after_first);
+        assert_eq!(next["params"]["through"], original["through"]);
+        let edit = native(&model, &mut client, "session.input.update", &session,
+            json!({"inputId":queued["event"]["id"],"user":{"content":[{"type":"text","text":"Edited question"}]}}));
+        assert_eq!(edit["status"], "updated", "{edit}");
+        host.answer(&question, json!({"action":"accept","content":{"q0":"A"}}));
+        answer(model.next("Ask me"), "First answer");
+        expect_stop(&mut host, 3, "end_turn");
+        answer(model.next("Edited question"), "Edited answer");
+        native(&model, &mut client, "session.idle", &session, json!({}));
+        let rest = page(&mut client, next["params"].clone());
+        assert_eq!(rest["done"], true);
+        assert_eq!(rest["through"], original["through"]);
+        assert!(rest["events"].to_string().contains("Original question"));
+        let expected = original["events"].as_array().unwrap().iter()
+            .filter(|event| event["sequence"].as_u64().unwrap() > after_first)
+            .collect::<Vec<_>>();
+        assert_eq!(rest["events"], json!(expected));
+        wire.reply(&next, rest);
+        let after = wire.read(METHOD);
+        wire.reply(&after, page(&mut client, after["params"].clone()));
+        close(host);
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&proxy);
+    peer.send(1,"initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{"sessionHistory":{"version":1}}}}}));
+    assert!(peer.response(1)["result"].is_object());
+    let mut read = |request| {
+        peer.send(
+            request,
+            "_lody/session/history/read",
+            json!({"sessionId":id}),
+        );
+        assert_eq!(peer.response(request)["result"], json!({}));
+        std::mem::take(&mut peer.updates)
+    };
+    let original = read(2);
+    assert!(!original.is_empty());
+    assert_eq!(read(3), original);
+    let edited = replayed_text(&read(4));
+    assert!(edited.iter().any(|(_, text)| text == "Edited question"));
+    assert!(!edited.iter().any(|(_, text)| text == "Original question"));
+    peer.close();
+    daemon.join().unwrap();
+}

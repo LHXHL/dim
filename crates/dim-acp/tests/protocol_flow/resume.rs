@@ -1,4 +1,6 @@
 use super::*;
+#[path = "resume/static_history.rs"]
+mod static_history;
 
 #[path = "resume/display.rs"]
 mod display;

@@ -935,6 +935,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "follow or change the shown line's goal" => "ikuti atau ubah goal baris yang ditampilkan",
         "◎ goal active" => "◎ goal aktif",
         "◎ goal paused" => "◎ goal dijeda",
+        "Context compacted without a new model summary" => {
+            "Konteks dipadatkan tanpa ringkasan baru dari model"
+        }
         "missing sections: {parts}" => "bagian yang hilang: {parts}",
         "insufficient space: {parts}" => "ruang tidak cukup: {parts}",
         "system prompt" => "system prompt",
