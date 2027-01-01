@@ -1315,6 +1315,25 @@ async fn a_live_member_advances_before_archived_output_drains() {
 }
 
 #[tokio::test]
+async fn child_directories_in_read_only_history_follow_the_advertised_capability() {
+    use super::subagents::{collab_delivered_ok, collab_request};
+    let (mut h, mut c) = history_client(true, Daemon::ChildDirectories(true)).await;
+    let events = json!([
+        collab_request("r", 1, None),
+        collab_delivered_ok(2, "r", "m")
+    ]);
+    read(&mut h, &mut c, 2, first(2, events)).await;
+    let frames = tokio::select! {
+        call=c.native.recv()=>panic!("unexpected member request: {call:?}"),
+        frames=complete(&mut h,2)=>frames,
+    };
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["sessionUpdate"], "subagent_update");
+    assert_eq!(frames[0]["additionalDirectories"], json!([]));
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn replay_budget_is_independent_of_static_history() {
     let (mut h, mut c) = client(true).await;
     let mut old = message("old", 1);

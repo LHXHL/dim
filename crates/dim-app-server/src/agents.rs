@@ -404,8 +404,18 @@ impl From<AgentOpError> for RpcError {
     }
 }
 
+type DirectoryRequest = (Vec<PathBuf>, CancellationToken);
+
+#[derive(Default)]
+struct InitialDirectories {
+    roots: Vec<(PathBuf, PathBuf)>,
+    awaiting_attach: Option<CancellationToken>,
+}
+
 #[derive(Default)]
 struct SessionSlot {
+    awaiting_attach: Mutex<Option<CancellationToken>>,
+    additional_directories: Arc<crate::permissions::session_grants::AdditionalDirectories>,
     gate: Arc<tokio::sync::Mutex<()>>,
     model_updates: Arc<tokio::sync::Mutex<()>>,
     uses: AtomicUsize,
@@ -435,6 +445,10 @@ pub(crate) struct SessionUse {
     _activity: Arc<tokio_util::sync::DropGuard>,
 }
 impl SessionUse {
+    pub(crate) fn attached(&self) {
+        self.slot.awaiting_attach.lock().unwrap().take();
+    }
+
     pub(crate) async fn admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.slot.gate.clone().lock_owned().await
     }
@@ -887,8 +901,20 @@ impl AgentDirectory {
             .collect()
     }
 
+    fn slot(&self, id: &str) -> Arc<SessionSlot> {
+        let mut index = self.inner.lock().expect("agent index");
+        index.sessions.entry(id.to_owned()).or_default().clone()
+    }
+
+    pub(crate) fn additional_directories(
+        &self,
+        id: &str,
+    ) -> Arc<crate::permissions::session_grants::AdditionalDirectories> {
+        self.slot(id).additional_directories.clone()
+    }
+
     pub(crate) fn active_session_workspace_roots(&self) -> Vec<PathBuf> {
-        let (hosts, pending_owners) = {
+        let (hosts, pending_owners, mut roots) = {
             let inner = self.inner.lock().expect("agent index");
             let hosts: Vec<Arc<AgentHost>> = inner
                 .agents
@@ -901,10 +927,14 @@ impl AgentDirectory {
                 .iter()
                 .map(|(session_id, owner)| (session_id.clone(), owner.cwd.clone()))
                 .collect();
-            (hosts, owners)
+            let mut roots = Vec::new();
+            for slot in inner.sessions.values() {
+                let entries = slot.additional_directories.roots.lock().unwrap();
+                roots.extend(entries.iter().map(|(_, root)| root.clone()));
+            }
+            (hosts, owners, roots)
         };
         let mut seen_sessions = HashSet::new();
-        let mut roots = Vec::new();
         for host in hosts {
             for session in host.agent.sessions() {
                 if session.is_closing() || session.is_unloading() {
@@ -2061,14 +2091,7 @@ impl AgentIndex {
     }
 
     fn slot(&self, id: &str) -> Arc<SessionSlot> {
-        self.directory
-            .inner
-            .lock()
-            .unwrap()
-            .sessions
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
+        self.directory.slot(id)
     }
     fn owned_slot(&self, id: &str) -> Option<(Arc<AgentHost>, Arc<SessionSlot>)> {
         let mut inner = self.directory.inner.lock().expect("agent index");
@@ -2509,7 +2532,10 @@ impl AgentIndex {
                         continue;
                     };
                     let acquired = slot.acquired.load(Ordering::Acquire);
-                    if slot.closed.load(Ordering::Acquire) || slot.uses.load(Ordering::Acquire) > 0
+                    let awaiting_attach = slot.awaiting_attach.lock().unwrap().as_ref()
+                        .is_some_and(|closed| !closed.is_cancelled());
+                    if awaiting_attach || slot.closed.load(Ordering::Acquire)
+                        || slot.uses.load(Ordering::Acquire) > 0
                     {
                         continue;
                     }
@@ -3113,13 +3139,23 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         launch: Option<LaunchKeyInput>,
+        directories: DirectoryRequest,
         finish: F,
     ) -> Result<(Session, SessionUse, Option<CreatedWorktreeReply>), CreateSessionError>
     where
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
         Ok(self
-            .start_with_worktree(host, config, version, origin, request, launch, finish)
+            .start_with_worktree(
+                host,
+                config,
+                version,
+                origin,
+                request,
+                launch,
+                directories,
+                finish,
+            )
             .await?
             .adopt())
     }
@@ -3136,6 +3172,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         launch: Option<LaunchKeyInput>,
+        directories: DirectoryRequest,
         finish: F,
     ) -> Result<PendingSession, CreateSessionError>
     where
@@ -3143,7 +3180,16 @@ impl AgentIndex {
     {
         let Some(request) = request else {
             let started = self
-                .start_session(host, config, version, origin, None, launch, finish)
+                .start_session(
+                    host,
+                    config,
+                    version,
+                    origin,
+                    None,
+                    launch,
+                    directories,
+                    finish,
+                )
                 .await?;
             return Ok(PendingSession::Session(started));
         };
@@ -3180,6 +3226,7 @@ impl AgentIndex {
                             origin,
                             Some(prepared),
                             launch,
+                            directories,
                             finish,
                         )
                         .await
@@ -3190,6 +3237,46 @@ impl AgentIndex {
             Ok(creation) => Ok(PendingSession::Worktree(Box::new(creation))),
             Err(WorktreeCreateError::Worktree(error)) => Err(CreateSessionError::Worktree(error)),
             Err(WorktreeCreateError::Start(error)) => Err(error),
+        }
+    }
+
+    async fn initial_directories(
+        &self,
+        host: &AgentHost,
+        config: &SessionConfig,
+        (paths, closed): DirectoryRequest,
+    ) -> Result<InitialDirectories, RpcError> {
+        if paths.is_empty() {
+            return Ok(InitialDirectories::default());
+        }
+        if config
+            .environments
+            .as_ref()
+            .is_some_and(|env| env.envs.len() != 1 || !env.envs.contains_key("local"))
+        {
+            return Err(RpcError::invalid(
+                "Additional directories require a local-only Session",
+            ));
+        }
+        let ctx = self.ctx.get().ok_or_else(RpcError::reloading)?;
+        let roots = crate::permissions::session_grants::validate_directories(
+            ctx,
+            host.driver.is_some(),
+            PathBuf::from(&config.cwd),
+            paths,
+        )
+        .await?;
+        Ok(InitialDirectories {
+            awaiting_attach: (!roots.is_empty()).then_some(closed),
+            roots,
+        })
+    }
+
+    fn seed_directories(&self, id: &str, directories: InitialDirectories) {
+        if !directories.roots.is_empty() {
+            let slot = self.slot(id);
+            *slot.additional_directories.roots.lock().unwrap() = directories.roots;
+            *slot.awaiting_attach.lock().unwrap() = directories.awaiting_attach;
         }
     }
 
@@ -3217,6 +3304,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
+        directories: DirectoryRequest,
         finish: F,
     ) -> Result<StartedSession, CreateSessionError>
     where
@@ -3226,8 +3314,21 @@ impl AgentIndex {
             self.check_local_cwd(std::path::Path::new(&local_cwd))
                 .map_err(CreateSessionError::Rpc)?;
         }
+        let directories = self
+            .initial_directories(host, &config, directories)
+            .await
+            .map_err(CreateSessionError::Rpc)?;
         let (session, held) = self
-            .create_session_with_launch(host, config, version, None, origin, worktree, launch)
+            .create_session_with_launch(
+                host,
+                config,
+                version,
+                None,
+                origin,
+                worktree,
+                launch,
+                directories,
+            )
             .await
             .map_err(CreateSessionError::Agent)?;
         let mut cleanup = SessionCleanup::armed(self, session.id());
@@ -3350,7 +3451,16 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
         let (session, _held) = self
-            .create_session_with_launch(host, config, version, member, origin, worktree, None)
+            .create_session_with_launch(
+                host,
+                config,
+                version,
+                member,
+                origin,
+                worktree,
+                None,
+                Default::default(),
+            )
             .await?;
         Ok(session)
     }
@@ -3359,7 +3469,7 @@ impl AgentIndex {
         clippy::too_many_arguments,
         reason = "the owner signature mirrors the fields the Session is created with"
     )]
-    pub(crate) async fn create_session_with_launch(
+    async fn create_session_with_launch(
         &self,
         host: &Arc<AgentHost>,
         config: SessionConfig,
@@ -3368,6 +3478,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
+        directories: InitialDirectories,
     ) -> dim_agent_runtime::Result<(Session, SessionUse)> {
         if self.is_draining() {
             return Err(AgentError::Reloading("daemon draining".into()));
@@ -3389,7 +3500,10 @@ impl AgentIndex {
                     if let Some(member) = member.as_ref() {
                         self.seed_member_instructions(&id, &member.leader).await?;
                     }
-                    let creation = run_session_creation(host.clone(), config, options, guard);
+                    let creation = async {
+                        self.seed_directories(&id, directories);
+                        run_session_creation(host.clone(), config, options, guard).await
+                    };
                     self.admit(host, &id, &host.agent_id, version, creation, ownership)
                         .await
                 }
@@ -3403,6 +3517,8 @@ impl AgentIndex {
                     if let Some(member) = member.as_ref() {
                         self.seed_member_instructions(&id, &member.leader).await?;
                     }
+                    let _slot = self.slot(&id);
+                    self.seed_directories(&id, directories);
                     let options = CreateSessionOptions::default().id(id);
                     let session =
                         run_session_creation(host.clone(), config, options, guard).await?;
@@ -3951,7 +4067,7 @@ impl AgentIndex {
         source: &str,
         branch_id: Option<&str>,
         at: u64,
-        append_system_prompt: Option<String>,
+        (append_system_prompt, directories): (Option<String>, DirectoryRequest),
         expected: Option<&dim_agent_types::SessionConfigExpectation>,
         scope: Option<(&crate::provider::ProviderService, &str)>,
     ) -> Result<Session, RpcError> {
@@ -4091,6 +4207,10 @@ impl AgentIndex {
         }
         let source = source.to_owned();
         let publisher = store.clone();
+        let directories = self
+            .initial_directories(&usage.host, &config, directories)
+            .await?;
+        let unpublished = with_prompt || !directories.roots.is_empty();
         let (id, options, ownership) = self.prepared(
             local_project_cwd(&config),
             &usage.host.agent_id,
@@ -4102,12 +4222,13 @@ impl AgentIndex {
                         None => ForkPoint::Root(at),
                     };
                     store
-                        .copy_fork(&source, &fork, point, &record, with_prompt)
+                        .copy_fork(&source, &fork, point, &record, unpublished)
                         .await
                 })
             },
         );
         let creation = async {
+            self.seed_directories(&id, directories);
             let fork = usage.host.agent.create_session(config, options).await?;
             let initialize = async {
                 if let Some((boundary, _)) = missing {
@@ -4134,6 +4255,8 @@ impl AgentIndex {
                     host_config::update(&fork, current, expected_version, patch)
                         .await
                         .map_err(|_| invalid())?;
+                }
+                if unpublished {
                     publisher
                         .publish_fork(&id, &usage.host.agent_id, version)
                         .await?;

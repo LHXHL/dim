@@ -118,6 +118,7 @@ impl BranchProgress {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) directories: Option<DirectoryNotice>,
     branches: HashMap<String, BranchProgress>,
     cancellation_warnings: Vec<FailedStop>,
     view: View,
@@ -544,6 +545,9 @@ impl State {
     }
 
     pub(super) fn restart(&mut self) {
+        if self.directories.is_some() {
+            self.directories = Some(DirectoryNotice::Lost);
+        }
         self.stops
             .retain(|stop| matches!(stop.target, StopTarget::Turn(_)));
         for progress in self.branches.values_mut() {

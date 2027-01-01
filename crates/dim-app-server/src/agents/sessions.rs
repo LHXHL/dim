@@ -401,6 +401,7 @@ impl AgentIndex {
                                 origin.unwrap_or(SessionOrigin::Internal),
                                 request.worktree,
                                 launch_key.clone(),
+                                Default::default(),
                                 finish,
                             )
                             .await;

@@ -76,6 +76,7 @@ struct Inflight {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Outbox {
+    pub(crate) additional_directories: bool,
     budget: Budget,
     pending: Arc<Mutex<Pending>>,
     inflight: Arc<Mutex<Inflight>>,

@@ -3,6 +3,8 @@ use super::*;
 use dim_acp::{AcpGateway, Io};
 use tokio::sync::oneshot;
 
+#[path = "acp_v2/directories.rs"]
+mod directories;
 #[path = "acp_v2/tool_live.rs"]
 mod tool_live;
 #[path = "acp_v2/usage.rs"]
@@ -3341,4 +3343,181 @@ async fn legacy_unmatched_permission_stays_out_of_history_and_load() {
     peer.finish().await;
     server.shutdown();
     server.join().await.unwrap();
+}
+
+pub(super) async fn directory_peer(server: &RunningServer, v2: bool) -> Peer {
+    let mut peer = Peer::connect(server).await;
+    let session = if v2 {
+        peer.initialize().await["capabilities"]["session"].clone()
+    } else {
+        peer.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await["agentCapabilities"]["sessionCapabilities"]
+            .clone()
+    };
+    assert_eq!(session["additionalDirectories"], json!({}), "{session}");
+    peer
+}
+
+pub(super) async fn directories(server: &RunningServer, id: &str) -> Vec<std::path::PathBuf> {
+    use dim_agent_capabilities::permission::session_grants::SessionGrants;
+    server
+        .agent()
+        .unwrap()
+        .get_session(id)
+        .unwrap()
+        .session_service::<SessionGrants>()
+        .unwrap()
+        .additional_directories()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn additional_directories_replace_atomically_on_both_protocols() {
+    for v2 in [false, true] {
+        let home = private_temp_dir("dirs-");
+        let root = home.path().canonicalize().unwrap();
+        let cwd = root.join("work");
+        let first = root.join("first");
+        let next = root.join("next");
+        let protected = root.join("home/.ssh");
+        for dir in [&cwd, &first, &next, &protected] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let (server, mut native) = super::session_grants::directory_server(&root).await;
+        let mut peer = directory_peer(&server, v2).await;
+        let base = json!({"cwd":cwd,"mcpServers":[]});
+        let mut params = base.clone();
+        let file = root.join("file");
+        std::fs::write(&file, "text").unwrap();
+        for path in [file, root.join("missing"), "relative".into()] {
+            params["additionalDirectories"] = json!([first, path]);
+            peer.error("session/new", params.clone(), -32602).await;
+            if v2 {
+                peer.error("session/options", params.clone(), -32602).await;
+            }
+        }
+        params["additionalDirectories"] = json!([first, protected]);
+        if v2 {
+            peer.ok("session/options", params.clone()).await;
+        }
+        let mut observer = Client::new_version(&server, false, 4).await;
+        assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+        let failure = peer.error("session/new", params.clone(), -32602).await;
+        assert!(failure.get("sessionId").is_none(), "{failure}");
+        let summaries = json!({"includeClosed":true,"archived":"include"});
+        assert_eq!(
+            observer.rpc("session.summaries", summaries.clone()).await["result"],
+            json!([])
+        );
+        assert!(observer.notices.is_empty(), "{:?}", observer.notices);
+        params["additionalDirectories"] = json!([first]);
+        let created = peer.ok("session/new", params.clone()).await;
+        let id = created["sessionId"].as_str().unwrap();
+        assert_eq!(directories(&server, id).await, std::slice::from_ref(&first));
+        let mut existing = base.clone();
+        existing["sessionId"] = json!(id);
+        params["sessionId"] = json!(id);
+        let mut other = directory_peer(&server, v2).await;
+        other.ok("session/resume", existing.clone()).await;
+        assert!(directories(&server, id).await.is_empty());
+        other.finish().await;
+        peer.ok("session/resume", params.clone()).await;
+        assert_eq!(directories(&server, id).await, std::slice::from_ref(&first));
+        let prompt =
+            json!({"mode":"append","content":[{"type":"text","text":"Write short replies."}]});
+        let get = json!({"sessionId":id});
+        let mut bad = params.clone();
+        bad["additionalDirectories"] = json!([next, protected]);
+        let mut paired = bad.clone();
+        paired["systemPrompt"] = prompt.clone();
+        for method in ["session/resume", "session/load"] {
+            if v2 && method == "session/load" {
+                continue;
+            }
+            let before = native.rpc("session.host_config.get", get.clone()).await;
+            assert_ok(&before);
+            paired["systemPrompt"]["content"][0]["text"] = json!(format!("Rejected {method}"));
+            let branch = json!({"sessionId":id,"branchId":"main"});
+            let policy = native.rpc("session.permission.get", branch.clone()).await;
+            assert_ok(&policy);
+            if v2 {
+                let mode = if policy["result"]["policy"]["preset"] == "read-only" {
+                    "workspace-write"
+                } else {
+                    "read-only"
+                };
+                paired["configOptions"] = json!([{"configId":"mode","type":"id","value":mode}]);
+                paired["replayFrom"] = json!({"type":"start"});
+            }
+            peer.reject_setup(method, bad.clone(), false).await;
+            peer.reject_setup(method, paired.clone(), false).await;
+            assert_eq!(
+                native.rpc("session.permission.get", branch).await["result"],
+                policy["result"]
+            );
+            assert_eq!(directories(&server, id).await, std::slice::from_ref(&first));
+            assert_eq!(
+                native.rpc("session.host_config.get", get.clone()).await["result"],
+                before["result"]
+            );
+            let mut update = existing.clone();
+            update["additionalDirectories"] = json!([next]);
+            update["systemPrompt"] = prompt.clone();
+            peer.ok(method, update.clone()).await;
+            assert_eq!(directories(&server, id).await, std::slice::from_ref(&next));
+            assert_eq!(
+                native.rpc("session.host_config.get", get.clone()).await["result"]["appendSystemPrompt"],
+                "Write short replies."
+            );
+            update["additionalDirectories"] = json!([]);
+            peer.ok(method, update).await;
+            assert!(directories(&server, id).await.is_empty());
+            peer.ok(method, params.clone()).await;
+            peer.ok(method, existing.clone()).await;
+            assert!(directories(&server, id).await.is_empty());
+            peer.ok(method, params.clone()).await;
+        }
+        let branch = json!({"sessionId":id,"branchId":"main"});
+        assert_ok(
+            &native
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":id,"branchId":"main","text":"Hello"}),
+                )
+                .await,
+        );
+        assert_ok(&native.rpc("session.idle", branch).await);
+        let mut observer = Client::new_version(&server, false, 4).await;
+        assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+        let failure = peer.error("session/fork", bad, -32602).await;
+        assert!(failure.get("sessionId").is_none(), "{failure}");
+        assert_eq!(
+            observer.rpc("session.summaries", summaries).await["result"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(observer.notices.is_empty(), "{:?}", observer.notices);
+        let copy = peer.ok("session/fork", existing.clone()).await;
+        assert!(
+            directories(&server, copy["sessionId"].as_str().unwrap())
+                .await
+                .is_empty()
+        );
+        existing["additionalDirectories"] = json!([next]);
+        let copy = peer.ok("session/fork", existing).await;
+        assert_eq!(
+            directories(&server, copy["sessionId"].as_str().unwrap()).await,
+            [next]
+        );
+        assert_eq!(directories(&server, id).await, [first]);
+        peer.ok("session/list", json!({})).await;
+        peer.finish().await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
 }

@@ -67,8 +67,10 @@ enum Daemon {
     V2Extensions,
     Subagents,
     Script,
+    Directories,
     SystemPrompt(&'static str),
     ChildHistory,
+    ChildDirectories(bool),
     ChildGoal,
     ChildPending,
     GoalRuns(bool),
@@ -138,6 +140,11 @@ async fn greeted(
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
+    if instance == "slow-hello" {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        tokio::time::resume();
+    }
     let mut features = FEATURES.to_vec();
     if matches!(daemon, Daemon::Script | Daemon::SystemPrompt(""))
         && instance != "without-static-history"
@@ -159,9 +166,11 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ChildHistory
+            | Daemon::ChildDirectories(_)
             | Daemon::ChildGoal
             | Daemon::ChildPending
             | Daemon::Login { .. }
+            | Daemon::Directories
             | Daemon::SystemPrompt(_)
             | Daemon::GoalRuns(_)
             | Daemon::PendingInputs
@@ -186,8 +195,10 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::Directories
         | Daemon::SystemPrompt(_)
         | Daemon::ChildHistory
+        | Daemon::ChildDirectories(_)
         | Daemon::ChildGoal
         | Daemon::ChildPending
         | Daemon::GoalRuns(_)
@@ -215,6 +226,20 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if daemon == Daemon::ChildDirectories(true) {
+                features.push("session.additionalDirectories");
+            }
+            if daemon == Daemon::Directories {
+                if instance != "without-directories" {
+                    features.push("session.additionalDirectories");
+                }
+                features.extend([
+                    "session.fork",
+                    "session.fork.appendSystemPrompt",
+                    "session.host_config.get",
+                    "session.host_config.update",
+                ]);
+            }
             if let Daemon::SystemPrompt(missing) = daemon {
                 features.extend([
                     "session.host_config.get",
@@ -230,7 +255,10 @@ async fn greeted(
             }
             if matches!(
                 daemon,
-                Daemon::ChildHistory | Daemon::ChildPending | Daemon::ChildGoal
+                Daemon::ChildHistory
+                    | Daemon::ChildDirectories(_)
+                    | Daemon::ChildPending
+                    | Daemon::ChildGoal
             ) {
                 features.extend([
                     "session.catalog.sessionIds",
@@ -410,9 +438,11 @@ async fn start_at(
             daemon,
             Daemon::Script
                 | Daemon::ChildHistory
+                | Daemon::ChildDirectories(_)
                 | Daemon::ChildGoal
                 | Daemon::ChildPending
                 | Daemon::Login { .. }
+                | Daemon::Directories
                 | Daemon::SystemPrompt(_)
                 | Daemon::GoalRuns(_)
                 | Daemon::PendingInputs
@@ -448,6 +478,9 @@ async fn start_at(
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":"read-only"}}})).await;
                         } else if frame["method"]=="session.question.pending" && daemon == Daemon::V2Extensions {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"branchId":frame["params"]["branchId"],"through":frame["params"]["through"].as_u64().unwrap_or(0),"batches":[]}})).await;
+                        } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::ChildDirectories(_)) {
+                            let set = json!({"name":"session.additional_directories.set","mutating":true});
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[set]}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::V2Extensions {
                             let methods = [
                                 "session.context.usage",

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc};
@@ -96,7 +96,12 @@ pub(crate) enum Work {
         tokio::sync::oneshot::Sender<()>,
     ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
-    CheckPrompt(String, u64, tokio::sync::oneshot::Sender<Result<(), Error>>),
+    CheckSetup {
+        id: String,
+        token: u64,
+        changing_prompt: bool,
+        ack: tokio::sync::oneshot::Sender<Result<(), Error>>,
+    },
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
     MemberApprovalDetail(Box<MemberApprovalReady>),
@@ -134,6 +139,7 @@ pub(crate) enum Work {
         reply: Responder,
         cwd: String,
         servers: crate::mcp::Servers,
+        roots: Vec<PathBuf>,
         result: Result<(Created, OwnedRwLockReadGuard<()>), Error>,
     },
     Forked {
@@ -519,7 +525,15 @@ struct HistoryCapabilities {
     form: bool,
 }
 
+type Setup = (
+    Option<SessionConfigExpectation>,
+    Option<String>,
+    Vec<PathBuf>,
+    Rpc,
+);
 struct Loading {
+    rpc: Rpc,
+    roots: Vec<PathBuf>,
     system_prompt: Option<String>,
     preparation: u64,
     mcp_added: bool,
@@ -892,6 +906,7 @@ pub(crate) struct Gateway {
     rate_limits: RateLimits,
     rate_limits_read: Arc<tokio::sync::Mutex<()>>,
     recovering: bool,
+    restart_pending: bool,
     recovering_sessions: usize,
     outbox: Outbox,
     next_preparation: u64,
@@ -1139,17 +1154,68 @@ async fn canonical(path: &Path) -> Result<String, Error> {
         .map_err(|_| Error::invalid_params())
 }
 
-fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
-    if !cwd.is_absolute() {
-        return Err(Error::invalid_params());
+enum DirectoryNotice {
+    Requested,
+    Lost,
+}
+
+const SET_ROOTS: &str = "session.additional_directories.set";
+const DIRECTORIES: &str = "session.additionalDirectories";
+
+impl LiveReads {
+    async fn check_setup(&self, session_id: &str, changing_prompt: bool) -> Result<(), Error> {
+        let (ack, received) = tokio::sync::oneshot::channel();
+        let work = Work::CheckSetup {
+            id: session_id.to_owned(),
+            token: self.token,
+            changing_prompt,
+            ack,
+        };
+        self.incoming
+            .send(Incoming::Work(self.generation, Box::new(work)))
+            .await
+            .map_err(|_| rpc::unavailable())?;
+        received.await.map_err(|_| rpc::unavailable())?
     }
-    if roots != 0 {
-        return Err(
-            Error::new(-32602, "Additional workspace directories are unsupported")
-                .data(json!({"code":"unsupported_additional_directories"})),
-        );
+}
+
+async fn set_roots(rpc: &Rpc, session_id: &str, directories: &[PathBuf]) -> Result<(), Error> {
+    if !rpc.supports(DIRECTORIES) {
+        return Ok(());
     }
-    Ok(())
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Replace<'a> {
+        session_id: &'a str,
+        directories: &'a [PathBuf],
+    }
+    rpc.call(
+        SET_ROOTS,
+        encode_native(Replace {
+            session_id,
+            directories,
+        })?,
+    )
+    .await
+    .map(drop)
+}
+
+fn v2_roots(paths: Vec<v2::AbsolutePath>) -> Vec<PathBuf> {
+    paths.into_iter().map(|path| path.0).collect()
+}
+
+async fn check_roots(roots: &[impl AsRef<Path>]) -> Result<(), Error> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for root in roots {
+            let root = root.as_ref();
+            if !root.is_absolute() || !tokio::fs::metadata(root).await.is_ok_and(|m| m.is_dir()) {
+                return Err(Error::invalid_params());
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::new(-32001, "Additional directory did not respond. Try again."))?
 }
 
 fn provider_changed(before: Option<&str>, after: &Config) -> bool {
@@ -1174,12 +1240,38 @@ impl Gateway {
             .collect()
     }
 
+    fn supports_directories(&self, rpc: &Rpc) -> bool {
+        rpc.supports(DIRECTORIES)
+            && !self
+                .agent_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("external:"))
+    }
+
+    fn establishment(
+        &self,
+        rpc: &Rpc,
+        cwd: &Path,
+        roots: &[impl AsRef<Path>],
+    ) -> Result<(), Error> {
+        if !cwd.is_absolute() {
+            return Err(Error::invalid_params());
+        }
+        if !roots.is_empty() && !self.supports_directories(rpc) {
+            return Err(
+                Error::new(-32602, "Additional workspace directories are unsupported")
+                    .data(json!({"code":"unsupported_additional_directories"})),
+            );
+        }
+        Ok(())
+    }
+
     fn options_supported(&self) -> bool {
         self.rpc.supports("session.model.preview")
             && (Config::mode_supported(&self.rpc) || Config::catalog_supported(&self.rpc))
     }
 
-    fn initialize_v2(&self, session_title: bool) -> v2::InitializeResponse {
+    fn initialize_v2(&mut self, session_title: bool) -> v2::InitializeResponse {
         let rpc = &self.rpc;
         let mcp = self.mcp.supported().then(|| {
             v2::McpCapabilities::new()
@@ -1194,6 +1286,11 @@ impl Gateway {
                 .image(v2::PromptImageCapabilities::new())
                 .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
         );
+        self.outbox.additional_directories = self.supports_directories(rpc);
+        session.additional_directories = self
+            .outbox
+            .additional_directories
+            .then(v2::SessionAdditionalDirectoriesCapabilities::new);
         session.system_prompt =
             system_prompt::supported(rpc).then(v2::SessionSystemPromptCapabilities::new);
         session.options = self
@@ -1250,6 +1347,10 @@ impl Gateway {
             )
             .session_capabilities(
                 acp::SessionCapabilities::new()
+                    .additional_directories(
+                        self.supports_directories(&self.rpc)
+                            .then(acp::SessionAdditionalDirectoriesCapabilities::new),
+                    )
                     .system_prompt(
                         system_prompt::supported(&self.rpc)
                             .then(acp::SessionSystemPromptCapabilities::new),
@@ -1329,6 +1430,7 @@ impl Gateway {
             rate_limits: RateLimits::default(),
             rate_limits_read: Arc::new(tokio::sync::Mutex::new(())),
             recovering: false,
+            restart_pending: false,
             recovering_sessions: 0,
             outbox,
             next_preparation: 0,
@@ -1630,7 +1732,7 @@ impl Gateway {
         cwd: String,
         waiter: Waiter,
         mcp_added: bool,
-        (expected_config, system_prompt): (Option<SessionConfigExpectation>, Option<String>),
+        (expected_config, system_prompt, roots, rpc): Setup,
         route_admission: Option<OwnedRwLockReadGuard<()>>,
     ) {
         self.next_preparation += 1;
@@ -1643,7 +1745,9 @@ impl Gateway {
         self.prepare_history(
             id,
             Box::new(Loading {
+                rpc,
                 system_prompt,
+                roots,
                 preparation,
                 mcp_added,
                 cwd,
@@ -1663,7 +1767,7 @@ impl Gateway {
         loading: Box<Loading>,
         route_admission: Option<OwnedRwLockReadGuard<()>>,
     ) {
-        let rpc = self.rpc.clone();
+        let rpc = loading.rpc.clone();
         let capabilities = self.history_capabilities();
         let v2 = self.protocol == ProtocolVersion::V2;
         let preparation = loading.preparation;
@@ -1678,10 +1782,17 @@ impl Gateway {
             .unwrap_or(Opening::Load);
         let mcp = self.mcp.clone();
         let prompt = loading.system_prompt.clone();
+        let roots = loading.roots.clone();
         self.sessions.insert(id.clone(), Slot::Loading(loading));
-        let reads = self.live_reads(preparation);
+        let reads = LiveReads {
+            generation: rpc.generation(),
+            ..self.live_reads(preparation)
+        };
         self.spawn_generation(reads.generation, async move {
             let result = async {
+                if !matches!(kind, Preparation::New) {
+                    check_roots(&roots).await?;
+                }
                 let (attached, directory) = attach_history(
                     &rpc,
                     &id,
@@ -1704,6 +1815,10 @@ impl Gateway {
                 )
                 .await?;
                 mcp.ensure(&id).await?;
+                if !matches!(kind, Preparation::New) && rpc.supports(DIRECTORIES) {
+                    reads.check_setup(&id, change.is_some()).await?;
+                    set_roots(&rpc, &id, &roots).await?;
+                }
                 if let Some(change) = change {
                     change.apply(&rpc, Some(&reads)).await?;
                 }
@@ -1829,11 +1944,10 @@ impl Gateway {
             return self.read_static_history(args.session_id, reply);
         }
         let mut rpc = self.rpc.clone();
-        if request.method == "session/fork"
-            && request
-                .params
-                .get("systemPrompt")
-                .is_some_and(|value| !value.is_null())
+        if (matches!(
+            request.method.as_str(),
+            "session/new" | "session/fork" | "session/load"
+        ) || !v2 && request.method == "session/resume")
             && let Err(error) = rpc.pin_connection()
         {
             return reply.respond_with_error(error);
@@ -1901,8 +2015,10 @@ impl Gateway {
                         return reply.respond_with_error(Error::invalid_params());
                     }
                     let path = args.cwd.into_inner();
-                    if !path.is_absolute() {
-                        return reply.respond_with_error(Error::invalid_params());
+                    if let Err(error) =
+                        self.establishment(&rpc, &path, &args.additional_directories)
+                    {
+                        return reply.respond_with_error(error);
                     }
                     let declared = self.declarations.model_capabilities;
                     let active = match args.session_id.as_ref() {
@@ -1931,6 +2047,7 @@ impl Gateway {
                     let managed = self.managed();
                     self.spawn(async move {
                         let result = async {
+                            check_roots(&args.additional_directories).await?;
                             let cwd = canonical(&path).await?;
                             let (options, meta) = if let Some((expected, options, meta)) = active {
                                 if cwd != expected {
@@ -2121,12 +2238,14 @@ impl Gateway {
                     {
                         return reply.respond_with_error(Error::invalid_params());
                     }
+                    let strict =
+                        args.system_prompt.is_some() || !args.additional_directories.is_empty();
                     (
                         args.cwd.into_inner(),
-                        args.additional_directories.len(),
+                        v2_roots(args.additional_directories),
                         crate::mcp::v2_servers(
                             args.mcp_servers,
-                            args.system_prompt.is_some(),
+                            strict,
                             rpc.supports("mcp.temporary.stdio"),
                         ),
                         args.config_options,
@@ -2134,10 +2253,12 @@ impl Gateway {
                     )
                 } else {
                     let args = read!(acp::NewSessionRequest);
+                    let strict =
+                        args.system_prompt.is_some() || !args.additional_directories.is_empty();
                     (
                         args.cwd,
-                        args.additional_directories.len(),
-                        crate::mcp::servers(args.mcp_servers, args.system_prompt.is_some()),
+                        args.additional_directories,
+                        crate::mcp::servers(args.mcp_servers, strict),
                         Vec::new(),
                         system_prompt::v1(&rpc, args.system_prompt),
                     )
@@ -2152,7 +2273,7 @@ impl Gateway {
                     return reply.respond_with_error(error);
                 }
                 let servers = match servers
-                    .and_then(|servers| establishment(&path, roots).map(|()| servers))
+                    .and_then(|servers| self.establishment(&rpc, &path, &roots).map(|()| servers))
                 {
                     Ok(value) => value,
                     Err(error) => return reply.respond_with_error(error),
@@ -2172,9 +2293,10 @@ impl Gateway {
                 let agent = self.agent_id.clone();
                 let admission = self.provider_route_admission.clone();
                 let managed = self.managed();
-                self.spawn(async move {
+                self.spawn_generation(rpc.generation(), async move {
                     let mut cwd = path.to_string_lossy().into_owned();
                     let result = async {
+                        check_roots(&roots).await?;
                         cwd = canonical(&path).await?;
                         let (guard, initial) = if !initial.is_empty() {
                             let guard = admission.clone().read_owned().await;
@@ -2239,6 +2361,8 @@ impl Gateway {
                             agent_id: Option<String>,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             append_system_prompt: Option<String>,
+                            #[serde(skip_serializing_if = "<[PathBuf]>::is_empty")]
+                            additional_directories: &'a [PathBuf],
                         }
                         let route_admission = match guard {
                             Some(guard) => guard,
@@ -2253,6 +2377,7 @@ impl Gateway {
                                     origin: rpc.supports("session.create.origin").then_some("acp"),
                                     agent_id: agent,
                                     append_system_prompt,
+                                    additional_directories: &roots,
                                 })?,
                             )
                             .await?;
@@ -2260,6 +2385,7 @@ impl Gateway {
                     }
                     .await;
                     Work::Created {
+                        roots,
                         reply,
                         cwd,
                         servers,
@@ -2285,7 +2411,7 @@ impl Gateway {
                     (
                         a.session_id,
                         a.cwd,
-                        a.additional_directories.len(),
+                        a.additional_directories,
                         a.mcp_servers,
                         a.system_prompt,
                     )
@@ -2294,7 +2420,7 @@ impl Gateway {
                     (
                         a.session_id,
                         a.cwd,
-                        a.additional_directories.len(),
+                        a.additional_directories,
                         a.mcp_servers,
                         a.system_prompt,
                     )
@@ -2303,11 +2429,14 @@ impl Gateway {
                     Ok(text) => text,
                     Err(e) => return reply.respond_with_error(e),
                 };
-                let servers = match crate::mcp::servers(servers, prompt.is_some()) {
+                let servers = match crate::mcp::servers(
+                    servers,
+                    prompt.is_some() || rpc.supports(DIRECTORIES),
+                ) {
                     Ok(servers) => servers,
                     Err(e) => return reply.respond_with_error(e),
                 };
-                if let Err(error) = establishment(&cwd, roots) {
+                if let Err(error) = self.establishment(&rpc, &cwd, &roots) {
                     return reply.respond_with_error(error);
                 }
                 let id = session_id.to_string();
@@ -2325,6 +2454,7 @@ impl Gateway {
                         }
                         if loading.waiters.len() >= 128
                             || loading.system_prompt != prompt
+                            || loading.roots != roots
                             || loading.expected_config != expected_config
                             || !self.mcp.can_coalesce(&id, &servers)
                         {
@@ -2343,6 +2473,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         if !replay
+                            && !rpc.supports(DIRECTORIES)
                             && prompt.is_none()
                             && expected_config.is_none()
                             && session.cwd == cwd
@@ -2394,7 +2525,7 @@ impl Gateway {
                     cwd,
                     Waiter { reply, kind },
                     added,
-                    (expected_config, prompt),
+                    (expected_config, prompt, roots, rpc),
                     None,
                 );
             }
@@ -2422,11 +2553,16 @@ impl Gateway {
                 if fork_prompt.is_some() && self.is_child_session(args.session_id.0.as_ref()) {
                     return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
                 }
-                let servers = match crate::mcp::servers(args.mcp_servers, fork_prompt.is_some()) {
+                let servers = match crate::mcp::servers(
+                    args.mcp_servers,
+                    fork_prompt.is_some() || !args.additional_directories.is_empty(),
+                ) {
                     Ok(value) => value,
                     Err(error) => return reply.respond_with_error(error),
                 };
-                if let Err(error) = establishment(&args.cwd, args.additional_directories.len()) {
+                if let Err(error) =
+                    self.establishment(&rpc, &args.cwd, &args.additional_directories)
+                {
                     return reply.respond_with_error(error);
                 }
                 if self.sessions.len() + self.creating >= 128 {
@@ -2439,6 +2575,7 @@ impl Gateway {
                 self.spawn_generation(rpc.generation(), async move {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
+                        check_roots(&args.additional_directories).await?;
                         cwd = tokio::fs::canonicalize(&args.cwd)
                             .await
                             .map_err(|_| Error::invalid_params())?
@@ -2466,12 +2603,13 @@ impl Gateway {
                             controls.fork_turn.as_deref(),
                             expected_config,
                             admission,
-                            fork_prompt,
+                            (fork_prompt, &args.additional_directories),
                         )
                         .await
                     }
                     .await;
                     Work::Created {
+                        roots: args.additional_directories,
                         reply,
                         cwd,
                         servers,
@@ -3569,14 +3707,21 @@ impl Gateway {
                 reply.flush_decision()?;
             }
             Work::LoggedOut { reply, result, .. } => reply.respond_with_result(result)?,
-            Work::CheckPrompt(id, token, ack) => {
+            Work::CheckSetup {
+                id,
+                token,
+                changing_prompt,
+                ack,
+            } => {
                 let valid = matches!(self.sessions.get(&id), Some(Slot::Loading(slot))
                     if slot.preparation == token && !self.closing.contains_key(&id)
                         && slot.waiters.iter().any(|w| !w.reply.cancellation().is_cancelled())
-                        && !slot.buffered.iter().any(|(m,p)| resume::default_changed(m,p)));
+                        && (!changing_prompt || !slot.buffered.iter()
+                            .any(|(method, params)| resume::default_changed(method, params))));
                 let _ = ack.send(valid.then_some(()).ok_or_else(busy));
             }
             Work::Created {
+                roots,
                 reply,
                 cwd,
                 servers,
@@ -3598,7 +3743,7 @@ impl Gateway {
                                 kind: Preparation::New,
                             },
                             added,
-                            (None, None),
+                            (None, None, roots, self.rpc.clone()),
                             Some(route_admission),
                         )
                     }
@@ -3767,6 +3912,8 @@ impl Gateway {
                                 self.compaction_updates,
                             )
                         };
+                        session.v2.directories =
+                            (!loading.roots.is_empty()).then_some(DirectoryNotice::Requested);
                         session.v2.activity.config_through = prepared.through;
                         if let Some(scope) = &mut session.usage_scope {
                             scope.resume(prepared.directory, &branch, prepared.through);
@@ -6858,13 +7005,17 @@ impl Gateway {
                 same_instance,
                 generation,
                 deadline,
-            }) if generation == self.rpc.generation() && self.rpc.ready() => {
+            }) => {
+                self.restart_pending |= !same_instance;
+                if generation != self.rpc.generation() || !self.rpc.ready() {
+                    return Ok(());
+                }
                 if self.protocol == ProtocolVersion::V2 && !self.missing_v2_features().is_empty() {
                     return self.fail_connection();
                 }
-                self.restore(same_instance, generation, deadline)
+                let restarted = std::mem::take(&mut self.restart_pending);
+                self.restore(!restarted, generation, deadline)
             }
-            Some(Native::Restored { .. }) => {}
             Some(Native::Closed) | None => {
                 return self.fail_connection();
             }
@@ -7397,11 +7548,12 @@ async fn attach_history(
     let attached = attach_session(rpc, id, expected_cwd, expected_config)
         .await
         .map_err(|error| {
-            if error
-                .data
-                .as_ref()
-                .is_some_and(|data| data["nativeAppError"] == "session_closed")
-            {
+            if error.data.as_ref().is_some_and(|data| {
+                matches!(
+                    data["nativeAppError"].as_str(),
+                    Some("session_closed" | "session_not_found")
+                )
+            }) {
                 crate::protocol::session_not_found(id)
             } else {
                 error

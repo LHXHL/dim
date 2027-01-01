@@ -1994,6 +1994,9 @@ pub(super) async fn execute(
         Some(facts) => facts.0.workspace_roots(&cwd, cancel.clone()).await?,
         None => vec![tools.cwd.clone()],
     };
+    if let Some(grants) = tools.grants.as_ref().and_then(|key| tools.ctx.get_at(key)) {
+        roots.extend(grants.additional_directories().await);
+    }
     if let Some(boundary) = &boundary {
         roots.retain(|root| {
             let canonical = std::fs::canonicalize(root)

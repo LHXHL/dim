@@ -282,6 +282,7 @@ struct Inner {
     shell: Option<String>,
     cwd: Option<PathBuf>,
     generation: u64,
+    additional_directories: Vec<PathBuf>,
     grants_revision: u64,
     sandbox_grants: Vec<crate::host_platform::SandboxGrant>,
     confine: crate::host_platform::SpawnConfine,
@@ -353,6 +354,7 @@ impl ShellSession {
                 shell: None,
                 cwd: None,
                 generation: 0,
+                additional_directories: Vec::new(),
                 grants_revision: 0,
                 sandbox_grants: Vec::new(),
                 confine: crate::host_platform::SpawnConfine::Settings,
@@ -1112,6 +1114,11 @@ impl ShellSession {
             }
             ShellBackend::Remote { .. } => None,
         };
+        let additional_directories =
+            match self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
+                Some(grants) if self.host.is_local() => grants.additional_directories().await,
+                _ => Vec::new(),
+            };
         let live_grants_revision = match live_confine {
             crate::host_platform::SpawnConfine::Settings => self.current_grants_revision(),
             crate::host_platform::SpawnConfine::Unsandboxed
@@ -1129,7 +1136,8 @@ impl ShellSession {
                 .as_ref()
                 .is_some_and(|id| self.host.task_alive(id));
             if alive && inner.cwd.as_ref() == Some(&desired_cwd) {
-                let boundary_matches = inner.confine == live_confine
+                let boundary_matches = inner.additional_directories == additional_directories
+                    && inner.confine == live_confine
                     && inner.boundary == live_boundary
                     && !matches!(
                         live_boundary,
@@ -1152,6 +1160,7 @@ impl ShellSession {
                         .is_some_and(|id| self.host.task_alive(id));
                     if still_alive
                         && inner.cwd.as_ref() == Some(&desired_cwd)
+                        && inner.additional_directories == additional_directories
                         && inner.confine == live_confine
                         && inner.boundary == live_boundary
                         && inner.sandbox_grants == current_grants
@@ -1199,7 +1208,7 @@ impl ShellSession {
             let inner = self.inner.lock().await;
             inner.had_reset.then(|| "[shell was reset]".to_owned())
         };
-        let roots_paths = if self.host.is_local() {
+        let mut roots_paths = if self.host.is_local() {
             match self.facts.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
                 Some(facts) => {
                     facts
@@ -1212,6 +1221,7 @@ impl ShellSession {
         } else {
             vec![desired_cwd.clone()]
         };
+        roots_paths.extend_from_slice(&additional_directories);
         let runtime = match self
             .host
             .persistent_shell()
@@ -1329,6 +1339,7 @@ impl ShellSession {
                 return Err(HostError::Cancelled("shell session closed".into()));
             }
             inner.generation += 1;
+            inner.additional_directories = additional_directories;
             inner.grants_revision = grants_revision;
             inner.sandbox_grants = sandbox_grants.clone();
             inner.confine = live_confine;
