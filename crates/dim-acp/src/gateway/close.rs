@@ -3,33 +3,37 @@ use resume::Read;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Record {
+pub(super) struct Record {
+    pub origin: Option<String>,
+    pub parent_session_id: Option<String>,
     session_id: String,
     attached_clients: usize,
-    parent_session_id: Option<String>,
 }
-
-async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Filter<'a> {
-        archived: &'static str,
-        #[serde(flatten)]
-        catalog: Option<Catalog<'a>>,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Catalog<'a> {
-        session_ids: [&'a str; 1],
-        with_internal: bool,
-        with_acp_sessions: bool,
-        with_automation_sessions: bool,
-    }
-    #[derive(Deserialize)]
-    struct Page {
-        sessions: Vec<Record>,
-    }
-    let catalog = rpc.supports("session.catalog.sessionIds");
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Filter<'a> {
+    archived: &'static str,
+    #[serde(flatten)]
+    catalog: Option<Catalog<'a>>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Catalog<'a> {
+    session_ids: [&'a str; 1],
+    with_internal: bool,
+    with_acp_sessions: bool,
+    with_automation_sessions: bool,
+}
+#[derive(Deserialize)]
+struct Page {
+    sessions: Vec<Record>,
+}
+pub(super) async fn record(
+    rpc: &Rpc,
+    id: &str,
+    child: Option<(u64, &rpc::Member)>,
+) -> Result<Option<Record>, Error> {
+    let catalog = child.is_some() || rpc.supports("session.catalog.sessionIds");
     let args = encode_native(Filter {
         archived: "include",
         catalog: catalog.then_some(Catalog {
@@ -40,7 +44,14 @@ async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error> {
         }),
     })?;
     let rows = if catalog {
-        rpc.typed::<Page>("session.catalog", args).await?.sessions
+        let page: Page = match child {
+            Some((generation, member)) => {
+                rpc.child_request(generation, member, "session.catalog", args)
+                    .await?
+            }
+            None => rpc.typed("session.catalog", args).await?,
+        };
+        page.sessions
     } else if rpc.supports("session.summaries") {
         rpc.typed("session.summaries", args).await?
     } else {
@@ -52,14 +63,14 @@ async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error> {
 }
 
 pub(super) async fn archive_clients(rpc: &Rpc, id: &str) -> Result<Option<usize>, Error> {
-    match record(rpc, id).await? {
+    match record(rpc, id, None).await? {
         Some(row) if row.parent_session_id.is_some() => Err(Error::invalid_params()),
         row => Ok(row.map(|r| r.attached_clients)),
     }
 }
 
 async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
-    record(rpc, id)
+    record(rpc, id, None)
         .await?
         .map(|row| row.attached_clients)
         .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))

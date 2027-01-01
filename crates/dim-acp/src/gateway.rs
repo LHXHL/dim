@@ -86,6 +86,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    Caught(String, String, resume::Signal, bool),
     HistoryUpdate(static_history::Update),
     ImageFailed(String, String, CancellationToken),
     LiveRead(
@@ -780,7 +781,9 @@ enum Removal {
     Closed,
 }
 
+#[derive(Default)]
 struct Session {
+    followers: Option<HashMap<String, resume::Follower>>,
     v2: prompts::State,
     turn_ids: bool,
     suggestion: suggestion::State,
@@ -3437,6 +3440,9 @@ impl Gateway {
             }
         }
         match work {
+            Work::Caught(root, child, signal, stopped) => {
+                return self.caught(root, child, signal, stopped);
+            }
             Work::HistoryUpdate(update) => update.publish(self),
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::ImageFailed(id, key, stop) => {
@@ -3818,31 +3824,10 @@ impl Gateway {
                             self.outbox.suggestion(&self.cx, &id, &turn, None)?;
                         }
                         let mut session = Session {
-                            v2: prompts::State::default(),
-                            turn_ids: self.declarations.fork_at_turn,
-                            suggestion: suggestion::State::Idle,
                             goal: goal::State::new(preparation),
-                            cwd: loading.cwd.clone(),
                             grantable: prepared.grantable,
-                            projection: Projection::new(
-                                branch.clone(),
-                                loading.cwd,
-                                self.compaction_updates,
-                            ),
-                            prompt: None,
-                            command: None,
-                            config: prepared.config,
                             agent_id: prepared.agent_id,
-                            configuring: false,
-                            config_delivery: resume::ConfigDelivery::Live,
-                            images: Default::default(),
-                            policy_revision: 0,
                             model_through: prepared.model_through,
-                            questions: dim_client::question::Pending::default(),
-                            question_through: HashMap::new(),
-                            usage_pending: None,
-                            usage_again: false,
-                            client_has_usage: false,
                             usage_scope: self.declarations.usage.then(|| {
                                 loading
                                     .previous
@@ -3854,19 +3839,19 @@ impl Gateway {
                                         )
                                     })
                             }),
-                            title_revision: None,
-                            stopping: false,
-                            removal: None,
-                            archive_check: None,
-                            pending_remove: None,
-                            recovery: None,
-                            chain: None,
                             before,
                             subagents: loading
                                 .previous
                                 .as_mut()
                                 .map(|previous| std::mem::take(&mut previous.subagents))
                                 .unwrap_or_default(),
+                            ..resume::replay_session(
+                                &branch,
+                                loading.cwd,
+                                prepared.config,
+                                self.declarations.fork_at_turn,
+                                self.compaction_updates,
+                            )
                         };
                         session.v2.activity.config_through = prepared.through;
                         if let Some(scope) = &mut session.usage_scope {
@@ -5218,7 +5203,7 @@ impl Gateway {
                 return self.drive_v2(id);
             }
             if pending.held.push(&method, &params)? {
-                return Ok(());
+                return self.check_resume_buffer(&id).await;
             }
             let token = pending.token;
             self.finish_resume(id.clone(), token, Err(busy())).await?;
@@ -7013,6 +6998,7 @@ impl Gateway {
         let outbox = self.outbox.clone();
         let run = async {
             loop {
+                self.follow_children();
                 tokio::select! {
                     message = incoming.recv() => match message {
                         Some(Incoming::Request(request, reply)) => {

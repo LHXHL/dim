@@ -207,10 +207,18 @@ impl<'a> FoldRead<'a> {
         let QueryOutput::Events { events } = reply.result else {
             unreachable!("event selection returns events")
         };
-        let (events, positions): (Vec<_>, Vec<_>) = events
+        let (mut events, mut positions): (Vec<_>, Vec<_>) = events
             .into_iter()
             .map(|row| (row.event, row.position))
             .unzip();
+        if !self.exhausted
+            && let Some(EventKind::ToolResult(data)) = events.last().map(|event| &event.kind)
+            && data.call_event_id.is_none()
+            && let Some(next) = Box::pin(self.next(1)).await?
+        {
+            events.extend(next.events);
+            positions.extend(next.positions);
+        }
         Ok((!events.is_empty()).then_some(ContextPage { events, positions }))
     }
 }
@@ -1216,6 +1224,12 @@ fn replay(
                 open_tools.push(data.call_id.clone());
                 fold_output_parts(&mut output, &event.kind)?;
             }
+            EventKind::ModelOutputEnd(data) if data.outcome.window_recovery().is_some() => {
+                output.clear();
+                response_output = None;
+                open_tools.clear();
+                output_open = false;
+            }
             EventKind::ModelOutputEnd(data) => {
                 let output = std::mem::take(&mut output);
                 history.extend(
@@ -1230,6 +1244,11 @@ fn replay(
                 );
                 output_open = false;
             }
+            EventKind::ToolResult(data)
+                if data.call_event_id.is_none()
+                    && matches!(events.get(event_index + 1).map(|event| &event.kind),
+                    Some(EventKind::ModelOutputEnd(end)) if end.request_id == data.request_id
+                        && end.outcome.window_recovery().is_some()) => {}
             EventKind::ToolResult(data) => {
                 if data.call_event_id.is_none() && output_open {
                     history.extend(

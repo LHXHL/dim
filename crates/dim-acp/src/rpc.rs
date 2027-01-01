@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) enum Native {
@@ -207,7 +207,19 @@ pub(crate) fn report_new_instance() {
     );
 }
 
+const CHILD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STATIC: &str = "session.history.static";
+
+#[derive(Default)]
+pub(crate) struct Member {
+    pub(crate) owned: tokio::sync::OnceCell<bool>,
+    request: Arc<tokio::sync::Mutex<()>>,
+}
+
+type ChildAdmission = (OwnedMutexGuard<()>, OwnedSemaphorePermit);
+
 struct Call {
+    child_admission: Option<ChildAdmission>,
     generation: u64,
     method: &'static str,
     params: Value,
@@ -217,11 +229,15 @@ struct Call {
 
 #[derive(Clone)]
 pub(crate) struct Rpc {
+    child_reads: Arc<Semaphore>,
+    outstanding_children: Arc<Semaphore>,
+    tasks: TaskTracker,
     calls: mpsc::Sender<Call>,
     state: Arc<RwLock<State>>,
     pinned: Option<(u64, Arc<[String]>)>,
 }
 struct State {
+    owners: HashMap<String, Arc<Member>>,
     changed: CancellationToken,
     generation: u64,
     ready: bool,
@@ -301,6 +317,7 @@ impl Rpc {
         let state = Arc::new(RwLock::new(State {
             changed: CancellationToken::new(),
             delivery: Delivery::Waiting(failure),
+            owners: HashMap::new(),
             generation: 0,
             ready: true,
             features: client.features().into(),
@@ -316,6 +333,9 @@ impl Rpc {
                 calls,
                 state,
                 pinned: None,
+                tasks: tasks.clone(),
+                child_reads: Arc::new(Semaphore::new(4)),
+                outstanding_children: Arc::new(Semaphore::new(32)),
             },
             failed,
         )
@@ -408,7 +428,7 @@ impl Rpc {
         method: &'static str,
         params: Value,
     ) -> Result<Value, Error> {
-        self.request(generation, method, params, None)
+        self.request(generation, method, params, None, None)
             .await?
             .await
             .map_err(|_| unavailable())?
@@ -420,10 +440,12 @@ impl Rpc {
         method: &'static str,
         params: Value,
         sent: Option<oneshot::Sender<()>>,
+        child_admission: Option<ChildAdmission>,
     ) -> Result<oneshot::Receiver<Result<Value, Error>>, Error> {
         let (reply, result) = oneshot::channel();
         self.calls
             .send(Call {
+                child_admission,
                 generation,
                 method,
                 params,
@@ -466,6 +488,7 @@ impl Rpc {
                         "account.login.cancel",
                         attempt.clone(),
                         Some(sent),
+                        None,
                     )
                     .await
                 else {
@@ -479,6 +502,67 @@ impl Rpc {
             }
         })
         .await;
+    }
+
+    pub(crate) async fn child_page<T: DeserializeOwned>(
+        &self,
+        generation: u64,
+        member: &Member,
+        params: Value,
+    ) -> Result<T, Error> {
+        self.child_request(generation, member, STATIC, params).await
+    }
+
+    pub(crate) async fn child_request<T: DeserializeOwned>(
+        &self,
+        generation: u64,
+        member: &Member,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, Error> {
+        let lock = member
+            .request
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| unavailable())?;
+        let deadline = tokio::time::Instant::now() + CHILD_REQUEST_TIMEOUT;
+        let (permit, response) = tokio::time::timeout_at(deadline, async {
+            let permit = self.child_reads.clone().acquire_owned().await.unwrap();
+            let slot = self
+                .outstanding_children
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            let response = self
+                .request(generation, method, params, None, Some((lock, slot)))
+                .await?;
+            Ok::<_, Error>((permit, response))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let value = self
+            .tasks
+            .spawn(async move {
+                let _permit = permit;
+                tokio::time::timeout_at(deadline, response)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .map_err(|_| unavailable())?
+            })
+            .await
+            .map_err(|_| unavailable())??;
+        serde_json::from_value(value).map_err(|_| Error::internal_error())
+    }
+
+    pub(crate) fn child_owner(&self, child: &str) -> Arc<Member> {
+        self.state
+            .write()
+            .unwrap()
+            .owners
+            .entry(child.into())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -507,6 +591,7 @@ impl Rpc {
 }
 
 struct PendingCall {
+    child_admission: Option<ChildAdmission>,
     reply: oneshot::Sender<Result<Value, Error>>,
     detach: Option<String>,
 }
@@ -568,7 +653,11 @@ async fn drive(
                     };
                     match sent {
                         Ok(id) => {
-                            pending.insert(id, PendingCall { reply: call.reply, detach });
+                            pending.insert(id, PendingCall {
+                                reply: call.reply,
+                                detach,
+                                child_admission: call.child_admission,
+                            });
                             if let Some(sent) = call.sent {
                                 let _ = sent.send(());
                             }
@@ -584,6 +673,7 @@ async fn drive(
                 message = client.next() => match message {
                     Ok(Message::Response { id, result }) => {
                         let Some(call) = pending.remove(&id) else { break 'connection };
+                        drop(call.child_admission);
                         if result.is_ok() && let Some(session) = call.detach {
                             state.write().unwrap().delivery.forget_live(&session);
                         }
@@ -603,6 +693,7 @@ async fn drive(
         {
             let mut state = state.write().unwrap();
             state.ready = false;
+            state.owners.clear();
             state.generation += 1;
             std::mem::take(&mut state.changed).cancel();
             if let Some(live) = state.delivery.live() {

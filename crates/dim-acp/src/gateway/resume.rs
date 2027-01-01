@@ -1,14 +1,18 @@
+mod children;
 use super::*;
+pub(super) use children::{Follower, Signal};
 use dim_client::wire::BranchDirectory;
 use prompts::InteractionChange;
 use std::{collections::VecDeque, time::Duration};
 use v2::SessionUpdate as Update;
 
 pub(super) const UPDATE_OVERHEAD_BYTES: usize = 128;
+const HELD_COUNT: usize = 4096;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Default)]
 pub(super) enum ConfigDelivery {
+    #[default]
     Live,
     Held,
     Changed,
@@ -21,6 +25,7 @@ pub(super) struct Pending {
     reply: Responder,
     phase: Phase,
     stop: CancellationToken,
+    child_stop: CancellationToken,
     pub(super) held: Held,
     replay: bool,
     changing_prompt: bool,
@@ -207,6 +212,7 @@ enum Output {
 
 #[derive(Default)]
 pub(super) struct Held {
+    readers: HashMap<String, Box<children::Reader>>,
     replayed: Option<Shown>,
     output: VecDeque<Output>,
     bytes: usize,
@@ -312,7 +318,7 @@ impl Held {
     }
 
     fn fits(&self, bytes: usize, count: usize) -> bool {
-        self.bytes + bytes <= HELD_BYTES && self.output.len() + count <= 4096
+        self.bytes + bytes <= HELD_BYTES && self.output.len() + count <= HELD_COUNT
     }
 
     pub(super) fn push(&mut self, method: &str, params: &Value) -> Result<bool, Error> {
@@ -581,6 +587,11 @@ impl Session {
         root: &str,
         sent: prompts::subagents::Sent,
     ) -> Result<(), Error> {
+        if let Some(followers) = &mut self.followers
+            && children::hold(followers, &sent)
+        {
+            return Ok(());
+        }
         match sent {
             prompts::subagents::Sent::Parent(update) => {
                 let marker = self
@@ -767,6 +778,7 @@ enum ResumeState {
 }
 
 pub(crate) struct Snapshot {
+    cold_readers: HashMap<String, Box<children::Reader>>,
     states: Vec<(u64, Update)>,
     session: Box<Session>,
     updates: Vec<Update>,
@@ -1456,6 +1468,8 @@ async fn prepare(
     args: v2::ResumeSessionRequest,
     replay: Option<Publisher>,
     prompt: Option<String>,
+    children: children::Resume,
+    staged: &crate::mcp::Bindings,
     active: Option<ActiveResume>,
     mut receipts: prompts::State,
     goals: bool,
@@ -1612,29 +1626,22 @@ async fn prepare(
     } else {
         None
     };
-    let mut snapshot = snapshot(
+    let (mut snapshot, goal) = snapshot(
         rpc,
         id,
         branch,
         cwd,
         config,
-        (replay, Some(&tree)),
+        (replay, Some(&tree), Some(children)),
+        Some((goals, staged)),
         receipts,
         turn_ids,
         reads,
     )
     .await?;
-    if snapshot.default.as_deref().is_some_and(|b| b != branch) {
-        return Err(busy());
-    }
     snapshot.session.grantable = attached.origin.as_deref().is_some_and(|o| o != "internal")
         && attached.parent_session_id.is_none();
     snapshot.session.agent_id = attached.agent_id.clone();
-    let goal = if goals && snapshot.session.config.methods.contains("session.goal.get") {
-        super::read_goal_optional(rpc, id, branch, snapshot.session.projection.through).await
-    } else {
-        None
-    };
     Ok(Box::new(Ready {
         state: ResumeState::Snapshot(snapshot),
         attached,
@@ -1642,46 +1649,20 @@ async fn prepare(
     }))
 }
 
-fn replay_session(
+pub(super) fn replay_session(
     branch: &str,
     cwd: String,
     config: Config,
-    v2: prompts::State,
     turn_ids: bool,
-) -> Box<Session> {
-    Box::new(Session {
-        v2,
+    compaction_updates: bool,
+) -> Session {
+    Session {
         turn_ids,
-        suggestion: suggestion::State::Idle,
-        goal: goal::State::default(),
-        grantable: false,
-        projection: Projection::new(branch, cwd.clone(), false),
+        projection: Projection::new(branch, cwd.clone(), compaction_updates),
         cwd,
         config,
-        agent_id: None,
-        prompt: None,
-        command: None,
-        configuring: false,
-        config_delivery: ConfigDelivery::Live,
-        images: Default::default(),
-        policy_revision: 0,
-        model_through: 0,
-        questions: Default::default(),
-        question_through: HashMap::new(),
-        usage_pending: None,
-        usage_again: false,
-        client_has_usage: false,
-        usage_scope: None,
-        title_revision: None,
-        subagents: Default::default(),
-        stopping: false,
-        removal: None,
-        archive_check: None,
-        pending_remove: None,
-        recovery: None,
-        chain: None,
-        before: None,
-    })
+        ..Default::default()
+    }
 }
 
 struct Replay {
@@ -1740,21 +1721,30 @@ async fn snapshot(
     branch: &str,
     cwd: String,
     config: Config,
-    (replay, tree): (Option<Replay>, Option<&BranchDirectory>),
+    (replay, tree, children): (
+        Option<Replay>,
+        Option<&BranchDirectory>,
+        Option<children::Resume>,
+    ),
+    finish: Option<(bool, &crate::mcp::Bindings)>,
     v2: prompts::State,
     turn_ids: bool,
     reads: &LiveReads,
-) -> Result<Snapshot, Error> {
-    let mut session = replay_session(branch, cwd, config, v2, turn_ids);
+) -> Result<(Snapshot, Option<GoalRead>), Error> {
+    let mut session = Box::new(Session {
+        followers: children::enabled(rpc).then(HashMap::new),
+        v2,
+        ..replay_session(branch, cwd, config, turn_ids, false)
+    });
     let mut read = Read::new(id, branch);
     let replaying = replay.is_some();
-    let (states, replayed_children, from) = if let Some(replay) = replay {
-        let (states, children) = replay.history(rpc, id, &mut session, None).await?;
+    let (states, replay_output, from) = if let Some(replay) = replay {
+        let (states, publisher, order) = replay.history(rpc, id, &mut session, None).await?;
         read.through = Some(session.projection.through);
-        (states, children, 0)
+        (states, Some((publisher, order)), 0)
     } else {
         let from = read.current(rpc, &mut session).await?;
-        (Vec::new(), HashMap::new(), from)
+        (Vec::new(), None, from)
     };
     session
         .v2
@@ -1768,6 +1758,11 @@ async fn snapshot(
     if !replaying {
         updates.clear();
     }
+    let mut replayed_children = if replaying {
+        session.v2.subagents.replayed_titles()
+    } else {
+        HashMap::new()
+    };
     let mut checked_subagent_branches = HashMap::new();
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
@@ -1805,14 +1800,64 @@ async fn snapshot(
         )
         .await?;
     }
-    let verified = directory(rpc, id).await?;
+    let children = children.filter(|_| session.followers.is_some());
+    let replay_members = replaying
+        && children.as_ref().is_some_and(|children| {
+            !children.previous.is_empty() || session.v2.subagents.member_ids().next().is_some()
+        });
+    let verify = async {
+        let directory = directory(rpc, id).await?;
+        if let Some((_, staged)) = finish {
+            if directory
+                .default_branch_id
+                .as_deref()
+                .is_some_and(|b| b != branch)
+            {
+                return Err(busy());
+            }
+            if replay_members {
+                step(staged.ensure(id)).await?;
+            }
+        }
+        Ok(directory)
+    };
+    let mut cold_readers = HashMap::new();
+    let verified = match (children, replay_output) {
+        (Some(children), Some((publisher, order))) => {
+            session.v2.subagents.include_previous(id, children.previous);
+            let (verified, ()) = tokio::try_join!(
+                biased;
+                verify,
+                publisher.replay_children(
+                    rpc, id, &mut session, order, &mut replayed_children, children.stop,
+                ),
+            )?;
+            verified
+        }
+        (children, _) => {
+            if let Some(children) = children {
+                cold_readers = children.cold(rpc, id, &session).await;
+            }
+            verify.await?
+        }
+    };
     for branch in &verified.branches {
         if branch.state == "ended" {
             session.v2.end_branch(&branch.branch_id);
         }
     }
     session.v2.default_through = default_through(&verified);
-    Ok(Snapshot {
+    let mut goal = None;
+    if let Some((goals, staged)) = finish {
+        if goals && session.config.methods.contains("session.goal.get") {
+            goal = super::read_goal_optional(rpc, id, branch, session.projection.through).await;
+        }
+        if !replay_members {
+            step(staged.ensure(id)).await?;
+        }
+    }
+    let snapshot = Snapshot {
+        cold_readers,
         states,
         session,
         updates,
@@ -1820,7 +1865,8 @@ async fn snapshot(
         replayed_children,
         checked_subagent_branches,
         default: verified.default_branch_id,
-    })
+    };
+    Ok((snapshot, goal))
 }
 
 #[derive(Clone)]
@@ -1833,6 +1879,7 @@ struct OutputPosition {
 
 #[derive(Clone)]
 enum Source {
+    Child(Signal),
     Replay(u64),
     Static(crate::outbox::Stream, Arc<std::sync::Mutex<Shown>>),
     Image(CancellationToken),
@@ -1846,6 +1893,7 @@ pub(crate) struct Frame {
 }
 
 struct Encoded {
+    handoff: Option<Box<children::Reader>>,
     notification: Box<v2::UpdateSessionNotification>,
     size: usize,
     child: bool,
@@ -1857,8 +1905,12 @@ pub(super) fn oversized_update() -> Error {
     Error::new(-32001, "Session update exceeds the output frame limit")
 }
 
+fn update_bytes(value: &impl Serialize) -> Result<usize, Error> {
+    Ok(size(value)? + UPDATE_OVERHEAD_BYTES)
+}
+
 pub(super) fn update_size(value: &impl Serialize) -> Result<usize, Error> {
-    let size = size(value)? + UPDATE_OVERHEAD_BYTES;
+    let size = update_bytes(value)?;
     if size > crate::FRAME_LIMIT {
         return Err(oversized_update());
     }
@@ -1882,8 +1934,13 @@ impl Encoded {
 
     fn build(id: &str, update: Update, child: bool) -> Result<Self, Error> {
         let notification = Box::new(v2::UpdateSessionNotification::new(id, update));
-        let size = update_size(&notification)?;
+        let size = if child {
+            update_bytes(&notification)?
+        } else {
+            update_size(&notification)?
+        };
         Ok(Self {
+            handoff: None,
             notification,
             size,
             child,
@@ -2024,18 +2081,25 @@ fn replacement(
     turn: Option<&str>,
 ) -> Update {
     let meta = turn.map(crate::lody::turn_meta_v2);
-    if thought {
-        let mut update = v2::AgentThought::new(format!("thought:{request}")).content(content);
-        if let Some(meta) = meta {
-            update = update.meta(meta);
-        }
-        Update::AgentThought(update)
+    let id = if thought {
+        format!("thought:{request}")
     } else {
-        let mut update = v2::AgentMessage::new(request.to_owned()).content(content);
-        if let Some(meta) = meta {
-            update = update.meta(meta);
-        }
-        Update::AgentMessage(update)
+        request.to_owned()
+    };
+    complete(id.into(), thought, content, meta)
+}
+
+fn complete(
+    id: v2::MessageId,
+    thought: bool,
+    content: Vec<v2::ContentBlock>,
+    meta: Option<acp::Meta>,
+) -> Update {
+    let meta = meta.map_or(MaybeUndefined::Undefined, MaybeUndefined::Value);
+    if thought {
+        Update::AgentThought(v2::AgentThought::new(id).content(content).meta(meta))
+    } else {
+        Update::AgentMessage(v2::AgentMessage::new(id).content(content).meta(meta))
     }
 }
 
@@ -2165,6 +2229,7 @@ impl Publisher {
             };
             data = retry;
             match &self.source {
+                Source::Child(_) => self.outbox.drained().await?,
                 Source::Replay(_) => step(self.outbox.drained()).await?,
                 Source::Static(..) => self.outbox.history().wait_for_capacity(size).await?,
                 Source::Image(_) => self.outbox.wait_for_capacity(size).await?,
@@ -2227,13 +2292,13 @@ impl Publisher {
         turn_ids: bool,
     ) -> Result<(), Error> {
         let (chain, head, cwd, page) = first.parts()?;
-        let mut session = replay_session(
+        let mut session = Box::new(replay_session(
             &chain.branch,
             cwd,
             Config::default(),
-            Default::default(),
             turn_ids,
-        );
+            false,
+        ));
         let replay = Replay {
             publisher: self,
             chain,
@@ -2252,7 +2317,7 @@ impl Replay {
         id: &str,
         s: &mut Session,
         mut first: Option<static_history::Page>,
-    ) -> Result<(Vec<(u64, Update)>, HashMap<String, Option<String>>), Error> {
+    ) -> Result<(Vec<(u64, Update)>, Publisher, HashMap<String, usize>), Error> {
         let Self {
             publisher,
             chain,
@@ -2270,6 +2335,7 @@ impl Replay {
         };
         let standalone = files.static_read.is_some();
         let mut queue = ReplayQueue::default();
+        let mut order = HashMap::new();
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
@@ -2344,6 +2410,10 @@ impl Replay {
                         }
                     }
                     for update in updates {
+                        if let Update::SubagentUpdate(sub) = &update {
+                            let index = order.len();
+                            order.entry(sub.session_id.to_string()).or_insert(index);
+                        }
                         if matches!(update, Update::StateUpdate(_)) {
                             if index == chain.current()
                                 && delivered.is_some_and(|seq| event.sequence > seq)
@@ -2407,7 +2477,7 @@ impl Replay {
         if !standalone && !publisher.outbox.replay_fits(HELD_BYTES) {
             step(publisher.outbox.drained()).await?;
         }
-        Ok((states, s.v2.subagents.replayed_titles()))
+        Ok((states, publisher, order))
     }
 }
 
@@ -2454,9 +2524,20 @@ impl Gateway {
         Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session, None)
     }
 
-    pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
+    pub(super) async fn deliver_frame(&mut self, id: &str, mut frame: Frame) -> Result<(), Error> {
+        if frame.ack.is_closed() && frame.data.child {
+            return Ok(());
+        }
         let mut replayed = None;
         match &frame.source {
+            Source::Child(rx) => {
+                if self.resumes.contains_key(id)
+                    || self.closing.contains_key(id)
+                    || !matches!(rx.has_changed(), Ok(false))
+                {
+                    return Ok(());
+                }
+            }
             Source::Static(stream, shown) => {
                 let outbox = self.outbox.history();
                 let mut shown = shown.lock().unwrap();
@@ -2519,7 +2600,7 @@ impl Gateway {
                             .output
                             .push_back(Output::Image(stop.clone(), frame.data));
                         let _ = frame.ack.send(Ok(None));
-                        return Ok(());
+                        return self.check_resume_buffer(id).await;
                     }
                     let token = pending.token;
                     self.finish_resume(id.to_owned(), token, Err(busy()))
@@ -2531,7 +2612,9 @@ impl Gateway {
                 }
             }
         }
-        let retry = if self.outbox.replay_fits(frame.data.size) {
+        let content = frame.data.child && frame.data.handoff.is_none();
+        let retry = if self.outbox.fits(frame.data.size, content) {
+            let handoff = frame.data.handoff.take();
             let session = match self.sessions.get_mut(id) {
                 Some(Slot::Ready(s)) => Some(s.as_mut()),
                 _ => None,
@@ -2545,6 +2628,14 @@ impl Gateway {
                 return Ok(());
             }
             frame.data.publish(&self.cx, &self.outbox, session, shown)?;
+            if let Some(reader) = handoff {
+                self.resumes
+                    .get_mut(id)
+                    .unwrap()
+                    .held
+                    .readers
+                    .insert(reader.child.clone(), reader);
+            }
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && position.branch == s.projection.branch
@@ -2734,13 +2825,14 @@ impl Gateway {
                             &branch,
                             cwd,
                             config,
-                            (None, None),
+                            (None, None, None),
+                            None,
                             receipts,
                             turn_ids,
                             &reads,
                         )
                         .await
-                        .map(SyncResult::Snapshot)
+                        .map(|(snapshot, _)| SyncResult::Snapshot(snapshot))
                     }
                 }
             }
@@ -3235,6 +3327,7 @@ impl Gateway {
         let token = self.next_preparation;
         let cancel = reply.cancellation();
         let stop = CancellationToken::new();
+        let mut children = children::Resume::default();
         self.resumes.insert(
             id.clone(),
             Pending {
@@ -3242,6 +3335,7 @@ impl Gateway {
                 reply,
                 phase: Phase::Preparing(staged.clone()),
                 stop: stop.clone(),
+                child_stop: children.stop.clone(),
                 held: Held::default(),
                 replay: args.replay_from.is_some(),
                 changing_prompt,
@@ -3256,6 +3350,9 @@ impl Gateway {
                     s.send_update(&self.cx, &self.outbox, &id, idle)?;
                 }
                 s.config_delivery = ConfigDelivery::Held;
+                if children::enabled(&self.rpc) {
+                    children.previous = s.v2.subagents.previous_members();
+                }
                 let branch = s.projection.branch.as_str();
                 (
                     Some(ActiveResume {
@@ -3285,9 +3382,12 @@ impl Gateway {
                 _=cancel.cancelled()=>Err(Error::request_cancelled()),
                 result=async {
                     let ready = prepare(
-                        &rpc, &id, args, replay, prompt, active, receipts, goals, turn_ids, &reads,
+                        &rpc, &id, args, replay, prompt, children, &staged, active, receipts,
+                        goals, turn_ids, &reads,
                     ).await?;
-                    step(staged.ensure(&id)).await?;
+                    if matches!(ready.state, ResumeState::Live(..)) {
+                        step(staged.ensure(&id)).await?;
+                    }
                     Ok(ready)
                 }=>result,
             };
@@ -3320,9 +3420,13 @@ impl Gateway {
     }
 
     pub(super) async fn check_resume_buffer(&mut self, id: &str) -> Result<(), Error> {
-        if let Some(pending) = self.resumes.get(id)
-            && !pending.held.fits(0, 0)
-        {
+        let Some(pending) = self.resumes.get(id) else {
+            return Ok(());
+        };
+        if pending.held.bytes >= HELD_BYTES / 2 || pending.held.output.len() >= HELD_COUNT / 2 {
+            pending.child_stop.cancel();
+        }
+        if !pending.held.fits(0, 0) {
             let token = pending.token;
             self.finish_resume(id.to_owned(), token, Err(busy()))
                 .await?;
@@ -3371,7 +3475,7 @@ impl Gateway {
     async fn drain_held(
         &mut self,
         id: &str,
-        held: Held,
+        mut held: Held,
     ) -> Result<
         (
             Vec<impl Future<Output = Work> + use<>>,
@@ -3389,6 +3493,7 @@ impl Gateway {
                 .inline
                 .retain(|id, _| !shown.messages.contains(id));
             s.v2.delivery.shown = shown;
+            s.accept_readers(&mut held.readers);
         }
         for output in held.output {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
@@ -3734,7 +3839,10 @@ impl Gateway {
                 .collect(),
             ResumeState::Live(..) => HashMap::new(),
         };
-        let mut markers_sent = HashSet::new();
+        let mut markers_sent = pending.held.readers.keys().cloned().collect();
+        if let ResumeState::Snapshot(snapshot) = &mut state {
+            pending.held.readers.extend(snapshot.cold_readers.drain());
+        }
         let replay = pending.replay;
         if replay {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
@@ -3752,6 +3860,7 @@ impl Gateway {
                 &snapshot.checked_subagent_branches,
             );
             if previous.projection.branch != snapshot.session.projection.branch {
+                previous.accept_readers(&mut pending.held.readers);
                 let pre_sync =
                     previous
                         .v2
@@ -3860,6 +3969,7 @@ impl Gateway {
             for update in resets.into_iter().chain(moved_idle).chain(updates) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
+            s.accept_readers(&mut pending.held.readers);
             let subagent_sync =
                 s.v2.subagents
                     .resync(replay, &mut markers_sent, &mut reported);
@@ -3868,6 +3978,10 @@ impl Gateway {
             }
             if replay {
                 s.v2.delivery.replay_markers = Some(markers_sent);
+            } else if let Some(map) = &mut s.followers {
+                for f in map.values_mut() {
+                    f.silent = f.tx.is_none();
+                }
             }
         }
         let (more_requests, more_member_approvals) = self.drain_held(&id, pending.held).await?;
@@ -4078,38 +4192,12 @@ impl Gateway {
                         return Err(error);
                     }
                     let mut session = Box::new(Session {
-                        v2: prompts::State::default(),
-                        turn_ids,
-                        suggestion: suggestion::State::Idle,
-                        goal: goal::State::default(),
                         grantable: attached.origin.as_deref().is_some_and(|o| o != "internal")
                             && attached.parent_session_id.is_none(),
-                        projection: Projection::new(&branch, cwd.clone(), false),
-                        cwd,
-                        config,
                         agent_id: attached.agent_id.clone(),
-                        prompt: None,
-                        command: None,
-                        configuring: false,
-                        config_delivery: ConfigDelivery::Live,
-                        images: Default::default(),
-                        policy_revision: 0,
                         model_through: cut,
-                        questions: Default::default(),
-                        question_through: HashMap::new(),
-                        usage_pending: None,
-                        usage_again: false,
-                        client_has_usage: false,
-                        usage_scope: None,
                         title_revision: Some(0),
-                        subagents: Default::default(),
-                        stopping: false,
-                        removal: None,
-                        archive_check: None,
-                        pending_remove: None,
-                        recovery: None,
-                        chain: None,
-                        before: None,
+                        ..replay_session(&branch, cwd, config, turn_ids, false)
                     });
                     if branch == ROOT_BRANCH_ID {
                         session.projection.through = created.sequence.unwrap_or(attached.sequence);
