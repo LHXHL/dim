@@ -536,8 +536,15 @@ async fn start_at(
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal | Daemon::Archive(ArchiveServer::Goals)) {
-                            let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
-                                .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
+                            let mut methods = [
+                                "session.goal.get", "session.goal.set", "session.goal.pause",
+                                "session.goal.resume", "session.goal.clear",
+                            ].into_iter().map(|name| {
+                                json!({"name":name,"mutating":name!="session.goal.get"})
+                            }).collect::<Vec<_>>();
+                            if daemon == Daemon::Archive(ArchiveServer::Goals) {
+                                methods.push(json!({"name":"session.goal.edit","mutating":true}));
+                            }
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;

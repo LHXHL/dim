@@ -435,19 +435,37 @@ impl Gateway {
         let methods = s.config.methods.clone();
         let submitted = s.v2.submitted.clone();
         let pending = if method == "session.archive" {
-            s.prompt
-                .as_ref()
-                .map(|p| &p.admission)
-                .or_else(|| s.command.as_ref().map(|c| &c.admission))
-                .and_then(Admission::invalidate_or_wait)
+            if let Some(prompt) = &s.prompt
+                && prompt.input.is_none()
+                && prompt
+                    .goal
+                    .as_ref()
+                    .is_none_or(|run| run.sequence.is_none())
+            {
+                prompt
+                    .admission
+                    .invalidate_or_wait()
+                    .map(|pending| (pending, Some(prompt.submission.clone())))
+            } else {
+                s.command
+                    .as_ref()
+                    .and_then(|c| c.admission.invalidate_or_wait())
+                    .map(|pending| (pending, None))
+            }
         } else {
             None
         };
         let args = encode_native(SessionId { session_id: &id })?;
         self.spawn(async move {
             let shutdown = async {
-                if let Some(pending) = pending {
-                    pending.cancelled().await;
+                if let Some((pending, submission)) = pending {
+                    pending.finished.cancelled().await;
+                    if !pending.write.outcome_known() {
+                        return Err(match submission {
+                            Some(sid) => submission_unknown(&id, &sid),
+                            None => command_unknown(),
+                        });
+                    }
                 }
                 if method != "session.delete" {
                     stop(&rpc, &id, &methods, &submitted, method == "session.archive").await?;

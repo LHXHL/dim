@@ -101,16 +101,7 @@ fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T)
 
 pub(crate) struct Execution<'a> {
     pub(crate) cancel: &'a CancellationToken,
-    pub(crate) sent: &'a std::sync::OnceLock<bool>,
-}
-
-impl Execution<'_> {
-    fn begin_change(&self) -> Result<(), Error> {
-        if self.sent.set(true).is_err() {
-            return Err(Error::request_cancelled());
-        }
-        Ok(())
-    }
+    pub(crate) write: &'a crate::gateway::Mutation,
 }
 
 pub(crate) async fn run(
@@ -203,8 +194,11 @@ async fn goal(
         if execution.cancel.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        execution.begin_change()?;
-        match rpc.call(method, params).await {
+        match execution
+            .write
+            .change(rpc.typed::<crate::gateway::GoalChanged>(method, params))
+            .await
+        {
             Ok(_) => {
                 read = rpc.typed("session.goal.get", query).await?;
             }
@@ -346,9 +340,9 @@ async fn loops(
         if execution.cancel.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        execution.begin_change()?;
-        let stopped: Stopped = rpc
-            .typed("session.loop.stop", json!({"sessionId":id,"loopId":target}))
+        let stopped: Stopped = execution
+            .write
+            .change(rpc.typed("session.loop.stop", json!({"sessionId":id,"loopId":target})))
             .await?;
         return Ok(
             if stopped.settled == Some(false)
@@ -380,8 +374,10 @@ async fn loops(
     struct Started {
         r#loop: Loop,
     }
-    execution.begin_change()?;
-    let started: Started = rpc.typed("session.loop.start", params).await?;
+    let started: Started = execution
+        .write
+        .change(rpc.typed("session.loop.start", params))
+        .await?;
     Ok(format!(
         "Loop {} started on main ({}).",
         started.r#loop.loop_id,

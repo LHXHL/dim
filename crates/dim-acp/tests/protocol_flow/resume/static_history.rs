@@ -1619,6 +1619,32 @@ async fn archive_keeps_waiting_for_loop_start_after_cancel() {
 }
 
 #[tokio::test]
+async fn archive_write_loop_missing_receipt_after_cancel() {
+    for v2 in [false, true] {
+        let (mut h, mut c, start) = pending_loop(v2, true).await;
+        archive_loop(&mut h, &mut c, v2).await;
+        c.ok(&start, json!({}));
+        if !v2 {
+            assert_eq!(h.answer(10).await["result"]["stopReason"], "cancelled");
+        }
+        tokio::select! {
+            reply = h.answer(3) => assert_eq!(reply["error"]["code"], -32001, "{reply}"),
+            call = c.native.recv() => panic!("unexpected shutdown: {call:?}"),
+        }
+        h.request(4, "session/archive", json!({"sessionId":"session"}))
+            .await;
+        c.answer(
+            "session.summaries",
+            json!([{"sessionId":"session","attachedClients":1}]),
+        )
+        .await;
+        finish_loop_shutdown(&mut c, false).await;
+        assert_eq!(h.answer(4).await["result"], json!({}));
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn archive_loop_write_timeout_keeps_session_open() {
     for v2 in [false, true] {
         let (mut h, mut c, start) = pending_loop(v2, true).await;

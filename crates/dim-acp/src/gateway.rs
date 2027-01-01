@@ -548,17 +548,67 @@ struct Loading {
     previous: Option<Box<Session>>,
 }
 type PromptResult = Result<acp::PromptResponse, Error>;
+#[derive(Default)]
+pub(crate) struct Mutation {
+    sent: OnceLock<bool>,
+    known: OnceLock<bool>,
+}
+
+impl Mutation {
+    async fn dispatch<T>(
+        &self,
+        write: impl Future<Output = Result<T, Error>>,
+        rejected: fn(&Error) -> bool,
+    ) -> Result<T, Error> {
+        self.sent
+            .set(true)
+            .map_err(|_| Error::request_cancelled())?;
+        let result = write.await;
+        self.known
+            .set(match &result {
+                Ok(_) => true,
+                Err(error) => rejected(error),
+            })
+            .unwrap();
+        result
+    }
+
+    pub(crate) async fn change<T>(
+        &self,
+        write: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        self.dispatch(write, |error| {
+            submission_rejected(error)
+                || error.data.as_ref().is_some_and(|data| {
+                    data["nativeAppError"].as_str().is_some_and(|code| {
+                        !matches!(code, "operation_interrupted" | "publication_unknown")
+                    })
+                })
+        })
+        .await
+    }
+
+    fn outcome_known(&self) -> bool {
+        self.known.get() == Some(&true)
+    }
+}
+
+fn command_unknown() -> Error {
+    Error::new(
+        -32001,
+        "Cannot archive Session while a command's outcome is unknown",
+    )
+}
+
 #[derive(Clone, Default)]
 struct Admission {
-    sent: Arc<OnceLock<bool>>,
+    write: Arc<Mutation>,
     finished: CancellationToken,
 }
 
 impl Admission {
-    fn invalidate_or_wait(&self) -> Option<CancellationToken> {
-        self.sent
-            .get_or_init(|| false)
-            .then(|| self.finished.clone())
+    fn invalidate_or_wait(&self) -> Option<Self> {
+        self.write.sent.get_or_init(|| false).then(|| self.clone())
     }
 }
 
@@ -2712,7 +2762,7 @@ impl Gateway {
                             &words,
                             crate::commands::Execution {
                                 cancel: &cancelled,
-                                sent: &admission.sent,
+                                write: &admission.write,
                             },
                         )
                         .await;
@@ -2795,10 +2845,10 @@ impl Gateway {
                             if action == ActionName::Resume && uploading.is_cancelled() {
                                 return Err(Error::request_cancelled());
                             }
-                            admission.sent.set(true).map_err(|_| Error::request_cancelled())?;
                             let change = change_goal(&rpc, &id, &conversation, action,
                                 control.objective);
-                            return change.await.map(Submission::Goal).map_err(|mut error| {
+                            let result = admission.write.change(change).await;
+                            return result.map(Submission::Goal).map_err(|mut error| {
                                 if action == ActionName::Resume
                                     && error
                                         .data
@@ -2817,12 +2867,13 @@ impl Gateway {
                             ) => user?,
                         };
                         if uploading.is_cancelled() { return Err(Error::new(-32800, "Request cancelled before submission")); }
-                        admission.sent.set(true).map_err(|_| Error::request_cancelled())?;
                         let params = json!({"sessionId":id,"branchId":conversation,"submissionId":submission,"user":user,"mode":"queue"});
-                        let submitted: Submitted = rpc.typed("session.submit", params).await?;
+                        let submitted: Submitted = admission.write.dispatch(
+                            rpc.typed("session.submit", params), submission_rejected,
+                        ).await?;
                         Ok(Submission::Input(submitted.event.id))
                     }.await;
-                    let sent = admission.sent.get() == Some(&true);
+                    let sent = admission.write.sent.get() == Some(&true);
                     Work::Submitted { id, submission, result, sent }
                 });
             }
@@ -4362,17 +4413,7 @@ impl Gateway {
                                 return Ok(());
                             }
                             let prompt = session.prompt.take().unwrap();
-                            let rejected = !sent
-                                || submission_rejected(&error)
-                                || prompt.goal.is_some()
-                                    && error.data.as_ref().is_some_and(|data| {
-                                        data["nativeAppError"].as_str().is_some_and(|code| {
-                                            !matches!(
-                                                code,
-                                                "operation_interrupted" | "publication_unknown"
-                                            )
-                                        })
-                                    });
+                            let rejected = !sent || prompt.admission.write.outcome_known();
                             if prompt.cancelled {
                                 prompt.reply.respond(cancelled_prompt(
                                     prompt.goal.is_some() && !rejected,
@@ -7605,13 +7646,14 @@ pub(super) async fn change_goal(
     .await
 }
 
+#[derive(Deserialize)]
+pub(crate) struct GoalChanged {
+    sequence: u64,
+}
+
 impl GoalQuery<'_> {
     async fn change(&self, rpc: &Rpc, action: ActionName) -> Result<u64, Error> {
-        #[derive(Deserialize)]
-        struct Changed {
-            sequence: u64,
-        }
-        let result: Changed = rpc.typed(action.method(), encode_native(self)?).await?;
+        let result: GoalChanged = rpc.typed(action.method(), encode_native(self)?).await?;
         Ok(result.sequence)
     }
 }
