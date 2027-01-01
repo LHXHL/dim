@@ -1271,7 +1271,7 @@ impl Gateway {
             && (Config::mode_supported(&self.rpc) || Config::catalog_supported(&self.rpc))
     }
 
-    fn initialize_v2(&self, session_title: bool) -> v2::InitializeResponse {
+    fn initialize_v2(&mut self, session_title: bool) -> v2::InitializeResponse {
         let rpc = &self.rpc;
         let mcp = self.mcp.supported().then(|| {
             v2::McpCapabilities::new()
@@ -1286,8 +1286,10 @@ impl Gateway {
                 .image(v2::PromptImageCapabilities::new())
                 .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
         );
+        self.outbox.additional_directories = self.supports_directories(rpc);
         session.additional_directories = self
-            .supports_directories(rpc)
+            .outbox
+            .additional_directories
             .then(v2::SessionAdditionalDirectoriesCapabilities::new);
         session.system_prompt =
             system_prompt::supported(rpc).then(v2::SessionSystemPromptCapabilities::new);

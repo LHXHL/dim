@@ -531,14 +531,6 @@ impl Session {
         Ok(false)
     }
 
-    fn child_roots(&self, update: &mut Update) {
-        if let Update::SubagentUpdate(child) = update
-            && self.config.methods.contains(SET_ROOTS)
-        {
-            child.additional_directories = MaybeUndefined::Value(Vec::new());
-        }
-    }
-
     pub(super) fn send_update(
         &mut self,
         cx: &ConnectionTo<Client>,
@@ -546,7 +538,6 @@ impl Session {
         id: &str,
         mut update: Update,
     ) -> Result<(), Error> {
-        self.child_roots(&mut update);
         if let Update::ToolCallUpdate(call) = &mut update
             && !self.prepare_card(cx, outbox, id, call)?
         {
@@ -558,7 +549,7 @@ impl Session {
         if matches!(&update, Update::StateUpdate(_)) {
             self.v2.activity.reported = true;
         }
-        self.publish_update(cx, outbox, Encoded::new(id, update)?)
+        self.publish_update(cx, outbox, outbox.encode_update(id, update)?)
     }
 
     fn send_cancellation_warnings(
@@ -587,7 +578,7 @@ impl Session {
         id: &str,
         update: Update,
     ) -> Result<(), Error> {
-        self.publish_update(cx, outbox, Encoded::child(id, update)?)
+        self.publish_update(cx, outbox, outbox.encode_child(id, update)?)
     }
 
     pub(super) fn send_subagent(
@@ -1934,19 +1925,30 @@ pub(super) fn update_size(value: &impl Serialize) -> Result<usize, Error> {
     Ok(size)
 }
 
-impl Encoded {
-    fn new(id: &str, update: Update) -> Result<Self, Error> {
-        Self::build(id, update, false)
+impl Outbox {
+    fn encode_update(&self, id: &str, update: Update) -> Result<Encoded, Error> {
+        Encoded::build(id, self.child_roots(update), false)
     }
 
+    fn encode_child(&self, id: &str, update: Update) -> Result<Encoded, Error> {
+        Encoded::build(id, self.child_roots(update), true)
+    }
+
+    fn child_roots(&self, mut update: Update) -> Update {
+        if let Update::SubagentUpdate(sub) = &mut update
+            && self.additional_directories
+        {
+            sub.additional_directories = MaybeUndefined::Value(Vec::new());
+        }
+        update
+    }
+}
+
+impl Encoded {
     fn open(id: &str, record: prompts::tools::Record, ancestor: bool) -> Result<Self, Error> {
-        let mut data = Self::new(id, Update::ToolCallUpdate(record.call.clone()))?;
+        let mut data = Self::build(id, Update::ToolCallUpdate(record.call.clone()), false)?;
         data.open = Some((Box::new(record), ancestor));
         Ok(data)
-    }
-
-    fn child(id: &str, update: Update) -> Result<Self, Error> {
-        Self::build(id, update, true)
     }
 
     fn build(id: &str, update: Update, child: bool) -> Result<Self, Error> {
@@ -2207,7 +2209,8 @@ impl Publisher {
         update: Update,
         position: Option<OutputPosition>,
     ) -> Result<(), Error> {
-        self.send(id, Encoded::new(id, update)?, position).await
+        self.send(id, self.outbox.encode_update(id, update)?, position)
+            .await
     }
 
     async fn send(
@@ -2417,7 +2420,7 @@ impl Replay {
                         if standalone {
                             continue;
                         }
-                        let mut data = Encoded::new(id, update)?;
+                        let mut data = publisher.outbox.encode_update(id, update)?;
                         data.fact = Some(event.sequence);
                         publisher.send(id, data, None).await?;
                     }
@@ -2426,8 +2429,7 @@ impl Replay {
                             updates.push(step(read.load(files, id, input)).await?);
                         }
                     }
-                    for mut update in updates {
-                        s.child_roots(&mut update);
+                    for update in updates {
                         if let Update::SubagentUpdate(sub) = &update {
                             let index = order.len();
                             order.entry(sub.session_id.to_string()).or_insert(index);
@@ -2539,7 +2541,9 @@ impl Gateway {
             Some(Slot::Ready(s)) => Some(s.as_mut()),
             _ => None,
         };
-        Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session, None)
+        self.outbox
+            .encode_update(id, update)?
+            .publish(&self.cx, &self.outbox, session, None)
     }
 
     pub(super) async fn deliver_frame(&mut self, id: &str, mut frame: Frame) -> Result<(), Error> {
@@ -3488,7 +3492,8 @@ impl Gateway {
         let (requests, member_approvals) = self.drain_held(id, held).await?;
         if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
             for update in s.reconcile_v2(Exit::Partial) {
-                s.publish_update(&self.cx, &self.outbox, Encoded::new(id, update)?)?;
+                let frame = self.outbox.encode_update(id, update)?;
+                s.publish_update(&self.cx, &self.outbox, frame)?;
             }
             if partial
                 && let Some(Update::StateUpdate(current)) = s.snapshot(None)

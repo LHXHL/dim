@@ -70,6 +70,7 @@ enum Daemon {
     Directories,
     SystemPrompt(&'static str),
     ChildHistory,
+    ChildDirectories(bool),
     ChildGoal,
     ChildPending,
     GoalRuns(bool),
@@ -165,6 +166,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ChildHistory
+            | Daemon::ChildDirectories(_)
             | Daemon::ChildGoal
             | Daemon::ChildPending
             | Daemon::Login { .. }
@@ -196,6 +198,7 @@ async fn greeted(
         | Daemon::Directories
         | Daemon::SystemPrompt(_)
         | Daemon::ChildHistory
+        | Daemon::ChildDirectories(_)
         | Daemon::ChildGoal
         | Daemon::ChildPending
         | Daemon::GoalRuns(_)
@@ -223,6 +226,9 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if daemon == Daemon::ChildDirectories(true) {
+                features.push("session.additionalDirectories");
+            }
             if daemon == Daemon::Directories {
                 if instance != "without-directories" {
                     features.push("session.additionalDirectories");
@@ -249,7 +255,10 @@ async fn greeted(
             }
             if matches!(
                 daemon,
-                Daemon::ChildHistory | Daemon::ChildPending | Daemon::ChildGoal
+                Daemon::ChildHistory
+                    | Daemon::ChildDirectories(_)
+                    | Daemon::ChildPending
+                    | Daemon::ChildGoal
             ) {
                 features.extend([
                     "session.catalog.sessionIds",
@@ -426,6 +435,7 @@ async fn start_at(
             daemon,
             Daemon::Script
                 | Daemon::ChildHistory
+                | Daemon::ChildDirectories(_)
                 | Daemon::ChildGoal
                 | Daemon::ChildPending
                 | Daemon::Login { .. }
@@ -465,6 +475,9 @@ async fn start_at(
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"version":1,"policy":{"preset":"read-only"}}})).await;
                         } else if frame["method"]=="session.question.pending" && daemon == Daemon::V2Extensions {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"branchId":frame["params"]["branchId"],"through":frame["params"]["through"].as_u64().unwrap_or(0),"batches":[]}})).await;
+                        } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::ChildDirectories(_)) {
+                            let set = json!({"name":"session.additional_directories.set","mutating":true});
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[set]}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::V2Extensions {
                             let methods = [
                                 "session.context.usage",

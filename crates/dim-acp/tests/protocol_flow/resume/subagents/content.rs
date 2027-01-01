@@ -1437,3 +1437,179 @@ mod boundaries;
 
 #[path = "content/progress.rs"]
 mod progress;
+
+fn check_child_directories(update: &Value, advertised: bool) {
+    assert_eq!(update["sessionUpdate"], "subagent_update", "{update}");
+    assert_eq!(update["sessionId"], child_session_id("m"));
+    assert_eq!(
+        update.get("additionalDirectories"),
+        advertised.then(|| json!([])).as_ref(),
+        "{update}"
+    );
+}
+
+#[tokio::test]
+async fn child_directories_stay_empty_across_live_output_restart_and_idle() {
+    for advertised in [true, false] {
+        let (mut h, mut c) = initialized_with(Daemon::ChildDirectories(advertised)).await;
+        let extra = tempfile::tempdir().unwrap();
+        let mut args = json!({"cwd":"/tmp"});
+        if advertised {
+            args["additionalDirectories"] = json!([extra.path()]);
+        }
+        h.request(2, "session/new", args.clone()).await;
+        let create = c.call("session.create").await;
+        assert_eq!(
+            create["params"]["additionalDirectories"],
+            args["additionalDirectories"]
+        );
+        c.ok(&create, json!({"sessionId":"session"}));
+        c.attach("main").await;
+        assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+        let child = child_session_id("m");
+        c.event("main", collab_request("r", 9, Some("Research")));
+        c.event("main", collab_delivered_ok(10, "r", "m"));
+        let announce = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(announce["title"], "Research");
+        check_child_directories(&announce, advertised);
+        session_update(&mut h, &child, "state_update").await;
+        let running = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(running["state"]["state"], "running");
+        check_child_directories(&running, advertised);
+        session_update(&mut h, "session", "state_update").await;
+        c.answer("session.catalog", ownership("m")).await;
+        head(
+            &mut c,
+            2,
+            json!([turn("t", 1, None), delta(2, "text", "A")]),
+        )
+        .await;
+        let cwd = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(cwd["cwd"], "/member");
+        check_child_directories(&cwd, advertised);
+        let mut text = String::new();
+        fold_reply(
+            &mut text,
+            &session_update(&mut h, &child, "agent_message").await,
+        );
+        assert_eq!(text, "A");
+        let read = reconnect_read(&mut c, "replacement", 10).await;
+        assert_eq!(read["params"]["after"], 10);
+        c.ok(&read, page(10, json!([])));
+        c.answer("session.catalog", ownership("m")).await;
+        head(&mut c, 4, json!([])).await;
+        let tail = c.call("session.history.static").await;
+        assert_eq!(tail["params"]["after"], 2);
+        assert!(tail["params"].get("additionalDirectories").is_none());
+        c.ok(
+            &tail,
+            page(
+                4,
+                json!([delta(3, "text", "B"), turn("t", 4, Some("done"))]),
+            ),
+        );
+        let mut warnings = 0;
+        loop {
+            let f = h.frame().await;
+            let u = &f["params"]["update"];
+            match u["sessionUpdate"].as_str().unwrap() {
+                "subagent_update" => check_child_directories(u, advertised),
+                "notice" => {
+                    assert_eq!(f["params"]["sessionId"], "session");
+                    assert_eq!(u["severity"], "warning");
+                    assert!(
+                        u["title"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Additional directories")
+                    );
+                    warnings += 1;
+                }
+                "agent_message" | "agent_message_chunk" => {
+                    assert_eq!(f["params"]["sessionId"], child);
+                    fold_reply(&mut text, u);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(warnings, usize::from(advertised));
+        assert_eq!(text, "AB");
+        c.event(
+            "main",
+            collab_result(11, "r", "m", json!({"status":"completed"})),
+        );
+        session_update(&mut h, "session", "state_update").await;
+        head(&mut c, 4, json!([])).await;
+        session_update(&mut h, &child, "state_update").await;
+        let idle = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(idle["state"]["state"], "idle");
+        check_child_directories(&idle, advertised);
+        h.request(3, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert_eq!(h.frame().await["id"], 3);
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn child_directories_cover_replay_and_pending_announcements() {
+    for advertised in [true, false] {
+        let (mut h, mut c) = initialized_with(Daemon::ChildDirectories(advertised)).await;
+        for request in [2, 3] {
+            h.request(request, "session/resume", replay()).await;
+            c.answer("session.attach", json!({"sequence":11})).await;
+            c.directory("main").await;
+            if advertised {
+                let set = c.call("session.additional_directories.set").await;
+                assert_eq!(
+                    set["params"],
+                    json!({"sessionId":"session","directories":[]})
+                );
+                c.ok(&set, json!({}));
+            }
+            let events = if request == 2 {
+                json!([
+                    collab_request("r", 9, Some("Research")),
+                    collab_delivered_ok(10, "r", "m"),
+                    collab_result(11, "r", "m", json!({"status":"completed"}))
+                ])
+            } else {
+                json!([])
+            };
+            c.answer("session.history", page(11, events)).await;
+            c.directory("main").await;
+            if request == 2 {
+                c.answer("session.catalog", ownership("m")).await;
+            }
+            head(&mut c, 1, json!([mail(1, "queue", "session", "message")])).await;
+            let mut order = vec![];
+            for f in resume_updates(&mut h, request).await {
+                let u = &f["update"];
+                match u["sessionUpdate"].as_str().unwrap() {
+                    "subagent_update" => {
+                        check_child_directories(u, advertised);
+                        if u["cwd"] == "/member" {
+                            order.push("cwd");
+                        } else if u.get("state").is_none() {
+                            order.push("announce");
+                        }
+                    }
+                    "session_message" => order.push("body"),
+                    "replay_complete" if f["sessionId"] == "session" => order.push("parent"),
+                    "replay_complete" => order.push("child"),
+                    _ => {}
+                }
+            }
+            assert_eq!(order, ["announce", "cwd", "body", "child", "parent"]);
+            if request == 2 {
+                head(&mut c, 1, json!([])).await;
+                session_update(&mut h, &child_session_id("m"), "state_update").await;
+                let idle = session_update(&mut h, "session", "subagent_update").await;
+                assert_eq!(idle["state"]["state"], "idle");
+                check_child_directories(&idle, advertised);
+            }
+        }
+        h.finish().await;
+    }
+}
