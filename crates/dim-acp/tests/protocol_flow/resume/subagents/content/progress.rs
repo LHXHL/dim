@@ -343,28 +343,23 @@ async fn four_stalled_bodies_leave_the_fifth_head_ready_until_the_shared_deadlin
     h.finish().await;
 }
 
-async fn pending_parent(goals: bool) -> (Harness, Controls, Value) {
-    let (mut h, mut c) = start_with(
-        if goals {
-            Daemon::ChildGoal
-        } else {
-            Daemon::ChildHistory
-        },
-        true,
-        64 * 1024,
-        String::new(),
-    )
-    .await;
-    let mut init = json!({"protocolVersion":2,"info":{"name":"client","version":"1"}});
-    if goals {
-        init["capabilities"] = json!({"_meta":{"ai.lody/goal":{"version":1}}});
-    }
+async fn goal_session() -> (Harness, Controls) {
+    let (mut h, c) = start_with(Daemon::ChildGoal, true, 64 * 1024, String::new()).await;
+    let init = json!({"protocolVersion":2,"info":{"name":"client","version":"1"},
+        "capabilities":{"_meta":{"ai.lody/goal":{"version":1}}}});
     assert_eq!(h.initialize(1, init).await["result"]["protocolVersion"], 2);
+    (h, c)
+}
+
+fn temporary_tool_replay() -> Value {
     let mut args = replay();
-    if !goals {
-        args["mcpServers"] =
-            json!([{"type":"http","name":"local","url":"http://127.0.0.1:1/mcp","headers":[]}]);
-    }
+    args["mcpServers"] =
+        json!([{"type":"http","name":"local","url":"http://127.0.0.1:1/mcp","headers":[]}]);
+    args
+}
+
+async fn stall_child(h: &mut Harness, c: &mut Controls, args: Value) -> Value {
+    let mut prepared = args.get("mcpServers").is_none();
     h.request(2, "session/resume", args).await;
     c.answer("session.attach", json!({"sequence":10})).await;
     c.directory("main").await;
@@ -382,7 +377,6 @@ async fn pending_parent(goals: bool) -> (Harness, Controls, Value) {
     c.directory("main").await;
     c.answer("session.catalog", ownership("m")).await;
     let mut stalled = None;
-    let mut prepared = false;
     while stalled.is_none() || !prepared {
         let req = tokio::time::timeout(Duration::from_secs(5), c.native.recv())
             .await
@@ -399,114 +393,136 @@ async fn pending_parent(goals: bool) -> (Harness, Controls, Value) {
                 );
             }
             "session.history.static" => stalled = Some(req),
-            "session.mcp_temporary.attach" if !goals => {
+            "session.mcp_temporary.attach" => {
                 assert!(!prepared);
                 c.ok(&req, json!({}));
-                prepared = true;
-            }
-            "session.goal.get" if goals => {
-                assert!(!prepared);
-                c.ok(
-                    &req,
-                    json!({"branchId":"main","through":10,"goal":active_goal()}),
-                );
                 prepared = true;
             }
             _ => panic!("unexpected parent request: {req}"),
         }
     }
-    (h, c, stalled.unwrap())
+    stalled.unwrap()
 }
 
 #[tokio::test]
-async fn stalled_child_does_not_delay_goal_reads_or_temporary_tool_binding() {
-    for goals in [true, false] {
-        let (mut h, c, _lost) = pending_parent(goals).await;
-        c.event("main", turn("t", 11, None));
-        for n in 0..17 {
-            let letter = char::from(b'a' + n).to_string();
-            c.event(
-                "main",
-                delta(12 + u64::from(n), "text", &letter.repeat(512 * 1024)),
-            );
-        }
-        let mut count = 0;
-        let mut success = false;
-        let mut marker = false;
-        let mut warning = false;
-        while count < 17 || !success || !warning {
-            let f = h.frame().await;
-            if f["id"] == 2 {
-                assert!(f["result"].is_object(), "{f}");
-                assert!(marker);
-                success = true;
-            }
-            let u = &f["params"]["update"];
-            if f["params"]["sessionId"] == child_session_id("m") {
-                match u["sessionUpdate"].as_str().unwrap() {
-                    "replay_complete" => marker = true,
-                    "notice" => {
-                        assert!(marker && !warning);
-                        warning = true;
-                    }
-                    _ => {}
-                }
-            } else if u["sessionUpdate"] == "agent_message_chunk" {
-                let body = u["content"]["text"].as_str().unwrap();
-                assert_eq!(body.len(), 512 * 1024);
-                assert!(body.bytes().all(|b| b == b'a' + count));
-                count += 1;
-            }
-        }
-        assert_eq!(count, 17);
-        h.finish().await;
+async fn stalled_child_does_not_delay_temporary_tool_binding() {
+    let (mut h, mut c) = initialized_with(Daemon::ChildHistory).await;
+    stall_child(&mut h, &mut c, temporary_tool_replay()).await;
+    c.event("main", turn("t", 11, None));
+    for n in 0..17 {
+        let letter = char::from(b'a' + n).to_string();
+        c.event(
+            "main",
+            delta(12 + u64::from(n), "text", &letter.repeat(512 * 1024)),
+        );
     }
+    let mut count = 0;
+    let mut success = false;
+    let mut marker = false;
+    let mut warning = false;
+    while count < 17 || !success || !warning {
+        let f = h.frame().await;
+        if f["id"] == 2 {
+            assert!(f["result"].is_object(), "{f}");
+            assert!(marker);
+            success = true;
+        }
+        let u = &f["params"]["update"];
+        if f["params"]["sessionId"] == child_session_id("m") {
+            match u["sessionUpdate"].as_str().unwrap() {
+                "replay_complete" => marker = true,
+                "notice" => {
+                    assert!(marker && !warning);
+                    warning = true;
+                }
+                _ => {}
+            }
+        } else if u["sessionUpdate"] == "agent_message_chunk" {
+            let body = u["content"]["text"].as_str().unwrap();
+            assert_eq!(body.len(), 512 * 1024);
+            assert!(body.bytes().all(|b| b == b'a' + count));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 17);
+    h.finish().await;
 }
 
-#[tokio::test]
-async fn a_goal_change_after_the_parent_read_survives_child_replay() {
-    let (mut h, mut c, stalled) = pending_parent(true).await;
+async fn goal_during_replay(active: bool) {
+    let (mut h, mut c) = goal_session().await;
+    if active {
+        let first = begin(&mut h, &mut c, 3).await;
+        c.ok(&first, page(8, json!([])));
+        c.directory("main").await;
+        let old = json!({"branchId":"main","through":8,"goal":active_goal()});
+        c.answer("session.goal.get", old.clone()).await;
+        let updates = resume_updates(&mut h, 3).await;
+        assert!(
+            updates
+                .iter()
+                .any(|f| f["update"]["_meta"]["ai.lody/goal"]["objective"] == "Reach Venus")
+        );
+        c.answer("session.goal.get", old).await;
+    }
+    let stalled = stall_child(&mut h, &mut c, replay()).await;
+    assert!(c.native.try_recv().is_err());
     let mut goal = queued_goal();
     goal["sequence"] = json!(11);
     c.event("main", goal);
     c.ok(&stalled, page(2, json!([])));
+    let mut new = active_goal();
+    new["objective"] = json!("Later objective");
+    c.answer(
+        "session.goal.get",
+        json!({"branchId":"main","through":11,"goal":new}),
+    )
+    .await;
+    let updates = resume_updates(&mut h, 2).await;
+    let objectives: Vec<_> = updates
+        .iter()
+        .filter_map(|f| f["update"]["_meta"]["ai.lody/goal"]["objective"].as_str())
+        .collect();
+    assert_eq!(objectives, ["Later objective"]);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cold_replay_reports_the_goal_changed_during_child_history_before_success() {
+    goal_during_replay(false).await;
+}
+
+#[tokio::test]
+async fn active_replay_reports_the_goal_changed_during_child_history_before_success() {
+    goal_during_replay(true).await;
+}
+
+#[tokio::test]
+async fn unrelated_deletion_during_binding_keeps_the_goal_in_a_member_free_replay() {
+    let (mut h, mut c) = goal_session().await;
+    let args = temporary_tool_replay();
+    h.request(2, "session/resume", args).await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.directory("main").await;
+    c.answer(
+        "session.history",
+        page(10, json!([message("ordinary", 10)])),
+    )
+    .await;
+    c.directory("main").await;
+    c.answer(
+        "session.goal.get",
+        json!({"branchId":"main","through":10,"goal":active_goal()}),
+    )
+    .await;
+    let attach = c.call("session.mcp_temporary.attach").await;
+    c.event("main", terminal("ordinary", 11, "deleted"));
+    c.ok(&attach, json!({}));
     let updates = resume_updates(&mut h, 2).await;
     assert!(
         updates
             .iter()
-            .all(|f| f["update"]["_meta"]["ai.lody/goal"]["objective"] != "Reach Venus")
+            .any(|f| f["update"]["_meta"]["ai.lody/goal"]["objective"] == "Reach Venus")
     );
-    let mut new = active_goal();
-    new["objective"] = json!("Later objective");
-    let respond = async {
-        loop {
-            let req = timeout_at(c.deadline, c.native.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            match req["method"].as_str().unwrap() {
-                "session.goal.get" => {
-                    c.ok(&req, json!({"branchId":"main","through":11,"goal":new}))
-                }
-                "session.history.static" => c.ok(&req, member_page(2, json!([]))),
-                _ => panic!("{req}"),
-            }
-        }
-    };
-    let receive = async {
-        loop {
-            let f = h.frame().await;
-            let u = &f["params"]["update"];
-            if let Some(goal) = u["_meta"].get("ai.lody/goal") {
-                assert_eq!(goal["objective"], "Later objective");
-                break;
-            }
-        }
-    };
-    tokio::select! {
-        _=respond=>unreachable!(),
-        ()=receive=>{}
-    }
     h.finish().await;
 }
 

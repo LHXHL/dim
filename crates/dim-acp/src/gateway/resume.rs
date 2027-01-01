@@ -1803,12 +1803,14 @@ async fn snapshot(
         )
         .await?;
     }
-    let through = session.projection.through;
-    let can_read_goal = session.config.methods.contains("session.goal.get");
+    let children = children.filter(|_| session.followers.is_some());
+    let replay_members = replaying
+        && children.as_ref().is_some_and(|children| {
+            !children.previous.is_empty() || session.v2.subagents.member_ids().next().is_some()
+        });
     let verify = async {
         let directory = directory(rpc, id).await?;
-        let mut goal = None;
-        if let Some((goals, staged)) = finish {
+        if let Some((_, staged)) = finish {
             if directory
                 .default_branch_id
                 .as_deref()
@@ -1816,18 +1818,14 @@ async fn snapshot(
             {
                 return Err(busy());
             }
-            if goals && can_read_goal {
-                goal = super::read_goal_optional(rpc, id, branch, through).await;
+            if replay_members {
+                step(staged.ensure(id)).await?;
             }
-            step(staged.ensure(id)).await?;
         }
-        Ok((directory, goal))
+        Ok(directory)
     };
     let mut cold_readers = HashMap::new();
-    let (verified, goal) = match (
-        children.filter(|_| session.followers.is_some()),
-        replay_output,
-    ) {
+    let verified = match (children, replay_output) {
         (Some(children), Some((publisher, order))) => {
             session.v2.subagents.include_previous(id, children.previous);
             let (verified, ()) = tokio::try_join!(
@@ -1852,6 +1850,15 @@ async fn snapshot(
         }
     }
     session.v2.default_through = default_through(&verified);
+    let mut goal = None;
+    if let Some((goals, staged)) = finish {
+        if goals && session.config.methods.contains("session.goal.get") {
+            goal = super::read_goal_optional(rpc, id, branch, session.projection.through).await;
+        }
+        if !replay_members {
+            step(staged.ensure(id)).await?;
+        }
+    }
     let snapshot = Snapshot {
         cold_readers,
         states,
@@ -3865,7 +3872,6 @@ impl Gateway {
                     )
             }),
         };
-        let goal = goal.filter(|read| read.through >= s.goal.dirty);
         let commands = crate::commands::v2_commands(&s.config);
         s.v2.available_commands = commands.clone();
         let response = v2::ResumeSessionResponse::new()
