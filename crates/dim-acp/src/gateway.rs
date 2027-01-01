@@ -3,6 +3,7 @@ mod fork;
 mod history_tools;
 mod prompts;
 mod resume;
+mod static_history;
 mod system_prompt;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
 use crate::{
@@ -85,6 +86,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    HistoryUpdate(static_history::Update),
     ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
@@ -361,9 +363,11 @@ struct PageContext<'a> {
     display: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 struct Ancestor {
+    #[serde(rename = "branchId")]
     branch: String,
+    #[serde(rename = "through")]
     cut: u64,
 }
 
@@ -908,9 +912,101 @@ fn history(through: u64, before: Option<u64>, complete: bool, replace: bool) -> 
     meta
 }
 
+#[derive(Clone, Copy)]
+struct ReplayReader<'a> {
+    rpc: &'a Rpc,
+    generation: Option<u64>,
+}
+
+impl ReplayReader<'_> {
+    async fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, Error> {
+        match self.generation {
+            Some(generation) => {
+                decode_native(resume::step(self.rpc.call_at(generation, method, params)).await?)
+            }
+            None => self.rpc.typed(method, params).await,
+        }
+    }
+
+    async fn attach_update(
+        &self,
+        id: &str,
+        mut update: acp::SessionUpdate,
+    ) -> Result<acp::SessionUpdate, Error> {
+        use acp::SessionUpdate::*;
+        let content = match &mut update {
+            UserMessageChunk(chunk) | AgentMessageChunk(chunk) | AgentThoughtChunk(chunk) => {
+                self.attach(id, &mut chunk.content).await?;
+                None
+            }
+            ToolCall(call) => Some(&mut call.content),
+            ToolCallUpdate(call) => call.fields.content.as_mut(),
+            _ => None,
+        };
+        for item in content.into_iter().flatten() {
+            if let acp::ToolCallContent::Content(block) = item {
+                self.attach(id, &mut block.content).await?;
+            }
+        }
+        Ok(update)
+    }
+
+    async fn data(&self, id: &str, file: &str) -> Result<Option<String>, Error> {
+        match image_data(*self, id, file).await {
+            Err(error)
+                if self.generation.is_some()
+                    && error
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d["nativeAppError"] == "session_closed") =>
+            {
+                static_history::page(*self, id, ROOT_BRANCH_ID, 0, 0, None).await?;
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    async fn attach(&self, id: &str, block: &mut acp::ContentBlock) -> Result<(), Error> {
+        let acp::ContentBlock::Image(image) = block else {
+            return Ok(());
+        };
+        let Some(file_id) = image
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("fileId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Ok(());
+        };
+        image.data = match self.data(id, &file_id).await {
+            Ok(Some(data)) => data,
+            Err(error) if self.generation.is_some() || !is_native_error(&error) => {
+                return Err(error);
+            }
+            _ => {
+                *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
+                return Ok(());
+            }
+        };
+        if let Some(meta) = &mut image.meta {
+            meta.remove("fileId");
+            if meta.is_empty() {
+                image.meta = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 const UNAVAILABLE_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
 
-async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error> {
+async fn image_data(files: ReplayReader<'_>, id: &str, file_id: &str) -> Result<String, Error> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Read<'a> {
@@ -926,8 +1022,8 @@ async fn image_data(rpc: &Rpc, id: &str, file_id: &str) -> Result<String, Error>
     }
     let mut bytes = Vec::new();
     loop {
-        let chunk: Chunk = rpc
-            .typed(
+        let chunk: Chunk = files
+            .read(
                 "attachment.read",
                 encode_native(Read {
                     session_id: id,
@@ -1438,58 +1534,17 @@ impl Gateway {
     }
 
     async fn update(&self, id: &str, update: acp::SessionUpdate) -> Result<(), Error> {
-        let update = self.attach_update(id, update).await?;
+        let update = ReplayReader {
+            rpc: &self.rpc,
+            generation: None,
+        }
+        .attach_update(id, update)
+        .await?;
         self.outbox.notify(
             &self.cx,
             "session/update",
             crate::projection::notification(id, update),
         )
-    }
-
-    async fn attach_update(
-        &self,
-        id: &str,
-        update: acp::SessionUpdate,
-    ) -> Result<acp::SessionUpdate, Error> {
-        let update = match update {
-            acp::SessionUpdate::UserMessageChunk(mut chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                acp::SessionUpdate::UserMessageChunk(chunk)
-            }
-            acp::SessionUpdate::AgentMessageChunk(mut chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                acp::SessionUpdate::AgentMessageChunk(chunk)
-            }
-            acp::SessionUpdate::AgentThoughtChunk(mut chunk) => {
-                self.attach(id, &mut chunk.content).await?;
-                acp::SessionUpdate::AgentThoughtChunk(chunk)
-            }
-            acp::SessionUpdate::ToolCall(mut call) => {
-                self.attach_all(id, &mut call.content).await?;
-                acp::SessionUpdate::ToolCall(call)
-            }
-            acp::SessionUpdate::ToolCallUpdate(mut call) => {
-                if let Some(content) = &mut call.fields.content {
-                    self.attach_all(id, content).await?;
-                }
-                acp::SessionUpdate::ToolCallUpdate(call)
-            }
-            update => update,
-        };
-        Ok(update)
-    }
-
-    async fn attach_all(
-        &self,
-        id: &str,
-        content: &mut Vec<acp::ToolCallContent>,
-    ) -> Result<(), Error> {
-        for content in content {
-            if let acp::ToolCallContent::Content(block) = content {
-                self.attach(id, &mut block.content).await?;
-            }
-        }
-        Ok(())
     }
 
     async fn update_configured(&mut self, id: &str) -> Result<(), Error> {
@@ -1514,36 +1569,6 @@ impl Gateway {
             acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
         )
         .await
-    }
-
-    async fn attach(&self, id: &str, block: &mut acp::ContentBlock) -> Result<(), Error> {
-        let acp::ContentBlock::Image(image) = block else {
-            return Ok(());
-        };
-        let Some(file_id) = image
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("fileId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            return Ok(());
-        };
-        image.data = match image_data(&self.rpc, id, &file_id).await {
-            Ok(data) => data,
-            Err(error) if is_native_error(&error) => {
-                *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(meta) = &mut image.meta {
-            meta.remove("fileId");
-            if meta.is_empty() {
-                image.meta = None;
-            }
-        }
-        Ok(())
     }
 
     fn prepare(
@@ -1721,6 +1746,7 @@ impl Gateway {
                         .is_some_and(|support| support.supports_url()),
                 )
             };
+            self.declarations.static_history &= self.rpc.supports(static_history::METHOD);
             self.declarations.usage &= self.rpc.supports(dim_agent_types::USAGE_SOURCE_FEATURE);
             self.initializing = true;
             let rpc = self.rpc.clone();
@@ -1741,6 +1767,13 @@ impl Gateway {
         }
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
+        }
+        if request.method == "_lody/session/history/read" && self.declarations.static_history {
+            let args = read!(static_history::Request);
+            if args.session_id.trim().is_empty() || v2 && self.is_child_session(&args.session_id) {
+                return reply.respond_with_error(Error::invalid_params());
+            }
+            return self.read_static_history(args.session_id, reply);
         }
         let mut rpc = self.rpc.clone();
         if request.method == "session/fork"
@@ -3265,6 +3298,7 @@ impl Gateway {
             }
         }
         match work {
+            Work::HistoryUpdate(update) => update.publish(self),
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::ImageFailed(id, key, stop) => {
                 if !stop.is_cancelled()

@@ -350,6 +350,15 @@ fn render(result: &ToolContent, diff: Option<v2::ToolCallContent>, missing: &str
 }
 
 impl ImageRead {
+    pub(in crate::gateway) fn queued_bytes(&self) -> Result<usize, Error> {
+        match self {
+            Self::User(user) => resume::size(user),
+            Self::Tool { call, output, .. } => {
+                resume::size(&(call, &output.content, &output.files))
+            }
+        }
+    }
+
     pub(in crate::gateway) fn interrupted(self) -> Option<Update> {
         let Self::Tool { call, output, .. } = self else {
             return None;
@@ -359,12 +368,12 @@ impl ImageRead {
 }
 
 pub(super) async fn loaded_result(
-    rpc: &Rpc,
+    attachments: ReplayReader<'_>,
     id: &str,
     call: Call,
     result: Output,
     deadline: tokio::time::Instant,
-) -> Update {
+) -> Result<Update, Error> {
     let Output {
         content: mut output,
         files,
@@ -381,18 +390,22 @@ pub(super) async fn loaded_result(
         + resume::UPDATE_OVERHEAD_BYTES;
     available = available.min(crate::FRAME_LIMIT.saturating_sub(overhead));
     for (index, file, media) in files {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        match tokio::time::timeout_at(deadline, image_data(rpc, id, &file)).await {
-            Ok(Ok(data)) => {
-                output[index] = image(v2::ImageContent::new(data, media), &mut available)
+        let data = if attachments.generation.is_some() {
+            attachments.data(id, &file).await?
+        } else {
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
-            Ok(Err(_)) => (),
-            Err(_) => break,
+            match tokio::time::timeout_at(deadline, attachments.data(id, &file)).await {
+                Ok(result) => result.unwrap_or_default(),
+                Err(_) => break,
+            }
+        };
+        if let Some(data) = data {
+            output[index] = image(v2::ImageContent::new(data, media), &mut available);
         }
     }
-    Update::ToolCallUpdate(call.content(output))
+    Ok(Update::ToolCallUpdate(call.content(output)))
 }
 
 fn omit_unchanged<T: Default + PartialEq>(field: &mut T, current: &T) {

@@ -213,7 +213,7 @@ pub(super) struct Held {
     pub(super) live: prompts::Live,
 }
 
-fn size(value: &impl Serialize) -> Result<usize, Error> {
+pub(super) fn size(value: &impl Serialize) -> Result<usize, Error> {
     serde_json::to_vec(value)
         .map(|v| v.len())
         .map_err(|_| Error::internal_error())
@@ -1645,6 +1645,47 @@ async fn prepare(
     }))
 }
 
+fn replay_session(
+    branch: &str,
+    cwd: String,
+    config: Config,
+    v2: prompts::State,
+    turn_ids: bool,
+) -> Box<Session> {
+    Box::new(Session {
+        v2,
+        turn_ids,
+        suggestion: suggestion::State::Idle,
+        goal: goal::State::default(),
+        grantable: false,
+        projection: Projection::new(branch, cwd.clone(), false),
+        cwd,
+        config,
+        agent_id: None,
+        prompt: None,
+        command: None,
+        configuring: false,
+        config_delivery: ConfigDelivery::Live,
+        images: Default::default(),
+        policy_revision: 0,
+        model_through: 0,
+        questions: Default::default(),
+        question_through: HashMap::new(),
+        usage_pending: None,
+        usage_again: false,
+        client_has_usage: false,
+        usage_scope: None,
+        title_revision: None,
+        subagents: Default::default(),
+        stopping: false,
+        removal: None,
+        pending_remove: None,
+        recovery: None,
+        chain: None,
+        before: None,
+    })
+}
+
 struct Replay {
     publisher: Publisher,
     chain: Chain,
@@ -1706,42 +1747,11 @@ async fn snapshot(
     turn_ids: bool,
     reads: &LiveReads,
 ) -> Result<Snapshot, Error> {
-    let mut session = Box::new(Session {
-        v2,
-        turn_ids,
-        suggestion: suggestion::State::Idle,
-        goal: goal::State::default(),
-        grantable: false,
-        projection: Projection::new(branch, cwd.clone(), false),
-        cwd,
-        config,
-        agent_id: None,
-        prompt: None,
-        command: None,
-        configuring: false,
-        config_delivery: ConfigDelivery::Live,
-        images: Default::default(),
-        policy_revision: 0,
-        model_through: 0,
-        questions: Default::default(),
-        question_through: HashMap::new(),
-        usage_pending: None,
-        usage_again: false,
-        client_has_usage: false,
-        usage_scope: None,
-        title_revision: None,
-        subagents: Default::default(),
-        stopping: false,
-        removal: None,
-        pending_remove: None,
-        recovery: None,
-        chain: None,
-        before: None,
-    });
+    let mut session = replay_session(branch, cwd, config, v2, turn_ids);
     let mut read = Read::new(id, branch);
     let replaying = replay.is_some();
     let (states, replayed_children, from) = if let Some(replay) = replay {
-        let (states, children) = replay.history(rpc, id, &mut session).await?;
+        let (states, children) = replay.history(rpc, id, &mut session, None).await?;
         read.through = Some(session.projection.through);
         (states, children, 0)
     } else {
@@ -1826,6 +1836,7 @@ struct OutputPosition {
 #[derive(Clone)]
 enum Source {
     Replay(u64),
+    Static(crate::outbox::Stream, Arc<std::sync::Mutex<Shown>>),
     Image(CancellationToken),
 }
 
@@ -1842,6 +1853,17 @@ struct Encoded {
     child: bool,
     open: Option<(Box<prompts::tools::Record>, bool)>,
     fact: Option<u64>,
+}
+
+pub(super) fn update_size(value: &impl Serialize) -> Result<usize, Error> {
+    let size = size(value)? + UPDATE_OVERHEAD_BYTES;
+    if size > crate::FRAME_LIMIT {
+        return Err(Error::new(
+            -32001,
+            "Session update exceeds the output frame limit",
+        ));
+    }
+    Ok(size)
 }
 
 impl Encoded {
@@ -1861,13 +1883,7 @@ impl Encoded {
 
     fn build(id: &str, update: Update, child: bool) -> Result<Self, Error> {
         let notification = Box::new(v2::UpdateSessionNotification::new(id, update));
-        let size = size(&notification)? + UPDATE_OVERHEAD_BYTES;
-        if size > crate::FRAME_LIMIT {
-            return Err(Error::new(
-                -32001,
-                "Session update exceeds the output frame limit",
-            ));
-        }
+        let size = update_size(&notification)?;
         Ok(Self {
             notification,
             size,
@@ -2032,6 +2048,7 @@ enum ReplayItem {
         text: String,
     },
     Update(Box<Update>, usize),
+    Image(String, Box<prompts::ImageRead>, usize),
 }
 
 #[derive(Default)]
@@ -2096,7 +2113,7 @@ impl ReplayQueue {
     }
 }
 
-struct Publisher {
+pub(super) struct Publisher {
     outbox: Outbox,
     incoming: mpsc::Sender<Incoming>,
     generation: u64,
@@ -2116,20 +2133,30 @@ impl Publisher {
     async fn send(
         &self,
         id: &str,
-        mut data: Encoded,
+        data: Encoded,
         position: Option<OutputPosition>,
+    ) -> Result<(), Error> {
+        self.enqueue(data.size, data, |data, ack| {
+            let frame = Frame {
+                source: self.source.clone(),
+                position: position.clone(),
+                data,
+                ack,
+            };
+            Work::Frame(id.into(), frame)
+        })
+        .await
+    }
+
+    pub(super) async fn enqueue<T>(
+        &self,
+        size: usize,
+        mut data: T,
+        frame: impl Fn(T, tokio::sync::oneshot::Sender<Result<Option<T>, Error>>) -> Work,
     ) -> Result<(), Error> {
         loop {
             let (ack, received) = tokio::sync::oneshot::channel();
-            let frame = Work::Frame(
-                id.into(),
-                Frame {
-                    source: self.source.clone(),
-                    position: position.clone(),
-                    data,
-                    ack,
-                },
-            );
+            let frame = frame(data, ack);
             self.incoming
                 .send(Incoming::Work(self.generation, Box::new(frame)))
                 .await
@@ -2140,7 +2167,8 @@ impl Publisher {
             data = retry;
             match &self.source {
                 Source::Replay(_) => step(self.outbox.drained()).await?,
-                Source::Image(_) => self.outbox.wait_for_capacity(data.size).await?,
+                Source::Static(..) => self.outbox.history().wait_for_capacity(size).await?,
+                Source::Image(_) => self.outbox.wait_for_capacity(size).await?,
             }
         }
     }
@@ -2150,6 +2178,7 @@ impl Publisher {
         id: &str,
         projection: &Projection,
         queue: &mut ReplayQueue,
+        files: ReplayReader<'_>,
         at_cut: bool,
     ) -> Result<(), Error> {
         while let Some(item) = queue.items.front() {
@@ -2160,6 +2189,11 @@ impl Publisher {
                 break;
             }
             match queue.items.pop_front().unwrap() {
+                ReplayItem::Image(input, read, size) => {
+                    queue.bytes -= size;
+                    let update = step(read.load(files, id, input)).await?;
+                    self.emit(id, update, None).await?;
+                }
                 ReplayItem::Update(update, size) => {
                     queue.bytes -= size;
                     self.emit(id, *update, None).await?;
@@ -2185,6 +2219,31 @@ impl Publisher {
         }
         Ok(())
     }
+
+    pub(super) async fn replay_static(
+        self,
+        rpc: &Rpc,
+        id: &str,
+        first: static_history::First,
+        turn_ids: bool,
+    ) -> Result<(), Error> {
+        let (chain, head, cwd, page) = first.parts()?;
+        let mut session = replay_session(
+            &chain.branch,
+            cwd,
+            Config::default(),
+            Default::default(),
+            turn_ids,
+        );
+        let replay = Replay {
+            publisher: self,
+            chain,
+            head: Some(head),
+            delivered: None,
+        };
+        replay.history(rpc, id, &mut session, Some(page)).await?;
+        Ok(())
+    }
 }
 
 impl Replay {
@@ -2193,6 +2252,7 @@ impl Replay {
         rpc: &Rpc,
         id: &str,
         s: &mut Session,
+        mut first: Option<static_history::Page>,
     ) -> Result<(Vec<(u64, Update)>, HashMap<String, Option<String>>), Error> {
         let Self {
             publisher,
@@ -2202,6 +2262,11 @@ impl Replay {
         } = self;
         let mut states = Vec::new();
         let mut bytes = 0;
+        let standalone = first.is_some();
+        let files = ReplayReader {
+            rpc,
+            generation: standalone.then_some(publisher.generation),
+        };
         let mut queue = ReplayQueue::default();
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
@@ -2210,7 +2275,12 @@ impl Replay {
             let mut after = 0;
             let mut through = chain.cut(index).or(head);
             loop {
-                let (page, next) = step(forward(rpc, id, branch, after, through)).await?;
+                let (page, next) = if standalone {
+                    static_history::page(files, id, branch, after, through.unwrap(), first.take())
+                        .await?
+                } else {
+                    step(forward(rpc, id, branch, after, through)).await?
+                };
                 through = Some(page.through);
                 for event in s.v2.replay_events(branch, page.events)? {
                     s.v2.observe_submission(branch, &event);
@@ -2233,7 +2303,7 @@ impl Replay {
                         queue.append(request, thought, s.turn_ids.then_some(turn), part)?;
                         continue;
                     }
-                    step(s.hydrate_v2(rpc, id, &event)).await?;
+                    step(s.hydrate_v2(files, id, &event)).await?;
                     let mut images = Vec::new();
                     let mut updates = s.project_v2(&event, &mut images);
                     s.v2.subagents
@@ -2259,12 +2329,17 @@ impl Replay {
                         if let Update::ToolCallUpdate(call) = &update {
                             s.v2.tools.observe(call, None);
                         }
+                        if standalone {
+                            continue;
+                        }
                         let mut data = Encoded::new(id, update)?;
                         data.fact = Some(event.sequence);
                         publisher.send(id, data, None).await?;
                     }
-                    for (input, read) in images {
-                        updates.push(step(async { Ok(read.load(rpc, id, input).await) }).await?);
+                    if !standalone {
+                        for (input, read) in images.drain(..) {
+                            updates.push(step(read.load(files, id, input)).await?);
+                        }
                     }
                     for update in updates {
                         if matches!(update, Update::StateUpdate(_)) {
@@ -2285,9 +2360,21 @@ impl Replay {
                             queue.defer(update)?;
                         }
                     }
+                    for (input, read) in images {
+                        if queue.items.is_empty() {
+                            let update = step(read.load(files, id, input)).await?;
+                            publisher.emit(id, update, None).await?;
+                        } else {
+                            let bytes = input.len() + read.queued_bytes()?;
+                            queue.reserve(bytes)?;
+                            queue
+                                .items
+                                .push_back(ReplayItem::Image(input, Box::new(read), bytes));
+                        }
+                    }
                     if matches!(event.content, EventContent::ModelEnd(_)) {
                         publisher
-                            .flush(id, &s.projection, &mut queue, false)
+                            .flush(id, &s.projection, &mut queue, files, false)
                             .await?;
                     }
                 }
@@ -2297,7 +2384,9 @@ impl Replay {
                 };
                 after = cursor;
             }
-            publisher.flush(id, &s.projection, &mut queue, true).await?;
+            publisher
+                .flush(id, &s.projection, &mut queue, files, true)
+                .await?;
             let ancestor = index != chain.current();
             for record in s.v2.tools.finish_replay() {
                 publisher
@@ -2313,7 +2402,7 @@ impl Replay {
                 s.v2.subagents.leave_ancestor();
             }
         }
-        if !publisher.outbox.replay_fits(HELD_BYTES) {
+        if !standalone && !publisher.outbox.replay_fits(HELD_BYTES) {
             step(publisher.outbox.drained()).await?;
         }
         Ok((states, s.v2.subagents.replayed_titles()))
@@ -2334,11 +2423,23 @@ impl Gateway {
         }
     }
 
+    pub(super) fn static_replay(
+        &self,
+        stream: crate::outbox::Stream,
+        generation: u64,
+    ) -> Publisher {
+        self.publisher_at(Source::Static(stream, Default::default()), generation)
+    }
+
     fn publisher(&self, source: Source) -> Publisher {
+        self.publisher_at(source, self.rpc.generation())
+    }
+
+    fn publisher_at(&self, source: Source, generation: u64) -> Publisher {
         Publisher {
             outbox: self.outbox.clone(),
             incoming: self.incoming.clone(),
-            generation: self.rpc.generation(),
+            generation,
             source,
         }
     }
@@ -2354,6 +2455,31 @@ impl Gateway {
     pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
         let mut replayed = None;
         match &frame.source {
+            Source::Static(stream, shown) => {
+                let outbox = self.outbox.history();
+                let mut shown = shown.lock().unwrap();
+                let result = if frame.ack.is_closed()
+                    || shown.duplicate(&frame.data.notification.update)
+                {
+                    Ok(None)
+                } else if outbox.replay_fits(frame.data.size) {
+                    stream
+                        .publish(|| {
+                            let track = !matches!(
+                                frame.data.notification.update,
+                                Update::ToolCallUpdate(_)
+                            );
+                            frame
+                                .data
+                                .publish(&self.cx, &outbox, None, track.then_some(&mut shown))
+                        })
+                        .map(|()| None)
+                } else {
+                    Ok(Some(frame.data))
+                };
+                let _ = frame.ack.send(result);
+                return Ok(());
+            }
             Source::Replay(token) => {
                 let Some(pending) = self.resumes.get_mut(id).filter(|p| p.preparing(*token)) else {
                     return Ok(());
@@ -2470,7 +2596,7 @@ impl Gateway {
                     if publisher.generation != rpc.generation() {
                         return;
                     }
-                    let update=read.load(&rpc,&id,input.clone()).await;
+                    let update=read.load(ReplayReader{rpc:&rpc,generation:None},&id,input.clone()).await.expect("live images use placeholders");
                     if publisher.emit(&id,update,None).await.is_err()
                         && publisher.generation==rpc.generation()
                     {
