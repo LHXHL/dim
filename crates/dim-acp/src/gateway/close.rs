@@ -62,6 +62,13 @@ pub(super) async fn record(
     Ok(rows.into_iter().find(|r| r.session_id == id))
 }
 
+pub(super) async fn archive_clients(rpc: &Rpc, id: &str) -> Result<Option<usize>, Error> {
+    match record(rpc, id, None).await? {
+        Some(row) if row.parent_session_id.is_some() => Err(Error::invalid_params()),
+        row => Ok(row.map(|r| r.attached_clients)),
+    }
+}
+
 async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
     record(rpc, id, None)
         .await?
@@ -233,14 +240,76 @@ async fn shells(rpc: &Rpc, session_id: &str) -> Result<(), Error> {
     Ok(())
 }
 
+async fn stop_loops(rpc: &Rpc, target: &Target<'_>) -> Result<(), Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stop<'a> {
+        session_id: &'a str,
+        loop_id: &'a str,
+    }
+    let list: crate::commands::LoopList = rpc
+        .typed("session.loop.list", encode_native(target)?)
+        .await
+        .map_err(|mut error| {
+            error.message = "Could not read Session loop records".into();
+            error
+        })?;
+    for loop_id in list.live_ids() {
+        let args = encode_native(Stop {
+            session_id: target.session_id,
+            loop_id,
+        })?;
+        rpc.call("session.loop.stop", args).await?;
+    }
+    Ok(())
+}
+
+async fn withdraw_queued(rpc: &Rpc, open: &[Target<'_>]) -> Result<(), Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Withdraw<'a> {
+        #[serde(flatten)]
+        target: &'a Target<'a>,
+        input_id: String,
+    }
+    for target in open {
+        let mut read = Read::new(target.session_id, target.branch_id);
+        loop {
+            let page: PendingInputs = rpc
+                .typed("session.input.pending", encode_native(&read)?)
+                .await?;
+            let more = read.advance(page.branch_id, page.through, page.next)?;
+            for input in page.inputs {
+                if input.applied || input.mode != dim_agent_types::InputMode::Queue {
+                    continue;
+                }
+                let args = encode_native(Withdraw {
+                    target,
+                    input_id: input.input_id,
+                })?;
+                rpc.call("session.input.withdraw", args).await?;
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn stop(
     rpc: &Rpc,
     id: &str,
     methods: &HashSet<String>,
     submitted: &HashSet<String>,
+    archive: bool,
 ) -> Result<(), Error> {
     let tree = resume::directory(rpc, id).await?;
-    let mut clients = attached_clients(rpc, id).await?;
+    let mut clients = if archive {
+        1
+    } else {
+        attached_clients(rpc, id).await?
+    };
     let open: Vec<_> = tree
         .branches
         .iter()
@@ -271,17 +340,25 @@ async fn stop(
             )?;
         }
     }
-    if clients == 1 {
+    if !archive && clients == 1 {
         clients = attached_clients(rpc, id).await?;
     }
     let shared_session = clients > 1;
     if clients == 0 || shared_session && submitted.is_empty() {
         return Ok(());
     }
+    if archive && methods.contains("session.loop.list") && methods.contains("session.loop.stop") {
+        for target in &open {
+            stop_loops(rpc, target).await?;
+        }
+    }
     if !shared_session {
         for branch in active_goals {
             settled(change_goal(rpc, id, branch, ActionName::Pause, None).await)?;
         }
+    }
+    if archive {
+        withdraw_queued(rpc, &open).await?;
     }
     for target in &open {
         settled(
@@ -357,14 +434,44 @@ impl Gateway {
         let mcp = self.mcp.clone();
         let methods = s.config.methods.clone();
         let submitted = s.v2.submitted.clone();
+        let pending = if method == "session.archive" {
+            if let Some(prompt) = &s.prompt
+                && prompt.input.is_none()
+                && prompt
+                    .goal
+                    .as_ref()
+                    .is_none_or(|run| run.sequence.is_none())
+            {
+                prompt
+                    .admission
+                    .invalidate_or_wait()
+                    .map(|pending| (pending, Some(prompt.submission.clone())))
+            } else {
+                s.command
+                    .as_ref()
+                    .and_then(|c| c.admission.invalidate_or_wait())
+                    .map(|pending| (pending, None))
+            }
+        } else {
+            None
+        };
         let args = encode_native(SessionId { session_id: &id })?;
         self.spawn(async move {
             let shutdown = async {
-                if method == "session.close" {
-                    stop(&rpc, &id, &methods, &submitted).await?;
+                if let Some((pending, submission)) = pending {
+                    pending.finished.cancelled().await;
+                    if !pending.write.outcome_known() {
+                        return Err(match submission {
+                            Some(sid) => submission_unknown(&id, &sid),
+                            None => command_unknown(),
+                        });
+                    }
+                }
+                if method != "session.delete" {
+                    stop(&rpc, &id, &methods, &submitted, method == "session.archive").await?;
                 }
                 mcp.release(&id).await;
-                if method == "session.close" {
+                if method != "session.delete" {
                     Ok(None)
                 } else {
                     rpc.call(method, args.clone()).await.map(Some)

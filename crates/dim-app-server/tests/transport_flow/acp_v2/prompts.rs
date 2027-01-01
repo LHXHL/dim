@@ -1,3 +1,4 @@
+mod archive;
 mod compact_order;
 mod fork;
 mod output_order;

@@ -59,6 +59,7 @@ dim-agent-capabilities.workspace = true
 dim-agent-aimux.workspace = true
 dim-agent-attachments.workspace = true
 dim-agent-questions.workspace = true
+dim-agent-scheduler = { path = "../dim-agent-scheduler" }
 dim-endpoint.workspace = true
 rutis.workspace = true
 rutis-loader.workspace = true
@@ -127,7 +128,7 @@ embedded-web = []
 
 [dev-dependencies]
 dim-acp = { workspace = true, features = ["testing"] }
-dim-goal.workspace = true
+dim-goal = { workspace = true, features = ["testing"] }
 dim-session-title.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 dim-app-server = { path = ".", features = ["testing"] }

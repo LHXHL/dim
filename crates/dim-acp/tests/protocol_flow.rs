@@ -47,6 +47,15 @@ const PROVIDER_ID: &str = "[\"dim\",\"fixture\",\"browser\",\"agent\"]";
 const TERMINAL_ID: &str = "[\"dim\",\"fixture\",\"device\",\"terminal\"]";
 
 #[derive(Clone, Copy, PartialEq)]
+enum ArchiveServer {
+    Goals,
+    ChildHistory,
+    Current,
+    Legacy,
+    HoldDetach,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Daemon {
     Answer,
     V2Auth,
@@ -56,6 +65,7 @@ enum Daemon {
     },
     V2Close,
     CloseCommands,
+    Archive(ArchiveServer),
     ToolRead,
     ResumeConfig,
     V2Parity {
@@ -177,6 +187,7 @@ async fn greeted(
             | Daemon::ResumeConfig
             | Daemon::V2Parity { .. }
             | Daemon::CloseCommands
+            | Daemon::Archive(_)
             | Daemon::ToolRead
             | Daemon::Questions
             | Daemon::ToolLive
@@ -207,6 +218,7 @@ async fn greeted(
         | Daemon::ResumeConfig
         | Daemon::V2Parity { .. }
         | Daemon::CloseCommands
+        | Daemon::Archive(_)
         | Daemon::ToolRead
         | Daemon::Questions
         | Daemon::ToolLive
@@ -325,6 +337,28 @@ async fn greeted(
                     "account.status",
                     "account.usage",
                 ]);
+            }
+            if let Daemon::Archive(server) = daemon {
+                features.extend([
+                    "session.history.static",
+                    "session.archive",
+                    "session.unarchive",
+                    "session.summaries",
+                    "session.exec.stop",
+                ]);
+                if server == ArchiveServer::Goals {
+                    features.extend([
+                        "session.goal",
+                        "session.goal.get.run",
+                        "session.goal.pause.run",
+                    ]);
+                }
+                if server == ArchiveServer::ChildHistory {
+                    features.extend(["session.catalog.sessionIds", "session.catalog"]);
+                }
+                if server != ArchiveServer::Legacy && instance != "legacy" {
+                    features.push("session.archive.liveLoops");
+                }
             }
             if daemon == Daemon::CloseCommands {
                 features.extend([
@@ -450,6 +484,7 @@ async fn start_at(
                 | Daemon::ResumeConfig
                 | Daemon::V2Parity { .. }
                 | Daemon::CloseCommands
+                | Daemon::Archive(_)
                 | Daemon::ToolRead
                 | Daemon::Questions
                 | Daemon::ToolLive
@@ -457,8 +492,12 @@ async fn start_at(
                 | Daemon::V2Extensions
                 | Daemon::Subagents
         ) {
-            let mut hold_detach =
-                matches!(daemon, Daemon::HoldFirstDetach | Daemon::ToolLiveHoldDetach);
+            let mut hold_detach = matches!(
+                daemon,
+                Daemon::HoldFirstDetach
+                    | Daemon::ToolLiveHoldDetach
+                    | Daemon::Archive(ArchiveServer::HoldDetach)
+            );
             let mut lines = read.lines();
             let mut scoped = daemon == Daemon::GoalRuns(true);
             loop {
@@ -496,15 +535,26 @@ async fn start_at(
                             ]
                             .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal) {
-                            let methods = ["session.goal.get", "session.goal.set", "session.goal.pause", "session.goal.resume", "session.goal.clear"]
-                                .map(|name|json!({"name":name,"mutating":name!="session.goal.get"}));
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::GoalRuns(_) | Daemon::ChildGoal | Daemon::Archive(ArchiveServer::Goals)) {
+                            let mut methods = [
+                                "session.goal.get", "session.goal.set", "session.goal.pause",
+                                "session.goal.resume", "session.goal.clear",
+                            ].into_iter().map(|name| {
+                                json!({"name":name,"mutating":name!="session.goal.get"})
+                            }).collect::<Vec<_>>();
+                            if daemon == Daemon::Archive(ArchiveServer::Goals) {
+                                methods.push(json!({"name":"session.goal.edit","mutating":true}));
+                            }
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::Archive(_)) {
+                            let methods = ["session.exec.pending","session.loop.list","session.loop.start","session.loop.stop","session.collaboration.pending","session.collaboration.cancel"]
+                                .map(|name|json!({"name":name,"mutating":name.ends_with("stop")||name.ends_with("start")||name.ends_with("cancel")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::CloseCommands {
                             let methods = ["session.exec.pending","session.goal.get","session.goal.pause","shell.list","shell.stop"]
@@ -1471,6 +1521,8 @@ async fn a_registered_version_two_side_takes_one_two_and_two_and_keeps_the_choic
             "auth/login",
             "auth/logout",
             "session/delete",
+            "session/archive",
+            "session/unarchive",
             "session/options",
             "session/set_title",
             "tool_call/cancel",

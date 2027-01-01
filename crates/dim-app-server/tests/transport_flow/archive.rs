@@ -28,6 +28,7 @@ async fn archive_and_unarchive_persist_lease_free_filter_listings_and_notify_cli
     let features = client.features.as_array().unwrap();
     for feature in [
         "session.archive",
+        "session.archive.liveLoops",
         "session.unarchive",
         "session.catalog.archived",
     ] {

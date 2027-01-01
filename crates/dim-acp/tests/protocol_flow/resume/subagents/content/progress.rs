@@ -646,6 +646,25 @@ async fn unresolved_ownership_is_not_reissued_after_timeout_or_cancelled_replay(
 #[tokio::test]
 async fn unanswered_member_requests_leave_room_for_the_parent_and_expire_waiting_readers() {
     let (mut h, mut c) = attached_parent().await;
+    fill_member_requests(&mut h, &mut c).await;
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert!(h.reply(3).await["result"].is_object());
+    tokio::time::resume();
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn archive_stops_the_parent_with_all_32_member_requests_outstanding() {
+    let (mut h, mut c) = archivable_parent().await;
+    fill_member_requests(&mut h, &mut c).await;
+    tokio::time::resume();
+    archive_parent(&mut h, &mut c, "peer-0", "peer-0", 76).await;
+    assert_eq!(h.answer(3).await["result"], json!({}));
+    h.finish().await;
+}
+
+async fn fill_member_requests(h: &mut Harness, c: &mut Controls) {
     tokio::time::pause();
     h.deadline += Duration::from_secs(1500);
     c.deadline = h.deadline;
@@ -678,9 +697,4 @@ async fn unanswered_member_requests_leave_room_for_the_parent_and_expire_waiting
             break;
         }
     }
-    h.request(3, "session/list", json!({})).await;
-    c.answer("session.list", json!([])).await;
-    assert!(h.reply(3).await["result"].is_object());
-    tokio::time::resume();
-    h.finish().await;
 }

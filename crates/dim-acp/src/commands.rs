@@ -101,34 +101,18 @@ fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T)
 
 pub(crate) struct Execution<'a> {
     pub(crate) cancel: &'a CancellationToken,
-    pub(crate) sent: Option<&'a std::sync::OnceLock<bool>>,
+    pub(crate) write: &'a crate::gateway::Mutation,
 }
 
-impl<'a> From<&'a CancellationToken> for Execution<'a> {
-    fn from(cancel: &'a CancellationToken) -> Self {
-        Self { cancel, sent: None }
-    }
-}
-
-impl Execution<'_> {
-    fn begin_change(&self) -> Result<(), Error> {
-        if self.sent.is_some_and(|sent| sent.set(true).is_err()) {
-            return Err(Error::request_cancelled());
-        }
-        Ok(())
-    }
-}
-
-pub(crate) async fn run<'a>(
+pub(crate) async fn run(
     rpc: &Rpc,
     id: &str,
     branch: &str,
     config: &Config,
     name: &str,
     words: &str,
-    execution: impl Into<Execution<'a>>,
+    execution: Execution<'_>,
 ) -> Result<Option<String>, Error> {
-    let execution = execution.into();
     let cancelled = execution.cancel;
     if cancelled.is_cancelled() {
         return Err(Error::request_cancelled());
@@ -210,8 +194,11 @@ async fn goal(
         if execution.cancel.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        execution.begin_change()?;
-        match rpc.call(method, params).await {
+        match execution
+            .write
+            .change(rpc.typed::<crate::gateway::GoalChanged>(method, params))
+            .await
+        {
             Ok(_) => {
                 read = rpc.typed("session.goal.get", query).await?;
             }
@@ -260,9 +247,18 @@ struct Loop {
     prompt: String,
 }
 #[derive(Deserialize)]
-struct LoopList {
+pub(crate) struct LoopList {
     loops: Vec<Loop>,
 }
+impl LoopList {
+    pub(crate) fn live_ids(&self) -> impl Iterator<Item = &str> {
+        self.loops
+            .iter()
+            .filter(|record| matches!(record.state.as_str(), "waiting" | "running"))
+            .map(|record| record.loop_id.as_str())
+    }
+}
+
 fn loop_report(loops: &[Loop]) -> String {
     if loops.is_empty() {
         return "No loop on main.".into();
@@ -316,11 +312,7 @@ async fn loops(
             return Ok(format!("{LOOP_USAGE}\n{}", loop_report(&listed.loops)));
         }
         let target = if rest.is_empty() {
-            let live: Vec<_> = listed
-                .loops
-                .iter()
-                .filter(|record| matches!(record.state.as_str(), "waiting" | "running"))
-                .collect();
+            let live: Vec<_> = listed.live_ids().collect();
             if live.is_empty() {
                 return Ok("No live loop on main.".into());
             }
@@ -330,7 +322,7 @@ async fn loops(
                     loop_report(&listed.loops)
                 ));
             }
-            &live[0].loop_id
+            live[0]
         } else {
             let Some(record) = listed.loops.iter().find(|record| record.loop_id == rest) else {
                 return Ok(format!(
@@ -348,9 +340,9 @@ async fn loops(
         if execution.cancel.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        execution.begin_change()?;
-        let stopped: Stopped = rpc
-            .typed("session.loop.stop", json!({"sessionId":id,"loopId":target}))
+        let stopped: Stopped = execution
+            .write
+            .change(rpc.typed("session.loop.stop", json!({"sessionId":id,"loopId":target})))
             .await?;
         return Ok(
             if stopped.settled == Some(false)
@@ -382,8 +374,10 @@ async fn loops(
     struct Started {
         r#loop: Loop,
     }
-    execution.begin_change()?;
-    let started: Started = rpc.typed("session.loop.start", params).await?;
+    let started: Started = execution
+        .write
+        .change(rpc.typed("session.loop.start", params))
+        .await?;
     Ok(format!(
         "Loop {} started on main ({}).",
         started.r#loop.loop_id,

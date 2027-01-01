@@ -960,6 +960,109 @@ async fn seeded_member_transcripts_agree_across_live_and_replay_page_boundaries(
     assert!(counts.iter().all(|n| *n > 0));
 }
 
+async fn archivable_parent() -> (Harness, Controls) {
+    let (mut h, mut c) = initialized_with(Daemon::Archive(ArchiveServer::ChildHistory)).await;
+    resume_for_archive(&mut h, &mut c, 2).await;
+    (h, c)
+}
+
+async fn archive_parent(
+    h: &mut Harness,
+    c: &mut Controls,
+    request: &str,
+    member: &str,
+    sequence: u64,
+) {
+    h.request(3, "session/archive", json!({"sessionId":"session"}))
+        .await;
+    let clients = json!({"sessions":[{"sessionId":"session","attachedClients":1}]});
+    c.answer("session.catalog", clients.clone()).await;
+    c.directory("main").await;
+    let through = sequence - 1;
+    c.answer("session.loop.list", json!({"loops":[]})).await;
+    c.answer(
+        "session.input.pending",
+        json!({"branchId":"main","through":through,"inputs":[]}),
+    )
+    .await;
+    c.answer("session.stop", json!({})).await;
+    c.answer("session.idle", json!({})).await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":through,
+        "requests":[pending_delegation(request,9,None,Some(member))]}),
+    )
+    .await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(cancel["params"]["memberSessionId"], member);
+    c.event(
+        "main",
+        collab_result(
+            sequence,
+            request,
+            member,
+            json!({"status":"cancelled","reason":"stopped"}),
+        ),
+    );
+    c.ok(&cancel, json!({}));
+    c.answer(
+        "session.exec.pending",
+        json!({"branchId":"main","through":through,"tasks":[]}),
+    )
+    .await;
+    c.answer("session.idle", json!({})).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    let write = c.call("session.archive").await;
+    assert_eq!(write["params"], json!({"sessionId":"session"}));
+    c.ok(&write, json!({"sessionId":"session","archivedAt":1}));
+}
+
+#[tokio::test]
+async fn archive_cancels_the_member_without_repeating_content_or_publishing_a_late_tail() {
+    let (mut h, mut c) = archivable_parent().await;
+    start_running_member(&mut h, &c).await;
+    c.answer("session.catalog", ownership("m")).await;
+    head(
+        &mut c,
+        2,
+        json!([turn("t", 1, None), delta(2, "text", "visible")]),
+    )
+    .await;
+    session_update(&mut h, "session", "subagent_update").await;
+    let child = child_session_id("m");
+    assert_eq!(
+        session_update(&mut h, &child, "agent_message").await["content"][0]["text"],
+        "visible"
+    );
+    head(&mut c, 4, json!([])).await;
+    let tail = c.call("session.history.static").await;
+    assert_eq!(tail["params"]["after"], 2);
+    archive_parent(&mut h, &mut c, "r", "m", 11).await;
+    loop {
+        let frame = h.frame().await;
+        if frame["id"] == 3 {
+            assert_eq!(frame["result"], json!({}), "{frame}");
+            break;
+        }
+        assert_eq!(frame["params"]["sessionId"], "session", "{frame}");
+        assert_eq!(
+            frame["params"]["update"]["sessionUpdate"], "state_update",
+            "{frame}"
+        );
+    }
+    c.ok(
+        &tail,
+        page(
+            4,
+            json!([delta(3, "text", "late"), turn("t", 4, Some("cancelled"))]),
+        ),
+    );
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert_eq!(h.frame().await["id"], 4);
+    h.finish().await;
+}
+
 #[tokio::test]
 async fn close_does_not_wait_for_a_member_page_or_publish_its_late_reply() {
     let (h, mut c) = running("session").await;

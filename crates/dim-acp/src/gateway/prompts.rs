@@ -214,7 +214,7 @@ struct Local {
     token: Uuid,
     kind: LocalKind,
     branch: String,
-    sent: Arc<OnceLock<bool>>,
+    write: Arc<Mutation>,
     cancel: CancellationToken,
 }
 
@@ -225,14 +225,18 @@ pub(crate) struct GoalOutcome {
 }
 
 impl Local {
+    fn sent_change(&self) -> bool {
+        self.write.sent.get() == Some(&true) && self.sent_compaction(&self.branch).is_none()
+    }
+
     fn cancel(&self) {
-        if !*self.sent.get_or_init(|| false) || self.sent_compaction(&self.branch).is_none() {
+        if !*self.write.sent.get_or_init(|| false) || self.sent_compaction(&self.branch).is_none() {
             self.cancel.cancel();
         }
     }
 
     fn invalidate(&self) {
-        if !*self.sent.get_or_init(|| false) {
+        if !*self.write.sent.get_or_init(|| false) {
             self.cancel.cancel();
         }
     }
@@ -240,7 +244,7 @@ impl Local {
     fn sent_compaction(&self, branch: &str) -> Option<Uuid> {
         (self.branch == branch
             && matches!(&self.kind, LocalKind::Slash { name, .. } if name == "compact")
-            && self.sent.get() == Some(&true))
+            && self.write.sent.get() == Some(&true))
         .then_some(self.token)
     }
 }
@@ -519,7 +523,7 @@ impl State {
             {
                 continue;
             }
-            local.sent.get()?;
+            local.write.sent.get()?;
             if local.sent_compaction(branch).is_some() {
                 return None;
             }
@@ -1354,9 +1358,9 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn close(&mut self, projection: &Projection) {
+    pub(super) fn close(&mut self, projection: &Projection, archive: bool) {
         self.close_error = None;
-        self.cancel_pending();
+        self.cancel_pending(archive);
         for r in self.submissions.values_mut() {
             if matches!(r.phase, Phase::Queued(..))
                 || matches!(r.phase, Phase::Unbound)
@@ -1388,12 +1392,16 @@ impl State {
             }
         }
     }
-    fn cancel_pending(&mut self) {
+    fn cancel_pending(&mut self, archive: bool) {
         for p in &mut self.pending {
             p.cancel();
         }
         for local in &self.commands {
-            local.cancel();
+            if archive {
+                local.invalidate();
+            } else {
+                local.cancel();
+            }
         }
     }
 }
@@ -1413,9 +1421,9 @@ impl Session {
         self.stopping_turns().find(|target| *target == active)
     }
 
-    pub(super) fn cancel_v2(&mut self) {
+    pub(super) fn cancel_v2(&mut self, archive: bool) {
         let v = &mut self.v2;
-        v.cancel_pending();
+        v.cancel_pending(archive);
         let visible = &self.projection.branch;
         let branch = v.selected.as_ref().map_or(visible, |(_, id)| id);
         let progress = v.branches.get(branch);
@@ -1668,7 +1676,7 @@ impl Gateway {
         if s.v2.viewed() != Some(&local.branch) || local.branch != s.projection.branch {
             local.invalidate();
         }
-        let sent = local.sent.clone();
+        let write = local.write.clone();
         let cancel = local.cancel.clone();
         let config = s.config.clone();
         let branch = local.branch.clone();
@@ -1683,7 +1691,7 @@ impl Gateway {
                     let (result, through) = if server_compact {
                         #[cfg(feature = "testing")]
                         crate::lookup_gate::pause(&format!("compact:{id}")).await;
-                        if !cancel.is_cancelled() && sent.set(true).is_ok() {
+                        if !cancel.is_cancelled() && write.sent.set(true).is_ok() {
                             match crate::commands::compact(&rpc, &id, &branch).await {
                                 Ok(end) => (Ok(None), end),
                                 Err(error) => (Err(error), None),
@@ -1697,7 +1705,7 @@ impl Gateway {
                             _ = cancel.cancelled() => Err(Error::request_cancelled()),
                             result = crate::commands::run(
                                 &rpc, &id, &branch, &config, &name, &words,
-                                crate::commands::Execution { cancel: &cancel, sent: Some(&sent) }
+                                crate::commands::Execution { cancel: &cancel, write: &write }
                             ) => result,
                         };
                         (result, None)
@@ -1736,28 +1744,26 @@ impl Gateway {
                                 return Err(Error::invalid_params());
                             }
                         }
-                        if sent.set(true).is_err() {
-                            return Err(Error::request_cancelled());
-                        }
-                        let at = super::change_goal(
-                            &rpc,
-                            &id,
-                            &branch,
-                            control.action,
-                            control.objective,
-                        )
-                        .await
-                        .map_err(|mut error| {
-                            if control.action == ActionName::Resume
-                                && error
-                                    .data
-                                    .as_ref()
-                                    .is_some_and(|data| data["nativeAppError"] == "no_goal")
-                            {
-                                error.code = agent_client_protocol::ErrorCode::INVALID_PARAMS;
-                            }
-                            error
-                        })?;
+                        let at = write
+                            .change(super::change_goal(
+                                &rpc,
+                                &id,
+                                &branch,
+                                control.action,
+                                control.objective,
+                            ))
+                            .await
+                            .map_err(|mut error| {
+                                if control.action == ActionName::Resume
+                                    && error
+                                        .data
+                                        .as_ref()
+                                        .is_some_and(|data| data["nativeAppError"] == "no_goal")
+                                {
+                                    error.code = agent_client_protocol::ErrorCode::INVALID_PARAMS;
+                                }
+                                error
+                            })?;
                         let read = super::read_goal_optional(&rpc, &id, &branch, at).await;
                         Ok(GoalOutcome { owner, at, read })
                     }
@@ -1978,6 +1984,8 @@ impl Gateway {
             if s.removal.is_some()
                 && self.closing[&id].stage == CloseStage::Waiting
                 && settled
+                && !(self.closing[&id].method == "session.archive"
+                    && v.commands.front().is_some_and(Local::sent_change))
                 && !v.stopping()
                 && !v.stops.iter().any(|stop| {
                     matches!(stop.stage, StopStage::Sent(_))
@@ -2174,6 +2182,15 @@ impl Gateway {
                     return Ok(());
                 }
                 let local = v.commands.pop_front().unwrap();
+                if local.sent_change()
+                    && !local.write.outcome_known()
+                    && self
+                        .closing
+                        .get(&id)
+                        .is_some_and(|close| close.method == "session.archive")
+                {
+                    v.close_error.get_or_insert_with(command_unknown);
+                }
                 let sent = local.sent_compaction(&local.branch).is_some();
                 let mut output = None;
                 let compact_cmd =
@@ -2370,7 +2387,10 @@ impl Gateway {
                         };
                     }
                     if uncertain && w.keyed && s.removal.is_some() {
-                        v.close_error = Some(busy());
+                        v.close_error = Some(match self.closing.get(&id).map(|c| c.method) {
+                            Some("session.archive") => submission_unknown(&id, &sid),
+                            _ => busy(),
+                        });
                     }
                     if let Ok(Delivery::Submitted(r)) = &result
                         && r.inserted
@@ -2500,7 +2520,7 @@ impl Gateway {
                         let echo = matches!(kind, LocalKind::Slash { .. });
                         let local = Local {
                             branch: p.branch.take().unwrap(),
-                            sent: Arc::default(),
+                            write: Arc::default(),
                             token,
                             kind,
                             cancel: CancellationToken::new(),

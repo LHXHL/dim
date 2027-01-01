@@ -3713,7 +3713,7 @@ impl Gateway {
                 let id = id.to_owned();
                 let rpc = self.rpc.clone();
                 self.spawn(async move {
-                    let result = Self::delete_inactive(&rpc, &id).await;
+                    let result = Self::require_inactive(&rpc, "session.delete", &id).await;
                     Work::Closed { id, stop, result }
                 });
                 return Ok(());

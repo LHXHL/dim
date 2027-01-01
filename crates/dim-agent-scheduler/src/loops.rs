@@ -534,6 +534,13 @@ impl Loops {
         .map_err(crate::methods::admission_error)?
     }
 
+    pub async fn has_live_loop(&self, session_id: &str) -> Result<bool, SchedulerError> {
+        Ok(read(&self.shared.files, &self.shared.stop)
+            .await?
+            .iter()
+            .any(|record| record.session_id == session_id && record.state.is_live()))
+    }
+
     pub async fn list(
         &self,
         session_id: &str,
