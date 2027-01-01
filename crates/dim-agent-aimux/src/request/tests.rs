@@ -2354,12 +2354,12 @@ fn only_the_selected_protocol_controls_the_thinking_reserve() {
     let gemini = json!({"gemini":{"thinkingConfig":{"thinkingBudget":0}}});
     let disabled = json!({"anthropic":{"thinking":{"type":"disabled"}}});
     let enabled = json!({"anthropic":{"thinking":{"type":"enabled","budgetTokens":30000}}});
-    for (kind, options, minimum) in [
-        (Some(Anthropic), gemini.clone(), 64_000.),
-        (Some(Bedrock), disabled.clone(), 64_000.),
-        (Some(Gemini), disabled, 64_000.),
-        (Some(OpenaiResponses), enabled, 16_000.),
-        (None, gemini, 64_000.),
+    for (kind, options, threshold) in [
+        (Some(Anthropic), gemini.clone(), 120_000.),
+        (Some(Bedrock), disabled.clone(), 120_000.),
+        (Some(Gemini), disabled, 120_000.),
+        (Some(OpenaiResponses), enabled, 165_600.),
+        (None, gemini, 120_000.),
     ] {
         for options in [json!({}), options] {
             let mut req = request_declaring_mode(
@@ -2376,12 +2376,12 @@ fn only_the_selected_protocol_controls_the_thinking_reserve() {
                     .insert("providerProtocol".into(), json!(kind));
             }
             let model = window_facts(200_000, 64_000., &req);
-            assert_eq!(model.minimum_output_tokens(), minimum, "{kind:?} {options}");
+            assert_eq!(model.threshold_tokens(), threshold, "{kind:?} {options}");
         }
     }
     assert_eq!(
-        window_facts(200_000, 64_000., &request(json!({}))).minimum_output_tokens(),
-        64_000.
+        window_facts(200_000, 64_000., &request(json!({}))).threshold_tokens(),
+        120_000.
     );
 }
 
@@ -2521,6 +2521,11 @@ fn only_invariant_thinking_budgets_allow_later_compaction() {
                 .insert("providerProtocol".into(), json!(kind));
         }
         let model = window_facts(200_000, 64_000., &request);
+        assert_eq!(
+            model.threshold_tokens(),
+            if flexible { 165_600. } else { 120_000. },
+            "{kind:?} {config}"
+        );
         assert_eq!(
             model.minimum_output_tokens(),
             if flexible { 16_000. } else { 64_000. }

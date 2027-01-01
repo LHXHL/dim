@@ -118,12 +118,14 @@ impl dyn ContextModel {
         ESTIMATE_MARGIN.min(self.output_tokens() - self.minimum_output_tokens())
     }
 
+    pub(crate) fn available_output(&self, input: f64) -> f64 {
+        let margin = self.estimate_margin();
+        let counted = if margin > 0. { input.ceil() } else { input };
+        (self.context_window() - counted - margin).max(0.)
+    }
+
     pub(crate) fn output_limit(&self, input: f64) -> Option<f64> {
-        if self.minimum_output_tokens() == self.output_tokens() {
-            return (input >= 0. && input <= self.context_window() - self.output_tokens())
-                .then(|| self.output_tokens());
-        }
-        let available = self.context_window() - input.ceil() - self.estimate_margin();
+        let available = self.available_output(input);
         (input >= 0. && available >= self.minimum_output_tokens())
             .then(|| available.min(self.output_tokens()))
     }
@@ -283,9 +285,9 @@ impl ContextModel for WindowFacts {
                 .min(RESERVE_MAX_RATIO * budget)
     }
     fn compaction_budget(&self) -> f64 {
-        let budget = (self.context_window - self.output_tokens).max(0.);
+        let budget = (self.context_window - self.minimum_output).max(0.);
         self.auto_compact_window.map_or(budget, |window| {
-            let reserve = self.output_tokens.min(window as f64 / 2.);
+            let reserve = self.minimum_output.min(window as f64 / 2.);
             budget.min((window as f64 - reserve).max(0.))
         })
     }
@@ -406,3 +408,6 @@ pub(crate) fn size(value: &impl serde::Serialize) -> u64 {
     serde_json::to_writer(&mut size, value).expect("JSON value serializes");
     size.0
 }
+
+#[cfg(test)]
+mod tests;

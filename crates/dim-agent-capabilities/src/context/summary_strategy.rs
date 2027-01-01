@@ -102,7 +102,7 @@ pub(crate) fn shaping_budget(
     model: &dyn ContextModel,
     rejected: &ModelRequest,
 ) -> f64 {
-    let full = (model.context_window() - model.output_tokens()).max(0.);
+    let full = super::policy::input_budget(model);
     match provider_budget {
         Some(facts) if trigger != CompactionTrigger::Manual && facts.input_tokens <= full => {
             full.min(model.count_tokens(rejected))

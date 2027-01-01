@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
 
 const WINDOW: u64 = 1_000_000;
 const OUTPUT: u64 = 131_072;
-const THRESHOLD: f64 = 782_035.2;
+const THRESHOLD: f64 = 885_600.;
 
 fn usage(prompt_tokens: f64) -> Usage {
     Usage {
@@ -135,6 +135,9 @@ impl ContextModel for Algorithm {
     }
     fn output_tokens(&self) -> f64 {
         self.output
+    }
+    fn minimum_output_tokens(&self) -> f64 {
+        self.output.min(16_000.)
     }
     fn threshold_tokens(&self) -> f64 {
         self.threshold
@@ -575,7 +578,7 @@ fn selection(window: u64, output: u64, metadata: Option<RequestMetadata>) -> Mod
         model_id: "small".into(),
         capability_snapshot: Some(snapshot),
         config: None,
-        metadata,
+        metadata: metadata.or_else(|| (output > 16_000).then(chat_metadata)),
     }
 }
 
@@ -2242,7 +2245,7 @@ impl ModelDriver for Metered {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recording_id_keeps_both_directions_of_ordinary_usage_correction() {
     for edit in [Edit::None, Edit::RequestId, Edit::RecordWithFirstAppend] {
-        let (agent, session) = session_with(edit, Arc::new(Metered), 100_000, 8_000).await;
+        let (agent, session) = session_with(edit, Arc::new(Metered), 112_000, 56_000).await;
         let mut fed = Fed::new(session);
         fed.feed("a".repeat(128_000)).await;
         fed.feed("x".repeat(120_000)).await;
@@ -2257,6 +2260,15 @@ async fn recording_id_keeps_both_directions_of_ordinary_usage_correction() {
                 fed.turns.iter().map(Turn::estimate).collect::<Vec<_>>(),
                 [33_245.25, 63_359., 73_373.]
             );
+            let events = chain_events(&fed.session, "main", ..).await.unwrap();
+            let limits = events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    EventKind::ModelCall(data) => data.request.config.as_ref()?.max_tokens,
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(limits, [56_000., 47_617., 37_603.]);
             assert_provider_delta(&fed.turns, 1);
             assert_provider_delta(&fed.turns, 2);
         }
@@ -2406,6 +2418,80 @@ impl ModelDriver for ImageCalls {
     }
 }
 
+async fn image_budget_session(
+    edit: Edit,
+    resolver: Arc<dyn ResolveContextModel>,
+    driver: Arc<dyn ModelDriver>,
+    window: u64,
+    output: u64,
+    images: Images,
+) -> (MinimalHost, Fed) {
+    let builder = session_builder(edit, resolver, window, output, None, None);
+    let (agent, session) = start_image_session(
+        builder,
+        driver,
+        Arc::default(),
+        images,
+        selection(window, output, Some(chat_metadata())),
+        1024,
+    )
+    .await;
+    (agent, Fed::new(session))
+}
+
+fn assert_no_image_recovery(events: &[Arc<AgentEvent>]) {
+    for event in events {
+        if let EventKind::ContextCompactionStart(start) = &event.kind {
+            assert_eq!(start.trigger, CompactionTrigger::Threshold);
+        }
+    }
+}
+
+async fn calibrated_images(window: u64, output: u64, bytes: usize, tools: usize) {
+    let driver = Arc::new(ImageCalls {
+        measure: |r| local_tokens(r) - 100.,
+        calls: AtomicUsize::new(0),
+        tools,
+        sent: Some(Default::default()),
+    });
+    let (agent, mut fed) = image_budget_session(
+        Edit::ImageBatch { bytes, images: 1 },
+        Arc::new(ProductContextModel),
+        driver.clone(),
+        window,
+        output,
+        Images::Count(32),
+    )
+    .await;
+    let turn = fed.feed("read".into()).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert_no_image_recovery(&events);
+    let sent = driver.sent.as_ref().unwrap().lock().unwrap().clone();
+    assert_eq!(sent.len(), tools + 1);
+    let mut calibrated = false;
+    for request in &sent {
+        let limit = request.config.as_ref().unwrap().max_tokens.unwrap();
+        if limit < output as f64
+            && limit == window as f64 - 1024. - (local_tokens(request) - 100.).ceil()
+        {
+            calibrated = true;
+        }
+    }
+    assert!(calibrated);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn calibrated_images_fit_a_128k_window() {
+    calibrated_images(128_000, 64_000, 72_000, 10).await;
+}
+
+#[tokio::test]
+async fn calibrated_images_fit_a_272k_window() {
+    calibrated_images(272_000, 128_000, 56_000, 21).await;
+}
+
 #[tokio::test]
 async fn calibrated_pixels_are_counted_once_across_tools_and_restore() {
     let driver = Arc::new(ImageCalls {
@@ -2468,6 +2554,35 @@ async fn calibrated_pixels_are_counted_once_across_tools_and_restore() {
     agent.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn larger_pixels_reduce_the_sent_limit() {
+    let model = Algorithm {
+        window: 128_000.,
+        output: 64_000.,
+        threshold: 96_000.,
+        ..Algorithm::new("pixels")
+    };
+    let driver = Arc::new(Capture::default());
+    let (agent, mut fed) = image_budget_session(
+        Edit::None,
+        Arc::new(LiveModel(std::sync::Mutex::new((model, 0.)))),
+        driver.clone(),
+        128_000,
+        64_000,
+        Images::Count(3),
+    )
+    .await;
+    let turn = fed.feed_input(history_images(70_000)).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let request = driver.sent.lock().unwrap()[0].clone();
+    let expected = 128_000. - 1024. - model.count_tokens(&request).ceil();
+    assert!((16_000. ..54_000.).contains(&expected));
+    assert_no_image_recovery(&events);
+    assert_eq!(request.config.as_ref().unwrap().max_tokens, Some(expected));
+    agent.close().await.unwrap();
+}
+
 async fn byte_limit(edit: Edit, expected: f64) {
     let missing = matches!(edit, Edit::MissingTurnInput);
     let driver = Arc::new(ImageCalls {
@@ -2479,7 +2594,7 @@ async fn byte_limit(edit: Edit, expected: f64) {
     let (agent, session) = image_session(edit, driver, Images::Bytes).await;
     let mut fed = Fed::new(session);
     if missing {
-        fed.feed_input(history_images(128_000)).await;
+        fed.feed_input(history_images(240_000)).await;
     } else {
         let mut input = InputMessageData::text("x".repeat(128_000), Some(InputMode::Queue));
         input
@@ -4434,5 +4549,116 @@ async fn handover_checks_the_tool_mode_before_the_first_attempt() {
             .any(|s| s.contains("<transcript>"))
     );
     assert!(sent[2].tools.is_none());
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn changing_reply_limits_preserve_calibration_and_manual_handover_settings() {
+    for append in [false, true] {
+        let driver = Arc::new(Capture::default());
+        let (agent, session) = session_with(
+            Edit::HostField {
+                declared: true,
+                changing: true,
+                append,
+            },
+            driver.clone(),
+            128_000,
+            64_000,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        for bytes in [280_001, 4001, 4003] {
+            let turn = fed.feed_input(transcript_input("x".repeat(bytes))).await;
+            assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+            assert_eq!(turn.start, None);
+            assert_eq!(turn.budget.as_ref().unwrap().output_tokens, 64_000.);
+        }
+        let calls = driver.sent.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        let mut previous = 64_000.;
+        for (i, request) in calls.iter().enumerate() {
+            let turn = &fed.turns[i];
+            let cap = request.config.as_ref().unwrap().max_tokens.unwrap();
+            assert_eq!(cap, 126_976. - turn.local.unwrap().ceil());
+            assert!(cap < previous);
+            previous = cap;
+            if i > 0 {
+                assert_provider_delta(&fed.turns, i);
+            }
+        }
+        if !append {
+            let usage = fed.usage().await;
+            assert_eq!(usage.threshold_tokens, 96_000.);
+            assert_eq!(usage.output_tokens, 64_000.);
+        }
+        complete_manual_summary(&fed.session).await;
+        let handover = driver.sent.lock().unwrap()[3].clone();
+        assert!(handover.metadata.as_ref().unwrap().handover);
+        assert_eq!(
+            handover.config.as_ref().unwrap().max_tokens,
+            Some(126_976. - local_tokens(&handover).ceil())
+        );
+        let after = fed.feed("after".into()).await;
+        assert_eq!(after.ended, Some("completed"));
+        assert_eq!(
+            driver
+                .sent
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .config
+                .as_ref()
+                .unwrap()
+                .max_tokens,
+            Some(64_000.)
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_reduced_limit_is_recorded_once_and_replanned_after_recovery() {
+    let trigger = CompactionTrigger::ProviderOutputBudgetExhausted;
+    let driver = Arc::new(Capture {
+        trigger: Some(trigger),
+        ..Default::default()
+    });
+    let (agent, session) = session_with(Edit::HostSession, driver.clone(), 128_000, 64_000).await;
+    let mut fed = Fed::new(session);
+    fed.feed_input(transcript_input("x".repeat(280_001))).await;
+    let turn = fed.feed("continue".into()).await;
+    assert_eq!(
+        (turn.start, turn.result, turn.ended),
+        (Some(trigger), Some("completed"), Some("completed")),
+        "{turn:?}"
+    );
+    let sent = driver.sent.lock().unwrap().clone();
+    let cap = |r: &ModelRequest| r.config.as_ref().unwrap().max_tokens.unwrap();
+    let rejected = cap(&sent[1]);
+    assert_eq!(rejected, 126_976. - local_tokens(&sent[1]).ceil());
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let facts = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ContextPrepare(d) => d.recovery.as_ref().map(|f| f.requested_max_tokens),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(facts, [rejected]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::ContextCompactionStart(_)))
+            .count(),
+        1
+    );
+    for r in &sent[2..4] {
+        assert!(r.metadata.as_ref().unwrap().handover);
+        assert_eq!(cap(r), 126_976. - local_tokens(r).ceil());
+    }
+    assert!(sent.len() >= 6);
+    assert!(sent[4..].iter().all(|r| cap(r) == 64_000.));
     agent.close().await.unwrap();
 }

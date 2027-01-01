@@ -354,7 +354,7 @@ impl ConfigurationPublisher {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) enum TurnRecovery {
     #[default]
     Available,
@@ -362,9 +362,128 @@ pub(super) enum TurnRecovery {
     Spent,
 }
 
+impl TurnRecovery {
+    async fn restore(
+        timeline: &Timeline,
+        through: u64,
+        turn: serde_json::Value,
+    ) -> RuntimeResult<Self> {
+        let equal = |path: &str, value: serde_json::Value| QueryFilter::Compare {
+            left: QueryOperand::Field { path: path.into() },
+            comparison: QueryComparison::Eq,
+            right: QueryOperand::Value { value },
+        };
+        let present = |path: &str| QueryFilter::Present {
+            value: QueryOperand::Field { path: path.into() },
+        };
+        let top_level = |condition| QueryFilter::And {
+            conditions: vec![
+                equal("data.turn_id", turn.clone()),
+                QueryFilter::Not {
+                    condition: Box::new(present("parent_call_id")),
+                },
+                condition,
+            ],
+        };
+        let retry = QueryFilter::And {
+            conditions: vec![
+                equal("kind", "context/prepare".into()),
+                present("data.recovery"),
+                QueryFilter::Exists {
+                    condition: Box::new(top_level(QueryFilter::And {
+                        conditions: vec![
+                            equal("kind", "context/compaction-start".into()),
+                            QueryFilter::Compare {
+                                left: QueryOperand::Field {
+                                    path: "data.request_id".into(),
+                                },
+                                comparison: QueryComparison::Eq,
+                                right: QueryOperand::Outer {
+                                    path: "data.request_id".into(),
+                                },
+                            },
+                        ],
+                    })),
+                },
+            ],
+        };
+        let window = QueryFilter::And {
+            conditions: vec![
+                equal("kind", "step/model-output-end".into()),
+                equal("data.failure.kind", "output_limit".into()),
+                equal(
+                    "data.failure.providerCode",
+                    "model_context_window_exceeded".into(),
+                ),
+                present("data.budget"),
+            ],
+        };
+        let mut request = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(through),
+            include_publishing: true,
+            query: QuerySpec {
+                filter: Some(top_level(QueryFilter::Or {
+                    conditions: vec![retry, window],
+                })),
+                select: QuerySelect::Fields {
+                    fields: vec!["kind".into(), "position".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        };
+        let QueryOutput::Rows { rows } = timeline.query(request.clone()).await?.result else {
+            unreachable!("recovery marker")
+        };
+        let Some(row) = rows.first() else {
+            return Ok(Self::Available);
+        };
+        let [
+            QueryValue::Value { value: kind },
+            QueryValue::Value { value: position },
+        ] = row.values.as_slice()
+        else {
+            unreachable!("recovery marker has a position")
+        };
+        if kind == "context/prepare" {
+            return Ok(Self::Spent);
+        }
+        request.from = Some(serde_json::from_value(position.clone()).expect("timeline position"));
+        request.query.pick = None;
+        request.page = None;
+        request.query.select = QuerySelect::Exists;
+        request.query.filter = Some(top_level(QueryFilter::And {
+            conditions: vec![
+                equal("kind", "step/model-output-end".into()),
+                equal("data.status", "completed".into()),
+            ],
+        }));
+        let QueryOutput::Exists { exists } = timeline.query(request).await?.result else {
+            unreachable!("successful restart")
+        };
+        Ok(if exists {
+            Self::Spent
+        } else {
+            Self::Restarting
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "turn_recovery_tests.rs"]
+mod turn_recovery_tests;
+
 #[derive(Default)]
 struct PreparationState {
     recovery: TurnRecovery,
+    retry_request: Option<String>,
     current: Option<(String, CancellationToken)>,
     compaction: Option<u64>,
     steer: SteerMark,
@@ -658,45 +777,7 @@ impl ContextPreparationOwner {
                         "missing turn identity",
                     ));
                 };
-                let mut used = request.clone();
-                used.query.pick = None;
-                used.query.select = QuerySelect::Exists;
-                used.page = None;
-                let forced = QueryFilter::And {
-                    conditions: vec![
-                        equal("kind", "context/compaction-start".into()),
-                        equal("data.trigger", "provider_output_budget_exhausted".into()),
-                    ],
-                };
-                let window = QueryFilter::And {
-                    conditions: vec![
-                        equal("kind", "step/model-output-end".into()),
-                        equal("data.failure.kind", "output_limit".into()),
-                        equal(
-                            "data.failure.providerCode",
-                            "model_context_window_exceeded".into(),
-                        ),
-                        QueryFilter::Present {
-                            value: QueryOperand::Field {
-                                path: "data.budget".into(),
-                            },
-                        },
-                    ],
-                };
-                used.query.filter = Some(QueryFilter::And {
-                    conditions: vec![
-                        equal("data.turn_id", turn),
-                        QueryFilter::Or {
-                            conditions: vec![forced, window],
-                        },
-                    ],
-                });
-                let QueryOutput::Exists { exists } = self.timeline.query(used).await?.result else {
-                    unreachable!("turn recovery existence")
-                };
-                if exists {
-                    recovery = TurnRecovery::Spent;
-                }
+                recovery = TurnRecovery::restore(&self.timeline, through, turn).await?;
             }
         }
         let steer = SteerMark::restore(&self.timeline, through).await?;
@@ -1227,7 +1308,6 @@ impl ContextPreparationOwner {
             request,
             estimate,
             model,
-            recovered,
         } = policy
             .prepare(
                 request,
@@ -1258,7 +1338,7 @@ impl ContextPreparationOwner {
                 request: Arc::downgrade(&request),
                 estimate: crate::context::usage::PreparedEstimate::new(estimate, model.as_ref()),
                 model,
-                recovered: recovered || recovery != TurnRecovery::Available,
+                recovered: source.recovery.is_some() || recovery != TurnRecovery::Available,
             },
         );
         Ok((request, appended))
@@ -1457,9 +1537,8 @@ impl DynPlugin for ContextPreparationPlugin {
                             if let EventKind::ContextCompactionStart(data) = &event.kind {
                                 let mut state = owner.state.lock().unwrap();
                                 state.compaction = Some(event.sequence);
-                                if state.recovery == TurnRecovery::Available
-                                    && data.trigger
-                                        == CompactionTrigger::ProviderOutputBudgetExhausted
+                                if data.request_id.is_some()
+                                    && data.request_id == state.retry_request
                                 {
                                     state.recovery = TurnRecovery::Spent;
                                 }
@@ -1507,6 +1586,7 @@ impl DynPlugin for ContextPreparationPlugin {
                                     owner.references.lock().unwrap().clear();
                                 }
                                 state.interrupted = None;
+                                state.retry_request = None;
                                 state.recovery = TurnRecovery::Available;
                                 return Ok(());
                             }
@@ -1540,6 +1620,8 @@ impl DynPlugin for ContextPreparationPlugin {
                             }
                             state.stop_reason = None;
                             let cancel = lifecycle.child_token();
+                            state.retry_request =
+                                source.recovery.as_ref().map(|_| source.request_id.clone());
                             state.current = Some((source.request_id.clone(), cancel.clone()));
                             let source = source.clone();
                             let worker = owner.clone();
