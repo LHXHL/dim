@@ -929,6 +929,7 @@ async fn archive_workload(v2: bool) {
     use dim_agent_capabilities::{
         model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
     };
+    use dim_agent_types::CollaborationOutcome;
     let store = crate::deletion::Store::new();
     let socket = private_temp_dir("archive-");
     let home = store.0.join("home");
@@ -956,6 +957,10 @@ async fn archive_workload(v2: bool) {
         builder,
         ServerConfig {
             product_home: Some(home),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec!["exec".into()]),
+                ..Default::default()
+            },
             unix_path: Some(socket.path().join("server.sock")),
             ..store.config()
         },
@@ -1002,15 +1007,28 @@ async fn archive_workload(v2: bool) {
     assert!(tasks["result"]["tasks"][0]["taskId"].is_string(), "{tasks}");
     let agents = native.rpc("agent.list", json!({})).await;
     let delegate = json!({"action":"request","agentId":agents["result"][0]["agentId"],
-        "prompt":r#"tool:exec {"command":"mkfifo member && cat member","timeoutMs":60000}"#});
+        "prompt":r#"tool:exec {"command":"mkfifo member && cat member","timeoutMs":600000}"#});
     crate::deletion::turn(&mut native, id, &format!("tool:agent {delegate}")).await;
     let pending = native
         .rpc("session.collaboration.pending", target.clone())
         .await;
-    assert!(
-        pending["result"]["requests"][0]["delivery"]["session_id"].is_string(),
-        "{pending}"
-    );
+    let member = pending["result"]["requests"][0]["delivery"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pending}"));
+    let child = server.agent().unwrap().get_session(member).unwrap();
+    let fifo = store.0.join("member");
+    tokio::select! {
+        () = settled("member command created its FIFO", async {
+            while !fifo.exists() {
+                tokio::task::yield_now().await;
+            }
+        }) => {}
+        ended = child.idle("main") => {
+            let events = branch_events(&child, "main", ..).await.unwrap();
+            let result = events.iter().rev().find(|e| matches!(e.kind, EventKind::ToolResult(_)));
+            panic!("member finished before creating its FIFO: {ended:?}, {result:?}");
+        }
+    }
     let policy = native.rpc("session.permission.get", target.clone()).await;
     assert_ok(
         &native
@@ -1045,7 +1063,14 @@ async fn archive_workload(v2: bool) {
                 )
                 .await,
         );
-        let approval = native.notice("approval.request").await;
+        let approval = tokio::select! {
+            request = native.notice("approval.request") => request,
+            idle = session.idle("main") => panic!(
+                "no approval for {text}: {idle:?}, {:?}, recent notices: {:?}",
+                session.state("main"),
+                &native.notices[native.notices.len().saturating_sub(4)..],
+            ),
+        };
         let permission = interaction(&mut peer, "session/request_permission").await;
         let queued = native
             .rpc(
@@ -1102,6 +1127,15 @@ async fn archive_workload(v2: bool) {
             None
         } else {
             assert_ok(&native.rpc("session.detach", sid.clone()).await);
+            let events = branch_events(&child, "main", ..).await.unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::StopInterrupt(_))),
+                "member interrupted before exclusive archive"
+            );
+            let state = child.state("main").unwrap();
+            assert!(state.running && !state.stopping, "{state:?}");
             Some(peer.send("session/archive", sid.clone()).await)
         };
         let withdrawn = interaction(&mut peer, "$/cancel_request").await;
@@ -1123,6 +1157,19 @@ async fn archive_workload(v2: bool) {
             assert_ok(&native.rpc("session.attach", sid.clone()).await);
         }
     }
+    let outcome = crate::collaboration::fact(&session, "member result", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::CollaborationResult(data) if data.session_id == member => {
+                Some(data.outcome.clone())
+            }
+            _ => None,
+        })
+    })
+    .await;
+    assert!(
+        matches!(outcome, CollaborationOutcome::Cancelled { .. }),
+        "{outcome:?}"
+    );
     let members = native
         .rpc("session.collaboration.pending", target.clone())
         .await;
