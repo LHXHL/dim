@@ -150,6 +150,7 @@ struct NativeModelProvider {
 }
 
 struct ConversationDriver {
+    request_id: String,
     host: Arc<ModelHost>,
     context: Arc<ContextPreparation>,
     configuration: Option<PromptReference>,
@@ -165,6 +166,7 @@ impl ModelDriver for ConversationDriver {
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         self.context.record_sent_settings(
+            &self.request_id,
             self.configuration.as_ref(),
             self.projection.as_ref(),
             &self.generation,
@@ -742,10 +744,12 @@ impl NativeModelProvider {
                 let request =
                     images::adapt(&call.request, self.files.as_deref(), destination, &cancel)
                         .await?;
-                self.context
-                    .validate(&call.request_id, request.clone(), cancel.clone())
+                let request = self
+                    .context
+                    .validate(&call.request_id, request, cancel.clone())
                     .await?;
                 let host = ModelHost(Arc::new(ConversationDriver {
+                    request_id: call.request_id.clone(),
                     host: self.host.clone(),
                     context: self.context.clone(),
                     configuration: call.configuration.clone(),

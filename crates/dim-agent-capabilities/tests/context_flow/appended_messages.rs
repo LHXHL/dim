@@ -232,6 +232,10 @@ enum Edit {
     LargeEveryTime,
     ExtensionOnce,
     MissingTurnInput,
+    ImageBatch {
+        bytes: usize,
+        images: usize,
+    },
     Third,
     PlainRoute {
         fixed: bool,
@@ -308,7 +312,7 @@ impl PrepareContext for Editing {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let mut request = (*request).clone();
         match self.edit {
-            Edit::None | Edit::ModeSwitch => {}
+            Edit::None | Edit::ModeSwitch | Edit::ImageBatch { .. } => {}
             Edit::HostSession => {
                 request.metadata.get_or_insert_default().session_id = Some("host-session".into());
             }
@@ -516,6 +520,11 @@ fn session_builder(
     }
     builder
         .session_value(Arc::new(ToolHost::new(Arc::new(ImageTools {
+            batch: if let Edit::ImageBatch { bytes, images } = edit {
+                Some((bytes, images))
+            } else {
+                None
+            },
             large: matches!(edit, Edit::MissingTurnInput),
             codemode: matches!(edit, Edit::ModeSwitch),
         }))))
@@ -1236,7 +1245,7 @@ async fn image_session_with_files(
     images: Images,
     files: Arc<StoredImages>,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
-    let mut builder = session_builder(
+    let builder = session_builder(
         edit,
         Arc::new(ProductContextModel),
         100_000,
@@ -1244,6 +1253,25 @@ async fn image_session_with_files(
         None,
         None,
     );
+    start_image_session(
+        builder,
+        driver,
+        files,
+        images,
+        selection(100_000, 8_000, None),
+        3,
+    )
+    .await
+}
+
+async fn start_image_session(
+    mut builder: AgentBuilder,
+    driver: Arc<dyn ModelDriver>,
+    files: Arc<StoredImages>,
+    images: Images,
+    mut model: ModelSelection,
+    history_bytes: usize,
+) -> (MinimalHost, dim_agent_runtime::Session) {
     builder.process_value(Arc::new(SessionFiles::new(files.clone())));
     let (agent, session) = start(builder, driver).await;
     let (max_images, max_request_bytes) = match images {
@@ -1254,7 +1282,7 @@ async fn image_session_with_files(
     let stored = if matches!(images, Images::Bytes) {
         &[("history.png", 825_000), ("large.png", 2_250_000)][..]
     } else {
-        &[("history.png", 3)][..]
+        &[("history.png", history_bytes)][..]
     };
     for &(name, size) in stored {
         files
@@ -1267,14 +1295,7 @@ async fn image_session_with_files(
             .await
             .unwrap();
     }
-    let mut model = selection(
-        100_000,
-        8_000,
-        Some(RequestMetadata {
-            session_id: Some(session.id().into()),
-            ..Default::default()
-        }),
-    );
+    model.metadata.get_or_insert_default().session_id = Some(session.id().into());
     if !matches!(images, Images::TextOnly) {
         let capabilities = &mut model.capability_snapshot.as_mut().unwrap().capabilities;
         capabilities.vision = true;
@@ -2283,6 +2304,7 @@ async fn an_append_with_different_extensions_preserves_a_positive_correction() {
 }
 
 struct ImageTools {
+    batch: Option<(usize, usize)>,
     large: bool,
     codemode: bool,
 }
@@ -2302,7 +2324,20 @@ impl ToolDriver for ImageTools {
         _: ToolExecutionContext,
         _: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        let result = if call.id == "call-0" {
+        let result = if let Some((bytes, images)) = self.batch {
+            let mut result = ToolResult::text("");
+            let mut blocks = vec![ToolContentBlock::Text {
+                text: "x".repeat(bytes),
+            }];
+            blocks.extend(std::iter::repeat_n(
+                ToolContentBlock::Image {
+                    source: stored_png("history.png"),
+                },
+                images,
+            ));
+            result.content = ToolContent::Blocks(blocks);
+            result
+        } else if call.id == "call-0" {
             let mut result = ToolResult::text("");
             let (name, n) = if self.large {
                 ("large.png", 1)
@@ -2317,13 +2352,15 @@ impl ToolDriver for ImageTools {
             ]);
             result
         } else {
-            ToolResult::text("x".repeat(152_000))
+            ToolResult::text("x".repeat(40_000))
         };
         Box::pin(async move { Ok(result) })
     }
 }
 
 struct ImageCalls {
+    measure: fn(&ModelRequest) -> f64,
+    sent: Option<std::sync::Mutex<Vec<Arc<ModelRequest>>>>,
     calls: AtomicUsize,
     tools: usize,
 }
@@ -2334,9 +2371,12 @@ impl ModelDriver for ImageCalls {
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let count = local_tokens(&request);
+        let count = (self.measure)(&request);
         if is_summarizer(&request) {
             return Box::pin(async { Ok(stream("summary", usage(200.))) });
+        }
+        if let Some(sent) = &self.sent {
+            sent.lock().unwrap().push(request);
         }
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         if index >= self.tools {
@@ -2366,9 +2406,73 @@ impl ModelDriver for ImageCalls {
     }
 }
 
+#[tokio::test]
+async fn calibrated_pixels_are_counted_once_across_tools_and_restore() {
+    let driver = Arc::new(ImageCalls {
+        measure: algorithm_tokens,
+        calls: Default::default(),
+        tools: 4,
+        sent: Some(Default::default()),
+    });
+    let store = Arc::new(super::context_reads::CountContextReads::default());
+    let files = Arc::new(StoredImages::default());
+    let model = Arc::new(LiveModel(std::sync::Mutex::new((
+        Algorithm::new("pixels"),
+        0.,
+    ))));
+    let builder = || {
+        session_builder(
+            Edit::ImageBatch {
+                bytes: 0,
+                images: 3,
+            },
+            model.clone(),
+            100_000,
+            8_000,
+            Some(store.clone()),
+            None,
+        )
+    };
+    let (agent, session) = start_image_session(
+        builder(),
+        driver.clone(),
+        files.clone(),
+        Images::Count(3),
+        selection(100_000, 8_000, None),
+        13_500,
+    )
+    .await;
+    let id = session.id().to_owned();
+    let mut fed = Fed::new_with(session, algorithm_tokens);
+    let turn = fed.feed_input(history_images(8_000)).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 5);
+    agent.close().await.unwrap();
+    let mut restored = builder();
+    restored.process_value(Arc::new(SessionFiles::new(files)));
+    let agent = start_agent(restored, driver.clone()).await;
+    fed.session = agent.restore_session(id, Default::default()).await.unwrap();
+    assert_eq!(fed.feed("continue".into()).await.ended, Some("completed"));
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ContextCompactionStart(_)))
+    );
+    let sent = driver.sent.as_ref().unwrap().lock().unwrap().clone();
+    assert_eq!(sent.len(), 6);
+    assert!(
+        sent.iter()
+            .all(|request| (62_000. ..65_000.).contains(&algorithm_tokens(request)))
+    );
+    agent.close().await.unwrap();
+}
+
 async fn byte_limit(edit: Edit, expected: f64) {
     let missing = matches!(edit, Edit::MissingTurnInput);
     let driver = Arc::new(ImageCalls {
+        measure: local_tokens,
+        sent: None,
         calls: AtomicUsize::new(0),
         tools: if missing { 2 } else { 1 },
     });
@@ -3786,6 +3890,49 @@ async fn ordinary_override_on_text_validation_preserves_the_baseline() {
         InputMessageData::text("two", Some(InputMode::Queue)),
     )
     .await;
+}
+
+#[tokio::test]
+async fn stored_limits_keep_their_adopted_values_across_restore() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    for (stored, adopted) in [(0., 64000.), (63_999.5, 63_999.5), (1e15, 64000.)] {
+        let store = Arc::new(super::context_reads::CountContextReads::default());
+        let builder = || {
+            session_builder(
+                Edit::None,
+                Arc::new(ProductContextModel),
+                200_000,
+                64_000,
+                Some(store.clone()),
+                None,
+            )
+        };
+        let (agent, session) = start(builder(), Arc::new(Capture::default())).await;
+        let id = session.id().to_owned();
+        let mut model = selection(200_000, 64_000, None);
+        model.config.get_or_insert_default().max_tokens = Some(stored);
+        session
+            .line("main")
+            .unwrap()
+            .service::<Prompt>()
+            .unwrap()
+            .configure(PromptConfigure {
+                model: Some(model),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut fed = Fed::new(session);
+        let turn = fed.feed("small".into()).await;
+        assert_eq!(turn.budget.as_ref().unwrap().output_tokens, adopted);
+        agent.close().await.unwrap();
+
+        let agent = start_agent(builder(), Arc::new(Capture::default())).await;
+        let session = agent.restore_session(id, Default::default()).await.unwrap();
+        let fed = Fed::new(session);
+        assert_eq!(fed.usage().await.output_tokens, adopted);
+        agent.close().await.unwrap();
+    }
 }
 
 #[derive(Default)]

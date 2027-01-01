@@ -449,7 +449,24 @@ struct SentSettings {
     request: ModelRequest,
 }
 
+#[derive(Clone, Copy)]
+struct OutputAdjustment {
+    original: Option<f64>,
+    sent: f64,
+}
+
+impl OutputAdjustment {
+    fn restore(self, config: &mut Option<ModelConfig>) {
+        if let Some(config) = config
+            && config.max_tokens == Some(self.sent)
+        {
+            config.max_tokens = self.original;
+        }
+    }
+}
+
 struct PreparedReference {
+    output: Option<OutputAdjustment>,
     request: std::sync::Weak<ModelRequest>,
     estimate: crate::context::usage::PreparedEstimate,
     model: Arc<dyn ContextModel>,
@@ -476,11 +493,22 @@ pub struct ContextPreparationOwner {
 impl ContextPreparationOwner {
     pub(crate) fn record_sent_settings(
         &self,
+        request_id: &str,
         configuration: Option<&PromptReference>,
         projection: Option<&ToolProjection>,
         provider: &CancellationToken,
         request: &ModelRequest,
     ) {
+        let mut config = request.config.clone();
+        if let Some(output) = self
+            .references
+            .lock()
+            .unwrap()
+            .get(request_id)
+            .and_then(|r| r.output)
+        {
+            output.restore(&mut config);
+        }
         *self.sent.lock().unwrap() =
             configuration
                 .zip(projection)
@@ -495,7 +523,7 @@ impl ContextPreparationOwner {
                         messages: Vec::new(),
                         tools: request.tools.clone(),
                         system: request.system.clone(),
-                        config: request.config.clone(),
+                        config,
                         metadata: request.metadata.clone(),
                     },
                 });
@@ -1007,7 +1035,13 @@ impl ContextPreparationOwner {
     pub(crate) fn recovery_budget(&self, request_id: &str) -> Option<ProviderOutputBudgetFacts> {
         let references = self.references.lock().unwrap();
         let prepared = references.get(request_id)?;
-        (!prepared.recovered).then(|| prepared.estimate.budget_facts())
+        (!prepared.recovered).then(|| {
+            let mut facts = prepared.estimate.budget_facts();
+            if let Some(output) = prepared.output {
+                facts.requested_max_tokens = output.sent;
+            }
+            facts
+        })
     }
 
     pub(crate) fn overflow_note(&self, call: &ModelCallData) -> Option<String> {
@@ -1025,12 +1059,12 @@ impl ContextPreparationOwner {
     pub async fn validate(
         &self,
         request_id: &str,
-        request: Arc<ModelRequest>,
+        mut request: Arc<ModelRequest>,
         cancel: CancellationToken,
-    ) -> std::result::Result<(), HostError> {
+    ) -> std::result::Result<Arc<ModelRequest>, HostError> {
         validate_capability_snapshot(&request)?;
         let Some(policy) = &self.policy else {
-            return Ok(());
+            return Ok(request);
         };
         let reference = self
             .references
@@ -1038,27 +1072,56 @@ impl ContextPreparationOwner {
             .unwrap()
             .get(request_id)
             .map(|prepared| {
-                let unchanged = prepared
-                    .request
-                    .upgrade()
-                    .is_some_and(|expected| Arc::ptr_eq(&expected, &request));
-                (prepared.estimate.clone(), unchanged)
+                (
+                    prepared.estimate.clone(),
+                    prepared.request.upgrade(),
+                    prepared.output,
+                )
             });
-        let model = policy
-            .resolver
-            .resolve(request.clone(), cancel.clone())
-            .await?;
+        let mut configured = request.clone();
+        let output = reference.as_ref().and_then(|r| r.2);
+        if let Some(output) = output {
+            output.restore(&mut Arc::make_mut(&mut configured).config);
+        }
+        let original = configured.config.as_ref().and_then(|c| c.max_tokens);
+        let model = policy.resolver.resolve(configured, cancel.clone()).await?;
         crate::context::policy::check_cancel(&cancel)?;
         let input = reference
-            .and_then(|(prepared, unchanged)| {
+            .and_then(|(prepared, before, _)| {
                 let Some(input) = prepared.input(model.as_ref()) else {
                     self.usage.exclude_calibration(request_id);
                     return None;
                 };
-                unchanged.then_some(input)
+                let before = before?;
+                if Arc::ptr_eq(&before, &request) {
+                    return Some(input);
+                }
+                let sent = model.count_tokens(&request);
+                Some(if sent == model.count_tokens(&before) {
+                    input
+                } else {
+                    input.max(sent)
+                })
             })
             .unwrap_or_else(|| model.count_tokens(&request));
-        ContextPolicy::validate_input_budget(input, model.as_ref())
+        let limit = ContextPolicy::check_output(input, model.as_ref(), None)?;
+        let planned = output.map_or(model.output_tokens(), |o| o.sent);
+        if limit < planned {
+            Arc::make_mut(&mut request)
+                .config
+                .get_or_insert_default()
+                .max_tokens = Some(limit);
+        }
+        if let Some(prepared) = self.references.lock().unwrap().get_mut(request_id) {
+            prepared.estimate.input = input;
+            if limit < planned {
+                prepared.output = Some(OutputAdjustment {
+                    original,
+                    sent: limit,
+                });
+            }
+        }
+        Ok(request)
     }
 
     fn ensure_open(&self) -> std::result::Result<(), ContextUsageError> {
@@ -1178,9 +1241,20 @@ impl ContextPreparationOwner {
                 &cancelled,
             )
             .await?;
+        let limit = ContextPolicy::check_output(estimate.input, model.as_ref(), None)?;
+        let output = (limit < model.output_tokens()).then(|| OutputAdjustment {
+            original: request.config.as_ref().and_then(|c| c.max_tokens),
+            sent: limit,
+        });
+        let request = if output.is_some() {
+            self.usage.limit_output(&source.request_id, request, limit)
+        } else {
+            request
+        };
         self.references.lock().unwrap().insert(
             source.request_id,
             PreparedReference {
+                output,
                 request: Arc::downgrade(&request),
                 estimate: crate::context::usage::PreparedEstimate::new(estimate, model.as_ref()),
                 model,

@@ -1755,9 +1755,15 @@ impl ContextPolicy {
         }
     }
 
-    pub fn validate_input_budget(input: f64, model: &dyn ContextModel) -> Result<(), HostError> {
-        if input <= input_budget(model) {
-            return Ok(());
+    pub fn check_output(
+        input: f64,
+        model: &dyn ContextModel,
+        sent: Option<f64>,
+    ) -> Result<f64, HostError> {
+        if let Some(limit) = model.output_limit(input)
+            && sent.is_none_or(|tokens| tokens <= limit)
+        {
+            return Ok(limit);
         }
         Err(HostError::Failed {
             kind: crate::host::HostErrorKind::Other,
@@ -1765,8 +1771,11 @@ impl ContextPolicy {
             budget: Some(ProviderOutputBudgetFacts {
                 input_tokens: input,
                 context_window: model.context_window(),
-                requested_max_tokens: model.output_tokens(),
-                allowed_max_tokens: (model.context_window() - input).max(0.),
+                requested_max_tokens: sent.unwrap_or(model.output_tokens()),
+                allowed_max_tokens: (model.context_window()
+                    - input.ceil()
+                    - model.estimate_margin())
+                .max(0.),
                 ratio: 1.,
             }),
             model: None,

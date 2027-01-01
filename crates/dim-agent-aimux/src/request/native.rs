@@ -2,7 +2,9 @@ use super::error;
 use crate::config::ProviderKind;
 use aimux_provider::options::CallOptions;
 use aimux_provider::shared::provider_namespace;
-use dim_agent_capabilities::context::model::thinking_tokens;
+use dim_agent_capabilities::context::model::{
+    gemini_thinks_without_budget, native_gemini_budget, thinking_tokens,
+};
 use dim_agent_capabilities::host::HostError;
 use dim_agent_types::{AnthropicThinkingType, ModelConfig, ModelRequest};
 use serde_json::{Map, Value, json};
@@ -41,32 +43,6 @@ fn declared_budget_min(request: &ModelRequest) -> u64 {
         .filter(|min| *min >= 1.0)
         .map(|min| min as u64)
         .unwrap_or(1)
-}
-
-fn native_gemini_budget(config: &ModelConfig) -> bool {
-    config
-        .provider_options
-        .as_ref()
-        .and_then(|options| options.gemini.as_ref())
-        .and_then(|options| options.thinking_config.as_ref())
-        .and_then(|options| options.thinking_budget)
-        .is_some()
-}
-
-fn declares_budget_mode(request: &ModelRequest) -> bool {
-    request
-        .capability_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.reasoning.as_ref())
-        .is_some_and(|reasoning| reasoning.mode.as_deref() == Some("budget"))
-}
-
-fn thinking_on_by_default(request: &ModelRequest) -> bool {
-    request
-        .capability_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.reasoning.as_ref())
-        .is_some_and(|reasoning| reasoning.default_enabled != Some(false))
 }
 
 fn answered_budget(
@@ -151,10 +127,6 @@ fn gemini_budget(
         asked = asked.min(max);
     }
     Ok(Some(asked as i32))
-}
-
-fn gemini_thinks_without_budget(request: &ModelRequest, effort: Option<&str>) -> bool {
-    declares_budget_mode(request) && thinking_on_by_default(request) && effort.is_none()
 }
 
 pub(super) fn apply(
@@ -263,10 +235,7 @@ pub(super) fn apply(
                             Some(AnthropicThinkingType::Disabled | AnthropicThinkingType::Adaptive)
                         )
                 }),
-            ProviderKind::Gemini => providers
-                .and_then(|p| p.gemini.as_ref())
-                .and_then(|p| p.thinking_config.as_ref())
-                .is_some_and(|p| p.thinking_budget.is_some()),
+            ProviderKind::Gemini => native_gemini_budget(config).is_some(),
             _ => false,
         };
         if !budget_overridden {
@@ -337,7 +306,7 @@ pub(super) fn apply(
     }
     if *kind == ProviderKind::Gemini
         && generic.is_none_or(|reasoning| reasoning.budget_tokens.is_none())
-        && !native_gemini_budget(config)
+        && native_gemini_budget(config).is_none()
         && gemini_thinks_without_budget(request, generic.and_then(|r| r.effort.as_deref()))
         && let Some(budget) = gemini_budget(request, config, "config.reasoning", None)?
     {
@@ -516,10 +485,7 @@ pub(super) fn apply(
             }
             if generic.is_some_and(|reasoning| reasoning.enabled.is_some())
                 && thinking.get("thinkingBudget").and_then(Value::as_i64) == Some(0)
-                && providers
-                    .and_then(|p| p.gemini.as_ref())
-                    .and_then(|p| p.thinking_config.as_ref())
-                    .is_none_or(|p| p.thinking_budget.is_none())
+                && native_gemini_budget(config).is_none()
             {
                 return Err(error(
                     request,

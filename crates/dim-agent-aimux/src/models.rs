@@ -280,6 +280,11 @@ impl ResolveContextModel for AimuxModels {
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
         Box::pin(async move {
             let model = self.get(&request.provider_id, &request.model_id)?;
+            let output = crate::request::output_limit(&request)?
+                .map(f64::from)
+                .or(model.defaults.max_tokens)
+                .unwrap_or(model.output_allowance as f64)
+                .min(model.output_allowance as f64);
             let official_route = dim_agent_types::deepseek_responses_base_url(
                 model.kind,
                 &model.base_url,
@@ -312,7 +317,7 @@ impl ResolveContextModel for AimuxModels {
                 }
                 return Ok(window_facts_for_route(
                     model.context_window,
-                    model.output_allowance as f64,
+                    output,
                     &dim_agent_capabilities::context::compaction_settings::inject_window(
                         &request, tokens,
                     ),
@@ -321,7 +326,7 @@ impl ResolveContextModel for AimuxModels {
             }
             Ok(window_facts_for_route(
                 model.context_window,
-                model.output_allowance as f64,
+                output,
                 &request,
                 official_route,
             ))
@@ -334,6 +339,40 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn a_catalog_model_respects_the_configured_output_limit() {
+        let models = AimuxModels::from_config(serde_json::from_value(json!({
+            "defaultModel":{"providerId":"local","modelId":"one"},
+            "providers":[{"id":"local","kind":"openai-compatible","baseUrl":"https://example.test/v1",
+            "models":[{"id":"one","contextWindow":272000,"maxOutputTokens":128000,"config":{"maxTokens":8000}}]}]
+        })).unwrap()).unwrap();
+        let mut invalid = ModelRequest::new("local", "one", vec![]);
+        invalid.config.get_or_insert_default().max_tokens = Some(63_999.5);
+        assert!(
+            models
+                .resolve(Arc::new(invalid), CancellationToken::new())
+                .await
+                .is_err()
+        );
+        for configured in [None, Some(4000.)] {
+            let mut request = ModelRequest::new("local", "one", vec![]);
+            request.config.get_or_insert_default().max_tokens = configured;
+            let model = models
+                .resolve(Arc::new(request), CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(model.output_tokens(), configured.unwrap_or(8000.));
+            assert_eq!(
+                model.threshold_tokens(),
+                if configured.is_some() {
+                    241200.
+                } else {
+                    237600.
+                }
+            );
+        }
+    }
 
     #[test]
     fn api_key_envs_are_the_sorted_unique_names_the_catalog_reads() {

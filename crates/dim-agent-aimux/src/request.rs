@@ -314,34 +314,9 @@ pub(crate) fn convert_on_route(
         options.top_p = config.top_p;
         options.top_k = config.top_k;
         options.stop_sequences = config.stop_sequences.clone();
+        let limit = output_limit(request)?;
         if *kind != ProviderKind::Xai {
-            options.max_output_tokens = config
-                .max_tokens
-                .map(|value| {
-                    if !value.is_finite()
-                        || value.fract() != 0.0
-                        || !(1.0..=f64::from(u32::MAX)).contains(&value)
-                    {
-                        Err(error(
-                            request,
-                            "config.maxTokens",
-                            "must be an integer in 1..=4294967295 for aimux",
-                        ))
-                    } else {
-                        Ok(value as u32)
-                    }
-                })
-                .transpose()?;
-        } else if let Some(value) = config.max_tokens
-            && (!value.is_finite()
-                || value.fract() != 0.0
-                || !(1.0..=f64::from(u32::MAX)).contains(&value))
-        {
-            return Err(error(
-                request,
-                "config.maxTokens",
-                "must be an integer in 1..=4294967295 for aimux",
-            ));
+            options.max_output_tokens = limit;
         }
     }
     reasoning::apply(
@@ -999,6 +974,20 @@ fn inside_image(source: &ImageSource, data: &str) -> ToolResultContent {
         filename: None,
         provider_options: None,
     })
+}
+
+pub(crate) fn output_limit(request: &ModelRequest) -> Result<Option<u32>, HostError> {
+    let Some(value) = request.config.as_ref().and_then(|c| c.max_tokens) else {
+        return Ok(None);
+    };
+    if !(1.0..=f64::from(u32::MAX)).contains(&value) || value.fract() != 0.0 {
+        return Err(error(
+            request,
+            "config.maxTokens",
+            "must be an integer in 1..=4294967295 for aimux",
+        ));
+    }
+    Ok(Some(value as u32))
 }
 
 fn error(request: &ModelRequest, path: &str, reason: &str) -> HostError {

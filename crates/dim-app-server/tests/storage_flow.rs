@@ -1504,6 +1504,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     );
     request.tools = Some(Arc::new(vec![serde_json::from_value(serde_json::json!({"name":"echo", "description":"echo", "inputSchema":{"type":"object"}, "source":"static"})).unwrap()]));
     request.system = Some(Arc::new(SystemPrompt::Text("shared system".into())));
+    request.config.get_or_insert_default().max_tokens = Some(128_000.);
     let request = Arc::new(request);
     let prepare = EventKind::ContextPrepare(ContextPrepareData {
         turn_id: "turn".into(),
@@ -1515,6 +1516,12 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
         recovery: None,
         failure_chain: None,
     });
+    let mut request = request;
+    Arc::make_mut(&mut request)
+        .config
+        .as_mut()
+        .unwrap()
+        .max_tokens = Some(40_576.);
     let call = EventKind::ModelCall(ModelCallData {
         turn_id: "turn".into(),
         request_id: "request".into(),
@@ -1759,6 +1766,14 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     let EventKind::ModelCall(child_request) = &segments[2].event.kind else {
         panic!()
     };
+    assert_eq!(
+        prepare.request.config.as_ref().unwrap().max_tokens,
+        Some(128_000.)
+    );
+    assert_eq!(
+        call.request.config.as_ref().unwrap().max_tokens,
+        Some(40_576.)
+    );
     assert!(Arc::ptr_eq(
         &ancestor_request.request.messages[0],
         &child_request.request.messages[0]

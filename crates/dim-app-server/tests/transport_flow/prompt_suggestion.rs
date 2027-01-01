@@ -996,6 +996,53 @@ async fn a_steered_turn_offers_and_input_after_its_end_refuses() {
     fixture.end().await;
 }
 
+#[tokio::test]
+async fn a_suggestion_that_outgrows_the_last_request_never_reaches_the_model() {
+    struct SuggestionWindow;
+    impl ResolveContextModel for SuggestionWindow {
+        fn resolve(
+            &self,
+            request: Arc<ModelRequest>,
+            _: CancellationToken,
+        ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+            Box::pin(async move {
+                if is_suggestion(&request) {
+                    Ok(dim_agent_capabilities::context::model::window_facts(
+                        100, 50., &request,
+                    ))
+                } else {
+                    Ok(Arc::new(Room) as Arc<dyn ContextModel>)
+                }
+            })
+        }
+    }
+    let fixture = serve_compaction_fixture_with(
+        Reply::Text("run the tests".into()),
+        Arc::new(SuggestionWindow),
+    )
+    .await;
+    let (mut client, id) = create(&fixture, true).await;
+    submit(&mut client, &id, "add a test").await;
+    let turn = latest_turn(&mut client, &id).await;
+    configure(&mut client, json!({"enabled":true})).await;
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted":true})
+    );
+    let cleared = suggestion_notice(&mut client, "cleared").await;
+    assert_eq!(cleared["params"]["data"]["reason"], "compaction_due");
+    assert!(fixture.model.suggestions().is_empty());
+    let session = fixture.server.agent().unwrap().get_session(&id).unwrap();
+    assert!(
+        !branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::ContextCompactionStart(_)))
+    );
+    fixture.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_past_the_compaction_threshold_is_not_asked() {
     let fixture = serve_compaction_fixture(Reply::Text("run the tests".into())).await;

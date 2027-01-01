@@ -61,7 +61,7 @@ pub(crate) struct LastEntry {
 
 #[derive(Clone)]
 pub(crate) struct PreparedEstimate {
-    input: f64,
+    pub(super) input: f64,
     algorithm: Option<String>,
     replays: bool,
     limits: Limits,
@@ -775,6 +775,26 @@ impl ContextUsage {
             Err(ContextOpError::Read(error)) => Err(HostError::failed(error.to_string())),
         }
     }
+    pub(crate) fn limit_output(
+        &self,
+        id: &str,
+        mut request: Arc<ModelRequest>,
+        limit: f64,
+    ) -> Arc<ModelRequest> {
+        let mut association = self.association.lock().unwrap();
+        let source = association.prepared.as_mut().filter(|source| {
+            source.request_id == id && source.request.ptr_eq(&Arc::downgrade(&request))
+        });
+        Arc::make_mut(&mut request)
+            .config
+            .get_or_insert_default()
+            .max_tokens = Some(limit);
+        if let Some(source) = source {
+            source.request = Arc::downgrade(&request);
+        }
+        request
+    }
+
     pub(crate) fn exclude_calibration(&self, request_id: &str) {
         let mut association = self.association.lock().unwrap();
         if association

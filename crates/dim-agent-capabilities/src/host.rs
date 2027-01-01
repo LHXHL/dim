@@ -1063,6 +1063,9 @@ pub struct CompactionCheckpoint {
 pub trait ContextModel: Send + Sync + 'static {
     fn context_window(&self) -> f64;
     fn output_tokens(&self) -> f64;
+    fn minimum_output_tokens(&self) -> f64 {
+        self.output_tokens()
+    }
     fn threshold_tokens(&self) -> f64;
     fn compaction_budget(&self) -> f64 {
         (self.context_window() - self.output_tokens()).max(0.)
