@@ -152,3 +152,13 @@ Record the turn as the source of such approvals. Keep branch sources unchanged. 
 For approval requests, scripts should use `approval_id` as the stable key to match `Notification` and `PermissionRequest` hook payloads. For turn and tool approvals, `turn_id` identifies the turn that requested approval. Several requests can share a turn. Host and user approvals omit `turn_id`. Only approvals for actual tool calls include `tool_use_id`, so scripts must handle its absence.
 
 Older readers reject an unfamiliar approval source. Advance the SQLite marker from `v74` to `v75` and the PostgreSQL marker from `v14` to `v15` without changing business tables. The first open upgrades supported stores in place, even if no Session has used turn approvals. Older builds then refuse the store before reading Sessions and leave it intact. Returning to an older build requires a pre-upgrade backup. The portable Session archive version stays at `1` because older readers already reject an unfamiliar source before import.
+
+## 14. Reading Session History Without Opening a Session
+
+**Accepted** for [#3632](https://github.com/arcships/dim/issues/3632#issuecomment-8259464270), confirmed by `@eric8810`.
+
+Opening a Session to browse its past can start plugins, trigger recovery writes and extend its lifetime. Exporting it instead changes event identities and omits facts that cannot travel between installations. Keep browsing separate from both operations.
+
+Fix the path and its endpoints on the first read. Use the current default of a loaded Session. For a stored Session, apply the same rule as model preview. Use the recorded default only if every branch on its path completed creation and remains open, falling back to the root otherwise. Each ancestor contributes its prefix through the next fork. The last branch contributes published events through its head, even during a turn. Immutable prefixes let readers continue across a restart without keeping a server-side cursor or waiting for the turn to finish.
+
+Use the same per-Session admission lock as load, idle unload and deletion. Hold it for one page or one stored attachment chunk, releasing it before sending the reply. Deletion can remove rows in stages, so a check before acquiring the lock could mistake partial deletion for the end of history. Check the Session under the lock and fail if a requested endpoint is missing. A delete between pages leaves the reader with a closed or unknown Session error.

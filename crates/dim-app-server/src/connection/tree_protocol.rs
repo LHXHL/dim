@@ -613,6 +613,8 @@ pub struct ModelProgressNotice {
     pub thinking_started_at: Option<u64>,
     pub text: String,
     pub text_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_after_sequence: Option<u64>,
     pub thinking: String,
     pub thinking_offset: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -671,6 +673,7 @@ impl ModelProgressNotice {
             thinking_started_at: progress.thinking_started_at,
             text: progress.text.clone(),
             text_offset: progress.text_offset,
+            text_after_sequence: progress.text_after_sequence,
             thinking,
             thinking_offset: progress.thinking_offset,
             thinking_delta,

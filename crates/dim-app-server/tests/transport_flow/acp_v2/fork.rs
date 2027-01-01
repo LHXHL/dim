@@ -256,8 +256,7 @@ async fn fork_keeps_replayed_root_turns_after_switching_to_an_idle_child() {
     server.join().await.unwrap();
 }
 
-async fn nested_default() -> (Fixture, Client, String) {
-    let mut f = Fixture::start().await;
+async fn nested_child(f: &mut Fixture) -> (Client, String) {
     let mut native = Client::new_version(&f.server, false, 3).await;
     let id = &f.id;
     assert_ok(&native.rpc("session.attach", json!({"sessionId":id})).await);
@@ -284,7 +283,11 @@ async fn nested_default() -> (Fixture, Client, String) {
             .to_owned();
         session.idle(&parent).await.unwrap();
     }
-    let child = parent;
+    (native, parent)
+}
+
+async fn start_nested_turn(f: &Fixture, native: &mut Client, child: &str, hold_model: bool) {
+    let id = &f.id;
     assert_ok(
         &native
             .rpc(
@@ -293,6 +296,7 @@ async fn nested_default() -> (Fixture, Client, String) {
             )
             .await,
     );
+    f.model.1.store(hold_model, Ordering::SeqCst);
     assert_ok(
         &native
             .rpc(
@@ -301,7 +305,13 @@ async fn nested_default() -> (Fixture, Client, String) {
             )
             .await,
     );
-    session.idle(&child).await.unwrap();
+}
+
+async fn nested_default() -> (Fixture, Client, String) {
+    let mut f = Fixture::start().await;
+    let (mut native, child) = nested_child(&mut f).await;
+    start_nested_turn(&f, &mut native, &child, false).await;
+    f.session().idle(&child).await.unwrap();
     (f, native, child)
 }
 
@@ -348,6 +358,62 @@ async fn first_v2_prompt_after_a_nested_fork_keeps_the_conversation_and_streams_
     );
     peer.finish().await;
     f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_fork_keeps_the_first_turns_default_note_with_background_writers_paused() {
+    use crate::fork::{conversation, last_request};
+    use dim_agent_capabilities::timeline_tree::testing::hold_writers;
+    use dim_agent_types::MessageContent;
+    enum Release {
+        DuringTurn,
+        AfterTurn,
+        AfterFork,
+    }
+    for release in [Release::DuringTurn, Release::AfterTurn, Release::AfterFork] {
+        let mut f = Fixture::start().await;
+        let mut held = hold_writers(&f.id);
+        let (mut native, child) = nested_child(&mut f).await;
+        settled("child writer started", async {
+            while held.arrived().await != child {}
+        })
+        .await;
+        drop(held);
+        let mut held = hold_writers(&f.id);
+        start_nested_turn(&f, &mut native, &child, true).await;
+        settled("child writer paused after publication", async {
+            while held.arrived().await != child {}
+        })
+        .await;
+        let call = f.call().await;
+        if matches!(release, Release::DuringTurn) {
+            held.release();
+        }
+        f.model.1.store(false, Ordering::SeqCst);
+        call.send(Ok(())).unwrap();
+        f.session().idle(&child).await.unwrap();
+        if matches!(release, Release::AfterTurn) {
+            held.release();
+        }
+        let mut peer = Peer::connect(&f.server).await;
+        peer.initialize().await;
+        let forked = peer
+            .ok("session/fork", json!({"sessionId":f.id,"cwd":f.store.0}))
+            .await;
+        held.release();
+        let id = forked["sessionId"].as_str().unwrap();
+        let copy = f.server.agent().unwrap().get_session(id).unwrap();
+        let source = last_request(&branch_events(&f.session(), &child, ..).await.unwrap());
+        let copied = last_request(&branch_events(&copy, "main", ..).await.unwrap());
+        let marker = format!(r#"<dim-branch-line branch="{child}""#);
+        assert!(source.messages.iter().any(|message| {
+            matches!(&message.content, MessageContent::Text(text)
+                if text.starts_with(&marker) && text.contains(r#" default="true""#))
+        }));
+        assert_eq!(conversation(&copied), conversation(&source));
+        peer.finish().await;
+        f.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -406,6 +472,22 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
     assert_eq!(error["nativeAppError"], "invalid_params");
     replay.finish().await;
     v1.finish().await;
+    loop {
+        let frame = v2.read().await;
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "usage_update" {
+            continue;
+        }
+        assert_eq!(frame["params"]["sessionId"], id.as_str(), "{frame}");
+        assert_eq!(update["sessionUpdate"], "notice", "{frame}");
+        assert_eq!(update["severity"], "warning", "{frame}");
+        assert_eq!(
+            update["title"],
+            "The conversation changed elsewhere. Reload this session from the start to continue."
+        );
+        break;
+    }
     v2.finish().await;
     f.finish().await;
 }

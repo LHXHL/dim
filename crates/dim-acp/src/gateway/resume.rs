@@ -120,6 +120,7 @@ impl Pending {
                 | EventContent::Compaction(_)
                 | EventContent::CompactionSummary(_)
         );
+        let before_updates = self.held.output.len();
         if updates_first {
             for update in updates.into_iter().chain(state) {
                 self.update(update, Some(seq))?;
@@ -154,18 +155,28 @@ impl Pending {
         self.held.bytes += size(params)?;
         if matches!(
             notice.event.content,
-            EventContent::Input(_)
+            EventContent::TurnEnd(_)
+                | EventContent::Input(_)
                 | EventContent::InputApplied(_)
                 | EventContent::InputConsumed(_)
                 | EventContent::InputDeleted(_)
                 | EventContent::Text(_)
                 | EventContent::Thinking(_)
+                | EventContent::ToolUseStart(_)
+                | EventContent::ToolUse(_)
+                | EventContent::ModelStart(_)
+                | EventContent::StopInterrupt
                 | EventContent::ModelEnd(_)
         ) {
-            self.held.output.push_back(Output::Content(
-                Box::new(notice.event),
-                s.projection.turn.clone(),
-            ));
+            let at = if matches!(notice.event.content, EventContent::TurnEnd(_)) {
+                before_updates
+            } else {
+                self.held.output.len()
+            };
+            self.held.output.insert(
+                at,
+                Output::Content(Box::new(notice.event), s.projection.turn.clone()),
+            );
         }
         Ok(true)
     }
@@ -473,18 +484,41 @@ impl Session {
         self.v2.delivery.through.unwrap_or(self.projection.through)
     }
 
-    fn prepare_card(&mut self, call: &mut v2::ToolCallUpdate) -> bool {
+    pub(super) fn finish_image(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        key: &str,
+    ) -> Result<(), Error> {
+        if self.images.reads.remove(key).is_some()
+            && self.images.waiting.remove(key)
+            && self.images.waiting.is_empty()
+            && let Some(idle) = self.deferred_idle()
+        {
+            self.send_update(cx, outbox, id, idle)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_card(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        outbox: &Outbox,
+        id: &str,
+        call: &mut v2::ToolCallUpdate,
+    ) -> Result<bool, Error> {
         let shown = &self.v2.delivery.shown;
         if shown.card(&call.tool_call_id.0).is_some()
             || self.v2.tools.first(&self.projection.branch, call, shown)
         {
-            return true;
+            return Ok(true);
         }
         if prompts::tools::terminal(call) {
-            self.images.reads.remove(call.tool_call_id.0.as_ref());
             self.v2.tools.observe(call, None);
+            self.finish_image(cx, outbox, id, &call.tool_call_id.0)?;
         }
-        false
+        Ok(false)
     }
 
     pub(super) fn send_update(
@@ -495,7 +529,7 @@ impl Session {
         mut update: Update,
     ) -> Result<(), Error> {
         if let Update::ToolCallUpdate(call) = &mut update
-            && !self.prepare_card(call)
+            && !self.prepare_card(cx, outbox, id, call)?
         {
             return Ok(());
         }
@@ -1092,6 +1126,10 @@ impl<'a> Read<'a> {
                         EventContent::CompactionStart(start) => {
                             current || start.trigger == dim_agent_types::CompactionTrigger::Manual
                         }
+                        EventContent::Input(_)
+                        | EventContent::InputApplied(_)
+                        | EventContent::InputDeleted(_)
+                        | EventContent::InputConsumed(_) => current && s.projection.turn.is_some(),
                         EventContent::StopInterrupt
                         | EventContent::ToolCall(_)
                         | EventContent::ToolCompleted(_)
@@ -1818,6 +1856,7 @@ impl Encoded {
         mut session: Option<&mut Session>,
         replayed: Option<&mut Shown>,
     ) -> Result<(), Error> {
+        let id = &self.notification.session_id.0;
         if let Some((open, ancestor)) = &mut self.open {
             let call = if let Some(s) = &mut session {
                 s.v2.tools.historical(open, *ancestor, s.turn_ids)
@@ -1839,14 +1878,13 @@ impl Encoded {
                     .shown
                     .tools
                     .contains_key(call.tool_call_id.0.as_ref())
-                && !s.prepare_card(call)
+                && !s.prepare_card(cx, outbox, id, call)?
             {
                 return Ok(());
             }
             if let Update::StateUpdate(state) = &self.notification.update
                 && let Some(list) = state.background()
             {
-                let id = &self.notification.session_id.0;
                 for record in s.v2.tools.missing_background(&s.v2.delivery.shown, list) {
                     Self::open(id, record, false)?.publish(cx, outbox, Some(s), None)?;
                 }
@@ -1865,7 +1903,7 @@ impl Encoded {
                     }) =>
                 {
                     if prompts::tools::terminal(call) {
-                        s.images.reads.remove(call.tool_call_id.0.as_ref());
+                        s.finish_image(cx, outbox, id, &call.tool_call_id.0)?;
                     }
                     s.v2.tools.observe(call, self.open.map(|(r, _)| *r));
                 }
@@ -1911,14 +1949,28 @@ impl Encoded {
 #[derive(Default)]
 pub(super) struct Images {
     pub(super) connection: CancellationToken,
+    pub(super) waiting: HashSet<String>,
     reads: HashMap<String, (prompts::ImageRead, tokio_util::sync::DropGuard)>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Images {
+    pub(super) fn wait_for_turn(&mut self, turn: &str) {
+        for (key, (read, _)) in &self.reads {
+            if matches!(read, prompts::ImageRead::Tool { foreground: Some(t), .. } if t == turn) {
+                self.waiting.insert(key.clone());
+            }
+        }
+    }
+
     pub(super) fn leave_branch(&mut self) {
-        self.reads
-            .retain(|_, (read, _)| matches!(read, prompts::ImageRead::Tool(..)));
+        self.reads.retain(|_, (read, _)| match read {
+            prompts::ImageRead::User(_) => false,
+            prompts::ImageRead::Tool { foreground, .. } => {
+                *foreground = None;
+                true
+            }
+        });
     }
 }
 
@@ -2365,13 +2417,11 @@ impl Gateway {
         let stop = CancellationToken::new();
         s.images
             .reads
-            .retain(|_, (_, read)| !read.token().is_cancelled());
-        s.images
-            .reads
             .insert(input.clone(), (read.clone(), stop.clone().drop_guard()));
         if s.v2.switching.as_ref().is_some_and(Switch::reconnecting) {
             return;
         }
+        let connection = s.images.connection.clone();
         let serial = s.images.serial.clone();
         let rpc = self.rpc.clone();
         let publisher = self.publisher(Source::Image(stop.clone()));
@@ -2381,16 +2431,25 @@ impl Gateway {
                 biased;
                 ()=shutdown.cancelled()=>{},
                 ()=stop.cancelled()=>{},
+                ()=connection.cancelled()=>{},
                 ()=async {
-                    let _permit=serial.lock().await;
+                    let _permit = match &read {
+                        prompts::ImageRead::Tool { deadline, .. } => {
+                            tokio::time::timeout_at(*deadline, serial.lock()).await.ok()
+                        }
+                        prompts::ImageRead::User(_) => Some(serial.lock().await),
+                    };
                     if publisher.generation != rpc.generation() {
                         return;
                     }
-                    let update=read.load(&rpc,&id,input).await;
+                    let update=read.load(&rpc,&id,input.clone()).await;
                     if publisher.emit(&id,update,None).await.is_err()
                         && publisher.generation==rpc.generation()
                     {
-                        stop.cancel();
+                        let failed = Work::ImageFailed(id, input, stop.clone());
+                        let _ = publisher.incoming.send(Incoming::Work(
+                            publisher.generation, Box::new(failed)
+                        )).await;
                     }
                 }=>{},
             }
@@ -2705,6 +2764,7 @@ impl Gateway {
                     for update in s.retire_compactions() {
                         s.send_update(&self.cx, &self.outbox, &id, update)?;
                     }
+                    s.v2.adopt_progress(&s.projection);
                     if !s.v2.switching.as_ref().is_some_and(|sw| sw.quiet_config) {
                         self.update_configured(&id).await?;
                     }
@@ -2888,8 +2948,12 @@ impl Gateway {
                 s.send_update(&self.cx, &self.outbox, &id, notice)?;
             }
             s.send_cancellation_warnings(&self.cx, &self.outbox, &id)?;
-            if reload_images {
-                for (input, (read, _)) in std::mem::take(&mut s.images.reads) {
+            if reload_images || s.images.connection.is_cancelled() {
+                s.images.connection = CancellationToken::new();
+                for (input, (mut read, _)) in std::mem::take(&mut s.images.reads) {
+                    if let prompts::ImageRead::Tool { deadline, .. } = &mut read {
+                        *deadline = tokio::time::Instant::now() + prompts::tools::IMAGE_READ_LIMIT;
+                    }
                     self.load_image(id.clone(), input, read);
                 }
             }
@@ -3018,6 +3082,9 @@ impl Gateway {
         let turn_ids = self.declarations.fork_at_turn;
         let (active, receipts) = match self.sessions.get_mut(&id) {
             Some(Slot::Ready(s)) => {
+                if let Some(idle) = s.stop_waiting_for_images() {
+                    s.send_update(&self.cx, &self.outbox, &id, idle)?;
+                }
                 s.config_delivery = ConfigDelivery::Held;
                 let branch = s.projection.branch.as_str();
                 (
@@ -3148,6 +3215,9 @@ impl Gateway {
         if let Some(shown) = held.replayed
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
         {
+            s.v2.activity
+                .inline
+                .retain(|id, _| !shown.messages.contains(id));
             s.v2.delivery.shown = shown;
         }
         for output in held.output {
@@ -3233,11 +3303,14 @@ impl Gateway {
                     if event.sequence <= s.projection.through {
                         continue;
                     }
-                    let image = s.live_image(&event);
-                    for update in s.content_v2(&event, turn.as_deref()) {
+                    let images = s.live_images(&event, turn.as_deref());
+                    let mut updates = s.content_v2(&event, turn.as_deref());
+                    updates.extend(s.advance_preview_v2(&event, turn.as_deref()));
+                    s.projection.through = event.sequence;
+                    for update in updates {
                         s.send_update(&self.cx, &self.outbox, id, update)?;
                     }
-                    if let Some((input, user)) = image {
+                    for (input, user) in images {
                         self.load_image(id.into(), input, user);
                     }
                 }
@@ -3571,10 +3644,7 @@ impl Gateway {
                         });
                     } else if replay {
                         if previous.received_through() >= session.projection.through {
-                            let cut = session.v2.activity.config_through;
-                            session.v2.activity = std::mem::take(&mut previous.v2.activity);
-                            session.v2.activity.config_through = cut;
-                            session.v2.activity.reported = false;
+                            session.v2.activity.resume_live(&mut previous.v2.activity);
                             session.projection.turn = previous.projection.turn.take();
                         }
                         resets.extend(

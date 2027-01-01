@@ -37,6 +37,7 @@ use tokio_util::{
     sync::CancellationToken,
     task::TaskTracker,
 };
+use tracing::{instrument::WithSubscriber, subscriber::NoSubscriber};
 
 pub const NATIVE_FEATURES: &[&str] = &[
     dim_agent_types::USAGE_SOURCE_FEATURE,
@@ -371,6 +372,8 @@ async fn serve(
         io.writer,
         LinesCodec::new(),
     )));
+    let outbox = outbox::Outbox::default();
+    let replies = outbox.clone();
     let incoming_writer = writer.clone();
     let incoming_frames = futures_util::stream::unfold(
         FramedRead::new(
@@ -379,9 +382,14 @@ async fn serve(
         ),
         move |mut reader| {
             let writer = incoming_writer.clone();
+            let replies = replies.clone();
             async move {
                 loop {
-                    match reader.next().await {
+                    let frame = reader.next().await;
+                    if matches!(frame, None | Some(Err(_))) {
+                        replies.withdraw_children();
+                    }
+                    match frame {
                         Some(Ok(DecodedFrame::Line(line))) => return Some((Ok(line), reader)),
                         Some(Ok(DecodedFrame::TooLarge)) => {
                             if let Err(error) = write_frame(&writer, frame_too_large_line()).await {
@@ -395,7 +403,6 @@ async fn serve(
             }
         },
     );
-    let outbox = outbox::Outbox::default();
     let flushed = outbox.clone();
     let outgoing = futures_util::sink::unfold(writer, move |writer, line: String| {
         let flushed = flushed.clone();
@@ -424,7 +431,8 @@ async fn serve(
         .connect_to(agent_client_protocol::Lines::new(
             Box::pin(outgoing),
             Box::pin(incoming_frames),
-        ));
+        ))
+        .with_subscriber(NoSubscriber::default());
     let result = {
         tokio::pin!(connection);
         tokio::select! {

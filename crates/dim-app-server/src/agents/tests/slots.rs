@@ -186,12 +186,21 @@ async fn preview_preserves_idle_marks_and_never_announces_a_restore() {
     index.unload_idle(&mut marks).await;
     let (slot, acquired) = &marks[&id];
     let live = index.preview_configuration(&id, &cwd).await.unwrap();
+    let page = client
+        .ok("session.history.static", json!({"sessionId":id}))
+        .await;
     assert_eq!(slot.acquired.load(Ordering::Acquire), *acquired);
     assert_eq!(uses(&index, &id), Some(0));
     settle(&index, &mut marks, 0).await;
     let timeline = index.session_store().unwrap().timeline_store();
     let before = timeline.branches(&id).await.unwrap();
     let saved = index.preview_configuration(&id, &cwd).await.unwrap();
+    assert_eq!(
+        client
+            .ok("session.history.static", json!({"sessionId":id}))
+            .await,
+        page
+    );
     assert_eq!(live, saved);
     assert_eq!(index.session_count(), 0);
     assert_eq!(slots(&index), (0, 0));
@@ -745,4 +754,231 @@ async fn a_refused_restore_settles_the_ownership_of_its_cancelled_caller() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(stored.directory).unwrap();
+}
+
+#[tokio::test]
+async fn static_history_releases_admission_between_pages_and_rechecks_deletion() {
+    let store = Store::new();
+    let server = store.serve(builder()).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    let mut marks = Marks::new();
+    settle(&index, &mut marks, 0).await;
+    let page = index.read_session(&id).await.unwrap();
+    assert!(page.session.is_none());
+    assert!(index.slot(&id).gate.try_lock().is_err());
+    drop(page);
+    let usage = tokio::time::timeout(DEADLINE, index.acquire(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(index.read_session(&id).await.unwrap().session.is_some());
+    drop(usage);
+    settle(&index, &mut marks, 0).await;
+    let page = index.read_session(&id).await.unwrap();
+    let mut delete = std::pin::pin!(index.delete_if_inactive(&id));
+    assert!(futures_util::poll!(&mut delete).is_pending());
+    let mut next = std::pin::pin!(index.read_session(&id));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(page);
+    let (deleted, read) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(delete, async {
+            next.await.map(|held| held.session.is_some())
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        deleted.unwrap(),
+        crate::agents::DeleteOutcome::Removed(true)
+    ));
+    assert!(matches!(
+        read,
+        Err(dim_agent_runtime::AgentError::Closed(_))
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_attachment_handler_does_not_restore_a_stored_session() {
+    let store = Store::new();
+    let mut installed = builder();
+    dim_agent_attachments::install(&mut installed);
+    let server = store.serve(installed).await;
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    let file = client
+        .ok("attachment.put", json!({"sessionId":id,"text":"content"}))
+        .await;
+    let params = json!({"sessionId":id,"fileId":file["attachmentId"],"offset":0});
+    assert_eq!(
+        client.ok("attachment.read", params.clone()).await["data"],
+        "Y29udGVudA=="
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = store.serve(builder()).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let mut client = Client::new(&server).await;
+    client
+        .ok("session.history.static", json!({"sessionId":id}))
+        .await;
+    assert_eq!(index.session_count(), 0);
+    assert_eq!(
+        client.rpc("attachment.read", params.clone()).await["error"]["code"],
+        -32601
+    );
+    assert_eq!(index.session_count(), 0);
+    let usage = index.acquire(&id).await.unwrap();
+    assert_eq!(
+        client.rpc("attachment.read", params).await["error"]["code"],
+        -32601
+    );
+    drop(usage);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn static_history_disconnect_releases_admission_during_sql() {
+    interrupted_read("session.history.static", false).await;
+}
+
+#[tokio::test]
+async fn static_history_unload_releases_admission_during_sql() {
+    interrupted_read("session.history.static", true).await;
+}
+
+#[tokio::test]
+async fn stored_attachment_disconnect_releases_admission_during_sql() {
+    interrupted_read("attachment.read", false).await;
+}
+
+#[tokio::test]
+async fn stored_attachment_unload_releases_admission_during_sql() {
+    interrupted_read("attachment.read", true).await;
+}
+
+async fn interrupted_read(method: &str, unload: bool) {
+    use crate::connection::ConnectionHub;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let store = Store::new();
+    let mut installed = builder();
+    dim_agent_attachments::install(&mut installed);
+    let server = store.serve(installed).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    let (table, params) = if method == "attachment.read" {
+        let file = client
+            .ok("attachment.put", json!({"sessionId":id,"text":"content"}))
+            .await;
+        (
+            "session_file_owners",
+            json!({"sessionId":id,"fileId":file["attachmentId"],"offset":0}),
+        )
+    } else {
+        ("agent_sessions", json!({"sessionId":id}))
+    };
+    settle(&index, &mut Marks::new(), 0).await;
+    let db = server.root.get::<crate::storage::SqliteStorage>().unwrap();
+    let (arrive, entered) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    db.run_read(move |connection| {
+        let mut arrive = Some(arrive);
+        connection
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = ctx.action
+                    && table_name == table
+                    && let Some(arrive) = arrive.take()
+                {
+                    let _ = arrive.send(());
+                    let _ = blocked.recv_timeout(DEADLINE);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    tokio::select! {
+        reply = client.rpc(method, params) => panic!("read finished before release: {reply}"),
+        result = tokio::time::timeout(DEADLINE, entered) => result.unwrap().unwrap(),
+    }
+    assert!(index.slot(&id).gate.try_lock().is_err());
+    if unload {
+        server
+            .root
+            .get::<ConnectionHub>()
+            .unwrap()
+            .with_rpc(|rpc| rpc.unloading.cancel())
+            .unwrap();
+    } else {
+        drop(client);
+    }
+    let resumed = tokio::time::timeout(Duration::from_secs(5), async {
+        let usage = index.acquire(&id).await.unwrap();
+        drop(usage);
+        assert!(matches!(
+            index.delete_if_inactive(&id).await.unwrap(),
+            crate::agents::DeleteOutcome::Removed(true)
+        ));
+    })
+    .await;
+    release.send(()).unwrap();
+    resumed.expect("opening and deleting must finish before the blocked read resumes");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnected_static_reads_leave_the_admission_queue() {
+    let store = Store::new();
+    let mut installed = builder();
+    dim_agent_attachments::install(&mut installed);
+    let server = store.serve(installed).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    let file = client
+        .ok("attachment.put", json!({"sessionId":id,"text":"content"}))
+        .await;
+    settle(&index, &mut Marks::new(), 0).await;
+    let slot = index.slot(&id);
+    let gate = slot.gate.lock().await;
+    for (method, params) in [
+        (
+            "attachment.read",
+            json!({"sessionId":id,"fileId":file["attachmentId"],"offset":0}),
+        ),
+        ("session.history.static", json!({"sessionId":id})),
+    ] {
+        let mut reader = Client::new(&server).await;
+        let owners = Arc::strong_count(&slot.gate);
+        tokio::select! {
+            reply = reader.rpc(method, params) => panic!("read bypassed admission: {reply}"),
+            result = tokio::time::timeout(DEADLINE, async {
+                while Arc::strong_count(&slot.gate) == owners {
+                    tokio::task::yield_now().await;
+                }
+            }) => result.unwrap(),
+        }
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&slot.gate) > owners {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a disconnected read must not wait for the gate");
+    }
+    drop(gate);
+    server.shutdown();
+    server.join().await.unwrap();
 }

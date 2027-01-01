@@ -943,6 +943,10 @@ impl ContextPreparationOwner {
             .take_if(|call| call.request_id == request_id);
     }
 
+    pub(crate) fn request_start_sequence(&self, request_id: &str) -> Option<u64> {
+        self.state.lock().unwrap().steer.start_sequence(request_id)
+    }
+
     pub(crate) fn recovery_budget(&self, request_id: &str) -> Option<ProviderOutputBudgetFacts> {
         let references = self.references.lock().unwrap();
         let prepared = references.get(request_id)?;

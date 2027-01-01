@@ -6632,7 +6632,7 @@ mod tests {
         projection.progress(
             &serde_json::from_value(serde_json::json!({
                 "sessionId": "s", "branchId": "main", "requestId": "r1",
-                "text": "partial answer", "textOffset": 0,
+                "text": "partial answer", "textOffset": 0, "textAfterSequence": 1,
                 "thinking": "", "thinkingOffset": 0,
             }))
             .unwrap(),

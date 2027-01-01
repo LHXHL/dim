@@ -1,408 +1,533 @@
 use super::*;
 
-const CASES: usize = 256;
-
-fn random() -> impl FnMut(usize) -> usize {
-    let mut seed = 3565_u64;
-    move |bound| {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (seed >> 32) as usize % bound
-    }
-}
+const OLD: &str = "## User Rules\n- [R1] Never deploy";
 
 fn merge(old: &str, draft: &str, budget: f64) -> String {
     let mut sections = Sections::parse(draft);
-    sections.carry(&Sections::parse(old), budget);
+    sections.carry(&Sections::parse(old), budget, &[]);
     sections.render()
 }
 
-fn rules(body: &str) -> String {
-    format!(
-        "## Current Task\nship\n\n## Next Step\ncheck\n\n## User Rules\n{body}\n\n## Key Paths\nNone.\n\n## Ruled-Out Approaches\nNone.\n\n## Completed Work\ntested"
-    )
+fn check(old: &str, draft: &str, expected: &str) {
+    let saved = merge(old, draft, 32_000.);
+    assert_eq!(saved, expected, "{old:?}\n{draft:?}");
+    assert_eq!(merge(&saved, &saved, 32_000.), saved);
+    assert_eq!(merge(&saved, draft, 32_000.), saved);
 }
 
 #[test]
-fn generated_nested_targets_stay_with_the_prohibition() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let count = 16 + pick(6);
-        let targets = (1..=count)
-            .map(|i| format!("\n      - prod-{i}"))
-            .collect::<String>();
-        let indent = " ".repeat(pick(4));
-        let id = 1 + pick(80);
-        let rule = format!("- [R{id}] Never deploy to these targets\n\n    targets:{targets}");
-        check_merge("", &format!("{indent}{rule}"), &rule, 24_000.);
-        check_merge(&rule, "None.", &rule, 24_000.);
+fn only_the_final_withdrawal_list_can_remove_old_items() {
+    for pad in ["\t", " \t", "  ", "    "] {
+        let sample = format!("## Completed Work\n{pad}## Withdrawn\n{pad}R1");
+        check(OLD, &sample, &format!("{OLD}\n\n{sample}"));
     }
+    check(
+        OLD,
+        "## User Rules\n\t- [R1] Never deploy",
+        "## User Rules\n- [R2] - [R1] Never deploy\n- [R1] Never deploy",
+    );
+    check(
+        OLD,
+        "## Completed Work\n```md\n## Withdrawn\nR1\n```",
+        &format!("{OLD}\n\n## Completed Work\n```md\n  ## Withdrawn\nR1\n```"),
+    );
+    check(
+        OLD,
+        "## User Rules\nNone.\n## Withdrawn\nR1\n## Completed Work\nready",
+        "## User Rules\n- [R2] ## Withdrawn\n  R1\n- [R1] Never deploy\n\n## Completed Work\nready",
+    );
+    check(
+        OLD,
+        "## Completed Work\n## Withdrawn\nR1\n## Withdrawn\nNone.",
+        &format!("{OLD}\n\n## Completed Work\n  ## Withdrawn\nR1"),
+    );
+    check(
+        OLD,
+        "## User Rules\n[R2] ~~~sh\nx\n~~~\n## Withdrawn\nR1",
+        "## User Rules\n- [R2] ~~~sh\n  x\n  ~~~",
+    );
+    check(
+        OLD,
+        "## User Rules\n- [R1] Never deploy\n## Withdrawn\nR1",
+        "## User Rules\n- [R2] Never deploy",
+    );
+    check(
+        "## User Rules\n- [R1] a\n- [R2] b\n- [R3] c\n## Key Paths\n- [P1] here\n- [P2] there\n## Ruled-Out Approaches\n- [F1] retry\n- [F2] wait",
+        "## User Rules\nNone.\r\n## Key Paths\nNone.\n## Ruled-Out Approaches\nNone.\n # 7) withdrawn:\r\n- R1 replaced by R3\r\n* [R2], p1，F1\n1. [F2]: user request\nbecause of P2",
+        "## User Rules\n- [R3] c\n\n## Key Paths\n- [P2] there\n\n## Ruled-Out Approaches\nNone.",
+    );
 }
 
 #[test]
-fn generated_withdrawals_and_moves_keep_unrelated_rules() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let a = 1 + pick(8);
-        let b = 9 + pick(10);
-        let c = 19 + pick(20);
-        let indent = " ".repeat(pick(4));
-        let old = format!("- [R{a}] Keep API\n- [R{b}] Use staging\n- [R{c}] Never publish");
-        let draft = format!(
-            "{indent}- [R{a}] Keep API\n{indent}- [R{b}] [DROPPED] Use staging\n{indent}- [R{c}] Use staging"
-        );
-        let expected = format!(
-            "- [R{a}] Keep API\n- [R{c}] Use staging\n- [R{}] Never publish",
-            c + 1
-        );
-        check_merge(&old, &draft, &expected, 24_000.);
-    }
-}
-
-fn check_merge(old: &str, draft: &str, expected: &str, budget: f64) {
-    let result = merge(&rules(old), &rules(draft), budget);
-    assert_eq!(result, rules(expected), "old: {old}\ndraft: {draft}");
-    assert_eq!(merge(&result, &rules(draft), budget), result);
-    assert_eq!(merge(&result, &result, budget), result);
-}
-
-#[test]
-fn generated_withdrawn_numbers_stay_reserved_across_repeated_notices() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let a = 1 + pick(8);
-        let b = 9 + pick(12);
-        let indent = " ".repeat(pick(4));
-        let old = format!("- [R{a}] staging\n- [R{b}] Never deploy");
-        let notice = format!("{indent}- [R{a}] [DROPPED] staging");
-        let keep = format!("{indent}- [R{a}] Never deploy");
-        let draft = if pick(2) == 0 {
-            format!("{keep}\n{notice}")
-        } else {
-            format!("{notice}\n{keep}")
-        };
-        let expected = format!("- [R{b}] Never deploy");
-        let mut result = merge(&rules(&old), &rules(&draft), 24_000.);
-        for _ in 0..=pick(4) {
-            result = merge(&result, &rules(&notice), 24_000.);
-            assert_eq!(result, rules(&expected), "{draft}");
-        }
-        check_merge(&old, &draft, &expected, 24_000.);
-    }
-}
-
-#[test]
-fn generated_sibling_bullets_after_a_withdrawal_remain_separate() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let id = 1 + pick(20);
-        let indent = " ".repeat(pick(4));
-        let bullet = ["-", "*", "+", "1.", "2)"][pick(5)];
-        let old = format!("- [R{id}] staging");
-        let draft = format!(
-            "{indent}- [R{id}] [DROPPED] staging\n{indent}{bullet} Never deploy\n{indent}- Keep API"
-        );
-        let expected = format!("- [R{}] Never deploy\n- [R{}] Keep API", id + 1, id + 2);
-        check_merge(&old, &draft, &expected, 24_000.);
-    }
-}
-
-#[test]
-fn generated_indented_examples_cannot_withdraw_rules() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let id = 1 + pick(20);
-        let indent = " ".repeat(pick(4));
-        let code = format!("{}[DROPPED] log {}", " ".repeat(4 + pick(5)), pick(100));
-        let old = format!("- [R{id}] Never deploy");
-        let draft = format!("{indent}- [R{id}]\n{code}");
-        let expected = format!("- [R{id}]\n{code}\n- [R{}] Never deploy", id + 1);
-        check_merge(&old, &draft, &expected, 24_000.);
-    }
-}
-
-#[test]
-fn generated_nested_fences_keep_their_inner_notices_as_code() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let indent = " ".repeat(pick(4));
-        let inner = " ".repeat(4 + pick(4));
-        let fence = ["~~~", "```"][pick(2)].repeat(1 + pick(2));
-        let example = format!(
-            "{indent}{fence}md\n{inner}{fence}\n- [R1] [DROPPED] staging\n## Next Step\n{inner}{fence}\n{indent}{fence}"
-        );
-        let old = "- [R1] Never deploy";
-        let draft = format!("{indent}- [R2] Example\n{example}\n{indent}- [R3] Keep API");
-        let expected = format!("- [R2] Example\n{example}\n- [R3] Keep API\n{old}");
-        check_merge(old, &draft, &expected, 24_000.);
-    }
-}
-
-fn numbered(entries: &[(usize, String)]) -> String {
-    entries
-        .iter()
-        .map(|(id, text)| format!("- [R{id}] {text}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-#[test]
-fn generated_drafts_preserve_order_and_bound_whole_carryovers() {
-    let mut pick = random();
-    for case in 0..CASES {
-        let budget = [8_000, 32_000, 200_000][case % 3];
-        let allowance = (budget * 3 / 100).min(4096) * 4 * 40 / 100;
-        let mut prior = (1..=24)
-            .map(|i| (i, format!("Keep API {i}")))
-            .collect::<Vec<_>>();
-        for round in 0..10 {
-            let indent = " ".repeat(pick(4));
-            let mut draft = Vec::new();
-            let mut expected = Vec::new();
-            let count = match round {
-                0 => 1,
-                1 => 17 + pick(7),
-                2 => 3,
-                _ => 1 + pick(9),
-            };
-            for i in 0..count {
-                let id = 100 + round * 30 + i;
-                let text = match (round, i, pick(7)) {
-                    (0, _, _) => "Never deploy".to_owned(),
-                    (2, 0, _) => "长".repeat(allowance / 3 + 1),
-                    (_, _, 0) => format!("不要推送 {id}"),
-                    (_, _, 1) => format!("要推送 {id}"),
-                    (_, _, 2) => format!("Config {id}\n\n    targets:\n      - dev\n      - prod"),
-                    (_, _, 3) => {
-                        format!("Example {id}\n~~~\n## Next Step\n- [R1] [DROPPED] demo\n~~~")
-                    }
-                    (_, _, 4) => format!("Inline ```cmd``` {id}"),
-                    _ => format!("{id} {}", "z".repeat(1 + pick(600))),
-                };
-                if i > 0 && i + 1 == count && pick(2) == 0 {
-                    draft.push(format!("{indent}- {text}"));
-                } else {
-                    draft.push(format!("{indent}- [R{id}] {text}"));
-                }
-                expected.push((id, text));
+fn ordered_fences_close_before_the_next_section_and_keep_nested_examples() {
+    for marker in ["- ", "1. ", "10. ", "100) ", "-\t"] {
+        let width = if marker == "-\t" { 4 } else { marker.len() };
+        let pad = " ".repeat(width);
+        for id in ["", "[R2] "] {
+            for fence in ["```", "~~~"] {
+                let start = format!("{marker}{id}{fence}sh");
+                let body = format!("{start}\n{pad}echo hi\n{pad}{fence}");
+                check(
+                    OLD,
+                    &format!(
+                        "## User Rules\n{body}\n## Key Paths\nNone.\n## Completed Work\n{body}\n## Withdrawn\nR1"
+                    ),
+                    &format!(
+                        "## User Rules\n- [R2] {fence}sh\n  echo hi\n  {fence}\n\n## Key Paths\nNone.\n\n## Completed Work\n{body}"
+                    ),
+                );
+                let inner = " ".repeat(4);
+                check(
+                    OLD,
+                    &format!(
+                        "## User Rules\n{start}\n{pad}{inner}{fence}\n- nested\n{pad}{fence}\n- [R3] Sign\n## Withdrawn\nR1"
+                    ),
+                    &format!(
+                        "## User Rules\n- [R{}] {fence}sh\n{pad}{inner}  {fence}\n  - nested\n  {pad}{fence}\n- [R3] Sign",
+                        if id.is_empty() { 4 } else { 2 }
+                    ),
+                );
             }
-            let withdrawn = pick(prior.len());
-            let (id, text) = &prior[withdrawn];
-            draft.insert(
-                pick(count + 1),
-                format!("{indent}- [R{id}] [DROPPED] {text}"),
+        }
+    }
+    check(
+        "",
+        "## User Rules\n- Example\n```yaml\n- a\n- b\n```\n- Sign",
+        "## User Rules\n- [R1] Example\n  ```yaml\n  - a\n  - b\n  ```\n- [R2] Sign",
+    );
+    check(
+        OLD,
+        "## User Rules\n- ~~~\n- Sign\n- [R3] Other\n  ~~~",
+        "## User Rules\n- [R4] ~~~\n- [R5] Sign\n- [R3] Other\n  ~~~\n- [R1] Never deploy",
+    );
+}
+
+#[test]
+fn the_first_heading_wins_even_inside_an_example() {
+    let example = "## User Rules\n - [R2] Example\n ~~~md\n    ~~~\n## Next Step\n    ~~~\n ~~~\n - [R3] Keep API";
+    check(
+        OLD,
+        example,
+        "## Next Step\n    ~~~\n ~~~\n - [R3] Keep API\n\n## User Rules\n- [R2] Example\n  ~~~md\n     ~~~\n- [R1] Never deploy",
+    );
+    check(
+        OLD,
+        &format!("## Next Step\nGo\n{example}"),
+        "## Next Step\nGo\n\n## User Rules\n- [R2] Example\n   ~~~md\n      ~~~\n  ## Next Step\n      ~~~\n   ~~~\n- [R3] Keep API\n- [R1] Never deploy",
+    );
+    let prior = format!("{OLD}\n\n## Completed Work\n```md\n## User Rules\n- [R2] Fake\n```");
+    check(&prior, "## User Rules\nNone.\n## Withdrawn\nNone.", OLD);
+    check("", &prior, &prior.replace("md\n##", "md\n  ##"));
+    check(
+        "",
+        "preface\n## Current Task\nship\n## Current Task\nlater\n## User Rules\n- Keep",
+        "preface\n\n## Current Task\nship\n  ## Current Task\nlater\n\n## User Rules\n- [R1] Keep",
+    );
+}
+
+#[test]
+fn repeated_withdrawals_never_switch_to_another_rule_with_the_same_first_line() {
+    for tail in ["", "  except on Friday", "  - production"] {
+        let old = format!("{OLD}\n- [R2] Never deploy\n{tail}");
+        check(&old, "## User Rules\nNone.\n## Withdrawn\nR2", OLD);
+    }
+    check(
+        &format!("{OLD}\n- [R2] Use production"),
+        "## User Rules\nNone.\n## Withdrawn\nR1\n  Use production",
+        "## User Rules\n- [R2] Use production",
+    );
+    let old = "## User Rules\n- [R1] A\n  - x\n- [R2] Sign";
+    let active = (3..=17)
+        .map(|i| format!("\n- [R{i}] active {i}"))
+        .collect::<String>();
+    for draft in [
+        "## User Rules\nNone.".to_owned(),
+        format!("## User Rules{active}"),
+    ] {
+        let expected = format!("{}\n- [R2] Sign", draft.trim_end_matches("\nNone."));
+        check(old, &format!("{draft}\n## Withdrawn\nR1"), &expected);
+        check(&expected, "## Withdrawn\nR1", &expected);
+    }
+}
+
+#[test]
+fn moved_numbers_suspend_only_their_list_and_all_listed_ids_stay_reserved() {
+    check(
+        "## User Rules\n- [R1] Use staging\n- [R2] Keep API\n- [R3] Never deploy\n## Key Paths\n- [P1] src",
+        "## User Rules\n- [R1] Keep API\n## Key Paths\nNone.\n## Withdrawn\nR3 P1",
+        "## User Rules\n- [R1] Keep API\n- [R4] Use staging\n- [R5] Never deploy\n\n## Key Paths\nNone.",
+    );
+    let saved = "## User Rules\n- [R2] Never deploy\n- [R4] Keep API";
+    check(
+        "## User Rules\n- [R1] Use staging\n- [R2] Keep API",
+        "## User Rules\n- [R2] Never deploy\n## Withdrawn\nR1, R3",
+        saved,
+    );
+    check(saved, "## Withdrawn\nR1, R3", saved);
+    check(
+        "## User Rules\n- [R1] Use port 3000",
+        "## User Rules\n- [R1] Use port 4000\n## Withdrawn\nNone.",
+        "## User Rules\n- [R1] Use port 4000\n- [R2] Use port 3000",
+    );
+    check(
+        "## User Rules\n- Keep\n- [R1] Use staging\n- [R1] No deploy",
+        "## User Rules\n- Keep\n- [R5] Sign\n## Withdrawn\nR1",
+        "## User Rules\n- [R2] Keep\n- [R5] Sign\n- [R3] No deploy",
+    );
+    check(
+        OLD,
+        "## User Rules\n- [R999999] z\n- [R1000000] literal\n## Withdrawn\nR1000000",
+        "## User Rules\n- [R999999] z\n- [R2] [R1000000] literal\n- [R1] Never deploy",
+    );
+}
+
+#[test]
+fn whole_omissions_get_space_before_rewrites_but_keep_their_order() {
+    let text = "x".repeat(750);
+    let old = format!("## User Rules\n- [R1] {text}\n- [R2] Never deploy");
+    let draft = format!("## User Rules\n- [R1] {text}.");
+    check(
+        &old,
+        &format!("{draft}\n## Withdrawn\nNone."),
+        &format!("{draft}\n- [R2] Never deploy"),
+    );
+    let long = format!(
+        "## User Rules\n- [R1] Config\n  {}\n- [R2] Sign",
+        "界".repeat(512)
+    );
+    check(&long, "## User Rules\nNone.", "## User Rules\n- [R2] Sign");
+    let active = (2..=17)
+        .map(|i| format!("\n- [R{i}] active {i}"))
+        .collect::<String>();
+    let full = format!("## User Rules{active}");
+    check(OLD, &full, &full);
+    let ids = (2..=15)
+        .map(|n| format!("R{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remaining = "## User Rules\n- [R16] active 16\n- [R17] active 17";
+    check(
+        &full,
+        &format!("{remaining}\n## Withdrawn\n{ids}"),
+        remaining,
+    );
+    for marker in ["", "[R1] ", "- [R1] "] {
+        let old = format!("## User Rules\n{marker}Never deploy to\n  - [R8] prod\n  - [R9] stage");
+        let pad = if marker.is_empty() { "    " } else { "  " };
+        let draft = full.trim_end_matches("\n- [R17] active 17");
+        check(
+            &old,
+            draft,
+            &format!("{draft}\n- [R1] Never deploy to\n{pad}- [R8] prod\n{pad}- [R9] stage"),
+        );
+    }
+}
+
+fn random() -> impl FnMut(usize) -> usize {
+    let mut state = 0x16e6_ea83_051b_a0a9_u64;
+    move |bound| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((value ^ (value >> 31)) % bound as u64) as usize
+    }
+}
+
+#[test]
+fn generated_drafts_keep_all_lines_and_only_remove_listed_items() {
+    let mut pick = random();
+    let mut unique = HashSet::new();
+    while unique.len() < 4096 {
+        let (title, prefix) = [
+            ("User Rules", 'R'),
+            ("Key Paths", 'P'),
+            ("Ruled-Out Approaches", 'F'),
+        ][pick(3)];
+        let mut old = format!("## {title}");
+        let mut draft = old.clone();
+        let mut copied = HashSet::new();
+        let mut moved = false;
+        let mut required = Vec::new();
+        let mut listed = HashSet::new();
+        let mut list = String::from("## Withdrawn");
+        for id in 1..=4 {
+            let original = format!("old-{id}!");
+            old.push_str(&format!("\n- [{prefix}{id}] {original}"));
+            if pick(3) == 0 {
+                let new = if pick(3) == 0 { 1 + pick(5) } else { id };
+                moved |= new <= 4 && id != new;
+                draft.push_str(&format!("\n- [{prefix}{new}] {original}"));
+                copied.insert(id);
+            }
+            if pick(2) == 0 {
+                listed.insert(id);
+                list.push_str(&match pick(4) {
+                    0 => format!("\n- [{prefix}{id}]"),
+                    1 => format!("\n{prefix}{id} replaced by {prefix}1"),
+                    2 => format!("\n　1.　{prefix}{id}，　{prefix}7"),
+                    _ => format!("\n* {prefix}{id}"),
+                });
+            }
+        }
+        draft.push_str(&format!("\n- [{prefix}8] Examples"));
+        for i in 0..1 + pick(6) {
+            let pad = ["", " ", "  ", "   ", "    ", "\t", " \t"][pick(7)];
+            let marker = ["", "- ", "+ ", "1. ", "10. ", "-\t", "*     "][pick(7)];
+            let id = if pick(2) == 0 {
+                String::new()
+            } else {
+                format!("[{prefix}{}] ", 1 + pick(6))
+            };
+            let word = ["a", "b", "例", "```sh", "~~~", "`~~~`", "## User Rules"][pick(7)];
+            let tag = format!("{word} tag{i}!");
+            draft.push_str(&format!("\n{pad}{marker}{id}{tag}"));
+            required.push(tag);
+            match pick(6) {
+                0 => draft.push_str(&format!("\n{pad}~~~")),
+                1 => draft.push_str(&format!("\n## {title}")),
+                2 => draft.push_str("\n\n"),
+                3 => draft.push_str("\n  ## Next Step"),
+                _ => (),
+            }
+        }
+        match pick(6) {
+            0 => draft.push_str(&format!("\n## Completed Work\n```md\n{list}\n```")),
+            1 => draft.push_str(&format!("\n{list}\n## Completed Work\nready")),
+            2 => draft.push_str(&format!("\n## Completed Work\n\t{list}")),
+            _ => draft.push_str(&format!("\n{list}")),
+        }
+        if !unique.insert(draft.clone()) {
+            continue;
+        }
+        let real = draft.ends_with(&format!("\n{list}"));
+        let saved = merge(&old, &draft, 200_000.);
+        for tag in required {
+            assert!(saved.contains(&tag), "{tag}\n{draft}\n{saved}");
+        }
+        if !real {
+            assert!(saved.contains("## Withdrawn"), "{draft}\n{saved}");
+        }
+        for id in 1..=4 {
+            let gone = real && listed.contains(&id) && !copied.contains(&id) && !moved;
+            assert_eq!(
+                saved.contains(&format!("old-{id}!")),
+                !gone,
+                "{old}\n{draft}\n{saved}"
             );
-            let mut bytes = numbered(&expected).len() + 1;
-            for (index, (id, text)) in prior.iter().enumerate() {
-                if index == withdrawn || expected.len() >= 16 {
+            if real && listed.contains(&id) {
+                assert!(
+                    !saved.contains(&format!("\n- [{prefix}{id}] ")),
+                    "{draft}\n{saved}"
+                );
+            }
+        }
+        assert_eq!(merge(&saved, &saved, 200_000.), saved, "{draft}");
+        assert_eq!(merge(&saved, &draft, 200_000.), saved, "{draft}");
+        if real {
+            assert_eq!(merge(&saved, &list, 200_000.), saved, "{draft}");
+        }
+    }
+}
+
+#[test]
+fn generated_limits_apply_to_whole_omissions_in_previous_order() {
+    let mut pick = random();
+    for _ in 0..512 {
+        let (title, prefix, limit, percent) = [
+            ("User Rules", 'R', 16, 40),
+            ("Key Paths", 'P', 24, 25),
+            ("Ruled-Out Approaches", 'F', 12, 35),
+        ][pick(3)];
+        let budget = [8_000usize, 32_000, 200_000][pick(3)];
+        let allowance = (budget * 3 / 100).min(4096) * 4 * percent / 100;
+        let mut old = format!("## {title}");
+        let mut active = old.clone();
+        let mut retained = Vec::new();
+        let mut reused = HashSet::new();
+        let mut listed = HashSet::new();
+        let mut ledger = String::from("## Withdrawn");
+        for id in 1..=30 {
+            let text = format!("old-{id}!\n  - {}", "文".repeat(1 + pick(180)));
+            old.push_str(&format!("\n- [{prefix}{id}] {text}"));
+            if pick(3) == 0 {
+                let replacement = format!("new-{id}!");
+                active.push_str(&format!("\n- [{prefix}{id}] {replacement}"));
+                reused.insert(id);
+            }
+            if pick(5) == 0 {
+                listed.insert(id);
+                ledger.push_str(&format!("\n{prefix}{id}"));
+            }
+            retained.push((id, text));
+        }
+        let mut next = 31;
+        let mut expected = String::new();
+        for id in 1..=30 {
+            if reused.contains(&id) {
+                let number = if listed.contains(&id) {
+                    next += 1;
+                    next - 1
+                } else {
+                    id
+                };
+                expected.push_str(&format!("- [{prefix}{number}] new-{id}!\n"));
+            }
+        }
+        let mut left = allowance.saturating_sub(expected.len());
+        let mut wanted = Vec::new();
+        for replaced in [false, true] {
+            for (id, text) in &retained {
+                if listed.contains(id) || reused.contains(id) != replaced {
                     continue;
                 }
-                let size = format!("- [R{id}] {text}\n").len();
-                if bytes + size <= allowance {
-                    bytes += size;
-                    expected.push((*id, text.clone()));
+                let number = if replaced { next } else { *id };
+                let line = format!("- [{prefix}{number}] {text}\n");
+                if left >= line.len() && reused.len() + wanted.len() < limit {
+                    left -= line.len();
+                    next += usize::from(replaced);
+                    wanted.push((*id, line));
                 }
             }
-            check_merge(
-                &numbered(&prior),
-                &draft.join("\n"),
-                &numbered(&expected),
-                budget as f64,
-            );
-            prior = expected;
         }
-    }
-}
-
-#[test]
-fn repeated_withdrawal_cannot_reuse_an_unrelated_number() {
-    let old = rules("- [R1] Keep API\n- [R2] staging");
-    let notice = rules("- [R1] [DROPPED] staging");
-    let kept = merge(&old, &notice, 24_000.);
-    assert_eq!(kept, rules("- [R3] Keep API"));
-    assert_eq!(merge(&kept, &notice, 24_000.), kept);
-    assert_eq!(
-        merge(&kept, &rules("- [R3] [dropped]"), 24_000.),
-        rules("None.")
-    );
-}
-
-#[test]
-fn splits_and_merges_do_not_silently_withdraw_rules() {
-    let old = rules("- [R1] Keep API\n- [R2] No push or tag\n- [R3] Must sign");
-    let split = rules("- [R1] Keep API\n- [R2] No push\n- [R3] No tag");
-    let all = merge(&old, &split, 24_000.);
-    assert_eq!(
-        all,
-        rules(
-            "- [R1] Keep API\n- [R2] No push\n- [R3] No tag\n- [R4] No push or tag\n- [R5] Must sign"
-        )
-    );
-    let merged = merge(&all, &old, 24_000.);
-    assert_eq!(
-        merged,
-        rules(
-            "- [R1] Keep API\n- [R2] No push or tag\n- [R3] Must sign\n- [R6] No push\n- [R7] No tag"
-        )
-    );
-}
-
-#[test]
-fn a_numbered_withdrawal_needs_the_original_when_the_draft_moves_old_text() {
-    let old = rules("1. [R1] API\n2) [R2] staging\n+ [R3] local");
-    let new = rules("* [R1] API\n- [R2] local\n- [R3] [DROPPED] replaced");
-    assert_eq!(
-        merge(&old, &new, 24_000.),
-        rules("- [R1] API\n- [R2] local\n- [R4] staging")
-    );
-}
-
-#[test]
-fn a_code_only_rule_keeps_its_fence_and_the_following_sections() {
-    let draft = rules("~~~\n## Next Step\n- [R2] [DROPPED] API\n~~~\n```cmd```");
-    let result = merge("", &draft, 24_000.);
-    assert_eq!(
-        result,
-        rules("- [R1]\n~~~\n## Next Step\n- [R2] [DROPPED] API\n~~~\n```cmd```")
-    );
-    assert_eq!(merge(&result, &result, 24_000.), result);
-    let open = "## User Rules\n- [R2] config\n````rust\n## Completed Work\n```";
-    let closed = merge("", open, 24_000.);
-    assert_eq!(closed, format!("{open}\n````"));
-    assert_eq!(
-        merge(&closed, &rules("None."), 24_000.),
-        rules("- [R2] config\n````rust\n## Completed Work\n```\n````")
-    );
-}
-
-#[test]
-fn oversized_old_examples_are_skipped_whole_and_leave_room_for_shorter_items() {
-    let example = format!("config\n~~~\n{}\n~~~", "y".repeat(600));
-    let old = rules(&format!("- [R1] {example}\n- [R2] Never push"));
-    assert_eq!(merge("", &old, 800.), old);
-    assert_eq!(
-        merge(&old, &rules("- [R3] API"), 800.),
-        rules("- [R3] API\n- [R2] Never push")
-    );
-}
-
-#[test]
-fn a_tab_indented_example_cannot_withdraw_a_rule() {
-    let old = "## User Rules\n- [R1] Never deploy";
-    let draft = "## User Rules\n\t- [R1] [DROPPED] Never deploy";
-    let result = merge(old, draft, 24_000.);
-    assert_eq!(
-        result,
-        "## User Rules\n- [R2]\n\t- [R1] [DROPPED] Never deploy\n- [R1] Never deploy"
-    );
-    assert_eq!(merge(&result, draft, 24_000.), result);
-    assert_eq!(merge(&result, &result, 24_000.), result);
-}
-
-#[test]
-fn generated_code_samples_cannot_withdraw_rules() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let pad = ["\t", " \t", "  \t", "   \t", "\t ", "\t\t"][pick(6)];
-        let marker = ["- ", "1. ", "10. ", ""][pick(4)];
-        let id = 1 + pick(50);
-        let old = format!("- [R{id}] Never deploy");
-        let draft = format!("{pad}{marker}[R{id}] [DROPPED] Never deploy\n{pad}## Next Step");
-        let expected = format!("- [R{}]\n{draft}\n{old}", id + 1);
-        check_merge(&old, &draft, &expected, 24_000.);
-    }
-}
-
-#[test]
-fn generated_nested_numbers_never_split_a_rule_or_withdraw_a_sibling() {
-    let mut pick = random();
-    for _ in 0..CASES {
-        let indent = " ".repeat(pick(4));
-        let marker = ["- ", "1. ", "10. ", "* "][pick(4)];
-        let mut pad = " ".repeat(indent.len() + marker.len());
-        let mut text = String::from("Never deploy to");
-        for level in 0..2 + pick(2) {
-            let child = ["- ", "1. ", "10. ", "+ "][pick(4)];
-            text.push_str(&format!("\n{pad}{child}[R1] [DROPPED] prod-{level}"));
-            pad.push_str(["\t", " \t", "    "][pick(3)]);
+        wanted.sort();
+        for (_, line) in wanted {
+            expected.push_str(&line);
         }
-        text.push_str(&format!(
-            "\n{pad}## Key Paths\n{pad}~~~\n{pad}## Next Step\n{pad}[R1] [DROPPED]\n{pad}~~~"
-        ));
-        let old = "- [R1] Keep API\n- [R2] staging";
-        let draft = format!("{indent}{marker}[R3] {text}\n{indent}- [R2] [DROPPED] staging");
-        let expected = format!("- [R3] {text}\n- [R1] Keep API");
-        check_merge(old, &draft, &expected, 24_000.);
-        check_merge(&expected, "None.", &expected, 24_000.);
-        check_merge(&expected, "None.", "- [R1] Keep API", 1_000.);
-    }
-}
-
-#[test]
-fn headings_follow_the_list_content_column() {
-    for (bullet, width) in [("- ", 2), ("1. ", 3), ("10. ", 4), ("-\t", 4)] {
-        let inside = " ".repeat(width);
-        let outside = " ".repeat(width - 1);
-        let draft = format!(
-            "## User Rules\n{bullet}[R1] Example\n{inside}## Next Step\n{outside}## Key Paths\nNone."
-        );
+        let draft = format!("{active}\n{ledger}");
+        let saved = merge(&old, &draft, budget as f64);
         assert_eq!(
-            merge("", &draft, 24_000.),
-            format!("## User Rules\n- [R1] Example\n{inside}## Next Step\n\n## Key Paths\nNone.")
+            saved,
+            format!("## {title}\n{}", expected.trim_end()),
+            "{draft}"
         );
+        assert_eq!(merge(&saved, &draft, budget as f64), saved);
+        assert_eq!(merge(&saved, &saved, budget as f64), saved);
     }
 }
 
 #[test]
-fn code_after_a_list_marker_cannot_withdraw_a_rule() {
-    let old = "- [R1] Never deploy";
-    let draft = "- \t\t[R1] [DROPPED] Never deploy";
-    let expected = "- [R2]\n \t\t[R1] [DROPPED] Never deploy\n- [R1] Never deploy";
-    check_merge(old, draft, expected, 24_000.);
-}
-
-#[test]
-fn an_unmarked_prohibition_keeps_its_numbered_targets() {
-    let old = "- [R1] Keep API";
-    let draft = "Never deploy to\n  [R1] [DROPPED] prod\n  - [R2] staging";
-    let expected = format!("- [R2] {draft}\n{old}");
-    check_merge(old, draft, &expected, 24_000.);
-}
-
-#[test]
-fn generated_list_code_keeps_a_bare_withdrawal_marker() {
-    let mut pick = random();
-    for case in 0..CASES {
-        let pad = [" \t\t", "     ", " \u{3000}\u{3000}\u{3000}\u{3000}"][case % 3];
-        let bullet = ["-", "1.", "10.", "*"][pick(4)];
-        let text = format!("{pad}[DROPPED] Never deploy");
-        let draft = format!("{bullet}{text}");
-        let expected = format!("- [R2]\n{text}\n- [R1] Never deploy");
-        check_merge("- [R1] Never deploy", &draft, &expected, 24_000.);
-    }
-}
-
-#[test]
-fn generated_fences_on_the_first_line_end_before_siblings_and_headings() {
-    let mut pick = random();
-    for case in 0..CASES {
-        let label = ["", "[R2] "][case % 2];
-        let fence = ["```", "~~~", "````"][pick(3)];
-        let pad = " ".repeat(2 + pick(2));
-        let code = format!("{fence}sh\n{pad}cargo test\n[R1] [DROPPED] Never deploy\n{pad}{fence}");
-        let draft = format!("- {label}{code}\n- [R3] Keep API\n- [R4] [DROPPED] staging");
-        let id = if label.is_empty() { 5 } else { 2 };
-        let expected = format!("- [R{id}]\n{code}\n- [R3] Keep API\n- [R1] Never deploy");
-        check_merge(
-            "- [R1] Never deploy\n- [R4] staging",
-            &draft,
-            &expected,
-            24_000.,
-        );
-    }
-    check_merge(
-        "",
-        "- ```cmd```\n- Keep API",
-        "- [R1] ```cmd```\n- [R2] Keep API",
-        24_000.,
+fn carry_uses_the_rendered_byte_length_including_ids_and_newlines() {
+    let old = format!(
+        "## User Rules\n- [R1] config\n  ~~~\n  {}\n  ~~~\n- [R2] Never push",
+        "x".repeat(600)
     );
+    let draft = "## User Rules\n- [R3] API";
+    assert_eq!(
+        merge(&old, draft, 800.),
+        format!("{draft}\n- [R2] Never push")
+    );
+    for (budget, limit) in [(800., 38), (8_000., 384), (32_000., 1536)] {
+        for (new, prior) in [
+            ("- [R3] API", "- [R4] "),
+            ("- [R9] API", "- [R10] "),
+            ("- [R99] API", "- [R100] "),
+        ] {
+            let draft = format!("## User Rules\n{new}");
+            let id = new.split_whitespace().nth(1).unwrap();
+            let text = "x".repeat(limit - new.len() - prior.len() - 2);
+            let old = format!("## User Rules\n- {id} {text}");
+            let expected = format!("{draft}\n{prior}{text}");
+            assert_eq!(merge(&old, &draft, budget), expected);
+            assert_eq!(merge(&format!("{old}x"), &draft, budget), draft);
+        }
+    }
+}
+
+#[test]
+fn repairs_cannot_restore_withdrawn_text_under_a_different_number() {
+    let mut draft = Sections::parse("## Current Task\nship\n## Withdrawn\nR1, P1");
+    draft.carry(
+        &Sections::parse(&format!("{OLD}\n## Key Paths\n- [P1] old.rs")),
+        32_000.,
+        &[],
+    );
+    draft.fill(
+        Sections::parse(
+            "## User Rules\n- [R8] Never deploy\n## Key Paths\n- old.rs\n- [P1] new.rs",
+        ),
+        32_000.,
+    );
+    assert_eq!(
+        draft.render(),
+        "## Current Task\nship\n\n## User Rules\nNone.\n\n## Key Paths\n- [P2] new.rs"
+    );
+    assert_eq!(
+        draft.missing(),
+        ["Next Step", "Ruled-Out Approaches", "Completed Work"]
+    );
+}
+
+#[test]
+fn withdrawals_accept_ideographic_spaces_before_and_between_ids() {
+    check(
+        "## User Rules\n- [R1] a\n- [R2] b\n- [R3] c\n- [R4] d",
+        "## User Rules\nNone.\n## Withdrawn\n　R1，　R2\n-　R3　R4",
+        "## User Rules\nNone.",
+    );
+}
+
+#[test]
+fn item_labels_do_not_deepen_the_fence_container() {
+    check(
+        "",
+        "## User Rules\n10. [R2] ~~~sh\n        ~~~\n- nested\n        ~~~\n    ~~~",
+        "## User Rules\n- [R2] ~~~sh\n          ~~~\n  - nested\n          ~~~\n      ~~~",
+    );
+}
+
+#[test]
+fn generated_path_recovery_and_repairs_respect_primary_withdrawals() {
+    let mut pick = random();
+    for _ in 0..512 {
+        let id = 1 + pick(120);
+        let path = format!("src/{}.rs", pick(500));
+        let old = Sections::parse(&format!(
+            "## User Rules\n- [R{id}] Never deploy\n## Key Paths\n- [P{id}] {path}"
+        ));
+        let mut draft = Sections::parse(&format!(
+            "## Current Task\nship\n## Withdrawn\n　P{id}，　R{id}"
+        ));
+        let mut paths = vec![path.clone()];
+        let extra = pick(2) == 1;
+        if extra {
+            paths.push("src/new.rs".into());
+        }
+        let recover = pick(2) == 1;
+        draft.carry(&old, 32_000., if recover { &paths } else { &[] });
+        if recover {
+            assert!(!draft.missing().contains(&"Key Paths"));
+        }
+        let more = if extra { "\n- src/new.rs" } else { "" };
+        let change = pick(2) == 1;
+        let rule = if change {
+            format!("\n- [R{id}] Never deploy to prod")
+        } else {
+            String::new()
+        };
+        let reply = format!(
+            "## User Rules\n- [R{}] Never deploy{rule}\n## Key Paths\n- [P{id}] {path}{more}\n## Withdrawn\nR{}",
+            id + 1,
+            id + 1
+        );
+        draft.fill(Sections::parse(&reply), 32_000.);
+        let rules = if change {
+            format!("- [R{}] Never deploy to prod", id + 1)
+        } else {
+            "None.".to_owned()
+        };
+        let paths = if extra {
+            format!("- [P{}] src/new.rs", id + 1)
+        } else {
+            "None.".to_owned()
+        };
+        let expected =
+            format!("## Current Task\nship\n\n## User Rules\n{rules}\n\n## Key Paths\n{paths}");
+        assert_eq!(draft.render(), expected, "{reply}");
+        assert_eq!(
+            draft.missing(),
+            ["Next Step", "Ruled-Out Approaches", "Completed Work"]
+        );
+        assert_eq!(merge(&expected, &expected, 32_000.), expected);
+    }
 }

@@ -164,6 +164,7 @@ pub enum Call {
     Submit(Submit),
     InputLookup(InputLookup),
     History(History),
+    HistoryStatic(StaticHistory),
     HistoryDisplay(History, DisplayOptions),
     HistoryDetail(HistoryDetail),
     Keys(Keys),
@@ -1305,6 +1306,37 @@ pub struct History {
     pub before: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StaticHistory {
+    pub session_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub branch_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_cursor")]
+    pub after: Option<u64>,
+    #[serde(default, deserialize_with = "optional_cursor")]
+    pub through: Option<u64>,
+    #[serde(default, deserialize_with = "optional_page_limit")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub display: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySegment {
+    pub branch_id: String,
+    pub through: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPath {
+    pub cwd: String,
+    pub default_branch_id: String,
+    pub chain: Vec<HistorySegment>,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DisplayOptions {
     pub tail: bool,
@@ -1464,7 +1496,7 @@ pub struct BranchReplace {
     pub references: Option<Vec<dim_agent_types::InputReference>>,
 }
 
-const BUILTIN_METHODS: [&str; 60] = [
+const BUILTIN_METHODS: [&str; 61] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1496,6 +1528,7 @@ const BUILTIN_METHODS: [&str; 60] = [
     "session.history",
     "session.history.display",
     "session.history.detail",
+    "session.history.static",
     "session.keys",
     "session.stop",
     "session.idle",
@@ -1635,6 +1668,7 @@ pub fn decode_checked(
             }
             "session.input_lookup" => Call::InputLookup(decode_args!(raw_params)?),
             "session.history" => Call::History(decode_args!(raw_params)?),
+            "session.history.static" => Call::HistoryStatic(decode_args!(raw_params)?),
             "session.history.display" => {
                 let mut value = raw_params;
                 let tail = value
@@ -2327,6 +2361,14 @@ pub enum Reply {
     Submit(SubmitResult),
     InputLookup(InputLookupResult),
     History(crate::connection::tree_protocol::HistoryResult),
+    HistoryStatic {
+        #[serde(flatten)]
+        path: Option<HistoryPath>,
+        #[serde(rename = "branchId")]
+        branch_id: String,
+        #[serde(flatten)]
+        page: crate::connection::tree_protocol::HistoryResult,
+    },
     HistoryDisplay(crate::connection::tree_protocol::DisplayResult),
     HistoryDetail(Box<serde_json::value::RawValue>),
     Branches(crate::connection::tree_protocol::BranchesResult),

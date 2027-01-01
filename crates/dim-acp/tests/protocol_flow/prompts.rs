@@ -36,7 +36,7 @@ impl Controls {
         assert!(f["params"].get("turnId").is_none(), "{f}");
         f
     }
-    async fn call(&mut self, method: &str) -> Value {
+    pub(super) async fn call(&mut self, method: &str) -> Value {
         let f = timeout_at(self.deadline, self.native.recv())
             .await
             .unwrap_or_else(|_| panic!("waiting for {method}"))
@@ -47,18 +47,18 @@ impl Controls {
         }
         f
     }
-    fn ok(&self, f: &Value, result: Value) {
+    pub(super) fn ok(&self, f: &Value, result: Value) {
         self.frames
             .send(json!({"jsonrpc":"2.0","id":f["id"],"result":result}))
             .unwrap();
     }
-    fn reject(&self, f: &Value, reason: &str) {
+    pub(super) fn reject(&self, f: &Value, reason: &str) {
         self.frames.send(json!({"jsonrpc":"2.0","id":f["id"],"error":{"code":-32000,"message":reason,"data":{"appError":reason}}})).unwrap();
     }
     fn event(&self, branch: &str, event: Value) {
         self.frames.send(json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"session","branchId":branch,"event":event}})).unwrap();
     }
-    async fn answer(&mut self, method: &str, result: Value) {
+    pub(super) async fn answer(&mut self, method: &str, result: Value) {
         let call = self.call(method).await;
         self.ok(&call, result);
     }
