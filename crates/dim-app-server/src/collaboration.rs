@@ -2351,6 +2351,7 @@ impl CollaborationSession {
             capability_snapshot: adopted.capability_snapshot,
             config: adopted.config,
             metadata: adopted.metadata.map(|metadata| RequestMetadata {
+                handover: false,
                 turn_input: None,
                 web_search: None,
                 session_id: None,

@@ -48,7 +48,9 @@ async fn projected(session: &dim_agent_runtime::Session, branch: &str) -> Vec<Me
         .collect()
 }
 
-async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
+pub(super) async fn compact_now(
+    session: &dim_agent_runtime::Session,
+) -> (u64, Vec<Arc<AgentEvent>>) {
     let command = session
         .line("main")
         .and_then(|owner| owner.service::<AgentLoop>())
@@ -80,6 +82,47 @@ async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<Agen
     (command, events)
 }
 
+struct ChunkWindow;
+struct ChunkModel(Arc<dyn ContextModel>);
+
+impl ResolveContextModel for ChunkWindow {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        Box::pin(async move {
+            let model = ProductContextModel.resolve(request, cancel).await?;
+            Ok(Arc::new(ChunkModel(model)) as Arc<dyn ContextModel>)
+        })
+    }
+}
+
+impl ContextModel for ChunkModel {
+    fn context_window(&self) -> f64 {
+        self.0.context_window()
+    }
+    fn output_tokens(&self) -> f64 {
+        self.0.output_tokens()
+    }
+    fn threshold_tokens(&self) -> f64 {
+        self.0.threshold_tokens()
+    }
+    fn compaction_budget(&self) -> f64 {
+        self.0.compaction_budget()
+    }
+    fn contribution_counter(&self) -> Option<&dyn ContextCounter> {
+        self.0.contribution_counter()
+    }
+    fn count_tokens(&self, request: &ModelRequest) -> f64 {
+        if request.metadata.as_ref().is_some_and(|m| m.handover) {
+            self.context_window()
+        } else {
+            self.0.count_tokens(request)
+        }
+    }
+}
+
 struct Recorder {
     summary: &'static str,
     prefix: Arc<str>,
@@ -103,7 +146,8 @@ impl ModelDriver for Recorder {
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with(self.prefix.as_ref()));
         if summarizer {
             self.requests.lock().unwrap().push(request);
@@ -166,7 +210,8 @@ impl ModelDriver for HonestRecorder {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.prefix.as_ref()));
         let prompt_tokens = honest_prompt_tokens(&request);
         Box::pin(async move {
@@ -404,6 +449,7 @@ async fn product_session_with(
     config: ProductSummaryStrategyConfig,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     product_session_on(
+        ChunkWindow,
         WINDOW,
         Arc::new(MockTools),
         driver,
@@ -423,6 +469,7 @@ async fn product_session_with(
     reason = "one parameter per window and host the summary session is built from"
 )]
 async fn product_session_on(
+    model: impl ResolveContextModel,
     window: u64,
     tools: Arc<dyn ToolDriver>,
     driver: Arc<dyn ModelDriver>,
@@ -442,9 +489,7 @@ async fn product_session_on(
         .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-        .session_value(Arc::new(ContextModelHost(Some(Arc::new(
-            ProductContextModel,
-        )))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(model)))))
         .require_feature(Feature::new("ProductSummaryStrategy").session(
             "ProductSummaryStrategy",
             move |names| {
@@ -601,6 +646,7 @@ async fn compaction_chunks_images_as_markers_and_legacy_screenshots_as_text() {
         ..Default::default()
     });
     let (agent, session) = product_session_on(
+        ChunkWindow,
         WINDOW,
         Arc::new(LegacyScreenshot(receipt.clone())),
         recorder.clone(),
@@ -792,6 +838,7 @@ async fn a_host_override_supplies_the_summary_prompt() {
     });
     let setting = Arc::new(std::sync::Mutex::new(None));
     let (agent, session) = product_session_on(
+        ProductContextModel,
         WINDOW,
         Arc::new(MockTools),
         recorder.clone(),
@@ -814,12 +861,12 @@ async fn a_host_override_supplies_the_summary_prompt() {
         outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
     }) if !diagnostics.strategy.details.contains_key("repairCount") && !diagnostics.strategy.details.contains_key("missingSections"))));
     for request in &requests {
-        let Some(SystemPrompt::Text(system)) = request.system.as_deref() else {
-            panic!("a summarizer request has no system prompt")
-        };
         assert_eq!(
-            system, prompt,
-            "a summarizer request does not carry the host's text"
+            *request.messages.last().unwrap().as_ref(),
+            Message::text(Role::User, prompt)
+        );
+        assert!(
+            !matches!(request.system.as_deref(), Some(SystemPrompt::Text(system)) if system == prompt)
         );
     }
     agent.close().await.unwrap();
@@ -875,6 +922,7 @@ impl ModelDriver for Truncating {
 
 async fn manual_summary_session(driver: Arc<dyn ModelDriver>) -> (MinimalHost, Session) {
     product_session_on(
+        ChunkWindow,
         8_000,
         Arc::new(MockTools),
         driver,
@@ -1027,7 +1075,8 @@ impl ModelDriver for CutOffThenLong {
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"));
         let (text, reason) = if summarizer {
             let mut requests = self.requests.lock().unwrap();
@@ -1284,7 +1333,8 @@ impl ModelDriver for FailingBeforeStream {
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"));
         if summarizer {
             let seen = self.seen.fetch_add(1, Ordering::SeqCst);
@@ -1359,7 +1409,7 @@ async fn a_retryable_failure_before_a_stream_spends_the_request_budget() {
     let ContextCompactionResult::Failed { error, diagnostics } = &fact.outcome else {
         panic!("expected a failure, got {:?}", fact.outcome)
     };
-    assert!(error.contains("request budget"), "{error}");
+    assert_eq!(error, "The summarizer is unavailable");
     let diagnostics = diagnostics
         .as_ref()
         .expect("the failure carries its diagnostics");
@@ -1441,6 +1491,7 @@ async fn summary_reasoning_maps_off_and_falls_back_to_inherit() {
     for (declared, expected, mapped) in cases {
         let recorder = Arc::new(Recorder::default());
         let (agent, session) = product_session_on(
+            ChunkWindow,
             WINDOW,
             Arc::new(MockTools),
             recorder.clone(),
@@ -1506,6 +1557,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
     for startup in [false, true] {
         let recorder = Arc::new(Recorder::default());
         let (agent, session) = product_session_on(
+            ChunkWindow,
             WINDOW,
             Arc::new(MockTools),
             recorder.clone(),
@@ -1544,6 +1596,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             .unwrap(),
         );
         selected.metadata = Some(RequestMetadata {
+            handover: false,
             turn_input: None,
             web_search: None,
             session_id: Some("old-session".into()),
@@ -1676,6 +1729,7 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
         ..Default::default()
     });
     let (agent, session) = product_session_on(
+        ChunkWindow,
         40_960,
         Arc::new(Declares),
         recorder.clone(),
@@ -1785,6 +1839,7 @@ async fn an_output_limit_at_or_above_the_window_still_leaves_an_input_budget() {
     for output in [WINDOW, WINDOW + 7_232] {
         let recorder = Arc::new(Recorder::default());
         let (agent, session) = product_session_on(
+            ProductContextModel,
             WINDOW,
             Arc::new(MockTools),
             recorder.clone(),
@@ -1850,6 +1905,7 @@ async fn a_stored_allowance_from_before_the_rule_is_repaired_at_the_request() {
         ..Default::default()
     };
     let (agent, session) = product_session_on(
+        ProductContextModel,
         WINDOW,
         Arc::new(MockTools),
         recorder.clone(),
@@ -1991,6 +2047,7 @@ async fn a_startup_window_at_a_fifth_of_the_window_compacts_instead_of_drifting(
         inner: Recorder::default(),
     });
     let (agent, session) = product_session_on(
+        ProductContextModel,
         100_000,
         Arc::new(MockTools),
         recorder.clone(),
@@ -2066,6 +2123,7 @@ async fn a_startup_window_scales_the_retained_tail_and_the_next_attempt() {
         inner: Recorder::default(),
     });
     let (agent, session) = product_session_on(
+        ProductContextModel,
         100_000,
         Arc::new(MockTools),
         recorder.clone(),
@@ -2141,6 +2199,7 @@ async fn the_regrowth_share_debounces_compactions_at_a_narrow_window() {
         inner: Recorder::default(),
     });
     let (agent, session) = product_session_on(
+        ProductContextModel,
         100_000,
         Arc::new(MockTools),
         recorder.clone(),
@@ -2283,6 +2342,7 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
         inner: Recorder::default(),
     });
     let (agent, session) = product_session_on(
+        ProductContextModel,
         1_000_000,
         Arc::new(MockTools),
         recorder.clone(),
@@ -2541,7 +2601,8 @@ impl ModelDriver for BudgetAfter {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.inner.prefix.as_ref()));
         if summarizer {
             if self.calls.load(Ordering::SeqCst) <= self.shield_count {
@@ -2942,7 +3003,8 @@ impl ModelDriver for DenseImageProvider {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.prefix.as_ref()));
         let prompt_tokens = Self::count_wire_tokens(&request);
         if !summarizer {
@@ -2990,6 +3052,7 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
         wire_prompts: Default::default(),
     });
     let (agent, session) = product_session_on(
+        ProductContextModel,
         IMAGE_WINDOW,
         Arc::new(DiagramImageTool(gif.into())),
         driver.clone(),
@@ -3263,7 +3326,8 @@ impl ModelDriver for TransientImageLimitProvider {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let summarizer = matches!(request.system.as_deref(),
+        let summarizer = request.metadata.as_ref().is_some_and(|m| m.handover)
+            || matches!(request.system.as_deref(),
             Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.prefix.as_ref()));
         if !summarizer {
             let (prompt_tokens, wire_images) = Self::count_wire_tokens(&request);
@@ -3304,6 +3368,7 @@ async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
         reject_next_full_image: AtomicBool::new(false),
     });
     let (agent, session) = product_session_on(
+        ProductContextModel,
         RETRY_WINDOW,
         Arc::new(MockTools),
         driver.clone(),
@@ -3439,6 +3504,7 @@ mod summary_overflow;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_compaction_leaves_room_for_tools_at_the_minimum_window() {
     let (agent, session) = product_session_on(
+        ProductContextModel,
         32_000,
         Arc::new(MockTools),
         Arc::new(HonestRecorder {
@@ -3490,5 +3556,66 @@ async fn repeated_compaction_leaves_room_for_tools_at_the_minimum_window() {
         );
         assert!(honest_prompt_tokens(request) <= 16_000.);
     }
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_includes_the_intact_tail_and_never_becomes_a_turn() {
+    let recorder = Arc::new(Recorder::default());
+    let (agent, session) = product_session_on(
+        ProductContextModel,
+        8_000,
+        Arc::new(MockTools),
+        recorder.clone(),
+        OUTPUT,
+        Default::default(),
+        SessionConfig {
+            tools: Some(vec!["echo".into()]),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    for text in [cjk(1_500), "latest progress".into()] {
+        session.input(transcript_input(text), "main").await.unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let before = projected(&session, "main").await;
+    let (command, events) = compact_now(&session).await;
+    let requests = recorder.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.messages.len(), before.len() + 1);
+    assert!(
+        request
+            .messages
+            .iter()
+            .map(AsRef::as_ref)
+            .take(before.len())
+            .eq(&before)
+    );
+    assert!(
+        request
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    assert!(
+        matches!(request.messages.last().unwrap().as_ref(), Message {
+        role: Role::User, content: MessageContent::Text(text), ..
+    } if text.contains("## Next Step"))
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.sequence > command)
+            .all(|e| !matches!(
+                e.kind,
+                EventKind::ModelOutputEnd(_) | EventKind::ContextBudget(_)
+            ))
+    );
     agent.close().await.unwrap();
 }

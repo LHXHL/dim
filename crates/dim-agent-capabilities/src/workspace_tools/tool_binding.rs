@@ -24,7 +24,14 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+#[derive(Clone)]
+pub(crate) struct ToolProjection {
+    pub mode: ToolMode,
+    pub generation: CancellationToken,
+}
+
 struct Snapshot {
+    projection: Option<ToolProjection>,
     adoption: AdoptionId,
     definitions: HashMap<String, ToolDefinition>,
     visible: HashSet<String>,
@@ -355,6 +362,7 @@ impl ToolBinding {
         state.snapshots.insert(
             request_id.to_owned(),
             Snapshot {
+                projection: None,
                 adoption: pin.keep(),
                 definitions,
                 visible: visible.iter().map(|tool| tool.name.clone()).collect(),
@@ -478,6 +486,27 @@ impl ToolBinding {
         } else {
             Err(AdmitError::Unoffered(unknown_tool(name, allowed)))
         }
+    }
+
+    pub(crate) fn record_projection(
+        &self,
+        request_id: &str,
+        mode: ToolMode,
+        generation: CancellationToken,
+    ) {
+        if let Some(snapshot) = self.state.lock().unwrap().snapshots.get_mut(request_id) {
+            snapshot.projection = Some(ToolProjection { mode, generation });
+        }
+    }
+
+    pub(crate) fn projection(&self, request_id: &str) -> Option<ToolProjection> {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshots
+            .get(request_id)?
+            .projection
+            .clone()
     }
 
     pub fn constrain(&self, request_id: &str, tools: Option<&[ToolDefinition]>) {

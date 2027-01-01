@@ -102,6 +102,7 @@ pub(crate) struct ContextPolicy {
 }
 
 pub(crate) struct CompactionStep {
+    pub handover_request: Option<Arc<ModelRequest>>,
     pub turn_id: Option<String>,
     pub request_id: Option<String>,
     pub command: Option<u64>,
@@ -1054,6 +1055,7 @@ impl ContextPolicy {
                 });
             }
             let step = CompactionStep {
+                handover_request: Some(view.prepared.clone()),
                 turn_id: Some(source.turn_id.clone()),
                 request_id: Some(source.request_id.clone()),
                 command: None,
@@ -1225,6 +1227,10 @@ impl ContextPolicy {
             history,
             checkpoint,
             request: view.prepared.clone(),
+            handover: step.handover_request.as_ref().map(|request| {
+                let appended = view.request.messages.len() - view.prefix_len;
+                (request.clone(), request.messages.len() - appended)
+            }),
             model: model.clone(),
             retain_limit,
             cuts,
@@ -1238,20 +1244,23 @@ impl ContextPolicy {
             summary_prompt: Arc::clone(&summary_prompt),
             replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
         };
-        let first_input = input(
-            view.history.clone(),
-            view.checkpoint.clone().map(|mut checkpoint| {
-                if let Some((ids, _, offset)) = view.compaction().and_then(saved_pins)
-                    && checkpoint.replacement.len() == offset + ids.len() + 1
-                {
-                    checkpoint.replacement = checkpoint.replacement[..offset + ids.len()].into();
-                }
-                checkpoint
-            }),
-            limit_from.clone(),
-            cuts.clone(),
-            None,
-        );
+        let first_input = |prior| {
+            input(
+                view.history.clone(),
+                view.checkpoint.clone().map(|mut checkpoint| {
+                    if let Some((ids, _, offset)) = view.compaction().and_then(saved_pins)
+                        && checkpoint.replacement.len() == offset + ids.len() + 1
+                    {
+                        checkpoint.replacement =
+                            checkpoint.replacement[..offset + ids.len()].into();
+                    }
+                    checkpoint
+                }),
+                limit_from.clone(),
+                cuts.clone(),
+                prior,
+            )
+        };
         let record = |retain_from: Option<String>,
                       retain_limit: Option<String>,
                       output: Option<f64>,
@@ -1327,8 +1336,9 @@ impl ContextPolicy {
                 digest_entries: composed.digest,
             }
         };
+        let initial = first_input(None);
         if step.trigger == CompactionTrigger::Threshold
-            && first_input.cut().is_some_and(|cut| {
+            && initial.cut().is_some_and(|cut| {
                 rule.planned(cut.entry, replacement_size) >= model.count_tokens(&view.prepared)
             })
         {
@@ -1374,19 +1384,43 @@ impl ContextPolicy {
                 Some(ContextCompactionResult::Completed { diagnostics, .. })
                     if diagnostics.strategy.details.contains_key("tokenEstimateUnavailable")
             );
-        let first = self
-            .pass(
-                &Pass {
-                    rule: &rule,
-                    history: &view.history,
-                    offset: 0,
-                    cuts: &cuts,
-                },
-                first_input,
-                &cancel,
-                cancelled,
-            )
-            .await;
+        let pass = Pass {
+            rule: &rule,
+            history: &view.history,
+            offset: 0,
+            cuts: &cuts,
+        };
+        let mut first = self.pass(&pass, initial, &cancel, cancelled).await;
+        if let StepOutcome::Failed {
+            estimated_output_tokens: Some(tokens),
+            diagnostics: Some(rejected),
+            ..
+        } = &mut first
+            && *tokens >= model.count_tokens(&view.prepared)
+            && super::summary_strategy::discard_handover(rejected)
+        {
+            let mut retry = self
+                .pass(
+                    &pass,
+                    first_input(Some(rejected.clone())),
+                    &cancel,
+                    cancelled,
+                )
+                .await;
+            match &mut retry {
+                StepOutcome::Completed { diagnostics, .. }
+                | StepOutcome::Skipped { diagnostics, .. }
+                | StepOutcome::Failed {
+                    diagnostics: Some(diagnostics),
+                    ..
+                } => {
+                    *diagnostics = rejected.sum(diagnostics);
+                }
+                StepOutcome::Failed { diagnostics, .. } => *diagnostics = Some(rejected.clone()),
+                StepOutcome::Cancelled { .. } => {}
+            }
+            first = retry;
+        }
         let (result, limit) = match first {
             StepOutcome::Completed {
                 composed,

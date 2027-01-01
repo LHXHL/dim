@@ -44,11 +44,12 @@ fn serialized(request: &ModelRequest) -> f64 {
 }
 
 fn summarizer(request: &ModelRequest) -> bool {
-    matches!(request.system.as_deref(),
+    request.metadata.as_ref().is_some_and(|m| m.handover)
+        || matches!(request.system.as_deref(),
         Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"))
 }
 
-fn context_too_long() -> HostError {
+pub(super) fn context_too_long() -> HostError {
     HostError::Failed {
         message: "The conversation is longer than the model accepts: This model's maximum context length is 1000000 tokens.. Compact the conversation or start a new session.".into(),
         budget: None,
@@ -125,7 +126,7 @@ impl ModelDriver for Rejecting {
         self.calls.lock().unwrap().push(Call { summarizer, tokens });
         let cap = self.cap;
         Box::pin(async move {
-            if !summarizer && tokens > cap {
+            if tokens > cap {
                 return Err(context_too_long());
             }
             Ok(stream(
@@ -648,8 +649,9 @@ async fn a_provider_rejection_compacts_once_and_the_turn_continues() {
     assert!(calls[3].tokens > 26_000., "{calls:?}");
     assert!(calls[4].tokens <= 26_000., "{calls:?}");
     let summaries = driver.summaries();
-    assert_eq!(summaries.len(), 1, "{summaries:?}");
-    assert!(summaries[0].tokens <= 26_000., "{summaries:?}");
+    assert_eq!(summaries.len(), 2, "{summaries:?}");
+    assert!(summaries[0].tokens > 26_000., "{summaries:?}");
+    assert!(summaries[1].tokens <= 26_000., "{summaries:?}");
 
     let short = fed.feed("still here".into()).await.clone();
     assert_eq!(short.ended, Some("completed"), "{short:?}");
@@ -706,7 +708,8 @@ async fn a_second_rejection_after_recovery_fails_with_its_contributors() {
         "the warm turn, the rejected request, and its retry: {:?}",
         driver.conversation()
     );
-    assert_eq!(driver.summaries().len(), 1);
+    assert!(matches!(driver.summaries().as_slice(), [handover, chunk]
+        if handover.tokens > 25_500. && chunk.tokens <= 25_500.));
     printed(&fed.turns);
     agent.close().await.unwrap();
 }
@@ -936,10 +939,11 @@ async fn summary_overflow_on_an_oversized_message_recovers_once() {
     assert_eq!(turn.budgets, [Some(true)]);
     {
         let calls = driver.calls.lock().unwrap();
-        let [original, first, pieces @ .., retry] = &calls[before..] else {
+        let [original, handover, first, pieces @ .., retry] = &calls[before..] else {
             panic!("missing recovery calls: {:?}", &calls[before..])
         };
         assert!(!original.summarizer && 2. * original.tokens > driver.window);
+        assert!(handover.summarizer && handover.tokens > original.tokens);
         assert!(first.summarizer && 2. * first.tokens > driver.window);
         assert!(
             pieces.len() >= 2
@@ -1409,7 +1413,8 @@ async fn recovery_leaves_room_for_a_retry_when_the_provider_window_is_smaller() 
     let turn = fed.feed(format!("head{}tail", step(5_000))).await;
     assert_eq!(turn.ended, Some("completed"), "{turn:?}");
     assert_eq!(turn.completed_compactions, 1);
-    assert_eq!(driver.summaries().len(), 1);
+    assert!(matches!(driver.summaries().as_slice(), [handover, chunk]
+        if handover.tokens > 26_500. && chunk.tokens <= 26_500.));
     assert!(
         matches!(driver.counts().as_slice(), [first, retry] if *first > 26_500. && *retry <= 26_500.)
     );
@@ -1647,9 +1652,18 @@ async fn forced_fallback_never_calls_a_provider_when_standing_rules_alone_exceed
     }
 }
 
+#[derive(Clone, Copy)]
+enum SummaryAttempt {
+    Reply,
+    Reject(ModelFailureKind),
+    Disconnect,
+}
+
 #[derive(Default)]
 struct ShrinkRequest {
     summary: String,
+    attempts: Vec<SummaryAttempt>,
+    summaries: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
     sent: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
 }
 
@@ -1662,7 +1676,36 @@ impl ModelDriver for ShrinkRequest {
     ) -> HostFuture<'_, ModelStream> {
         Box::pin(async move {
             if summarizer(&request) {
-                return Ok(stream(&self.summary, usage(1.)));
+                let mut summaries = self.summaries.lock().unwrap();
+                summaries.push(request);
+                let call = summaries.len();
+                let attempt = self.attempts.get(call - 1).or_else(|| self.attempts.last());
+                let kind = match attempt {
+                    None | Some(SummaryAttempt::Reply) => {
+                        return Ok(stream(&self.summary, usage(1.)));
+                    }
+                    Some(SummaryAttempt::Reject(kind)) => *kind,
+                    Some(SummaryAttempt::Disconnect) => ModelFailureKind::Network,
+                };
+                let error = HostError::Failed {
+                    kind: HostErrorKind::Other,
+                    message: format!("summary unavailable: {kind:?} on call {call}"),
+                    budget: None,
+                    presentation: None,
+                    model: Some(Box::new(ModelFailureFacts {
+                        kind,
+                        retry_after: Some(Duration::ZERO),
+                        ..ModelFailureFacts::unknown(None)
+                    })),
+                };
+                if matches!(attempt, Some(SummaryAttempt::Disconnect)) {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(ModelChunk::Text("partial".into())),
+                        Ok(ModelChunk::Usage(usage(1.))),
+                        Err(error),
+                    ])) as ModelStream);
+                }
+                return Err(error);
             }
             let mut sent = self.sent.lock().unwrap();
             sent.push(request);
@@ -2248,6 +2291,344 @@ async fn a_credential_failure_during_forced_repair_stops_before_replacing_histor
     assert_eq!(
         manual_compaction::projected(&fed.session, "main").await,
         [Message::text(Role::User, original)]
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn forced_handover_checks_the_appended_request_before_publishing_and_reopening() {
+    for imported in [false, true] {
+        let driver = Arc::new(ShrinkRequest {
+            summary: super::product_summary::COMPLETE.replace("摘要", &"S".repeat(20_000)),
+            ..Default::default()
+        });
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Product,
+            appended_messages::append_to_request(80_000),
+            32_000,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        if imported {
+            seed_checkpoint(
+                &session,
+                "import",
+                vec![Message::text(Role::User, "imported history")],
+            );
+        }
+        let mut expected = manual_compaction::projected(&session, "main").await;
+        let original = step(9_000);
+        expected.push(Message::text(Role::User, &original));
+        let mut fed = Fed::new(session);
+        fed.seen = chain_events(&fed.session, "main", ..).await.unwrap().len();
+        let turn = fed.feed(original).await.clone();
+        assert_eq!(turn.compactions, 1, "{turn:?}");
+        let session = fed.session;
+        let summaries = driver.summaries.lock().unwrap().clone();
+        assert_eq!(summaries.len(), 1, "{turn:?}");
+        assert!(summaries[0].metadata.as_ref().unwrap().handover);
+        assert!(
+            !serde_json::to_string(&summaries[0])
+                .unwrap()
+                .contains("zzzz")
+        );
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let outcome = events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(data) => Some(&data.outcome),
+                _ => None,
+            })
+            .unwrap();
+        let projected = manual_compaction::projected(&session, "main").await;
+        let diagnostics = match outcome {
+            ContextCompactionResult::Failed {
+                diagnostics: Some(d),
+                ..
+            } if imported => {
+                assert_eq!(turn.ended, Some("failed"));
+                assert_eq!(projected, expected);
+                assert_eq!(d.entries_replaced, 0);
+                assert!(d.estimated_output_tokens.unwrap() > 24_000.);
+                assert!(driver.sent.lock().unwrap().is_empty());
+                d
+            }
+            ContextCompactionResult::Completed {
+                strategy,
+                diagnostics: d,
+                ..
+            } if !imported => {
+                assert_eq!(turn.ended, Some("completed"));
+                assert_eq!(strategy, "fallback");
+                assert!(d.estimated_output_tokens.unwrap() <= 24_000.);
+                let sent = driver.sent.lock().unwrap();
+                assert_eq!(sent.len(), 1);
+                assert!(serde_json::to_string(&sent[0]).unwrap().contains("zzzz"));
+                d
+            }
+            _ => panic!("{turn:?} {outcome:?}"),
+        };
+        assert!(diagnostics.estimated_output_tokens.unwrap() < diagnostics.estimated_input_tokens);
+        assert_eq!(diagnostics.model_call_count, 1);
+        assert_eq!(diagnostics.model_usage, Some(usage(1.)));
+        assert!(!serde_json::to_string(&projected).unwrap().contains("SSSS"));
+        let id = session.id().to_owned();
+        session.close().await.unwrap();
+        let restored = agent.restore_session(id, Default::default()).await.unwrap();
+        assert_eq!(
+            manual_compaction::projected(&restored, "main").await,
+            projected
+        );
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forced_handover_and_section_repair_stop_on_terminal_failures() {
+    use ModelFailureKind::{AuthRejected, Network, QuotaExhausted, ServerError};
+    for (from, kind, attempts) in [
+        (0, Network, 8),
+        (0, AuthRejected, 1),
+        (0, QuotaExhausted, 1),
+        (1, ServerError, 2),
+    ] {
+        let driver = Arc::new(ShrinkRequest {
+            summary: "## Current Task\nship\n## Next Step\ntest".into(),
+            attempts: if from == 0 {
+                vec![SummaryAttempt::Reject(kind)]
+            } else {
+                vec![SummaryAttempt::Reply, SummaryAttempt::Reject(kind)]
+            },
+            ..Default::default()
+        });
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Product,
+            Arc::new(IdentityContext),
+            32_000,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        assert_eq!(fed.feed(step(13_000)).await.ended, Some("completed"));
+        let mut expected = manual_compaction::projected(&fed.session, "main").await;
+        expected.push(Message::text(Role::User, "continue"));
+        let turn = fed.feed("continue".into()).await;
+        assert_eq!(turn.result, Some("failed"), "{kind:?} {turn:?}");
+        assert_eq!(turn.ended, Some("failed"));
+        assert!(
+            turn.error
+                .as_deref()
+                .unwrap()
+                .contains("summary unavailable")
+        );
+        assert_eq!(driver.sent.lock().unwrap().len(), 2);
+        let summaries = driver.summaries.lock().unwrap().clone();
+        assert_eq!(summaries.len(), attempts, "{kind:?}");
+        if from == 1 {
+            assert!(
+                matches!(summaries[1].system.as_deref(), Some(SystemPrompt::Text(text)) if text.contains("Add only these missing sections"))
+            );
+        }
+        assert!(
+            summaries[..attempts - from].iter().all(|request| request
+                .metadata
+                .as_ref()
+                .unwrap()
+                .handover)
+        );
+        assert_eq!(
+            manual_compaction::projected(&fed.session, "main").await,
+            expected
+        );
+        let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome: ContextCompactionResult::Failed { diagnostics: Some(d), .. }, ..
+            }) if d.model_call_count == attempts as u64
+                && d.model_usage == (from == 1).then(|| usage(1.))
+        )));
+        agent.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forced_handover_and_chunks_share_usage_with_the_final_fallback() {
+    let driver = Arc::new(ShrinkRequest::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(13_000)).await.ended, Some("completed"));
+    let turn = fed.feed("continue".into()).await;
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    let summaries = driver.summaries.lock().unwrap().clone();
+    let [handover, retry, chunk] = &summaries[..] else {
+        panic!("{} summary calls", summaries.len())
+    };
+    assert!(handover.metadata.as_ref().unwrap().handover);
+    assert!(retry.metadata.as_ref().unwrap().handover);
+    assert!(
+        serde_json::to_string(retry)
+            .unwrap()
+            .contains("summary text only")
+    );
+    assert!(
+        serde_json::to_string(chunk)
+            .unwrap()
+            .contains("<transcript>")
+    );
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::ContextCompaction(ContextCompactionData {
+            outcome: ContextCompactionResult::Completed { strategy, diagnostics: d, .. }, ..
+        }) if strategy == "fallback" && d.model_call_count == 3
+            && d.model_usage == Some(Usage {completion_tokens: 3., total_tokens: 6., ..usage(3.)})
+    )));
+    assert_eq!(driver.sent.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_budget_keeps_the_last_network_failure_after_an_empty_handover() {
+    use SummaryAttempt::*;
+    exhausted_summary(vec![Reply, Reject(ModelFailureKind::Network)], 1).await;
+}
+
+#[tokio::test]
+async fn shared_budget_keeps_the_last_rate_limit_after_an_empty_handover() {
+    use SummaryAttempt::*;
+    exhausted_summary(vec![Reply, Reply, Reject(ModelFailureKind::RateLimited)], 2).await;
+}
+
+#[tokio::test]
+async fn shared_budget_keeps_the_last_server_error_after_an_empty_handover() {
+    use SummaryAttempt::*;
+    exhausted_summary(vec![Reply, Reject(ModelFailureKind::ServerError)], 1).await;
+}
+
+#[tokio::test]
+async fn shared_budget_keeps_the_last_stream_failure_and_partial_usage() {
+    use SummaryAttempt::*;
+    exhausted_summary(vec![Reply, Disconnect], 9).await;
+}
+
+#[tokio::test]
+async fn shared_budget_keeps_the_last_network_failure_on_the_second_chunk() {
+    use SummaryAttempt::*;
+    let failed = Reject(ModelFailureKind::Network);
+    exhausted_summary(vec![failed, failed, Reply, failed], 1).await;
+}
+
+async fn exhausted_summary(attempts: Vec<SummaryAttempt>, reports: u32) {
+    let direct = matches!(attempts[0], SummaryAttempt::Reject(_));
+    let kind = match attempts.last().unwrap() {
+        SummaryAttempt::Reject(kind) => *kind,
+        SummaryAttempt::Disconnect => ModelFailureKind::Network,
+        SummaryAttempt::Reply => unreachable!(),
+    };
+    let driver = Arc::new(ShrinkRequest {
+        summary: if direct {
+            super::product_summary::COMPLETE.into()
+        } else {
+            String::new()
+        },
+        attempts,
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(IdentityContext),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(13_000)).await.ended, Some("completed"));
+    let input = if direct {
+        step(16_000)
+    } else {
+        "continue".into()
+    };
+    let mut expected = manual_compaction::projected(&fed.session, "main").await;
+    expected.push(Message::text(Role::User, &input));
+    let turn = fed.feed(input).await;
+    let calls = if direct { 10 } else { 9 };
+    let summaries = driver.summaries.lock().unwrap().clone();
+    assert_eq!(summaries.len(), calls, "{turn:?}");
+    if direct {
+        assert!(
+            summaries[..3]
+                .iter()
+                .all(|r| r.messages == summaries[0].messages)
+        );
+        assert!(
+            serde_json::to_string(&summaries[3])
+                .unwrap()
+                .contains("<earlier-summary>")
+        );
+    } else {
+        assert!(
+            summaries[..2]
+                .iter()
+                .all(|r| r.metadata.as_ref().unwrap().handover)
+        );
+        assert!(
+            serde_json::to_string(&summaries[2])
+                .unwrap()
+                .contains("<transcript>")
+        );
+    }
+    assert_eq!(turn.ended, Some("failed"), "{turn:?}");
+    assert_eq!(turn.compactions, 1);
+    assert_eq!(turn.completed_compactions, 0);
+    assert_eq!(turn.budgets, [Some(true), Some(false)]);
+    assert_eq!(driver.sent.lock().unwrap().len(), 2);
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let (error, diagnostics) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome:
+                    ContextCompactionResult::Failed {
+                        error,
+                        diagnostics: Some(d),
+                    },
+                ..
+            }) => Some((error, d)),
+            _ => None,
+        })
+        .expect("failed recovery");
+    assert_eq!(
+        error,
+        &format!("summary unavailable: {kind:?} on call {calls}")
+    );
+    assert_eq!(diagnostics.model_call_count, calls as u64);
+    let reports = f64::from(reports);
+    assert_eq!(
+        diagnostics.model_usage,
+        Some(Usage {
+            completion_tokens: reports,
+            total_tokens: 2. * reports,
+            ..usage(reports)
+        })
+    );
+    assert_eq!(
+        manual_compaction::projected(&fed.session, "main").await,
+        expected
     );
     agent.close().await.unwrap();
 }
