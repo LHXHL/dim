@@ -14,8 +14,8 @@ use crate::{
     context::policy::{CompactionStep, ContextPolicy, configured_request},
     history::{HistoryRenderer, StreamedFold},
     host::{
-        CancelledFn, CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost,
-        ToolExecutionContext, observe_cell,
+        CancelledFn, CompactionStrategyHost, ContextModel, ContextModelHost, HostError,
+        PrepareModelHost, ToolExecutionContext, observe_cell,
     },
     workspace_tools::tool_binding::ToolBinding,
 };
@@ -148,8 +148,13 @@ impl Applied {
         }
     }
 }
+struct WindowRecovery {
+    prepared: Option<(u64, Arc<dyn ContextModel>)>,
+    budget: ProviderOutputBudgetFacts,
+    request_id: String,
+}
 struct Command {
-    provider_budget: Option<ProviderOutputBudgetFacts>,
+    recovery: Option<WindowRecovery>,
     sequence: u64,
     consumed: bool,
     running: Option<CancellationToken>,
@@ -728,14 +733,14 @@ impl NativeAgentLoop {
     fn driven(&self) -> bool {
         self.first_driving_input().is_some()
     }
-    fn compact_inner(&self, provider_budget: Option<ProviderOutputBudgetFacts>) -> Result<u64> {
+    fn compact_inner(&self, recovery: Option<WindowRecovery>) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
         if self.ending.load(Ordering::Acquire) {
             return Err(AgentError::BranchEnded(self.branch.clone()));
         }
         if let Some(command) = &mut compaction.command {
-            if command.running.is_none() && provider_budget.is_some() {
-                command.provider_budget = provider_budget;
+            if command.running.is_none() && recovery.is_some() {
+                command.recovery = recovery;
             }
             return Ok(command.sequence);
         }
@@ -744,7 +749,7 @@ impl NativeAgentLoop {
             .append(EventKind::ContextCompact(ContextCompactData {}).into())?
             .sequence;
         compaction.command = Some(Command {
-            provider_budget,
+            recovery,
             sequence,
             consumed: false,
             running: None,
@@ -998,22 +1003,19 @@ impl NativeAgentLoop {
         let cancel = self.lifecycle.child_token();
         let command = compaction.command.as_mut().expect("a waiting step");
         command.running = Some(cancel.clone());
-        let provider_budget = command.provider_budget.take();
+        let recovery = command.recovery.take();
         let command = command.sequence;
         compaction.stop_reason = None;
         let owner = self.clone();
         self.tasks.spawn(async move {
-            let result = AssertUnwindSafe(owner.run_step(
-                turn_id,
-                command,
-                through,
-                provider_budget,
-                cancel,
-            ))
-            .catch_unwind()
-            .await
-            .map_err(|panic| AgentError::fault("Loop", dim_agent_runtime::panic_message(panic)))
-            .and_then(|result| result);
+            let result =
+                AssertUnwindSafe(owner.run_step(turn_id, command, through, recovery, cancel))
+                    .catch_unwind()
+                    .await
+                    .map_err(|panic| {
+                        AgentError::fault("Loop", dim_agent_runtime::panic_message(panic))
+                    })
+                    .and_then(|result| result);
             if let Err(error) = result {
                 owner.dispatcher.fail(error.into());
             }
@@ -1024,7 +1026,7 @@ impl NativeAgentLoop {
         turn_id: Option<String>,
         command: u64,
         through: u64,
-        provider_budget: Option<ProviderOutputBudgetFacts>,
+        recovery: Option<WindowRecovery>,
         cancel: CancellationToken,
     ) -> Result<()> {
         let unstarted = |outcome| {
@@ -1075,15 +1077,59 @@ impl NativeAgentLoop {
             Ok(rendered) => rendered,
             Err(error) => return launch_error(error),
         };
-        let tool_mode = self.binding.effective_mode();
         let context = crate::context::policy::PolicyContext::from_context(context);
-        let Some(request) = configured_request(&context, &history, tool_mode) else {
-            return failed("Context is not configured; adopt a model first".into());
+        let (request, handover_request, recovery) = if let Some(recovery) = recovery {
+            let Some((sequence, model)) = recovery.prepared else {
+                return failed("The interrupted request's context model is unavailable.".into());
+            };
+            let from = TimelinePosition {
+                branch_id: self.branch.clone(),
+                sequence,
+            };
+            let query = dim_agent_runtime::TypedQuery::events(
+                Some(QueryFilter::And {
+                    conditions: [
+                        ("kind", "model/call"),
+                        ("data.request_id", &recovery.request_id),
+                    ]
+                    .map(|(path, value)| QueryFilter::In {
+                        value: QueryOperand::Field { path: path.into() },
+                        values: vec![value.into()],
+                    })
+                    .to_vec(),
+                }),
+                QueryPage {
+                    limit: std::num::NonZeroU64::MIN,
+                    after: None,
+                },
+            )
+            .into_timeline_query(TimelineQueryScope::Branch, Some(from), Some(through));
+            let result = match self.timeline.query(query).await {
+                Ok(reply) => reply.result,
+                Err(error) => return launch_error(error),
+            };
+            let QueryOutput::Events { events } = result else {
+                unreachable!("requested the interrupted model call")
+            };
+            let Some(EventKind::ModelCall(call)) = events.first().map(|row| &row.event.kind) else {
+                return failed("The interrupted model request is unavailable.".into());
+            };
+            (
+                call.request.clone(),
+                Some(call.request.clone()),
+                Some((model, recovery.budget)),
+            )
+        } else {
+            let tool_mode = self.binding.effective_mode();
+            let Some(request) = configured_request(&context, &history, tool_mode) else {
+                return failed("Context is not configured; adopt a model first".into());
+            };
+            let handover = context.configuration().and_then(|configuration| {
+                self.preparation
+                    .manual_handover_request(configuration, tool_mode, &request)
+            });
+            (request, handover, None)
         };
-        let handover_request = context.configuration().and_then(|configuration| {
-            self.preparation
-                .manual_handover_request(configuration, tool_mode, &request)
-        });
         let view = match policy
             .view(request, context, history, through, Vec::new())
             .await
@@ -1091,11 +1137,17 @@ impl NativeAgentLoop {
             Ok(view) => view,
             Err(error) => return launch_error(AgentError::fault("Loop", error.to_string())),
         };
-        let model = match policy
-            .resolver
-            .resolve(view.prepared.clone(), cancel.clone())
-            .await
-        {
+        let (model, provider_budget) = match recovery {
+            Some((model, budget)) => (Ok(model), Some(budget)),
+            None => (
+                policy
+                    .resolver
+                    .resolve(view.prepared.clone(), cancel.clone())
+                    .await,
+                None,
+            ),
+        };
+        let model = match model {
             Ok(_) | Err(_) if cancel.is_cancelled() => {
                 return unstarted(ContextCompactionResult::Cancelled {
                     reason: cancelled(),
@@ -2354,7 +2406,7 @@ impl NativeAgentLoop {
                     }
                     None => {
                         compaction.command = Some(Command {
-                            provider_budget: None,
+                            recovery: None,
                             sequence: event.sequence,
                             consumed: true,
                             running: None,
@@ -2541,6 +2593,7 @@ impl NativeAgentLoop {
                             waited_ms: failure.waited_ms,
                         });
                         if let Some(budget) = data.outcome.window_recovery() {
+                            let prepared = self.preparation.take_window_model(&request.id);
                             self.binding.release(&request.id);
                             if turn.interrupted.is_none() {
                                 let mut outcome = data.outcome.clone();
@@ -2548,8 +2601,13 @@ impl NativeAgentLoop {
                                     *budget = None;
                                 }
                                 turn.window_failure = Some(outcome);
+                                let recovery = WindowRecovery {
+                                    prepared,
+                                    budget: budget.clone(),
+                                    request_id: request.id.clone(),
+                                };
                                 turn.request = None;
-                                if self.compact_inner(Some(budget.clone())).is_err() {
+                                if self.compact_inner(Some(recovery)).is_err() {
                                     return self.start_request(turn, None, None);
                                 }
                                 let mut slot = self.compaction.lock().unwrap();

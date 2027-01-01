@@ -996,6 +996,14 @@ impl ContextPreparationOwner {
         self.state.lock().unwrap().steer.start_sequence(request_id)
     }
 
+    pub(crate) fn take_window_model(
+        &self,
+        request_id: &str,
+    ) -> Option<(u64, Arc<dyn ContextModel>)> {
+        let prepared = self.references.lock().unwrap().remove(request_id)?;
+        Some((self.request_start_sequence(request_id)?, prepared.model))
+    }
+
     pub(crate) fn recovery_budget(&self, request_id: &str) -> Option<ProviderOutputBudgetFacts> {
         let references = self.references.lock().unwrap();
         let prepared = references.get(request_id)?;
@@ -1358,7 +1366,9 @@ impl DynPlugin for ContextPreparationPlugin {
                                     let mut state = owner.state.lock().unwrap();
                                     if data.outcome.window_recovery().is_some() {
                                         state.recovery = TurnRecovery::Restarting;
-                                    } else if state.recovery == TurnRecovery::Restarting
+                                        return Ok(());
+                                    }
+                                    if state.recovery == TurnRecovery::Restarting
                                         && matches!(
                                             data.outcome,
                                             ModelOutputOutcome::Completed { .. }
@@ -1419,6 +1429,9 @@ impl DynPlugin for ContextPreparationPlugin {
                             if matches!(event.kind, EventKind::TurnStart(_) | EventKind::TurnEnd(_))
                             {
                                 let mut state = owner.state.lock().unwrap();
+                                if state.recovery == TurnRecovery::Restarting {
+                                    owner.references.lock().unwrap().clear();
+                                }
                                 state.interrupted = None;
                                 state.recovery = TurnRecovery::Available;
                                 return Ok(());

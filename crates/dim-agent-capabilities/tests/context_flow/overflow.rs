@@ -360,7 +360,7 @@ enum Strategy {
     Product,
     Connection(Arc<dyn ResolveModelConnection>),
     Custom(Arc<dyn CompactionStrategy>),
-    Counting(Arc<CountResolutions>),
+    Resolver(Arc<dyn ResolveContextModel>),
 }
 
 async fn session_with(
@@ -372,7 +372,7 @@ async fn session_with(
     tools: SessionTools,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let resolver: Arc<dyn ResolveContextModel> = match &strategy {
-        Strategy::Counting(counter) => counter.clone(),
+        Strategy::Resolver(resolver) => resolver.clone(),
         _ => Arc::new(ProductContextModel),
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -389,7 +389,7 @@ async fn session_with(
         _ => Arc::new(Local),
     };
     match strategy {
-        Strategy::Product | Strategy::Connection(_) | Strategy::Counting(_) => {
+        Strategy::Product | Strategy::Connection(_) | Strategy::Resolver(_) => {
             builder.require_feature(Feature::new("ProductSummaryStrategy").session(
                 "ProductSummaryStrategy",
                 move |names| {
@@ -1131,7 +1131,7 @@ async fn a_final_rejection_needs_no_new_context_resolution() {
     let driver = Arc::new(CountResolutions::default());
     let (agent, session) = session_with(
         driver.clone(),
-        Strategy::Counting(driver.clone()),
+        Strategy::Resolver(driver.clone()),
         Arc::new(BigSystem(160_000)),
         60_000,
         8_000,
@@ -1666,6 +1666,7 @@ enum SummaryAttempt {
 
 #[derive(Default)]
 struct ShrinkRequest {
+    warm_usage: Option<f64>,
     before_window: Option<tokio::sync::Barrier>,
     full_window: bool,
     summary: String,
@@ -1723,7 +1724,10 @@ impl ModelDriver for ShrinkRequest {
             let mut sent = self.sent.lock().unwrap();
             sent.push(request);
             if sent.len() == 1 {
-                return Ok(stream("previous reply", usage(1.)));
+                return Ok(stream(
+                    "previous reply",
+                    usage(self.warm_usage.unwrap_or(1.)),
+                ));
             }
             if sent.len() == 2 && self.full_window {
                 return Ok(Box::pin(futures_util::stream::iter([
@@ -2156,7 +2160,7 @@ impl PrepareContext for LargeSystemOnSecondTurn {
     }
 }
 
-struct KeepLatest;
+struct KeepLatest(String);
 
 impl CompactionStrategy for KeepLatest {
     fn name(&self) -> &str {
@@ -2172,6 +2176,10 @@ impl CompactionStrategy for KeepLatest {
         input: CompactionInput,
         cancel: CancellationToken,
     ) -> HostFuture<'_, StrategyOutcome> {
+        if let Some(budget) = &input.provider_budget {
+            assert_eq!(input.model.context_window(), budget.context_window);
+            assert_eq!(input.model.output_tokens(), budget.requested_max_tokens);
+        }
         let Some(cut) = input
             .cuts
             .iter()
@@ -2184,7 +2192,7 @@ impl CompactionStrategy for KeepLatest {
         Box::pin(async move {
             Ok(StrategyOutcome::Completed {
                 retain_from,
-                replacement: vec![dim_agent_capabilities::history::summary_message("short")],
+                replacement: vec![dim_agent_capabilities::history::summary_message(&self.0)],
                 diagnostics: StrategyDiagnostics {
                     model_usage: Some(usage(23.)),
                     ..test_diagnostics()
@@ -2200,7 +2208,7 @@ async fn an_unfit_final_replacement_preserves_history_on_replay_and_reopen() {
         let driver = Arc::new(ShrinkRequest::default());
         let (agent, session) = session_with(
             driver.clone(),
-            Strategy::Custom(Arc::new(KeepLatest)),
+            Strategy::Custom(Arc::new(KeepLatest("short".into()))),
             Arc::new(LargeSystemOnSecondTurn(AtomicUsize::new(0))),
             32_000,
             8_000,
@@ -3659,9 +3667,123 @@ async fn assert_window_stop_and_next_input(
     assert_eq!(driver.sent.lock().unwrap().len(), 2);
 }
 
-struct LargerWindowForGeneration;
+struct LiveWindow(AtomicUsize);
 
-impl PrepareContext for LargerWindowForGeneration {
+impl ResolveContextModel for LiveWindow {
+    fn resolve(
+        &self,
+        request: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        let window = self.0.load(Ordering::SeqCst) as u64;
+        Box::pin(async move {
+            Ok(dim_agent_capabilities::context::model::window_facts(
+                window, 8_000., &request,
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_full_window_uses_the_original_model_when_capacity_grows() {
+    check_live_window(32_000, 64_000).await;
+}
+
+#[tokio::test]
+async fn a_full_window_uses_the_original_model_when_capacity_shrinks() {
+    check_live_window(64_000, 32_000).await;
+    check_live_window(64_000, 40_000).await;
+}
+
+async fn check_live_window(original: usize, updated: usize) {
+    for manual in [true, false] {
+        let window = Arc::new(LiveWindow(AtomicUsize::new(original)));
+        let driver = Arc::new(ShrinkRequest {
+            before_window: Some(tokio::sync::Barrier::new(2)),
+            warm_usage: Some(7_000.),
+            full_window: true,
+            summary: super::product_summary::COMPLETE.replace("摘要", &"S".repeat(25_600)),
+            ..Default::default()
+        });
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Resolver(window.clone()),
+            Arc::new(BigSystem(64_000)),
+            original as u64,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        let mut fed = Fed::new(session);
+        assert_eq!(fed.feed("a".repeat(6_000)).await.ended, Some("completed"));
+        fed.session
+            .submit("b".repeat(44_000), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let gate = driver.before_window.as_ref().unwrap();
+        tokio::time::timeout(FLOW_GUARD, gate.wait()).await.unwrap();
+        if manual {
+            let command = fed
+                .session
+                .line("main")
+                .unwrap()
+                .service::<AgentLoop>()
+                .unwrap()
+                .compact()
+                .unwrap();
+            manual_compaction::consumed(&fed.session, command).await;
+        }
+        window.0.store(updated, Ordering::SeqCst);
+        gate.wait().await;
+        fed.session.idle("main").await.unwrap();
+        let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        let events = &events[fed.seen..];
+        let turn = Turn::from(events);
+        assert_eq!(turn.compactions, 1, "{turn:?}");
+        assert_eq!(
+            turn.start,
+            Some(CompactionTrigger::ProviderOutputBudgetExhausted)
+        );
+        let budgets: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ContextBudget(data) => Some(data.context_window - data.output_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(budgets, [original as f64 - 8_000., updated as f64 - 8_000.]);
+        let diagnostics = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Completed { diagnostics, .. },
+                    ..
+                }) => Some(diagnostics),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{turn:?}"));
+        let tokens = diagnostics.estimated_output_tokens.unwrap();
+        assert!(
+            tokens < diagnostics.estimated_input_tokens && tokens <= budgets[0],
+            "manual={manual} budgets={budgets:?} tokens={tokens}"
+        );
+        if original == 64_000 {
+            assert!(tokens > 24_000., "manual={manual} tokens={tokens}");
+        }
+        if tokens > budgets[1] {
+            assert_window_stop(events);
+            assert_eq!(driver.sent.lock().unwrap().len(), 2);
+        } else {
+            assert_eq!(turn.ended, Some("completed"));
+            assert_eq!(driver.sent.lock().unwrap().len(), 3);
+        }
+        agent.close().await.unwrap();
+    }
+}
+
+struct GenerationWindow(u64);
+
+impl PrepareContext for GenerationWindow {
     fn prepare(
         &self,
         mut request: Arc<ModelRequest>,
@@ -3673,25 +3795,39 @@ impl PrepareContext for LargerWindowForGeneration {
             .as_mut()
             .unwrap()
             .capabilities
-            .context_window = 64_000;
+            .context_window = self.0;
         IdentityContext.prepare(request, source, cancel)
     }
 }
 
 #[tokio::test]
 async fn a_full_window_ends_only_the_turn_when_the_replacement_does_not_fit() {
-    check_window_failure(false).await;
+    check_window_failure(WindowFailure::SmallerWindow).await;
+}
+
+#[tokio::test]
+async fn a_full_window_keeps_the_interrupted_budget_when_configuration_changes() {
+    check_window_failure(WindowFailure::ChangedConfiguration).await;
 }
 
 #[tokio::test]
 async fn a_full_window_ends_only_the_turn_when_section_repair_loses_credentials() {
-    check_window_failure(true).await;
+    check_window_failure(WindowFailure::SectionRepair).await;
 }
 
-async fn check_window_failure(repair: bool) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowFailure {
+    SmallerWindow,
+    ChangedConfiguration,
+    SectionRepair,
+}
+
+async fn check_window_failure(case: WindowFailure) {
+    let repair = case == WindowFailure::SectionRepair;
+    let change = case == WindowFailure::ChangedConfiguration;
     for manual in [true, false] {
         let driver = Arc::new(ShrinkRequest {
-            before_window: manual.then(|| tokio::sync::Barrier::new(2)),
+            before_window: (manual || change).then(|| tokio::sync::Barrier::new(2)),
             full_window: true,
             summary: "## Current Task\nship\n## Next Step\ntest".into(),
             ..Default::default()
@@ -3702,10 +3838,14 @@ async fn check_window_failure(repair: bool) {
             if repair {
                 Strategy::Connection(resolver.clone())
             } else {
-                Strategy::Custom(Arc::new(KeepLatest))
+                Strategy::Custom(Arc::new(KeepLatest(step(10_000))))
             },
-            Arc::new(LargerWindowForGeneration),
-            32_000,
+            if change {
+                Arc::new(IdentityContext)
+            } else {
+                Arc::new(GenerationWindow(32_000))
+            },
+            if change { 32_000 } else { 64_000 },
             8_000,
             SessionTools::None,
         )
@@ -3718,9 +3858,14 @@ async fn check_window_failure(repair: bool) {
             );
         }
         let mut fed = Fed::new(session);
-        assert_eq!(fed.feed(step(10_000)).await.ended, Some("completed"));
+        let warm = if case == WindowFailure::SmallerWindow {
+            2_000
+        } else {
+            15_000
+        };
+        assert_eq!(fed.feed(step(warm)).await.ended, Some("completed"));
         let mut expected = manual_compaction::projected(&fed.session, "main").await;
-        let input = step(if repair { 2_000 } else { 25_000 });
+        let input = step(if repair { 2_000 } else { 15_000 });
         expected.push(Message::text(Role::User, &input));
         let start = fed.seen;
         fed.session
@@ -3729,15 +3874,32 @@ async fn check_window_failure(repair: bool) {
             .unwrap();
         if let Some(gate) = &driver.before_window {
             tokio::time::timeout(FLOW_GUARD, gate.wait()).await.unwrap();
-            let command = fed
-                .session
-                .line("main")
-                .unwrap()
-                .service::<AgentLoop>()
-                .unwrap()
-                .compact()
-                .unwrap();
-            manual_compaction::consumed(&fed.session, command).await;
+            let line = fed.session.line("main").unwrap();
+            if change {
+                let mut snapshot = driver.sent.lock().unwrap()[0]
+                    .capability_snapshot
+                    .clone()
+                    .unwrap();
+                snapshot.capabilities.context_window = 64_000;
+                line.service::<dim_agent_capabilities::prompt::Prompt>()
+                    .unwrap()
+                    .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(ModelSelection {
+                            provider_id: "local".into(),
+                            model_id: "small".into(),
+                            capability_snapshot: Some(snapshot),
+                            config: None,
+                            metadata: None,
+                        }),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            if manual {
+                let command = line.service::<AgentLoop>().unwrap().compact().unwrap();
+                manual_compaction::consumed(&fed.session, command).await;
+            }
             gate.wait().await;
         }
         fed.session.idle("main").await.unwrap();
@@ -3754,12 +3916,12 @@ async fn check_window_failure(repair: bool) {
         );
         assert_eq!(
             turn.compactions, 1,
-            "manual={manual} repair={repair}: {turn:?}"
+            "manual={manual} case={case:?}: {turn:?}"
         );
         assert_eq!(
             turn.result,
             Some("failed"),
-            "manual={manual} repair={repair}: {turn:?}"
+            "manual={manual} case={case:?}: {turn:?}"
         );
         assert_eq!(
             turn.start,
@@ -3781,12 +3943,28 @@ async fn check_window_failure(repair: bool) {
             let request = resolver.rejected.lock().unwrap().clone().unwrap();
             assert!(matches!(request.system.as_deref(),
                 Some(SystemPrompt::Text(text)) if text.contains("Add only these missing sections")));
+            assert_eq!(
+                request
+                    .capability_snapshot
+                    .as_ref()
+                    .unwrap()
+                    .capabilities
+                    .context_window,
+                32_000
+            );
             assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 2);
         } else {
-            assert!(error.contains("24000"), "{error}");
             let diagnostics = diagnostics.as_ref().unwrap();
-            let tokens = diagnostics.estimated_output_tokens.unwrap();
-            assert!(tokens > 24_000. && tokens < diagnostics.estimated_input_tokens);
+            let tokens = diagnostics
+                .estimated_output_tokens
+                .unwrap_or_else(|| panic!("{error}"));
+            assert!(tokens > 24_000. && tokens < 56_000., "{tokens}");
+            if change {
+                assert!(error.contains("24000"), "{error}");
+                assert!(tokens < diagnostics.estimated_input_tokens);
+            } else {
+                assert!(error.contains("does not reduce input"), "{error}");
+            }
             assert_eq!(diagnostics.entries_replaced, 0);
         }
         assert_eq!(
@@ -3891,4 +4069,106 @@ async fn a_full_window_reports_the_last_handover_or_chunk_error_and_keeps_the_se
         assert_eq!(driver.sent.lock().unwrap().len(), 3);
         agent.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_full_window_uses_the_larger_prepared_window_for_recovery() {
+    let driver = Arc::new(ShrinkRequest {
+        full_window: true,
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Custom(Arc::new(KeepLatest("short".into()))),
+        Arc::new(GenerationWindow(64_000)),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    seed_checkpoint(
+        &session,
+        "import",
+        vec![Message::text(Role::User, "import")],
+    );
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(10_000)).await.ended, Some("completed"));
+    let start = fed.seen;
+    let turn = fed.feed(step(25_000)).await;
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert!(events[start..].iter().any(|e| matches!(&e.kind,
+        EventKind::ContextCompaction(ContextCompactionData {
+            outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
+        }) if diagnostics.estimated_output_tokens.is_some_and(|n| n > 24_000. && n <= 56_000.)
+    )));
+    assert_eq!(driver.sent.lock().unwrap().len(), 3);
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_counts_host_appends_without_summarizing_them() {
+    let driver = Arc::new(ShrinkRequest {
+        full_window: true,
+        summary: super::product_summary::COMPLETE.into(),
+        ..Default::default()
+    });
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        appended_messages::append_to_request(16_000),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    assert_eq!(fed.feed(step(10_000)).await.ended, Some("completed"));
+    let turn = fed.feed("continue".into()).await;
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let summaries = driver.summaries.lock().unwrap().clone();
+    assert!(summaries[0].metadata.as_ref().unwrap().handover);
+    assert!(!serde_json::to_string(&summaries).unwrap().contains("zzzz"));
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    let sent = driver.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    let model = ProductContextModel
+        .resolve(sent[1].clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let before = model.count_tokens(&sent[1]);
+    let after = model.count_tokens(&sent[2]);
+    assert!(after >= 4_000. && after < before);
+    assert!(
+        events.iter().any(|e| matches!(&e.kind,
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
+            }) if diagnostics.estimated_input_tokens == before
+                && diagnostics.estimated_output_tokens == Some(after)
+        )),
+        "before={before}, after={after}"
+    );
+    agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_window_stops_if_host_preparation_outgrows_the_compacted_request() {
+    let driver = Arc::new(WindowDriver::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        Arc::new(LargeSystemOnSecondTurn(AtomicUsize::new(0))),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    let mut fed = Fed::new(session);
+    let turn = fed.feed(step(12_000)).await;
+    assert_eq!(turn.compactions, 1, "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1, "{turn:?}");
+    let events = chain_events(&fed.session, "main", ..).await.unwrap();
+    assert_window_stop(&events);
+    assert_eq!(driver.sent.lock().unwrap().len(), 1);
+    agent.close().await.unwrap();
 }
