@@ -945,6 +945,10 @@ enum Draft<'a> {
 }
 
 impl RetryObserver for Stats {
+    fn has_retry_budget(&self) -> bool {
+        self.budget.can_send()
+    }
+
     fn preparation_error(&self, error: HostError) -> HostError {
         match error {
             HostError::Failed { message, .. } => {
@@ -984,6 +988,12 @@ struct Budget {
     limit: AtomicU64,
 }
 
+impl Budget {
+    fn can_send(&self) -> bool {
+        self.sent.load(Ordering::SeqCst) < self.limit.load(Ordering::SeqCst)
+    }
+}
+
 struct BudgetedDriver {
     inner: Arc<dyn ModelDriver>,
     budget: Arc<Budget>,
@@ -995,8 +1005,7 @@ impl ModelDriver for BudgetedDriver {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
-        let next = self.budget.sent.load(Ordering::SeqCst) + 1;
-        if next > self.budget.limit.load(Ordering::SeqCst) {
+        if !self.budget.can_send() {
             return Box::pin(async {
                 Err(HostError::failed(
                     "The summarizer exceeded its request budget",

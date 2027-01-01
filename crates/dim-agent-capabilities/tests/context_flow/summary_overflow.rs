@@ -802,7 +802,7 @@ async fn a_retry_after_seven_rejections_cannot_send_a_ninth_failure() {
         *provider.failures.lock().unwrap(),
         [vec![ContextTooLong; 7], vec![ServerError]].concat()
     );
-    assert!(error.contains("request budget"), "{error}");
+    assert_eq!(error, "fixture context length exceeded");
     assert_eq!(d.model_call_count, 8);
     assert_eq!(projected(&session, "main").await, before);
     agent.close().await.unwrap();
@@ -841,7 +841,7 @@ async fn retries_in_the_second_pass_share_the_first_pass_budget() {
         [vec![ServerError; 6], vec![ContextTooLong, ServerError]].concat()
     );
     assert_eq!(provider.requests.lock().unwrap().len(), 11);
-    assert!(error.contains("request budget"), "{error}");
+    assert_eq!(error, "fixture context length exceeded");
     assert_eq!(d.model_call_count, 11);
     assert_eq!(projected(&session, "main").await, before);
     agent.close().await.unwrap();
@@ -2615,6 +2615,51 @@ async fn handover_respects_the_same_terminal_failures_as_direct_chunks() {
                 let extra = usize::from(allow_chunks && rejection == Unrelated);
                 assert_eq!(counts, [attempts, attempts + extra], "{case}");
             }
+        }
+    }
+    let driver = Arc::new(Driver {
+        error: HostError::failed("credential rejected"),
+        calls: AtomicUsize::new(0),
+    });
+    let strategy = SummaryStrategy::new(
+        Arc::new(ModelHost(driver.clone())),
+        Arc::new(ProviderConnectionResolver(Arc::new(Credentials(
+            Recoverable,
+            Terminal,
+        )))),
+        Default::default(),
+    );
+    for remaining in [2, 1, 0] {
+        let input = CompactionInput {
+            prior: Some(StrategyDiagnostics {
+                model_call_count: 9 - remaining,
+                ..test_diagnostics()
+            }),
+            ..input.clone()
+        };
+        let result = strategy
+            .compact(input, CancellationToken::new())
+            .await
+            .unwrap();
+        let StrategyOutcome::Failed { error, diagnostics } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(driver.calls.swap(0, Ordering::SeqCst) as u64, remaining);
+        assert_eq!(diagnostics.model_call_count, remaining);
+        if remaining == 0 {
+            assert_eq!(
+                error.to_string(),
+                "The summarizer exceeded its request budget"
+            );
+        } else {
+            assert_eq!(error.to_string(), "credential rejected");
+            assert!(matches!(
+                error,
+                HostError::Failed {
+                    kind: NoAvailableModel,
+                    ..
+                }
+            ));
         }
     }
 }

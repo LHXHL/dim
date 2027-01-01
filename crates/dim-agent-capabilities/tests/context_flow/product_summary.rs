@@ -1409,7 +1409,7 @@ async fn a_retryable_failure_before_a_stream_spends_the_request_budget() {
     let ContextCompactionResult::Failed { error, diagnostics } = &fact.outcome else {
         panic!("expected a failure, got {:?}", fact.outcome)
     };
-    assert!(error.contains("request budget"), "{error}");
+    assert_eq!(error, "The summarizer is unavailable");
     let diagnostics = diagnostics
         .as_ref()
         .expect("the failure carries its diagnostics");

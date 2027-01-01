@@ -14,6 +14,9 @@ pub const WAIT_BUDGET: Duration = Duration::from_secs(300);
 const SPENT_FAILURE_CHAIN: &str = "the failure chain's retry budget is spent";
 
 pub trait RetryObserver {
+    fn has_retry_budget(&self) -> bool {
+        true
+    }
     fn preparation_error(&self, error: HostError) -> HostError {
         error
     }
@@ -101,6 +104,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     .as_ref()
                     .is_some_and(|policy| policy.forbids_retry(error));
             retry_forbidden = forbidden;
+            let can_retry = !forbidden && replay_safe && state.has_retry_budget();
             let rejection = recovery
                 .as_ref()
                 .map_or(CredentialRejection::Unrelated, |recovery| {
@@ -108,8 +112,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 });
             if matches!(context, RecoveryContext::Conversation(_))
                 && rejection == CredentialRejection::Unrelated
-                && !forbidden
-                && replay_safe
+                && can_retry
                 && recovery_state.attempts < MAX_ATTEMPTS
                 && may_exceed_image_limits(kind, model.as_deref())
             {
@@ -127,8 +130,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
             let action = recovery_state.decide(
                 model.as_deref(),
                 rejection,
-                forbidden,
-                replay_safe,
+                can_retry,
                 uuid::Uuid::new_v4().as_bytes()[0],
             );
             let delay = match action {
@@ -273,14 +275,13 @@ impl RecoveryState {
         &mut self,
         facts: Option<&ModelFailureFacts>,
         rejection: CredentialRejection,
-        forbidden: bool,
-        replay_safe: bool,
+        can_retry: bool,
         jitter: u8,
     ) -> FailureAction {
         if rejection == CredentialRejection::Terminal {
             return FailureAction::SettleCredentials;
         }
-        if forbidden || !replay_safe || self.attempts >= MAX_ATTEMPTS {
+        if !can_retry || self.attempts >= MAX_ATTEMPTS {
             return FailureAction::Stop;
         }
         let recovering = rejection == CredentialRejection::Recoverable;
