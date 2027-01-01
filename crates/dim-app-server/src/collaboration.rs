@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 mod approvals;
 mod members;
 pub(crate) mod model_policy;
@@ -1115,11 +1116,17 @@ impl DynPlugin for CollaborationPlugin {
                     Box::new(CollaborationSessionPlugin::new(mount.names)?) as Box<dyn DynPlugin>,
                 ))
             })?;
-            parts.register(ctx, PartScope::Branch, "CollaborationTimeline", |mount| {
-                Ok(Some(
-                    Box::new(CollaborationTimelinePlugin::new(mount.names)?) as Box<dyn DynPlugin>,
-                ))
-            })?;
+            parts.register(
+                ctx,
+                TimelineRecoverableBranch,
+                "CollaborationTimeline",
+                |mount| {
+                    Ok(Some(
+                        Box::new(CollaborationTimelinePlugin::new(mount.names)?)
+                            as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
             Ok(Effect::Done)
         })
     }

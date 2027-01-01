@@ -26,6 +26,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 
 pub fn feature() -> dim_agent_runtime::Feature {
     dim_agent_runtime::Feature::new("Wait")
+        .timeline_recoverable_branches()
         .session("Wait", |names| Ok(Box::new(WaitPlugin::new(names)?)))
         .branch("WaitBranch", |names| {
             Ok(Box::new(WaitBranchPlugin::new(names)?))

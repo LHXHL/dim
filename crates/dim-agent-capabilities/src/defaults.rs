@@ -107,6 +107,7 @@ fn install_with_prompt_capability_and_branch(
     builder
         .require_feature(
             Feature::new("SessionBroadcast")
+                .timeline_recoverable_branches()
                 .session("SessionBroadcastEnd", |names| {
                     Ok(Box::new(SessionBroadcastEndPlugin::new(names)?))
                 })
@@ -116,6 +117,7 @@ fn install_with_prompt_capability_and_branch(
         )
         .require_feature(
             Feature::new("TimelineTree")
+                .timeline_recoverable_branches()
                 .session("TimelineTree", |names| {
                     Ok(Box::new(TimelineTreePlugin::new(names)?))
                 })
@@ -129,6 +131,7 @@ fn install_with_prompt_capability_and_branch(
         )
         .require_feature(
             Feature::new("InputQueue")
+                .timeline_recoverable_branches()
                 .session("InputMethods", |names| {
                     Ok(Box::new(
                         crate::agent_loop::input_queue::InputMethodsPlugin::new(names)?,
@@ -148,6 +151,7 @@ fn install_with_prompt_capability_and_branch(
         )
         .require_feature(
             Feature::new("ContextPreparation")
+                .timeline_recoverable_branches()
                 .branch("ContextUsage", |names| {
                     Ok(Box::new(crate::context::usage::ContextUsagePlugin::new(
                         names,
@@ -159,6 +163,7 @@ fn install_with_prompt_capability_and_branch(
         )
         .require_feature(
             Feature::new("Prompt")
+                .timeline_recoverable_branches()
                 .session("PromptGuide", |names| {
                     Ok(Box::new(crate::prompt::guide::PromptGuidePlugin::new(
                         names,
@@ -168,6 +173,7 @@ fn install_with_prompt_capability_and_branch(
         )
         .require_feature(
             Feature::new("Loop")
+                .timeline_recoverable_branches()
                 .session("LoopMethods", |names| {
                     Ok(Box::new(crate::agent_loop::read::LoopMethodsPlugin::new(
                         names,
@@ -177,10 +183,12 @@ fn install_with_prompt_capability_and_branch(
         )
         .require_feature(
             Feature::new("ModelProvider")
+                .timeline_recoverable_branches()
                 .branch("ModelProvider", move |names| Ok(Box::new(model(names)?))),
         )
         .require_feature(
             Feature::new("Permission")
+                .timeline_recoverable_branches()
                 .branch("Permission", |names| {
                     Ok(Box::new(PermissionPlugin::new(names)?))
                 })
@@ -198,6 +206,7 @@ fn install_with_prompt_capability_and_branch(
         ))
         .require_feature(
             Feature::new("ToolExecution")
+                .timeline_recoverable_branches()
                 .session("ToolMethods", |names| {
                     Ok(Box::new(
                         crate::workspace_tools::tool_executor::read::ToolMethodsPlugin::new(names)?,
@@ -214,6 +223,7 @@ fn install_with_prompt_capability_and_branch(
         let line_text = branch_text.clone();
         builder.require_feature(
             Feature::new("BranchTool")
+                .timeline_recoverable_branches()
                 .session("BranchTool", move |names| {
                     Ok(Box::new(
                         crate::timeline_tree::BranchToolPlugin::with_config(
@@ -241,6 +251,7 @@ pub fn install_minimal_execution(
     install_with_prompt_capability_no_branch(builder, model);
     builder.require_feature(
         Feature::new("ShellSession")
+            .timeline_recoverable_branches()
             .branch("BackgroundExec", |names| {
                 Ok(Box::new(
                     crate::workspace_tools::background::BackgroundExecPlugin::new(names)?,
@@ -292,11 +303,13 @@ pub fn install_local_execution_with(
         prompt_sources,
     );
     builder.require_feature(
-        Feature::new("ShellSession").branch("ShellSession", |names| {
-            Ok(Box::new(
-                crate::shell::session::ShellSessionPlugin::session(names)?,
-            ))
-        }),
+        Feature::new("ShellSession")
+            .timeline_recoverable_branches()
+            .branch("ShellSession", |names| {
+                Ok(Box::new(
+                    crate::shell::session::ShellSessionPlugin::session(names)?,
+                ))
+            }),
     );
     crate::shell::tools::install(builder);
     crate::skills::install(builder);

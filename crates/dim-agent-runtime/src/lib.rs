@@ -37,7 +37,7 @@ pub use event_property::{event_property, event_property_present, project_propert
 pub use lifecycle::*;
 pub use memory_timeline_store::*;
 pub use names::Names;
-pub use parts::{Feature, Generator, Mount, PartRegistry, PartScope, has_part};
+pub use parts::{Feature, Generator, Mount, PartRegistration, PartRegistry, PartScope, has_part};
 pub use registrations::{Registration, Registrations};
 pub use route::{
     Line, LineCall, LineSelection, RouteError, RoutedSession, SessionCall, SessionScope,

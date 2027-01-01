@@ -1677,6 +1677,15 @@ impl DynPlugin for BranchScopePlugin {
 }
 
 impl TimelineFactory {
+    pub fn requires_all_branches_on_open(&self) -> bool {
+        self.0.upgrade().is_none_or(|owner| {
+            crate::parts::requires_all_branches_on_open(
+                &owner.assembly.parts,
+                &owner.assembly.excluded_parts,
+            )
+        })
+    }
+
     pub fn session_closing(&self) -> bool {
         self.0
             .upgrade()

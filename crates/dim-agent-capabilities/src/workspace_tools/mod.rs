@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 pub mod background;
 pub mod exec;
 pub mod file_reads;
@@ -109,12 +110,12 @@ impl DynPlugin for WorkspaceToolsOwner {
                         as Box<dyn DynPlugin>,
                 ))
             })?;
-            parts.register(ctx, PartScope::Branch, "FileReads", |mount| {
+            parts.register(ctx, TimelineRecoverableBranch, "FileReads", |mount| {
                 Ok(Some(
                     Box::new(FileReadsPlugin::new(mount.names)?) as Box<dyn DynPlugin>
                 ))
             })?;
-            parts.register(ctx, PartScope::Branch, "BackgroundExec", |mount| {
+            parts.register(ctx, TimelineRecoverableBranch, "BackgroundExec", |mount| {
                 Ok(Some(
                     Box::new(BackgroundExecPlugin::new(mount.names)?) as Box<dyn DynPlugin>
                 ))
