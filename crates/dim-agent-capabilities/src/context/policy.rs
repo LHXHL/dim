@@ -1280,6 +1280,24 @@ impl ContextPolicy {
                          diagnostics: StrategyDiagnostics,
                          retain_limit: Option<String>,
                          strategy: &str| {
+            if rule.recovery && composed.tokens > rule.recovery_ceiling() {
+                return ContextCompactionResult::Failed {
+                    error: format!(
+                        "Context recovery requires a smaller request within the input budget. \
+                         Compacted input: {} tokens. Input budget: {} tokens.",
+                        composed.tokens,
+                        input_budget(model.as_ref()),
+                    ),
+                    diagnostics: Some(record(
+                        Some(composed.retain_from),
+                        retain_limit,
+                        Some(composed.tokens),
+                        0,
+                        diagnostics,
+                        None,
+                    )),
+                };
+            }
             let mark = insufficient_space(
                 resident_parts(
                     view,

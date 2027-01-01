@@ -358,7 +358,7 @@ impl CompactionStrategy for Skipping {
 enum Strategy {
     Product,
     Connection(Arc<dyn ResolveModelConnection>),
-    Skipped,
+    Custom(Arc<dyn CompactionStrategy>),
     Counting(Arc<CountResolutions>),
 }
 
@@ -399,8 +399,8 @@ async fn session_with(
                 },
             ));
         }
-        Strategy::Skipped => {
-            builder.session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Skipping)))));
+        Strategy::Custom(strategy) => {
+            builder.session_value(Arc::new(CompactionStrategyHost(Some(strategy))));
         }
     }
     builder.require_feature(
@@ -840,7 +840,7 @@ async fn a_recovery_that_cannot_compact_names_what_occupies_the_context() {
     let driver = Rejecting::new(10_000.);
     let (agent, session) = session_with(
         driver.clone(),
-        Strategy::Skipped,
+        Strategy::Custom(Arc::new(Skipping)),
         Arc::new(IdentityContext),
         WINDOW,
         OUTPUT,
@@ -2072,4 +2072,141 @@ async fn repeated_http_413_responses_exhaust_smaller_chunks_before_fallback() {
         assert!(sent[0].contains("no summary"));
     }
     agent.close().await.unwrap();
+}
+
+struct LargeSystemOnSecondTurn(AtomicUsize);
+
+impl PrepareContext for LargeSystemOnSecondTurn {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        source: ContextSource,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            IdentityContext.prepare(request, source, cancel)
+        } else {
+            BigSystem(95_960).prepare(request, source, cancel)
+        }
+    }
+}
+
+struct KeepLatest;
+
+impl CompactionStrategy for KeepLatest {
+    fn name(&self) -> &str {
+        "keep-latest"
+    }
+
+    fn replacement_size(&self, model: &dyn ContextModel, budget: f64) -> f64 {
+        Context::default().replacement_size(model, budget)
+    }
+
+    fn compact(
+        &self,
+        input: CompactionInput,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, StrategyOutcome> {
+        let Some(cut) = input
+            .cuts
+            .iter()
+            .rev()
+            .find(|cut| cut.entry < input.history.len())
+        else {
+            return Skipping.compact(input, cancel);
+        };
+        let retain_from = cut.retain_from.clone();
+        Box::pin(async move {
+            Ok(StrategyOutcome::Completed {
+                retain_from,
+                replacement: vec![dim_agent_capabilities::history::summary_message("short")],
+                diagnostics: StrategyDiagnostics {
+                    model_usage: Some(usage(23.)),
+                    ..test_diagnostics()
+                },
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_unfit_final_replacement_preserves_history_on_replay_and_reopen() {
+    for imported in [false, true] {
+        let driver = Arc::new(ShrinkRequest::default());
+        let (agent, session) = session_with(
+            driver.clone(),
+            Strategy::Custom(Arc::new(KeepLatest)),
+            Arc::new(LargeSystemOnSecondTurn(AtomicUsize::new(0))),
+            32_000,
+            8_000,
+            SessionTools::None,
+        )
+        .await;
+        if imported {
+            seed_checkpoint(
+                &session,
+                "import",
+                vec![
+                    Message::text(Role::User, "Imported history"),
+                    Message::text(Role::User, "only staging"),
+                ],
+            );
+        }
+        let mut fed = Fed::new(session);
+        let warm = fed.feed("old request".repeat(4_000)).await;
+        assert_eq!(warm.ended, Some("completed"), "{warm:?}");
+        let mut expected = manual_compaction::projected(&fed.session, "main").await;
+        expected.push(Message::text(Role::User, "continue"));
+        let turn = fed.feed("continue".into()).await;
+        assert_eq!(turn.ended, Some("failed"), "{turn:?}");
+        assert_eq!(turn.completed_compactions, 0, "{turn:?}");
+        assert_eq!(turn.compactions, 1, "{turn:?}");
+        assert!(turn.error.as_deref().unwrap().contains("24000"), "{turn:?}");
+        assert_eq!(driver.sent.lock().unwrap().len(), 1);
+        let events = chain_events(&fed.session, "main", ..).await.unwrap();
+        let diagnostics = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextCompaction(ContextCompactionData {
+                    outcome: ContextCompactionResult::Failed { diagnostics, .. },
+                    ..
+                }) => diagnostics.as_ref(),
+                _ => None,
+            })
+            .unwrap();
+        let tokens = diagnostics.estimated_output_tokens.unwrap();
+        assert!(tokens > 24_000. && tokens < 32_000., "{tokens}");
+        assert!(tokens < diagnostics.estimated_input_tokens);
+        assert_eq!(diagnostics.entries_replaced, 0);
+        assert_eq!(diagnostics.model_call_count, 1);
+        assert_eq!(diagnostics.model_usage, Some(usage(23.)));
+        let session = fed.session;
+        assert_eq!(
+            manual_compaction::projected(&session, "main").await,
+            expected
+        );
+        let context = HistoryRenderer::default()
+            .replay_context(
+                session.line_of("main").unwrap().timeline(),
+                session.sequence("main").unwrap(),
+            )
+            .await
+            .unwrap();
+        let replay = dim_agent_capabilities::history::context_messages(
+            &context,
+            &project_context_history(&context).unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_vec(&replay).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let id = session.id().to_owned();
+        session.close().await.unwrap();
+        let restored = agent.restore_session(id, Default::default()).await.unwrap();
+        assert_eq!(
+            manual_compaction::projected(&restored, "main").await,
+            expected
+        );
+        agent.close().await.unwrap();
+    }
 }
