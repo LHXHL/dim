@@ -2240,6 +2240,7 @@ impl Publisher {
         loop {
             let (ack, received) = tokio::sync::oneshot::channel();
             let frame = frame(data, ack);
+            let child = matches!(&frame, Work::Frame(_, f) if f.data.child);
             self.incoming
                 .send(Incoming::Work(self.generation, Box::new(frame)))
                 .await
@@ -2250,9 +2251,14 @@ impl Publisher {
             data = retry;
             match &self.source {
                 Source::Child(_) => self.outbox.drained().await?,
-                Source::Replay(_) => step(self.outbox.drained()).await?,
+                Source::Replay(_) if child => step(self.outbox.drained()).await?,
+                Source::Replay(_) => self.outbox.parent_replay().wait_for_capacity(size).await?,
                 Source::Static(..) => self.outbox.history().wait_for_capacity(size).await?,
-                Source::Image(_) => self.outbox.wait_for_capacity(size).await?,
+                Source::Image(_) => {
+                    self.outbox
+                        .wait_until(|| self.outbox.image_fits(size))
+                        .await?
+                }
             }
         }
     }
@@ -2635,7 +2641,16 @@ impl Gateway {
             }
         }
         let content = frame.data.child && frame.data.handoff.is_none();
-        let retry = if self.outbox.fits(frame.data.size, content) {
+        let outbox = if replayed.is_some() && !frame.data.child {
+            &self.outbox.parent_replay()
+        } else {
+            &self.outbox
+        };
+        let fits = match frame.source {
+            Source::Image(_) => outbox.image_fits(frame.data.size),
+            _ => outbox.fits(frame.data.size, content),
+        };
+        let retry = if fits {
             let handoff = frame.data.handoff.take();
             let session = match self.sessions.get_mut(id) {
                 Some(Slot::Ready(s)) => Some(s.as_mut()),
@@ -2649,7 +2664,7 @@ impl Gateway {
                 let _ = frame.ack.send(Ok(None));
                 return Ok(());
             }
-            frame.data.publish(&self.cx, &self.outbox, session, shown)?;
+            frame.data.publish(&self.cx, outbox, session, shown)?;
             if let Some(reader) = handoff {
                 self.resumes
                     .get_mut(id)
@@ -3551,7 +3566,7 @@ impl Gateway {
                     if stop.is_cancelled() {
                         continue;
                     }
-                    if waiting.is_empty() && self.outbox.replay_fits(data.size) {
+                    if waiting.is_empty() && self.outbox.image_fits(data.size) {
                         data.publish(&self.cx, &self.outbox, Some(s), None)?;
                     } else {
                         let publisher = self.publisher(Source::Image(stop.clone()));

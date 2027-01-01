@@ -1156,6 +1156,9 @@ impl Connection {
                                                 if self.supports_directories() {
                                                     features.push("session.additionalDirectories");
                                                 }
+                                                if installed("CollaborationSession") {
+                                                    features.push(APPEND_REPORT_FEATURE);
+                                                }
                                                 if params.features.iter().any(|f| f == tool_live)
                                                     && installed("ToolMethods")
                                                     && installed("ToolLive")

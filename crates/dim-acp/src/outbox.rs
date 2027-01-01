@@ -44,11 +44,12 @@ enum Budget {
     #[default]
     Shared,
     History,
+    ParentReplay,
 }
 
 #[derive(Default)]
 struct Pending {
-    bytes: [usize; 2],
+    bytes: [usize; 3],
     frames: HashMap<String, VecDeque<(Budget, usize)>>,
 }
 struct PendingReply {
@@ -110,6 +111,12 @@ impl Outbox {
             ..self.clone()
         }
     }
+    pub(crate) fn parent_replay(&self) -> Self {
+        Self {
+            budget: Budget::ParentReplay,
+            ..self.clone()
+        }
+    }
     fn reserve(&self, value: &Value) -> Result<(), Error> {
         let frame_size = serde_json::to_vec(value)
             .map_err(|_| Error::internal_error())?
@@ -117,7 +124,7 @@ impl Outbox {
             + 1;
         let size = match self.budget {
             Budget::Shared => frame_size.min(SHARED_REPLAY_LIMIT),
-            Budget::History => frame_size,
+            Budget::History | Budget::ParentReplay => frame_size,
         };
         let mut pending = self.pending.lock().unwrap();
         if self.failed.is_cancelled()
@@ -153,9 +160,12 @@ impl Outbox {
         self.wait_for_capacity(super::FRAME_LIMIT).await
     }
     pub(crate) async fn wait_for_capacity(&self, size: usize) -> Result<(), Error> {
+        self.wait_until(|| self.replay_fits(size)).await
+    }
+    pub(crate) async fn wait_until(&self, fits: impl Fn() -> bool) -> Result<(), Error> {
         loop {
             let flushed = self.flushed.notified();
-            if self.replay_fits(size) {
+            if fits() {
                 return Ok(());
             }
             tokio::select! {
@@ -167,12 +177,17 @@ impl Outbox {
     pub(crate) fn replay_fits(&self, size: usize) -> bool {
         self.fits(size, false)
     }
+    pub(crate) fn image_fits(&self, size: usize) -> bool {
+        let bytes = self.pending.lock().unwrap().bytes;
+        let pending = bytes[Budget::Shared as usize] + bytes[Budget::ParentReplay as usize];
+        pending == 0 || pending + size <= SHARED_REPLAY_LIMIT
+    }
     pub(crate) fn fits(&self, size: usize, child: bool) -> bool {
         let pending = self.pending.lock().unwrap().bytes[self.budget as usize];
         let limit = match self.budget {
             _ if child => 1024 * 1024,
             Budget::Shared => SHARED_REPLAY_LIMIT,
-            Budget::History => HISTORY_LIMIT,
+            Budget::History | Budget::ParentReplay => HISTORY_LIMIT,
         };
         pending == 0 || pending + size <= limit
     }

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "resume/replay_budget.rs"]
+mod replay_budget;
 #[path = "resume/static_history.rs"]
 mod static_history;
 
