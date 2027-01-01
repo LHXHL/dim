@@ -1151,7 +1151,7 @@ pub enum StrategyOutcome {
         diagnostics: StrategyDiagnostics,
     },
     Failed {
-        error: String,
+        error: HostError,
         diagnostics: StrategyDiagnostics,
     },
 }

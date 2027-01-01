@@ -426,7 +426,7 @@ impl CompactionStrategy for SummaryStrategy {
                 Ok(outcome) => Ok(outcome),
                 Err(HostError::Cancelled(reason)) => Err(HostError::Cancelled(reason)),
                 Err(error) => Ok(StrategyOutcome::Failed {
-                    error: error.to_string(),
+                    error,
                     diagnostics: diagnostics(&stats),
                 }),
             }
@@ -593,10 +593,21 @@ impl SummaryStrategy {
                         ));
                     }
                     Err(HostError::Failed {
-                        model: Some(model),
+                        kind,
+                        model,
                         message,
                         ..
-                    }) if model.kind == ModelFailureKind::ContextTooLong => {
+                    }) if matches!(
+                        kind,
+                        HostErrorKind::RequestTooLarge
+                            | HostErrorKind::Http {
+                                status: Some(413),
+                                ..
+                            }
+                    ) || model
+                        .as_ref()
+                        .is_some_and(|facts| facts.kind == ModelFailureKind::ContextTooLong) =>
+                    {
                         if sent < stats.calls + SUMMARY_RETRY_LIMIT {
                             stats.calls -= 1;
                         }
@@ -680,7 +691,17 @@ impl SummaryStrategy {
                     stats.calls = 0;
                     return Err(error);
                 }
-                Err(error) if !can_use_chunks(&error, purpose) => return Err(error),
+                Err(HostError::Failed {
+                    model: Some(model), ..
+                }) if purpose == Purpose::TextOnly
+                    && matches!(
+                        model.kind,
+                        ModelFailureKind::Network | ModelFailureKind::ServerError
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) if super::policy::terminal_summary_error(&error) => return Err(error),
                 Err(HostError::Failed {
                     model: Some(model), ..
                 }) if model.kind == ModelFailureKind::MalformedResponse => {}
@@ -810,6 +831,12 @@ impl SummaryStrategy {
                 }
             }
             Err(error @ HostError::Cancelled(_)) => return Err(error),
+            Err(error)
+                if input.provider_budget.is_some()
+                    && super::policy::terminal_summary_error(&error) =>
+            {
+                return Err(error);
+            }
             Ok(_) | Err(_) => {}
         }
         super::policy::check_cancel(cancel)
@@ -899,42 +926,6 @@ enum Purpose {
     TextOnly,
     Chunk,
     Repair,
-}
-
-fn can_use_chunks(error: &HostError, purpose: Purpose) -> bool {
-    let HostError::Failed { kind, model, .. } = error else {
-        return false;
-    };
-    if matches!(kind, HostErrorKind::NoAvailableModel) {
-        return false;
-    }
-    match model.as_ref().map(|facts| facts.kind) {
-        Some(ModelFailureKind::Network | ModelFailureKind::ServerError) => {
-            purpose == Purpose::TextOnly
-        }
-        Some(
-            ModelFailureKind::RateLimited
-            | ModelFailureKind::AuthRejected
-            | ModelFailureKind::QuotaExhausted
-            | ModelFailureKind::NotFound,
-        ) => false,
-        Some(
-            ModelFailureKind::InvalidRequest
-            | ModelFailureKind::ContextTooLong
-            | ModelFailureKind::OutputLimit
-            | ModelFailureKind::MalformedResponse
-            | ModelFailureKind::ContentFiltered,
-        ) => true,
-        Some(ModelFailureKind::Unknown) | None => !matches!(
-            kind,
-            HostErrorKind::Transport
-                | HostErrorKind::OwnerClosed
-                | HostErrorKind::Http {
-                    status: Some(401..=404 | 408 | 429 | 500..=599),
-                    ..
-                }
-        ),
-    }
 }
 
 enum Reply {

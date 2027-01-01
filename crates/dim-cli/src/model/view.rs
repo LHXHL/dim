@@ -177,9 +177,24 @@ pub enum CompactionPart {
 pub enum CompactionState {
     Running,
     Completed,
+    Fallback,
     Skipped,
     Failed,
     Cancelled,
+}
+
+impl CompactionState {
+    pub fn completed(strategy: &str) -> Self {
+        if strategy == "fallback" {
+            Self::Fallback
+        } else {
+            Self::Completed
+        }
+    }
+
+    pub fn is_completed(self) -> bool {
+        matches!(self, Self::Completed | Self::Fallback)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

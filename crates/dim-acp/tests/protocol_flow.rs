@@ -67,6 +67,7 @@ enum Daemon {
     V2Extensions,
     Subagents,
     Script,
+    SystemPrompt(&'static str),
     GoalRuns(bool),
     PendingInputs,
     HoldFirstDetach,
@@ -150,6 +151,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::Login { .. }
+            | Daemon::SystemPrompt(_)
             | Daemon::GoalRuns(_)
             | Daemon::PendingInputs
             | Daemon::ResumeConfig
@@ -173,6 +175,7 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::SystemPrompt(_)
         | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
@@ -198,6 +201,19 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if let Daemon::SystemPrompt(missing) = daemon {
+                features.extend([
+                    "session.host_config.get",
+                    "session.host_config.update",
+                    "session.fork",
+                    "session.fork.appendSystemPrompt",
+                    "mcp.temporary.stdio",
+                ]);
+                features.retain(|name| *name != missing);
+                if instance == "legacy" {
+                    features.retain(|name| *name != "session.fork.appendSystemPrompt");
+                }
+            }
             if daemon == Daemon::Subagents {
                 features.extend([
                     "session.rename",
@@ -362,6 +378,7 @@ async fn start_at(
             daemon,
             Daemon::Script
                 | Daemon::Login { .. }
+                | Daemon::SystemPrompt(_)
                 | Daemon::GoalRuns(_)
                 | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach

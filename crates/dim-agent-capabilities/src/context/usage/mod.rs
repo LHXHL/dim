@@ -7,7 +7,7 @@ use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Names, QueryFilter,
     QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect,
     QuerySpec, QueryValue, Result, Timeline, TimelineQuery, TimelineQueryDirection,
-    TimelineQueryScope,
+    TimelineQueryScope, core::append_while_active,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -1477,8 +1477,7 @@ impl ContextUsage {
                 .expect("usage numeric key"),
             )));
         }
-        let written = self.timeline.append_batch(drafts)?;
-        let last = written.last().expect("numeric result");
+        let last = append_while_active(&self.timeline, &self.branch, drafts).await?;
         self.publication(last.sequence).await?;
         machine.result = last.sequence;
         machine.result_id = Some(last.id.clone());
@@ -1494,22 +1493,20 @@ impl ContextUsage {
         let Some(result_id) = &machine.result_id else {
             return Ok(());
         };
-        let event = self.timeline.append(
-            EventKind::Extension(
-                ExtensionEvent::new(
-                    "context-usage",
-                    "covered",
-                    serde_json::to_value(Covered {
-                        schema: "context-usage-covered/v1".into(),
-                        result_id: result_id.clone(),
-                        source_through: machine.source_through,
-                    })
-                    .map_err(|error| fault(error.to_string()))?,
-                )
-                .expect("usage covered key"),
+        let draft = EventDraft::new(EventKind::Extension(
+            ExtensionEvent::new(
+                "context-usage",
+                "covered",
+                serde_json::to_value(Covered {
+                    schema: "context-usage-covered/v1".into(),
+                    result_id: result_id.clone(),
+                    source_through: machine.source_through,
+                })
+                .map_err(|error| fault(error.to_string()))?,
             )
-            .into(),
-        )?;
+            .expect("usage covered key"),
+        ));
+        let event = append_while_active(&self.timeline, &self.branch, vec![draft]).await?;
         self.publication(event.sequence).await?;
         machine.saved_through = machine.source_through;
         Ok(())

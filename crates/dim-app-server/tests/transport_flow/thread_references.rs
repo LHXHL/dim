@@ -5149,3 +5149,89 @@ async fn a_replacement_reads_the_same_live_and_unloaded() {
     drop(client);
     stop_server(server, agent).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_sessions_remain_listed_during_thread_reads_and_after_archive_errors() {
+    let dir = temp_dir("dim-cold-refs-");
+    let db = dir.path().join("dimcode.sqlite");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let (server, agent) = serve_ws(
+        Some(db.clone()),
+        Arc::new(ScriptedModel::default()),
+        |_| {},
+        |_| {},
+    )
+    .await;
+    let mut client = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+    let mut observer = Client::new_version(&server, true, 4).await;
+    let source = create_session(&server, &mut client, &work, json!({})).await;
+    let cold = uuid::Uuid::new_v4().to_string();
+    let store = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    let config = store.session_config_text(&source).await.unwrap().unwrap();
+    store
+        .fork_session(&source, &cold, 0, &config)
+        .await
+        .unwrap();
+
+    async fn visibility(client: &mut Client, id: &str) -> (bool, bool, u64) {
+        let summaries = client.rpc("session.summaries", json!({})).await;
+        let catalog = client.rpc("session.catalog", json!({"limit":10})).await;
+        let workspaces = client.rpc("session.workspace.summaries", json!({})).await;
+        let listed = |rows: &Value| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["sessionId"] == id)
+        };
+        (
+            listed(&summaries["result"]),
+            listed(&catalog["result"]["sessions"]),
+            workspaces["result"]["workspaces"][0]["sessionCount"]
+                .as_u64()
+                .unwrap(),
+        )
+    }
+    let before = visibility(&mut observer, &cold).await;
+    let hold = server.hold_next_thread_lookup().unwrap();
+    let request = client
+        .send(
+            "session.submit",
+            json!({
+                "sessionId":source,"branchId":"main","text":"read reference",
+                "references":[{"kind":"session","sessionId":cold}]
+            }),
+        )
+        .await;
+    settled("thread lookup", hold.wait_entered()).await;
+    let during = visibility(&mut observer, &cold).await;
+    hold.release();
+    assert_ok(&client.response(request).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":source,"branchId":"main"}),
+            )
+            .await,
+    );
+    let after = visibility(&mut observer, &cold).await;
+
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_archive BEFORE UPDATE OF archived_at_ms ON agent_sessions
+             BEGIN SELECT RAISE(ABORT,'archive failed'); END;",
+        )
+        .unwrap();
+    let archive = client
+        .rpc("session.archive", json!({"sessionId":cold}))
+        .await;
+    assert!(archive.get("error").is_some(), "{archive}");
+    let failed = visibility(&mut observer, &cold).await;
+    drop((client, observer, store));
+    stop_server(server, agent).await;
+    assert_eq!([before, during, after, failed], [(true, true, 2); 4]);
+}

@@ -17,6 +17,8 @@ type HeldModelRecovery = (
 pub(super) struct CountContextReads {
     memory: MemoryTimelineStore,
     model_recovery: std::sync::Mutex<Option<HeldModelRecovery>>,
+    pub(super) usage_output: std::sync::Mutex<Option<BoxFuture<'static, ()>>>,
+    pub(super) fail_usage: std::sync::Mutex<Option<AgentError>>,
     pub(super) positions: AtomicUsize,
     attempts: AtomicUsize,
     pub(super) queries: std::sync::Mutex<Vec<(String, RangeInclusive<u64>)>>,
@@ -269,6 +271,14 @@ impl TimelineStore for CountContextReads {
                 }
             }
             let result = self.memory.query(scope, query, page).await?;
+            if matches!(&query.select, QuerySelect::Fields { fields }
+                if fields == &["data.request_id", "data.status"])
+            {
+                let gate = self.usage_output.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.await;
+                }
+            }
             let hidden = self.hidden_consumptions.lock().unwrap().clone();
             let result = if hidden.is_empty() {
                 result
@@ -343,6 +353,12 @@ impl TimelineStore for CountContextReads {
         events: Vec<StoredEvent>,
         publish: PublishCallback,
     ) -> Result<()> {
+        if events.iter().any(|stored| {
+            matches!(&stored.event.kind, EventKind::Extension(data) if data.domain() == "context-usage")
+        }) && let Some(error) = self.fail_usage.lock().unwrap().take()
+        {
+            return Err(error);
+        }
         if let Some(publication) = &self.publication {
             let publication = publication.clone();
             let submitted = events.clone();

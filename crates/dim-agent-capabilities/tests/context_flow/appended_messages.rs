@@ -256,6 +256,13 @@ enum Edit {
     Route(&'static [&'static str]),
 }
 
+pub(super) fn append_to_request(bytes: usize) -> Arc<dyn PrepareContext> {
+    Editing::new(Edit::Sizes {
+        system: [0; 2],
+        suffix: [bytes; 2],
+    })
+}
+
 struct Editing {
     edit: Edit,
     calls: AtomicUsize,

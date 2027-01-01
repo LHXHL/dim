@@ -961,6 +961,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "◎ goal active" => "◎ objetivo activo",
         "◎ goal paused" => "◎ objetivo en pausa",
+        "Context compacted without a new model summary" => {
+            "Contexto compactado sin un nuevo resumen del modelo"
+        }
         "missing sections: {parts}" => "secciones faltantes: {parts}",
         "insufficient space: {parts}" => "espacio insuficiente: {parts}",
         "system prompt" => "indicación del sistema",

@@ -1605,7 +1605,13 @@ async fn postgres_keeps_nul_titles_across_upgrade_create_import_and_fork() {
     let at = timeline.head(&main).await.unwrap();
     let config = serde_json::to_string(&SessionConfig::default()).unwrap();
     reopened
-        .fork_session("nul-titles", "nul-titles-copy", at, &config)
+        .fork_session(
+            "nul-titles",
+            "nul-titles-copy",
+            crate::storage::fork_chain::ForkPoint::Root(at),
+            &config,
+            false,
+        )
         .await
         .unwrap();
     let lines = timeline.branches("nul-titles-copy").await.unwrap();
@@ -2261,11 +2267,12 @@ async fn historical_sqlite_request_import_matches_direct_and_forks_own_their_cut
         pg.fork_session(
             &key.session_id,
             &fork.session_id,
-            4,
+            crate::storage::fork_chain::ForkPoint::Root(4),
             &pg.session_config_text(&key.session_id)
                 .await
                 .unwrap()
                 .unwrap(),
+            false,
         )
         .await
         .unwrap();

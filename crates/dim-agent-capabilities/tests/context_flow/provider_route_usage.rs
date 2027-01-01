@@ -222,6 +222,150 @@ async fn usage(session: &Session) -> dim_agent_capabilities::context::preparatio
         .unwrap()
 }
 
+async fn usage_session() -> (MinimalHost, Session, Arc<CountContextReads>) {
+    let store = Arc::new(CountContextReads::default());
+    let (agent, session) = session_with(
+        Arc::new(Driver::default()),
+        selection(OFFICIAL_MODEL, false, OFFICIAL_WINDOW),
+        Some(store.clone()),
+        Arc::new(ProductContextModel),
+    )
+    .await;
+    (agent, session, store)
+}
+
+#[tokio::test]
+async fn idle_unload_during_usage_save() {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+
+    tokio::time::timeout(FLOW_GUARD, async {
+        for fork in [true, false] {
+            let (agent, session, store) = usage_session().await;
+            if fork {
+                let child = session
+                    .branch(
+                        "main".into(),
+                        session.sequence("main").unwrap(),
+                        BranchOptions {
+                            prompt: "child".into(),
+                            source: BranchSource::Host {
+                                operation_id: "usage-fork".into(),
+                            },
+                            title: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                session.idle(&child).await.unwrap();
+            }
+            let (started, wait) = tokio::sync::oneshot::channel();
+            let idle = session.clone();
+            *store.usage_output.lock().unwrap() = Some(Box::pin(async move {
+                idle.idle("main").await.unwrap();
+                let line = idle.line("main").unwrap();
+                let closing = idle.clone();
+                let mut unload = Box::pin(async move { closing.unload_if_idle().await });
+                assert!(futures_util::poll!(&mut unload).is_pending());
+                assert!(idle.is_unloading() && !line.is_closing());
+                assert!(started.send(unload).is_ok());
+            }));
+            session
+                .submit("question".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            assert!(wait.await.unwrap().await.unwrap());
+            assert!(session.failure().is_none());
+            let restored = agent
+                .restore_session(session.id().to_owned(), Default::default())
+                .await
+                .unwrap();
+            restored
+                .submit("again".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            restored.idle("main").await.unwrap();
+            assert!(usage(&restored).await.estimated_input_tokens > 0.);
+            restored.close().await.unwrap();
+            agent.close().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn idle_pause_during_usage_save_resumes_the_writer() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let (agent, session, store) = usage_session().await;
+        let (paused, wait) = tokio::sync::oneshot::channel();
+        let idle = session.clone();
+        *store.usage_output.lock().unwrap() = Some(Box::pin(async move {
+            idle.idle("main").await.unwrap();
+            assert!(paused.send(idle.pause_if_idle().unwrap()).is_ok());
+        }));
+        session
+            .submit("question".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let pause = wait.await.unwrap();
+        let through = session.sequence("main").unwrap();
+        assert!(session.failure().is_none());
+        drop(pause);
+        let first = usage(&session).await;
+        assert!(first.through >= through);
+        assert!(session.sequence("main").unwrap() > through);
+        session
+            .submit("again".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert!(usage(&session).await.through > first.through);
+        agent.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn idle_usage_save_failure_reaches_session_cleanup() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        for error in [
+            AgentError::Storage("usage store unavailable".into()),
+            AgentError::Closed("usage store closed".into()),
+        ] {
+            let (agent, session, store) = usage_session().await;
+            let idle = session.clone();
+            let target = store.clone();
+            let expected = error.to_string();
+            *store.usage_output.lock().unwrap() = Some(Box::pin(async move {
+                idle.idle("main").await.unwrap();
+                *target.fail_usage.lock().unwrap() = Some(error);
+            }));
+            session
+                .submit("question".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let failure = session.closed().await.unwrap_err();
+            let errors = match &failure {
+                AgentError::Multiple(errors) => errors.as_slice(),
+                error => std::slice::from_ref(error),
+            };
+            assert!(
+                errors.iter().any(|error| {
+                    matches!(error, AgentError::Framework(kind)
+                        if matches!(kind.as_ref(), rutis::host::ErrorKind::PluginFailed(source)
+                            if source.to_string() == expected))
+                }),
+                "{failure}"
+            );
+            assert_eq!(session.failure().unwrap().to_string(), expected);
+            agent.close().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn completions(session: &Session) -> usize {
     chain_events(session, "main", ..)
         .await

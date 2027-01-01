@@ -1,5 +1,10 @@
 use super::*;
 
+pub(in crate::storage) struct ForkRecord {
+    config: String,
+    defer_owner: bool,
+}
+
 impl SqliteTimelineStore {
     pub async fn fork_session(
         &self,
@@ -8,12 +13,27 @@ impl SqliteTimelineStore {
         at: u64,
         config: &str,
     ) -> Result<()> {
+        self.copy_root(source, fork, at, config, false).await
+    }
+
+    pub(super) async fn copy_root(
+        &self,
+        source: &str,
+        fork: &str,
+        at: u64,
+        config: &str,
+        defer_owner: bool,
+    ) -> Result<()> {
         let (references, arrays) = fork_references(&self.db, source, at).await?;
         let content: Vec<String> = content_closure(&self.db, source, references)
             .await?
             .into_keys()
             .collect();
-        let (source, fork, config) = (source.to_owned(), fork.to_owned(), config.to_owned());
+        let (source, fork) = (source.to_owned(), fork.to_owned());
+        let record = ForkRecord {
+            config: config.to_owned(),
+            defer_owner,
+        };
         let reset = fork.clone();
         let output_root = self.db.output_root.clone();
         let copied = self
@@ -27,7 +47,7 @@ impl SqliteTimelineStore {
                     at,
                     &content,
                     &arrays,
-                    &config,
+                    &record,
                 )
             })
             .await;
@@ -141,7 +161,7 @@ pub(in crate::storage) fn copy_fork(
     at: u64,
     content: &[String],
     arrays: &BTreeMap<String, u64>,
-    config: &str,
+    record: &ForkRecord,
 ) -> Result<()> {
     let committed = Cell::new(false);
     let copied = copy_fork_rows(
@@ -152,7 +172,7 @@ pub(in crate::storage) fn copy_fork(
         at,
         content,
         arrays,
-        config,
+        record,
         &committed,
     );
     if copied.is_err() && committed.get() {
@@ -187,7 +207,7 @@ pub(in crate::storage) fn copy_branch_fork(
     fork: &str,
     segments: &[(String, u64)],
     facts: &crate::storage::fork_chain::ForkFacts,
-    config: &str,
+    record: &ForkRecord,
     budget: usize,
     binary_hashes: bool,
     encoded: bool,
@@ -200,7 +220,7 @@ pub(in crate::storage) fn copy_branch_fork(
         fork,
         segments,
         facts,
-        config,
+        record,
         budget,
         binary_hashes,
         encoded,
@@ -223,7 +243,7 @@ pub(in crate::storage) fn copy_branch_fork_rows(
     fork: &str,
     segments: &[(String, u64)],
     facts: &crate::storage::fork_chain::ForkFacts,
-    config: &str,
+    record: &ForkRecord,
     budget: usize,
     binary_hashes: bool,
     encoded: bool,
@@ -307,7 +327,9 @@ pub(in crate::storage) fn copy_branch_fork_rows(
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
         }
-        fork_branch_rows_finish(tx, source, fork, config, head)?;
+        insert_fork_session(tx, source, fork, record)?;
+        set_root_head(tx, fork, head)?;
+        finish_fork_session(tx, source, fork)?;
         Ok(((), false))
     })
 }
@@ -375,23 +397,11 @@ pub(in crate::storage) fn fork_branch_skeleton(
     Ok(())
 }
 
-pub(in crate::storage) fn fork_branch_rows_finish(
-    connection: &Connection,
-    source: &str,
-    fork: &str,
-    config: &str,
-    head: u64,
-) -> Result<()> {
-    insert_fork_session(connection, source, fork, config)?;
-    set_root_head(connection, fork, head)?;
-    finish_fork_session(connection, source, fork)
-}
-
 pub(in crate::storage) fn insert_fork_session(
     connection: &Connection,
     source: &str,
     fork: &str,
-    config: &str,
+    record: &ForkRecord,
 ) -> Result<()> {
     connection
         .execute(
@@ -399,7 +409,7 @@ pub(in crate::storage) fn insert_fork_session(
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 fork,
-                config,
+                record.config,
                 sql_sequence(dim_agent_runtime::core::unix_millis())?,
                 SessionOrigin::Client.as_str()
             ],
@@ -415,19 +425,12 @@ pub(in crate::storage) fn insert_fork_session(
     if !stored {
         return Err(AgentError::Closed(source.to_owned()));
     }
-    let owner: Option<(String, u32)> = connection
-        .query_row(
-            "SELECT agent_id, protocol_version FROM session_owners WHERE session_id=?1",
-            [source],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(error)?;
-    if let Some((agent_id, protocol_version)) = owner {
+    if !record.defer_owner {
         connection
             .execute(
-                "INSERT INTO session_owners VALUES (?1, ?2, ?3)",
-                params![fork, agent_id, protocol_version],
+                "INSERT INTO session_owners(session_id, agent_id, protocol_version)
+             SELECT ?2, agent_id, protocol_version FROM session_owners WHERE session_id=?1",
+                params![source, fork],
             )
             .map_err(error)?;
     }
@@ -503,7 +506,7 @@ pub(in crate::storage) fn copy_fork_rows(
     at: u64,
     content: &[String],
     arrays: &BTreeMap<String, u64>,
-    config: &str,
+    record: &ForkRecord,
     committed: &Cell<bool>,
 ) -> Result<()> {
     let cut = sql_sequence(at)?;
@@ -673,7 +676,7 @@ pub(in crate::storage) fn copy_fork_rows(
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
         }
-        insert_fork_session(tx, source, fork, config)?;
+        insert_fork_session(tx, source, fork, record)?;
         if at > 0 {
             let forked = StoredEvent {
                 event: Arc::new(AgentEvent {
@@ -1076,11 +1079,15 @@ impl SqliteTimelineStore {
         segments: &[(String, u64)],
         facts: &crate::storage::fork_chain::ForkFacts,
         config: &str,
+        defer_owner: bool,
     ) -> Result<()> {
-        let (source, fork, config, segments, facts) = (
+        let (source, fork, record, segments, facts) = (
             source.to_owned(),
             fork.to_owned(),
-            config.to_owned(),
+            ForkRecord {
+                config: config.to_owned(),
+                defer_owner,
+            },
             segments.to_vec(),
             facts.clone(),
         );
@@ -1100,7 +1107,7 @@ impl SqliteTimelineStore {
                     &fork,
                     &segments,
                     &facts,
-                    &config,
+                    &record,
                     budget,
                     binary_hashes,
                     encoded,

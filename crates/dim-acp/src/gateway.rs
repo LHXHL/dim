@@ -3,6 +3,7 @@ mod fork;
 mod history_tools;
 mod prompts;
 mod resume;
+mod system_prompt;
 use crate::outbox::{ClientRequest, Outbox, Reply as Responder};
 use crate::{
     config::{Config, Initial, InitialPolicy, SelectedModel},
@@ -92,6 +93,7 @@ pub(crate) enum Work {
         tokio::sync::oneshot::Sender<()>,
     ),
     Resumed(String, u64, Result<Box<resume::Ready>, Error>),
+    CheckPrompt(String, u64, tokio::sync::oneshot::Sender<Result<(), Error>>),
     ResumeCleaned(String, u64),
     Switched(String, u64, Result<resume::SyncResult, Error>),
     MemberApprovalDetail(Box<MemberApprovalReady>),
@@ -233,6 +235,8 @@ pub(crate) struct Submitted {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionInfo {
+    agent_id: Option<String>,
+    parent_session_id: Option<String>,
     session_id: String,
     cwd: String,
     title: Option<String>,
@@ -511,6 +515,7 @@ struct HistoryCapabilities {
 }
 
 struct Loading {
+    system_prompt: Option<String>,
     preparation: u64,
     mcp_added: bool,
     cwd: String,
@@ -824,7 +829,7 @@ impl Session {
 }
 
 enum Slot {
-    Loading(Loading),
+    Loading(Box<Loading>),
     Ready(Box<Session>),
 }
 
@@ -839,7 +844,7 @@ struct Closing {
     method: &'static str,
     replies: Vec<Responder>,
     stage: CloseStage,
-    queued: Option<(v2::ResumeSessionRequest, Responder, tokio::time::Instant)>,
+    queued: Option<(resume::Request, Responder, tokio::time::Instant)>,
     stop: tokio_util::sync::DropGuard,
 }
 
@@ -1044,6 +1049,8 @@ impl Gateway {
                 .image(v2::PromptImageCapabilities::new())
                 .embedded_context(v2::PromptEmbeddedContextCapabilities::new()),
         );
+        session.system_prompt =
+            system_prompt::supported(rpc).then(v2::SessionSystemPromptCapabilities::new);
         session.options = self
             .options_supported()
             .then(v2::SessionOptionsCapabilities::new);
@@ -1098,6 +1105,10 @@ impl Gateway {
             )
             .session_capabilities(
                 acp::SessionCapabilities::new()
+                    .system_prompt(
+                        system_prompt::supported(&self.rpc)
+                            .then(acp::SessionSystemPromptCapabilities::new),
+                    )
                     .resume(acp::SessionResumeCapabilities::default())
                     .list(acp::SessionListCapabilities::default())
                     .close(acp::SessionCloseCapabilities::default())
@@ -1541,7 +1552,7 @@ impl Gateway {
         cwd: String,
         waiter: Waiter,
         mcp_added: bool,
-        expected_config: Option<SessionConfigExpectation>,
+        (expected_config, system_prompt): (Option<SessionConfigExpectation>, Option<String>),
         route_admission: Option<OwnedRwLockReadGuard<()>>,
     ) {
         self.next_preparation += 1;
@@ -1553,7 +1564,8 @@ impl Gateway {
         };
         self.prepare_history(
             id,
-            Loading {
+            Box::new(Loading {
+                system_prompt,
                 preparation,
                 mcp_added,
                 cwd,
@@ -1562,7 +1574,7 @@ impl Gateway {
                 buffered: Vec::new(),
                 live: prompts::Live::default(),
                 previous,
-            },
+            }),
             route_admission,
         );
     }
@@ -1570,7 +1582,7 @@ impl Gateway {
     fn prepare_history(
         &mut self,
         id: String,
-        loading: Loading,
+        loading: Box<Loading>,
         route_admission: Option<OwnedRwLockReadGuard<()>>,
     ) {
         let rpc = self.rpc.clone();
@@ -1587,6 +1599,7 @@ impl Gateway {
             .map(|s| Opening::Resume(s.projection.branch.clone(), s.projection.through))
             .unwrap_or(Opening::Load);
         let mcp = self.mcp.clone();
+        let prompt = loading.system_prompt.clone();
         self.sessions.insert(id.clone(), Slot::Loading(loading));
         let reads = self.live_reads(preparation);
         self.spawn_generation(reads.generation, async move {
@@ -1599,6 +1612,9 @@ impl Gateway {
                     route_admission,
                 )
                 .await?;
+                let change =
+                    system_prompt::Change::prepare(&rpc, &id, &attached, prompt, reads.generation)
+                        .await?;
                 let prepared = read_history(
                     &rpc,
                     &id,
@@ -1610,6 +1626,9 @@ impl Gateway {
                 )
                 .await?;
                 mcp.ensure(&id).await?;
+                if let Some(change) = change {
+                    change.apply(&rpc, Some(&reads)).await?;
+                }
                 Ok(prepared)
             }
             .await;
@@ -1723,15 +1742,32 @@ impl Gateway {
         if !self.initialized {
             return reply.respond_with_error(Error::invalid_request());
         }
-        let rpc = self.rpc.clone();
+        let mut rpc = self.rpc.clone();
+        if request.method == "session/fork"
+            && request
+                .params
+                .get("systemPrompt")
+                .is_some_and(|value| !value.is_null())
+            && let Err(error) = rpc.pin_connection()
+        {
+            return reply.respond_with_error(error);
+        }
         let controls = if v2 {
             match request.method.as_str() {
                 "session/resume" => {
-                    let args = read!(v2::ResumeSessionRequest);
+                    let mut args = read!(v2::ResumeSessionRequest);
+                    let prompt = match system_prompt::v2(&self.rpc, args.system_prompt.take()) {
+                        Ok(text) => text,
+                        Err(error) => return reply.respond_with_error(error),
+                    };
                     if self.is_child_session(args.session_id.0.as_ref()) {
-                        return reply.respond_with_error(Error::invalid_params());
+                        return reply.respond_with_error(if prompt.is_some() {
+                            Error::new(-32602, system_prompt::CHILD)
+                        } else {
+                            Error::invalid_params()
+                        });
                     }
-                    return self.resume_v2(args, reply);
+                    return self.resume_v2((args, prompt), reply);
                 }
                 "session/prompt" => {
                     let args = read!(v2::PromptRequest);
@@ -1987,11 +2023,10 @@ impl Gateway {
                 });
             }
             "session/new" => {
-                let (path, roots, servers, initial) = if v2 {
+                let (path, roots, servers, initial, prompt) = if v2 {
                     let args = read!(v2::NewSessionRequest);
                     let mut ids = HashSet::new();
-                    if args.system_prompt.is_some()
-                        || !args.config_options.is_empty() && !self.options_supported()
+                    if !args.config_options.is_empty() && !self.options_supported()
                         || args.config_options.iter().any(|item| {
                             !ids.insert(&item.config_id)
                                 || matches!(item.value, v2::SessionConfigOptionValue::Other(_))
@@ -2005,19 +2040,31 @@ impl Gateway {
                         args.additional_directories.len(),
                         crate::mcp::v2_servers(
                             args.mcp_servers,
+                            args.system_prompt.is_some(),
                             rpc.supports("mcp.temporary.stdio"),
                         ),
                         args.config_options,
+                        system_prompt::v2(&rpc, args.system_prompt),
                     )
                 } else {
                     let args = read!(acp::NewSessionRequest);
                     (
                         args.cwd,
                         args.additional_directories.len(),
-                        crate::mcp::servers(args.mcp_servers),
+                        crate::mcp::servers(args.mcp_servers, args.system_prompt.is_some()),
                         Vec::new(),
+                        system_prompt::v1(&rpc, args.system_prompt),
                     )
                 };
+                let append_system_prompt = match prompt {
+                    Ok(text) => text,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                if append_system_prompt.is_some()
+                    && let Err(error) = system_prompt::target(self.agent_id.as_deref(), false)
+                {
+                    return reply.respond_with_error(error);
+                }
                 let servers = match servers
                     .and_then(|servers| establishment(&path, roots).map(|()| servers))
                 {
@@ -2104,6 +2151,8 @@ impl Gateway {
                             origin: Option<&'static str>,
                             #[serde(skip_serializing_if = "Option::is_none")]
                             agent_id: Option<String>,
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            append_system_prompt: Option<String>,
                         }
                         let route_admission = match guard {
                             Some(guard) => guard,
@@ -2117,6 +2166,7 @@ impl Gateway {
                                     initial,
                                     origin: rpc.supports("session.create.origin").then_some("acp"),
                                     agent_id: agent,
+                                    append_system_prompt,
                                 })?,
                             )
                             .await?;
@@ -2144,33 +2194,40 @@ impl Gateway {
                 } else {
                     Preparation::Resume
                 };
-                let parsed = if replay {
-                    params::<acp::LoadSessionRequest>(request.params).and_then(|request| {
-                        Ok((
-                            request.session_id,
-                            request.cwd,
-                            request.additional_directories.len(),
-                            crate::mcp::servers(request.mcp_servers)?,
-                        ))
-                    })
+                let (session_id, cwd, roots, servers, prompt) = if replay {
+                    let a = read!(acp::LoadSessionRequest);
+                    (
+                        a.session_id,
+                        a.cwd,
+                        a.additional_directories.len(),
+                        a.mcp_servers,
+                        a.system_prompt,
+                    )
                 } else {
-                    params::<acp::ResumeSessionRequest>(request.params).and_then(|request| {
-                        Ok((
-                            request.session_id,
-                            request.cwd,
-                            request.additional_directories.len(),
-                            crate::mcp::servers(request.mcp_servers)?,
-                        ))
-                    })
+                    let a = read!(acp::ResumeSessionRequest);
+                    (
+                        a.session_id,
+                        a.cwd,
+                        a.additional_directories.len(),
+                        a.mcp_servers,
+                        a.system_prompt,
+                    )
                 };
-                let (session_id, cwd, roots, servers) = match parsed {
-                    Ok(value) => value,
-                    Err(error) => return reply.respond_with_error(error),
+                let prompt = match system_prompt::v1(&rpc, prompt) {
+                    Ok(text) => text,
+                    Err(e) => return reply.respond_with_error(e),
+                };
+                let servers = match crate::mcp::servers(servers, prompt.is_some()) {
+                    Ok(servers) => servers,
+                    Err(e) => return reply.respond_with_error(e),
                 };
                 if let Err(error) = establishment(&cwd, roots) {
                     return reply.respond_with_error(error);
                 }
                 let id = session_id.to_string();
+                if prompt.is_some() && self.is_child_session(&id) {
+                    return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
+                }
                 let cwd = cwd.to_string_lossy().into_owned();
                 match self.sessions.get_mut(&id) {
                     Some(Slot::Loading(loading)) => {
@@ -2178,12 +2235,14 @@ impl Gateway {
                             return reply.respond_with_error(Error::invalid_params());
                         }
                         if loading.waiters.len() >= 128
+                            || loading.system_prompt != prompt
                             || loading.expected_config != expected_config
                             || !self.mcp.can_coalesce(&id, &servers)
                         {
                             return reply.respond_with_error(busy());
                         }
                         loading.waiters.push(Waiter { reply, kind });
+                        return Ok(());
                     }
                     Some(Slot::Ready(session)) => {
                         if session.prompt.is_some()
@@ -2195,6 +2254,7 @@ impl Gateway {
                             return reply.respond_with_error(busy());
                         }
                         if !replay
+                            && prompt.is_none()
                             && expected_config.is_none()
                             && session.cwd == cwd
                             && !self.mcp.supported()
@@ -2229,41 +2289,29 @@ impl Gateway {
                                     .meta(meta),
                             );
                         }
-                        let added = match self.mcp.plan(&id, servers) {
-                            Ok(added) => added,
-                            Err(error) => return reply.respond_with_error(error),
-                        };
-                        self.prepare(
-                            id,
-                            cwd,
-                            Waiter { reply, kind },
-                            added,
-                            expected_config,
-                            None,
-                        );
                     }
                     None => {
                         if self.sessions.len() >= 128 {
                             return reply.respond_with_error(busy());
                         }
-                        let added = match self.mcp.plan(&id, servers) {
-                            Ok(added) => added,
-                            Err(error) => return reply.respond_with_error(error),
-                        };
-                        self.prepare(
-                            id,
-                            cwd,
-                            Waiter { reply, kind },
-                            added,
-                            expected_config,
-                            None,
-                        );
                     }
                 }
+                let added = match self.mcp.plan(&id, servers) {
+                    Ok(added) => added,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                self.prepare(
+                    id,
+                    cwd,
+                    Waiter { reply, kind },
+                    added,
+                    (expected_config, prompt),
+                    None,
+                );
             }
-            "session/fork" if self.rpc.supports("session.fork") => {
+            "session/fork" if rpc.supports("session.fork") => {
                 if v2 {
-                    return self.fork_v2(request.params, reply);
+                    return self.fork_v2(rpc, request.params, reply);
                 }
                 let expected_config = (controls.configuration
                     != SessionConfigExpectation::default())
@@ -2271,14 +2319,21 @@ impl Gateway {
                 if expected_config.is_some() && !rpc.supports("session.fork.expectedConfig") {
                     return reply.respond_with_error(crate::lody::unsupported("sessionConfig"));
                 }
-                if !self.rpc.supports("session.turn.get") {
+                if !rpc.supports("session.turn.get") {
                     return reply.respond_with_error(Error::new(
                         -32001,
                         "App Server lacks session.turn.get required for ACP session/fork",
                     ));
                 }
                 let args = read!(acp::ForkSessionRequest);
-                let servers = match crate::mcp::servers(args.mcp_servers) {
+                let fork_prompt = match system_prompt::v1(&rpc, args.system_prompt) {
+                    Ok(prompt) => prompt,
+                    Err(error) => return reply.respond_with_error(error),
+                };
+                if fork_prompt.is_some() && self.is_child_session(args.session_id.0.as_ref()) {
+                    return reply.respond_with_error(Error::new(-32602, system_prompt::CHILD));
+                }
+                let servers = match crate::mcp::servers(args.mcp_servers, fork_prompt.is_some()) {
                     Ok(value) => value,
                     Err(error) => return reply.respond_with_error(error),
                 };
@@ -2291,8 +2346,8 @@ impl Gateway {
                 self.creating += 1;
                 let admission = self.provider_route_admission.clone();
                 let source = args.session_id.to_string();
-                let viewed = self.fork_branch(&source);
-                self.spawn(async move {
+                let viewed = self.fork_branch(&rpc, &source);
+                self.spawn_generation(rpc.generation(), async move {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
                         cwd = tokio::fs::canonicalize(&args.cwd)
@@ -2322,6 +2377,7 @@ impl Gateway {
                             controls.fork_turn.as_deref(),
                             expected_config,
                             admission,
+                            fork_prompt,
                         )
                         .await
                     }
@@ -2776,14 +2832,13 @@ impl Gateway {
                                 #[serde(flatten)]
                                 session: SessionInfo,
                                 closed: Option<bool>,
-                                parent_session_id: Option<String>,
                             }
                             rpc.typed::<Vec<Row>>(method, args)
                                 .await?
                                 .into_iter()
                                 .filter(|r| {
                                     r.closed != Some(true)
-                                        && r.parent_session_id.is_none()
+                                        && r.session.parent_session_id.is_none()
                                         && !prompts::subagents::is_child_id(&r.session.session_id)
                                         && Path::new(&r.session.cwd).is_absolute()
                                 })
@@ -3421,6 +3476,13 @@ impl Gateway {
                 reply.flush_decision()?;
             }
             Work::LoggedOut { reply, result, .. } => reply.respond_with_result(result)?,
+            Work::CheckPrompt(id, token, ack) => {
+                let valid = matches!(self.sessions.get(&id), Some(Slot::Loading(slot))
+                    if slot.preparation == token && !self.closing.contains_key(&id)
+                        && slot.waiters.iter().any(|w| !w.reply.cancellation().is_cancelled())
+                        && !slot.buffered.iter().any(|(m,p)| resume::default_changed(m,p)));
+                let _ = ack.send(valid.then_some(()).ok_or_else(busy));
+            }
             Work::Created {
                 reply,
                 cwd,
@@ -3442,7 +3504,7 @@ impl Gateway {
                                 kind: Preparation::New,
                             },
                             added,
-                            None,
+                            (None, None),
                             Some(route_admission),
                         )
                     }

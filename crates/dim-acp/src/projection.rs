@@ -100,9 +100,21 @@ fn meta(lody: Option<Value>, turn: Option<&str>) -> Option<acp::Meta> {
     Some(crate::protocol::lody(Value::Object(lody)))
 }
 
-fn compaction_fields(missing: &[String]) -> ToolFields {
+pub(crate) fn compaction_meta(strategy: &str, missing: &[String]) -> Option<(&'static str, Value)> {
+    if strategy == "fallback" {
+        Some(("fallback", true.into()))
+    } else {
+        (!missing.is_empty()).then(|| ("missingSections", json!(missing)))
+    }
+}
+
+fn compaction_fields(strategy: &str, missing: &[String]) -> ToolFields {
     let fields = ToolFields::default();
-    if missing.is_empty() {
+    if strategy == "fallback" {
+        fields.content(vec![text_content(
+            "Context compacted without a new model summary",
+        )])
+    } else if missing.is_empty() {
         fields
     } else {
         fields.content(vec![text_content(&format!(
@@ -831,10 +843,10 @@ impl Projection {
         start: u64,
         status: acp::CompactionStatus,
         error: Option<String>,
-        missing: &[String],
+        details: Option<(&str, Value)>,
         messages: &mut Messages,
     ) {
-        let meta = messages.meta((!missing.is_empty()).then(|| json!({"missingSections":missing})));
+        let meta = messages.meta(details.map(|(key, value)| json!({(key):value})));
         let mut update =
             acp::CompactionUpdate::new(compaction_id(&self.branch, start), status).meta(meta);
         if let Some(error) = error {
@@ -1047,7 +1059,7 @@ impl Projection {
                         event.sequence,
                         acp::CompactionStatus::InProgress,
                         None,
-                        &[],
+                        None,
                         &mut messages,
                     );
                 } else {
@@ -1076,7 +1088,7 @@ impl Projection {
                         start,
                         acp::CompactionStatus::Completed,
                         None,
-                        &data.missing_sections,
+                        compaction_meta(&data.strategy, &data.missing_sections),
                         &mut messages,
                     );
                 } else {
@@ -1085,7 +1097,7 @@ impl Projection {
                         ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::Completed,
-                        compaction_fields(&data.missing_sections)
+                        compaction_fields(&data.strategy, &data.missing_sections)
                             .lody(json!({"activity":activity})),
                         &mut messages,
                     );
@@ -1132,7 +1144,11 @@ impl Projection {
                 let missing = diagnostics
                     .map(|d| d.strategy.missing_sections())
                     .unwrap_or_default();
-                let mut fields = compaction_fields(&missing);
+                let strategy = match &data.outcome {
+                    ContextCompactionResult::Completed { strategy, .. } => strategy.as_str(),
+                    _ => "",
+                };
+                let mut fields = compaction_fields(strategy, &missing);
                 if let Some(diagnostics) = diagnostics {
                     activity["usedTokensBefore"] = json!(diagnostics.estimated_input_tokens);
                     if let Some(after) = diagnostics.estimated_output_tokens {
@@ -1155,7 +1171,13 @@ impl Projection {
                         }
                         _ => None,
                     };
-                    self.compaction(start, terminal, error, &missing, &mut messages);
+                    self.compaction(
+                        start,
+                        terminal,
+                        error,
+                        compaction_meta(strategy, &missing),
+                        &mut messages,
+                    );
                 } else {
                     self.tool(
                         compaction_id(&self.branch, start),

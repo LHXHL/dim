@@ -713,3 +713,16 @@ test("display and full compactions expose the same missing sections", () => {
     assert.deepEqual(page(item).events[0].content, { kind: "context-compacted", missingSections })
   }
 })
+
+test("fallback is visible in both compaction formats and unknown strategies remain readable", () => {
+  for (const strategy of ["fallback", "future"]) {
+    for (const item of [
+      event("context", "compaction", { status: "completed", strategy }),
+      event("display", "compaction", { strategy }),
+    ]) {
+      assert.deepEqual(page(item).events[0].content, strategy === "fallback"
+        ? { kind: "context-compacted", fallback: true }
+        : { kind: "context-compacted" })
+    }
+  }
+})

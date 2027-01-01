@@ -4550,7 +4550,7 @@ fn acp_stdio_sends_context_compaction_as_the_protocol_entity_only_when_declared(
             fact(wire, event(30, "skip-start", "context", "compaction-start", json!({"turn_id":"turn","through":11,"trigger":"threshold","strategy":"summary"})));
             fact(wire, event(31, "skipped", "context", "compaction", json!({"turn_id":"turn","through":11,"start":30,"status":"skipped","reason":"insufficient history","diagnostics":{"reason":"manual","trigger":"manual","estimatedInputTokens":0.0,"entriesReplaced":0,"modelCallCount":0,"durationMs":0,"strategy":{"kind":"summary"}}})));
             fact(wire, event(40, "summary-start", "context", "compaction-start", json!({"turn_id":"turn","through":11,"trigger":"manual","strategy":"summary"})));
-            fact(wire, event(41, "display", "display", "compaction", json!({"start":40,"strategy":"summary"})));
+            fact(wire, event(41, "display", "display", "compaction", json!({"start":40,"strategy":"fallback"})));
             fact(wire, event(50, "end", "turn", "end", json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
             if declared {
                 let attach = wire.read("session.attach");
@@ -4662,6 +4662,7 @@ fn acp_stdio_sends_context_compaction_as_the_protocol_entity_only_when_declared(
                 "a skipped compaction ends as completed and states no error: {:?}",
                 compactions[5]
             );
+            assert_eq!(compactions[7]["_meta"]["lody"]["fallback"], true);
             assert_eq!(
                 compactions[7]["status"], "completed",
                 "the display summary closes the compaction its start opened"
@@ -4758,6 +4759,10 @@ fn acp_stdio_sends_context_compaction_as_the_protocol_entity_only_when_declared(
             assert_eq!(
                 compactions[5]["content"][0]["content"]["text"], "Skipped: insufficient history",
                 "the skipped reason is the text an undeclared client reads"
+            );
+            assert_eq!(
+                compactions[7]["content"][0]["content"]["text"],
+                "Context compacted without a new model summary"
             );
             let automatic =
                 |index: usize| compactions[index]["_meta"]["lody"]["activity"]["automatic"].clone();

@@ -198,6 +198,8 @@ async fn host_config_is_adopted_once_per_version_by_each_branch() {
     server.join().await.unwrap();
 }
 
+#[path = "host_config/acp.rs"]
+mod acp;
 #[path = "host_config/base_prompt.rs"]
 mod base_prompt;
 #[path = "host_config/instructions.rs"]

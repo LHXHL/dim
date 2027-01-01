@@ -605,6 +605,12 @@ impl RunningServer {
             .map(|index| index.hold_next_close())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_fork_prompt(&self) -> Option<Arc<ThreadTestHold>> {
+        self.root
+            .get::<AgentIndex>()
+            .map(|index| index.hold_next_fork_prompt())
+    }
+    #[cfg(feature = "testing")]
     pub fn hold_next_catalog_read(&self) -> Option<Arc<ThreadTestHold>> {
         self.root
             .get::<AgentIndex>()
