@@ -264,3 +264,50 @@ async fn live_reconnect_discards_unread_snapshots_and_fences_new_revisions() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn member_pages_share_four_slots_without_blocking_other_static_reads() {
+    timeout(Duration::from_secs(15), async {
+        let (_home, _listener, mut peer, rpc) = connect().await;
+        let mut readers = Vec::new();
+        for id in 0..7 {
+            let rpc = rpc.clone();
+            readers.push(tokio::spawn(async move {
+                let key = format!("member-{id}");
+                rpc.child_page::<Value>(
+                    rpc.generation(),
+                    &rpc.child_owner(&key),
+                    json!({"sessionId":key}),
+                )
+                .await
+            }));
+        }
+        let mut pending = Vec::new();
+        for _ in 0..4 {
+            pending.push(peer.read(STATIC).await);
+        }
+        peer.barrier(&rpc).await;
+        peer.call(
+            &rpc,
+            STATIC,
+            json!({"sessionId":"direct"}),
+            json!({"events":[]}),
+        )
+        .await;
+        for _ in 0..3 {
+            let id = pending.pop().unwrap();
+            peer.send(json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}))
+                .await;
+            pending.push(peer.read(STATIC).await);
+        }
+        for id in pending {
+            peer.send(json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}))
+                .await;
+        }
+        for r in readers {
+            assert_eq!(r.await.unwrap().unwrap(), json!({"ok":true}));
+        }
+    })
+    .await
+    .unwrap();
+}

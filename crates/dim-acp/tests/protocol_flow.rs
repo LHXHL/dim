@@ -69,6 +69,7 @@ enum Daemon {
     Script,
     SystemPrompt(&'static str),
     ChildHistory,
+    ChildPending,
     GoalRuns(bool),
     PendingInputs,
     HoldFirstDetach,
@@ -152,6 +153,7 @@ async fn greeted(
         Daemon::V2Close
             | Daemon::Script
             | Daemon::ChildHistory
+            | Daemon::ChildPending
             | Daemon::Login { .. }
             | Daemon::SystemPrompt(_)
             | Daemon::GoalRuns(_)
@@ -179,6 +181,7 @@ async fn greeted(
         Daemon::Script
         | Daemon::SystemPrompt(_)
         | Daemon::ChildHistory
+        | Daemon::ChildPending
         | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
@@ -217,7 +220,7 @@ async fn greeted(
                     features.retain(|name| *name != "session.fork.appendSystemPrompt");
                 }
             }
-            if daemon == Daemon::ChildHistory {
+            if matches!(daemon, Daemon::ChildHistory | Daemon::ChildPending) {
                 features.extend([
                     "session.catalog.sessionIds",
                     "session.catalog",
@@ -388,6 +391,7 @@ async fn start_at(
             daemon,
             Daemon::Script
                 | Daemon::ChildHistory
+                | Daemon::ChildPending
                 | Daemon::Login { .. }
                 | Daemon::SystemPrompt(_)
                 | Daemon::GoalRuns(_)
@@ -466,7 +470,7 @@ async fn start_at(
                             ]
                             .map(|name|json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && daemon == Daemon::Subagents {
+                        } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::Subagents|Daemon::ChildPending) {
                             let methods = ["session.collaboration.pending"]
                                 .map(|name|json!({"name":name,"mutating":false}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;

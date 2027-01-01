@@ -210,6 +210,7 @@ enum Output {
 
 #[derive(Default)]
 pub(super) struct Held {
+    readers: HashMap<String, Box<children::Reader>>,
     replayed: Option<Shown>,
     output: VecDeque<Output>,
     bytes: usize,
@@ -1737,13 +1738,13 @@ async fn snapshot(
     });
     let mut read = Read::new(id, branch);
     let replaying = replay.is_some();
-    let (states, replayed_children, from) = if let Some(replay) = replay {
-        let (states, children) = replay.history(rpc, id, &mut session).await?;
+    let (states, replay_output, from) = if let Some(replay) = replay {
+        let (states, publisher, order) = replay.history(rpc, id, &mut session).await?;
         read.through = Some(session.projection.through);
-        (states, children, 0)
+        (states, Some((publisher, order)), 0)
     } else {
         let from = read.current(rpc, &mut session).await?;
-        (Vec::new(), HashMap::new(), from)
+        (Vec::new(), None, from)
     };
     session
         .v2
@@ -1757,6 +1758,11 @@ async fn snapshot(
     if !replaying {
         updates.clear();
     }
+    let mut replayed_children = if replaying {
+        session.v2.subagents.replayed_titles()
+    } else {
+        HashMap::new()
+    };
     let mut checked_subagent_branches = HashMap::new();
     if session.config.methods.contains("session.question.pending") {
         open_questions(rpc, id, tree, Some(branch), &mut questions).await?;
@@ -1793,6 +1799,13 @@ async fn snapshot(
             &mut checked_subagent_branches,
         )
         .await?;
+    }
+    if let Some((publisher, order)) = replay_output
+        && session.followers.is_some()
+    {
+        publisher
+            .replay_children(rpc, id, &mut session, order, &mut replayed_children)
+            .await?;
     }
     let verified = directory(rpc, id).await?;
     for branch in &verified.branches {
@@ -1835,6 +1848,7 @@ pub(crate) struct Frame {
 }
 
 struct Encoded {
+    handoff: Option<Box<children::Reader>>,
     notification: Box<v2::UpdateSessionNotification>,
     size: usize,
     child: bool,
@@ -1867,6 +1881,7 @@ impl Encoded {
             ));
         }
         Ok(Self {
+            handoff: None,
             notification,
             size,
             child,
@@ -2199,7 +2214,7 @@ impl Replay {
         rpc: &Rpc,
         id: &str,
         s: &mut Session,
-    ) -> Result<(Vec<(u64, Update)>, HashMap<String, Option<String>>), Error> {
+    ) -> Result<(Vec<(u64, Update)>, Publisher, HashMap<String, usize>), Error> {
         let Self {
             publisher,
             chain,
@@ -2209,6 +2224,7 @@ impl Replay {
         let mut states = Vec::new();
         let mut bytes = 0;
         let mut queue = ReplayQueue::default();
+        let mut order = HashMap::new();
         for index in 0..=chain.current() {
             let branch = chain.branch(index);
             s.projection.enter_branch(branch);
@@ -2273,6 +2289,10 @@ impl Replay {
                         updates.push(step(async { Ok(read.load(rpc, id, input).await) }).await?);
                     }
                     for update in updates {
+                        if let Update::SubagentUpdate(sub) = &update {
+                            let index = order.len();
+                            order.entry(sub.session_id.to_string()).or_insert(index);
+                        }
                         if matches!(update, Update::StateUpdate(_)) {
                             if index == chain.current()
                                 && delivered.is_some_and(|seq| event.sequence > seq)
@@ -2322,7 +2342,7 @@ impl Replay {
         if !publisher.outbox.replay_fits(HELD_BYTES) {
             step(publisher.outbox.drained()).await?;
         }
-        Ok((states, s.v2.subagents.replayed_titles()))
+        Ok((states, publisher, order))
     }
 }
 
@@ -2357,7 +2377,10 @@ impl Gateway {
         Encoded::new(id, update)?.publish(&self.cx, &self.outbox, session, None)
     }
 
-    pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
+    pub(super) async fn deliver_frame(&mut self, id: &str, mut frame: Frame) -> Result<(), Error> {
+        if frame.ack.is_closed() && frame.data.child {
+            return Ok(());
+        }
         let mut replayed = None;
         match &frame.source {
             Source::Child(rx) => {
@@ -2417,7 +2440,9 @@ impl Gateway {
                 }
             }
         }
-        let retry = if self.outbox.fits(frame.data.size, frame.data.child) {
+        let content = frame.data.child && frame.data.handoff.is_none();
+        let retry = if self.outbox.fits(frame.data.size, content) {
+            let handoff = frame.data.handoff.take();
             let session = match self.sessions.get_mut(id) {
                 Some(Slot::Ready(s)) => Some(s.as_mut()),
                 _ => None,
@@ -2431,6 +2456,14 @@ impl Gateway {
                 return Ok(());
             }
             frame.data.publish(&self.cx, &self.outbox, session, shown)?;
+            if let Some(reader) = handoff {
+                self.resumes
+                    .get_mut(id)
+                    .unwrap()
+                    .held
+                    .readers
+                    .insert(reader.child.clone(), reader);
+            }
             if let Some(position) = frame.position
                 && let Some(Slot::Ready(s)) = self.sessions.get_mut(id)
                 && position.branch == s.projection.branch
@@ -3246,7 +3279,7 @@ impl Gateway {
     async fn drain_held(
         &mut self,
         id: &str,
-        held: Held,
+        mut held: Held,
     ) -> Result<
         (
             Vec<impl Future<Output = Work> + use<>>,
@@ -3264,6 +3297,7 @@ impl Gateway {
                 .inline
                 .retain(|id, _| !shown.messages.contains(id));
             s.v2.delivery.shown = shown;
+            s.accept_readers(&mut held.readers);
         }
         for output in held.output {
             let Some(Slot::Ready(s)) = self.sessions.get_mut(id) else {
@@ -3609,7 +3643,7 @@ impl Gateway {
                 .collect(),
             ResumeState::Live(..) => HashMap::new(),
         };
-        let mut markers_sent = HashSet::new();
+        let mut markers_sent = pending.held.readers.keys().cloned().collect();
         let replay = pending.replay;
         if replay {
             if let Some(Slot::Ready(s)) = self.sessions.get_mut(&id) {
@@ -3627,6 +3661,7 @@ impl Gateway {
                 &snapshot.checked_subagent_branches,
             );
             if previous.projection.branch != snapshot.session.projection.branch {
+                previous.accept_readers(&mut pending.held.readers);
                 let pre_sync =
                     previous
                         .v2
@@ -3735,6 +3770,7 @@ impl Gateway {
             for update in resets.into_iter().chain(moved_idle).chain(updates) {
                 s.send_update(&self.cx, &self.outbox, &id, update)?;
             }
+            s.accept_readers(&mut pending.held.readers);
             let subagent_sync =
                 s.v2.subagents
                     .resync(replay, &mut markers_sent, &mut reported);
@@ -3743,6 +3779,10 @@ impl Gateway {
             }
             if replay {
                 s.v2.delivery.replay_markers = Some(markers_sent);
+            } else if let Some(map) = &mut s.followers {
+                for f in map.values_mut() {
+                    f.silent = f.tx.is_none();
+                }
             }
         }
         let (more_requests, more_member_approvals) = self.drain_held(&id, pending.held).await?;

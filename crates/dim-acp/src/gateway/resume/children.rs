@@ -5,7 +5,6 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use v2::{ContentBlock as Block, StateUpdate};
 
-const STATIC: &str = "session.history.static";
 const LIMIT: usize = 1024 * 1024;
 const MISSING: &str = "Part of this child session's history is unavailable.";
 const CHANGED: &str = "This conversation changed. Reopen the parent session with a full replay.";
@@ -30,10 +29,10 @@ struct Text {
 }
 
 #[derive(Default)]
-struct Reader {
+pub(super) struct Reader {
     root: String,
     member: String,
-    child: String,
+    pub(super) child: String,
     view: Box<Session>,
     path: Vec<Ancestor>,
     target: Vec<Ancestor>,
@@ -82,11 +81,7 @@ impl Reader {
             root: root.into(),
             child: prompts::subagents::child_id(root, &member),
             member,
-            view: Box::new(Session {
-                cwd,
-                turn_ids,
-                ..Default::default()
-            }),
+            view: Box::new(replay_session("", cwd, Config::default(), turn_ids, false)),
             ..Default::default()
         }
     }
@@ -176,13 +171,28 @@ impl Reader {
         }
     }
 
-    async fn read(&mut self, rpc: &Rpc, generation: u64) -> Result<(), Error> {
+    async fn read(
+        &mut self,
+        rpc: &Rpc,
+        generation: u64,
+        member: &rpc::Member,
+    ) -> Result<(), Error> {
         let mut first = None;
         if self.target.is_empty() {
-            let id = SessionId {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Start<'a> {
+                session_id: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                limit: Option<u8>,
+            }
+            let id = Start {
                 session_id: &self.member,
+                limit: (!self.path.is_empty()).then_some(1),
             };
-            let head: Head = rpc.child_page(generation, encode_native(id)?).await?;
+            let head: Head = rpc
+                .child_page(generation, member, encode_native(id)?)
+                .await?;
             let root = head.chain.first().ok_or_else(Error::internal_error)?;
             if let Some((leaf, parents)) = self.path.split_last() {
                 if !head.chain.starts_with(parents)
@@ -226,7 +236,8 @@ impl Reader {
                         after,
                         through,
                     };
-                    rpc.child_page(generation, encode_native(args)?).await?
+                    rpc.child_page(generation, member, encode_native(args)?)
+                        .await?
                 }
             };
             let next = page
@@ -284,7 +295,7 @@ impl Reader {
                     if pending && !t.ended {
                         break;
                     }
-                    if size(&t.body)? + size(&self.child)? + 512 > LIMIT {
+                    if t.sent != 0 && size(&t.body)? + size(&self.child)? + 512 > LIMIT {
                         t.sent = 0;
                     }
                     c.content = Block::Text(v2::TextContent::new(&t.body[t.sent..]));
@@ -366,7 +377,7 @@ impl Reader {
         let mut fresh = false;
         let owner = rpc.child_owner(&self.child);
         loop {
-            let result = match owner.get() {
+            let result = match owner.owned.get() {
                 _ if self.stopped => return self.flush(p, replay).await,
                 Some(false) => {
                     self.stop(None);
@@ -374,11 +385,14 @@ impl Reader {
                 }
                 Some(true) => {
                     self.flush(p, replay).await?;
+                    if self.target.is_empty() && !self.path.is_empty() {
+                        self.silent = false;
+                    }
                     if fresh && self.target.is_empty() {
                         return Ok(());
                     }
                     let head = self.target.is_empty();
-                    let page = step(self.read(rpc, p.generation)).await;
+                    let page = self.read(rpc, p.generation, &owner).await;
                     fresh |= head && page.is_ok();
                     page
                 }
@@ -389,7 +403,7 @@ impl Reader {
                                 r.origin.as_deref() == Some("internal")
                                     && r.parent_session_id.as_ref() == Some(&self.root)
                             });
-                        let _ = owner.set(owned);
+                        let _ = owner.owned.set(owned);
                         Ok(())
                     })
                     .await
@@ -408,7 +422,7 @@ impl Reader {
                     || e.code == agent_client_protocol::ErrorCode::METHOD_NOT_FOUND
                     || code.is_some_and(|c| permanent.contains(&c))
                 {
-                    self.stop((self.shown || self.failures >= 30).then_some(MISSING));
+                    self.stop(self.shown.then_some(MISSING));
                 } else {
                     sleep(Duration::from_secs(1)).await;
                 }
@@ -417,33 +431,57 @@ impl Reader {
     }
 }
 
-pub(in crate::gateway) type Signal = watch::Receiver<Option<bool>>;
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Mode {
+    active: Option<bool>,
+    replay: u64,
+}
+
+pub(in crate::gateway) type Signal = watch::Receiver<Mode>;
 
 #[derive(Default)]
 pub(in crate::gateway) struct Follower {
-    tx: Option<watch::Sender<Option<bool>>>,
+    pub(in crate::gateway) tx: Option<watch::Sender<Mode>>,
+    seed: Option<Box<Reader>>,
+    pub(super) silent: bool,
+    stopped: bool,
     active: bool,
     idle: Option<v2::SubagentUpdate>,
 }
 
+impl Session {
+    pub(super) fn accept_readers(&mut self, readers: &mut HashMap<String, Box<Reader>>) {
+        if let Some(map) = &mut self.followers {
+            for (child, reader) in readers.drain() {
+                let f = map.entry(child).or_default();
+                f.tx = None;
+                f.stopped = reader.stopped;
+                f.seed = Some(reader);
+            }
+        }
+    }
+}
+
 pub(super) fn enabled(rpc: &Rpc) -> bool {
-    rpc.supports(STATIC) && rpc.supports("session.catalog.sessionIds")
+    rpc.supports(rpc::STATIC) && rpc.supports("session.catalog.sessionIds")
 }
 
 pub(super) fn hold(map: &mut HashMap<String, Follower>, sent: &Sent) -> bool {
     match sent {
-        Sent::Child(_, Update::StateUpdate(StateUpdate::Idle(_))) => true,
+        Sent::Child(id, Update::StateUpdate(StateUpdate::Idle(_))) => {
+            !map.get(id).is_some_and(|f| f.stopped)
+        }
         Sent::Parent(Update::SubagentUpdate(sub)) => {
             let f = map.entry(sub.session_id.to_string()).or_default();
             let Some(state) = sub.state.value() else {
                 return false;
             };
             f.active = !matches!(state, StateUpdate::Idle(_));
-            f.idle = (!f.active).then(|| sub.clone());
+            f.idle = (!f.active && !f.stopped).then(|| sub.clone());
             if let Some(tx) = &f.tx {
                 tx.send_modify(|_| {});
             }
-            !f.active
+            f.idle.is_some()
         }
         _ => false,
     }
@@ -455,17 +493,18 @@ impl Gateway {
         root: String,
         child: String,
         rx: Signal,
+        stopped: bool,
     ) -> Result<(), Error> {
         if matches!(rx.has_changed(), Ok(false))
             && !self.closing.contains_key(&root)
             && !self.resumes.contains_key(&root)
             && let Some(Slot::Ready(s)) = self.sessions.get_mut(&root)
-            && let Some(sub) = s
-                .followers
-                .as_mut()
-                .and_then(|m| m.get_mut(&child))
-                .and_then(|f| f.idle.take())
+            && let Some(f) = s.followers.as_mut().and_then(|m| m.get_mut(&child))
         {
+            f.stopped = stopped;
+            let Some(sub) = f.idle.take() else {
+                return Ok(());
+            };
             s.send_child_update(
                 &self.cx,
                 &self.outbox,
@@ -496,17 +535,29 @@ impl Gateway {
                 && s.v2.switching.is_none()
                 && s.removal.is_none();
             for (member, child) in s.v2.subagents.announced() {
-                let f = map.entry(child.clone()).or_default();
-                let mode = awake.then_some(f.active);
+                let f = match map.get_mut(child) {
+                    Some(f) => f,
+                    None => map.entry(child.clone()).or_default(),
+                };
+                let active = awake.then_some(f.active);
                 if let Some(tx) = &f.tx {
-                    if *tx.borrow() != mode {
-                        tx.send_replace(mode);
-                    }
+                    tx.send_if_modified(|mode| {
+                        let previous = *mode;
+                        mode.active = active;
+                        if let Some(pending) = self.resumes.get(root).filter(|p| p.replay) {
+                            mode.replay = pending.token;
+                        }
+                        *mode != previous
+                    });
                     continue;
                 }
-                let (tx, rx) = watch::channel(mode);
+                let (tx, rx) = watch::channel(Mode { active, replay: 0 });
                 f.tx = Some(tx);
-                let reader = Reader::new(root, member.clone(), s.cwd.clone(), s.turn_ids);
+                let reader = f.seed.take().map(|r| *r).unwrap_or_else(|| {
+                    let mut reader = Reader::new(root, member.clone(), s.cwd.clone(), s.turn_ids);
+                    reader.silent = f.silent;
+                    reader
+                });
                 let p = Publisher {
                     outbox: self.outbox.clone(),
                     incoming: self.incoming.clone(),
@@ -521,25 +572,36 @@ impl Gateway {
 
 impl Reader {
     async fn follow(mut self, rpc: Rpc, mut p: Publisher, mut rx: Signal) {
+        let mut replay = 0;
         loop {
             let mode = *rx.borrow_and_update();
+            if replay != mode.replay {
+                replay = mode.replay;
+                for text in self.texts.values_mut() {
+                    text.sent = 0;
+                }
+            }
             p.generation = rpc.generation();
             p.source = Source::Child(rx.clone());
             let ticket = rx.clone();
             let poll = async {
-                let Some(active) = mode else { return false };
+                let Some(active) = mode.active else {
+                    return false;
+                };
+                let before = self.path.last().cloned();
                 if self.scan(&rpc, &p, false).await.is_err() {
                     return true;
                 }
                 self.silent = false;
                 let open = self.view.projection.turn.is_some() && !self.stopped;
-                if !active && !open {
-                    let done = Work::Caught(self.root.clone(), self.child.clone(), ticket);
+                if self.stopped || !active && !open {
+                    let done =
+                        Work::Caught(self.root.clone(), self.child.clone(), ticket, self.stopped);
                     let _ = p
                         .incoming
                         .send(Incoming::Work(p.generation, Box::new(done)))
                         .await;
-                } else if !active && open {
+                } else if !active && open && before.as_ref() == self.path.last() {
                     self.failures += 1;
                     if self.failures >= 30 {
                         self.stop(Some(MISSING));
@@ -561,5 +623,48 @@ impl Reader {
                 changed = rx.changed() => if changed.is_err() { return; }
             }
         }
+    }
+}
+
+impl Publisher {
+    pub(super) async fn replay_children(
+        &self,
+        rpc: &Rpc,
+        root: &str,
+        s: &mut Session,
+        order: HashMap<String, usize>,
+        replayed: &mut HashMap<String, Option<String>>,
+    ) -> Result<(), Error> {
+        use tokio::time::{Instant, timeout_at};
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for update in s.v2.subagents.announce_pending(replayed) {
+            self.emit(root, update, None).await?;
+        }
+        let mut members: Vec<_> = s.v2.subagents.announced().collect();
+        members.sort_by_key(|(_, child)| order.get(*child).copied().unwrap_or(usize::MAX));
+        for (member, child) in members {
+            let mut reader = Box::new(Reader::new(root, member.clone(), s.cwd.clone(), s.turn_ids));
+            let result = if Instant::now() >= deadline {
+                None
+            } else {
+                timeout_at(deadline, reader.scan(rpc, self, true))
+                    .await
+                    .ok()
+            };
+            if let Some(result) = result {
+                result?;
+            } else {
+                reader.silent = true;
+                reader.queue.push_front(Update::Notice(v2::Notice::new(
+                    v2::NoticeSeverity::Warning,
+                    MISSING,
+                )));
+            }
+            let mut marker =
+                Encoded::child(child, Update::ReplayComplete(v2::ReplayComplete::new()))?;
+            marker.handoff = Some(reader);
+            self.send(root, marker, None).await?;
+        }
+        Ok(())
     }
 }

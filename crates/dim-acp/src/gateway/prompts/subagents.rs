@@ -236,6 +236,18 @@ pub(in crate::gateway) struct Subagents {
 }
 
 impl Subagents {
+    pub(in crate::gateway) fn announce_pending(
+        &mut self,
+        replayed: &mut HashMap<String, Option<String>>,
+    ) -> Vec<Update> {
+        let mut updates = Vec::new();
+        for member in self.members.values_mut().filter(|m| !m.announced) {
+            member.announce(&mut Sink::Replay(&mut updates));
+            replayed.insert(member.session.clone(), member.title.clone());
+        }
+        updates
+    }
+
     pub(in crate::gateway) fn announced(&self) -> impl Iterator<Item = (&String, &String)> {
         self.members
             .iter()

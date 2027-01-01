@@ -85,7 +85,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
-    Caught(String, String, resume::Signal),
+    Caught(String, String, resume::Signal, bool),
     ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
@@ -3270,7 +3270,9 @@ impl Gateway {
             }
         }
         match work {
-            Work::Caught(root, child, signal) => return self.caught(root, child, signal),
+            Work::Caught(root, child, signal, stopped) => {
+                return self.caught(root, child, signal, stopped);
+            }
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::ImageFailed(id, key, stop) => {
                 if !stop.is_cancelled()

@@ -2182,6 +2182,8 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             .await;
 
         let mut child_id: Option<String> = None;
+        let mut task = false;
+        let mut completed = false;
         let mut saw_child_running = false;
         let mut saw_background = false;
         let mut saw_permission = false;
@@ -2227,6 +2229,22 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             let session = frame["params"]["sessionId"].as_str().unwrap();
             let update = &frame["params"]["update"];
             match update["sessionUpdate"].as_str().unwrap() {
+                "session_message" if Some(session) == child_id.as_deref() => {
+                    assert_eq!(update["senderSessionId"], lead);
+                    assert!(
+                        update["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("tool:danger")
+                    );
+                    task = true;
+                }
+                "tool_call_update"
+                    if Some(session) == child_id.as_deref() && update["status"] == "completed" =>
+                {
+                    assert!(task && !saw_child_idle);
+                    completed = true;
+                }
                 "subagent_update" => {
                     assert_eq!(session, lead, "{frame}");
                     assert!(update.get("capabilities").is_none(), "{frame}");
@@ -2274,6 +2292,7 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                 _ => {}
             }
         }
+        assert!(task && completed);
         assert!(saw_child_running);
         assert!(saw_background);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -2306,13 +2325,21 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             )
             .await;
         let mut replayed = Vec::new();
-        loop {
+        let mut answered = false;
+        let mut mirrored = false;
+        while !answered || !mirrored {
             let frame = peer2.read().await;
             if frame["id"] == resume_id {
                 assert!(frame["result"].is_object(), "{frame}");
-                break;
+                answered = true;
+                continue;
             }
             assert_eq!(frame["method"], "session/update", "{frame}");
+            if frame["params"]["update"]["sessionUpdate"] == "replay_complete" {
+                assert!(!answered);
+            }
+            mirrored |= frame["params"]["update"]["sessionId"] == child
+                && frame["params"]["update"]["state"]["state"] == "idle";
             replayed.push((
                 frame["params"]["sessionId"].as_str().unwrap().to_owned(),
                 frame["params"]["update"].clone(),
@@ -2357,6 +2384,14 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             .expect("current parent mirror state");
         assert!(announce < root_marker);
         assert!(announce < child_marker);
+        let body = &replayed[announce + 1..child_marker];
+        assert!(
+            body.iter()
+                .any(|(id, u)| id == &child && u["sessionUpdate"] == "session_message")
+        );
+        assert!(body.iter().any(|(id, u)| id == &child
+            && u["sessionUpdate"] == "tool_call_update"
+            && u["status"] == "completed"));
         assert!(child_marker < child_state);
         assert!(root_marker < mirror_state);
         assert!(
@@ -2484,6 +2519,11 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             .unwrap()
             .to_owned();
         assert_ne!(off_child, child);
+        assert!(
+            fresh_frames
+                .iter()
+                .any(|(id, u)| id == &child && u["sessionUpdate"] == "session_message")
+        );
         let off_marker = fresh_frames
             .iter()
             .position(|(s, u)| s == &off_child && u["sessionUpdate"] == "replay_complete")
@@ -2495,6 +2535,11 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             })
             .expect("fresh connection must report off-branch subagent as unknown");
         assert!(off_announce < off_marker && off_marker < off_unknown);
+        assert!(
+            fresh_frames[off_announce + 1..off_marker]
+                .iter()
+                .any(|(id, u)| id == &off_child && u["sessionUpdate"] == "session_message")
+        );
         let last_fresh_root = fresh_frames
             .iter()
             .rev()
@@ -2536,6 +2581,10 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
             match update["sessionUpdate"].as_str().unwrap() {
                 "state_update" if session == off_child && update["state"] == "idle" => {
                     assert_eq!(update["stopReason"], "end_turn", "{frame}");
+                    assert!(
+                        saw_off_bg_cleared,
+                        "parent background must settle independently"
+                    );
                     saw_off_idle = true;
                 }
                 "subagent_update"
@@ -2546,7 +2595,7 @@ async fn acp_v2_subagent_delegates_approves_completes_and_replays() {
                     assert_eq!(update["state"]["stopReason"], "end_turn", "{frame}");
                     saw_off_mirror = true;
                 }
-                "state_update" if session == lead && saw_off_idle => {
+                "state_update" if session == lead => {
                     let bg = update["background"].as_array().unwrap();
                     if !bg
                         .iter()

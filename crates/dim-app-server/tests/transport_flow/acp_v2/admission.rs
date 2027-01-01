@@ -116,6 +116,34 @@ async fn submit_off_branch(native: &mut Client, lead: &str) -> (Value, Value, Va
     )
 }
 
+async fn read_through_reply(peer: &mut Peer, id: u64, wait_idle: Option<&str>) -> Vec<Value> {
+    let mut frames = Vec::new();
+    let mut answered = false;
+    let mut marked = false;
+    let mut mirrored = false;
+    while !answered || wait_idle.is_some() && !mirrored {
+        let f = peer.read().await;
+        if f["id"] == id {
+            assert!(f["result"].is_object(), "{f}");
+            assert!(wait_idle.is_none() || marked);
+            answered = true;
+            continue;
+        }
+        let params = &f["params"];
+        let update = &params["update"];
+        if let Some(child) = wait_idle {
+            if params["sessionId"] == child && update["sessionUpdate"] == "replay_complete" {
+                assert!(!marked);
+                marked = true;
+            }
+            mirrored |=
+                marked && update["sessionId"] == child && update["state"]["state"] == "idle";
+        }
+        frames.push(params.clone());
+    }
+    frames
+}
+
 async fn reuse(reverse: bool) {
     let home = temp_dir("dim-acp-admission-");
     let cwd = home.path().canonicalize().unwrap();
@@ -238,15 +266,8 @@ async fn reuse(reverse: bool) {
                 assert_eq!(rows[0]["request"]["title"], "New task");
             }
             let id = peer.send("session/resume", replay.clone()).await;
-            let mut states = vec![];
-            loop {
-                let f = peer.read().await;
-                if f["id"] == id {
-                    assert!(f["result"].is_object(), "{f}");
-                    break;
-                }
-                states.push(f["params"].clone());
-            }
+            let states =
+                read_through_reply(&mut peer, id, (!active).then_some(child.as_str())).await;
             assert_eq!(
                 states
                     .iter()
@@ -494,14 +515,7 @@ async fn recover_result(reconnect: bool) {
         } else {
             peer.send("session/list", json!({})).await
         };
-        loop {
-            let f = peer.read().await;
-            if f["id"] == id {
-                assert!(f["result"].is_object(), "{f}");
-                break;
-            }
-            frames.push(f["params"].clone());
-        }
+        frames.extend(read_through_reply(&mut peer, id, reconnect.then_some(child.as_str())).await);
         assert!(
             frames
                 .iter()

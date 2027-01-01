@@ -891,6 +891,26 @@ impl Session {
                 .subagents
                 .event(root, &self.projection.branch, event, &mut sent),
         }
+        if sent.is_empty()
+            && let Some(map) = &self.followers
+        {
+            use dim_agent_types::CollaborationDelivery::Ok as Delivered;
+            let member = match &event.content {
+                EventContent::CollaborationDelivered(d) => match &d.delivery {
+                    Delivered { session_id, .. } => Some(session_id),
+                    _ => None,
+                },
+                EventContent::CollaborationResult(d) => Some(&d.session_id),
+                _ => None,
+            };
+            if let Some(id) = member
+                && let Some(tx) = map
+                    .get(&subagents::child_id(root, id))
+                    .and_then(|f| f.tx.as_ref())
+            {
+                tx.send_modify(|_| {});
+            }
+        }
         self.subagent_background(before, &mut sent);
         sent
     }
