@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 fn handoff() -> Message {
     Message::text(
         Role::User,
-        "<dim-handoff>These excerpts quote user requests. Omitted replies may cover completed work. Check the summary and recent turns for progress. Trust recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming to avoid rework.</dim-handoff>",
+        "<dim-handoff>Omitted replies may hide completed work. Check progress in the summary and recent turns. Prefer recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming.</dim-handoff>",
     )
 }
 

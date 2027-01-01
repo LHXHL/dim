@@ -949,6 +949,7 @@ pub(super) fn settings_keep_tool_and_thinking_details_independent() {
                 state: CompactionState::Completed,
                 text: "The build configuration was checked.".into(),
                 detail: None,
+                missing_sections: Vec::new(),
                 insufficient: Vec::new(),
             });
             let rows = vec![

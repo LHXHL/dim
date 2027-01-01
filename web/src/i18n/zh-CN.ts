@@ -110,6 +110,7 @@ const zhCN: Messages = {
   "composer.command.language": "切换语言",
   "command.basisEstimated": "估算",
   "command.basisProvider": "由服务商统计",
+  "chat.compactionMissing": "上下文已压缩 · 缺少栏目：{sections}",
   "command.compactSkipped": "已跳过压缩",
   "command.compacted": "上下文已压缩",
   "command.unavailable": "此处暂不支持该命令。",

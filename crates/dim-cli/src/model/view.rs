@@ -128,6 +128,7 @@ pub struct CompactionView {
     pub state: CompactionState,
     pub detail: Option<CompactionDetail>,
     pub text: std::sync::Arc<str>,
+    pub missing_sections: Vec<String>,
     pub insufficient: Vec<CompactionPartSize>,
 }
 

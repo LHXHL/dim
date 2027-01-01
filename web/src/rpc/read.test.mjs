@@ -704,3 +704,12 @@ test("turn approvals keep their request identity without a tool call", () => {
   assert.deepEqual(notice, { method: "approval.request", request })
   assert.equal(notice.request.callId, undefined)
 })
+
+test("display and full compactions expose the same missing sections", () => {
+  const missingSections = ["Next Step", "Key Paths"]
+  const full = event("context", "compaction", { status: "completed", diagnostics: { strategy: { missingSections } } })
+  const display = { ...event("display", "compaction", { strategy: "summary" }), missingSections }
+  for (const item of [display, full]) {
+    assert.deepEqual(page(item).events[0].content, { kind: "context-compacted", missingSections })
+  }
+})

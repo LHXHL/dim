@@ -128,7 +128,11 @@ impl ModelDriver for Rejecting {
                 return Err(context_too_long());
             }
             Ok(stream(
-                if summarizer { "摘要" } else { "好" },
+                if summarizer {
+                    super::product_summary::COMPLETE
+                } else {
+                    "好"
+                },
                 usage(tokens),
             ))
         })
@@ -144,7 +148,9 @@ impl ModelDriver for ToolThenReject {
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         if summarizer(&request) {
-            return Box::pin(async move { Ok(stream("摘要", usage(1.))) });
+            return Box::pin(
+                async move { Ok(stream(super::product_summary::COMPLETE, usage(1.))) },
+            );
         }
         let tool_result = request.messages.iter().any(|message| {
             matches!(&message.content, MessageContent::Parts(parts)
@@ -208,7 +214,9 @@ impl ModelDriver for TextThenReject {
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
         if summarizer(&request) {
-            return Box::pin(async move { Ok(stream("摘要", usage(1.))) });
+            return Box::pin(
+                async move { Ok(stream(super::product_summary::COMPLETE, usage(1.))) },
+            );
         }
         Box::pin(async {
             Ok(Box::pin(futures_util::stream::iter(vec![
@@ -265,7 +273,14 @@ impl ModelDriver for Honest {
             if real > window {
                 return Err(context_too_long());
             }
-            Ok(stream(if summarizer { "摘要" } else { "好" }, usage(real)))
+            Ok(stream(
+                if summarizer {
+                    super::product_summary::COMPLETE
+                } else {
+                    "好"
+                },
+                usage(real),
+            ))
         })
     }
 }
@@ -1102,7 +1117,14 @@ impl ModelDriver for HeldOverflow {
             if rejected {
                 return Err(context_too_long());
             }
-            Ok(stream("ok", usage(serialized(&request))))
+            Ok(stream(
+                if summary {
+                    super::product_summary::COMPLETE
+                } else {
+                    "ok"
+                },
+                usage(serialized(&request)),
+            ))
         })
     }
 }
@@ -1364,7 +1386,7 @@ impl ModelDriver for LongSummary {
     ) -> HostFuture<'_, ModelStream> {
         Box::pin(async move {
             let reply = if summarizer(&request) {
-                "s".repeat(3_300)
+                super::product_summary::COMPLETE.replace("摘要", &"s".repeat(3_300))
             } else {
                 "ok".into()
             };

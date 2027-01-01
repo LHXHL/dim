@@ -729,6 +729,7 @@ impl PreparedStep {
     fn input(&self, checkpoint: Option<CompactionCheckpoint>) -> CompactionInput {
         let retain_from = format!("m{}", self.retain_from);
         CompactionInput {
+            replacement_limit: self.model.count_tokens(&self.request),
             history: self.history.clone(),
             checkpoint,
             request: self.request.clone(),
@@ -746,6 +747,8 @@ impl PreparedStep {
             delta_tokens: None,
             provider_budget: None,
             prior: None,
+            tool_effects: Vec::new(),
+            summary_prompt: Default::default(),
             replan_chunk_tokens: Default::default(),
         }
     }
@@ -2508,6 +2511,15 @@ mod tests {
     struct Markers {
         requests: Mutex<Vec<Arc<ModelRequest>>>,
     }
+    impl Markers {
+        fn summary(step: usize) -> String {
+            format!(
+                "## Current Task\nUpdate the project\n\n## Next Step\nRun tests\n\n\
+                 ## User Rules\nNone.\n\n## Key Paths\nNone.\n\n## Ruled-Out Approaches\nNone.\n\n\
+                 ## Completed Work\nsummary-of-step-{step}"
+            )
+        }
+    }
     impl ModelDriver for Markers {
         fn invoke(
             &self,
@@ -2518,7 +2530,7 @@ mod tests {
             let text = {
                 let mut requests = self.requests.lock().unwrap();
                 requests.push(request);
-                format!("summary-of-step-{}", requests.len())
+                Self::summary(requests.len())
             };
             Box::pin(async move {
                 Ok(Box::pin(futures_util::stream::iter(vec![
@@ -2571,6 +2583,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_chain_carries_each_completed_replacement_unchanged() {
+        fn assert_envelope(text: &str, tag: &str, count: usize) {
+            for prefix in ["", "/"] {
+                let literal = format!("<{prefix}{tag}>");
+                let escaped = format!("&lt;{prefix}{tag}&gt;");
+                assert_eq!(text.matches(&literal).count(), count, "{literal} in {text}");
+                assert_eq!(text.matches(&escaped).count(), 0, "{escaped} in {text}");
+            }
+        }
+
         let cases = read_cases(&cases_directory()).unwrap();
         let case = cases
             .iter()
@@ -2594,13 +2615,24 @@ mod tests {
         );
         let requests = driver.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), CHAIN_STEPS, "one chunk per step");
-        for (index, request) in requests.iter().enumerate().skip(1) {
+        for (index, request) in requests.iter().enumerate() {
             let text = request
                 .messages
                 .iter()
                 .map(|message| render(std::slice::from_ref(message.as_ref())))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let previous_count = usize::from(index > 0);
+            assert_envelope(&text, "dim-summary", 0);
+            assert_envelope(&text, "earlier-summary", previous_count);
+            assert_eq!(
+                text.matches("summary-of-step-").count(),
+                previous_count,
+                "{text}"
+            );
+            if index == 0 {
+                continue;
+            }
             let marker = format!("summary-of-step-{index}");
             assert_eq!(
                 text.matches(&marker).count(),
@@ -2608,24 +2640,17 @@ mod tests {
                 "step {} does not carry {marker} exactly once:\n{text}",
                 index + 1
             );
-            assert_eq!(
-                text.matches("<dim-summary>").count(),
-                1,
-                "step {} does not carry one summary envelope:\n{text}",
-                index + 1
-            );
-            assert_eq!(
-                text.matches("&lt;dim-summary&gt;").count(),
-                0,
-                "step {} carries an escaped summary envelope:\n{text}",
-                index + 1
-            );
+            let body = Markers::summary(index);
+            let earlier = format!("<earlier-summary>\n{body}\n</earlier-summary>");
+            assert_eq!(text.matches(&earlier).count(), 1, "{text}");
         }
         for (index, step) in run.steps.iter().enumerate() {
-            let marker = summary_message(&format!("summary-of-step-{}", index + 1));
+            let summary = step.summary().expect("a completed step has a replacement");
+            assert_envelope(&summary, "dim-summary", 1);
+            let expected = summary_message(&Markers::summary(index + 1));
             assert_eq!(
-                step.summary(),
-                Some(render(&[marker])),
+                summary,
+                render(&[expected]),
                 "the report and the judge read the completed replacement"
             );
         }

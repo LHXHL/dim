@@ -164,6 +164,8 @@ impl<'de> Deserialize<'de> for Event {
             name: String,
             #[serde(rename = "replacedBy")]
             replaced_by: Option<String>,
+            #[serde(default, rename = "missingSections")]
+            missing_sections: Vec<String>,
             data: serde_json::Value,
         }
         let wire = Wire::deserialize(deserializer)?;
@@ -173,9 +175,12 @@ impl<'de> Deserialize<'de> for Event {
             ));
         }
         let content = match (wire.r#type.as_str(), wire.name.as_str()) {
-            ("display", "compaction") => EventContent::CompactionSummary(
-                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
-            ),
+            ("display", "compaction") => {
+                let mut summary: CompactionSummary =
+                    serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?;
+                summary.missing_sections = wire.missing_sections;
+                EventContent::CompactionSummary(summary)
+            }
             ("branch", "default") => EventContent::BranchDefault(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),

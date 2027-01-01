@@ -854,12 +854,15 @@ fn acp_compact_commands_report_each_native_outcome_once_and_cancel_without_submi
                 assert_eq!(stop["params"], json!({"sessionId":"session","branchId":"main"}));
                 wire.reply(&stop, json!({}));
             }
-            let terminal = match outcome {
+            let mut terminal = match outcome {
                 "completed" => event(10,"finished","display","compaction",json!({"start":9,"strategy":"summary"})),
                 "skipped" => event(10,"finished","context","compaction",json!({"through":8,"start":9,"status":"skipped","reason":"insufficient history","diagnostics":{"reason":"manual","trigger":"manual","estimatedInputTokens":0.0,"entriesReplaced":0,"modelCallCount":0,"durationMs":0,"strategy":{"kind":"summary"}}})),
                 "failed" => event(10,"finished","context","compaction",json!({"through":8,"start":9,"status":"failed","error":"summary unavailable"})),
                 _ => event(10,"finished","context","compaction",json!({"through":8,"start":9,"status":"cancelled","reason":"Stopped by user"})),
             };
+            if outcome == "completed" {
+                terminal["missingSections"] = json!(["Next Step"]);
+            }
             for _ in 0..2 {
                 wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":terminal}));
             }
@@ -928,6 +931,13 @@ fn acp_compact_commands_report_each_native_outcome_once_and_cancel_without_submi
             peer.updates
         );
         assert_eq!(terminal[0]["toolCallId"], r#"["compaction",9]"#);
+        if outcome == "completed" {
+            assert!(
+                terminal[0]
+                    .to_string()
+                    .contains("Missing sections: Next Step")
+            );
+        }
         if outcome == "skipped" {
             assert!(terminal[0].to_string().contains("insufficient history"));
         }

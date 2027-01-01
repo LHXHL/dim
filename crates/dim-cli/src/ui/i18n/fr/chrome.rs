@@ -959,6 +959,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "◎ goal active" => "◎ objectif actif",
         "◎ goal paused" => "◎ objectif en pause",
+        "missing sections: {parts}" => "sections manquantes : {parts}",
         "insufficient space: {parts}" => "espace insuffisant: {parts}",
         "system prompt" => "invite système",
         "tools" => "outils",

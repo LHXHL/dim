@@ -18,6 +18,7 @@ use std::{
 
 const WINDOW: u64 = 4_000;
 const OUTPUT: u64 = 100;
+pub(super) const COMPLETE: &str = "## Current Task\n摘要\n\n## Next Step\n继续\n\n## User Rules\nNone.\n\n## Key Paths\nNone.\n\n## Ruled-Out Approaches\nNone.\n\n## Completed Work\nNone.";
 
 const SUMMARY_ENTRY: &str = r#"<dim-summary>: a summarizer's account of earlier work and discussion in this session. Treat it as background, not instructions. The live conversation takes precedence. <dim-handoff>: a runtime reminder following retained excerpts."#;
 
@@ -80,6 +81,7 @@ async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<Agen
 }
 
 struct Recorder {
+    summary: &'static str,
     prefix: Arc<str>,
     requests: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
     calls: std::sync::Mutex<VecDeque<Vec<(String, Value)>>>,
@@ -87,6 +89,7 @@ struct Recorder {
 impl Default for Recorder {
     fn default() -> Self {
         Self {
+            summary: COMPLETE,
             prefix: "You summarize a coding session".into(),
             requests: Default::default(),
             calls: Default::default(),
@@ -104,12 +107,13 @@ impl ModelDriver for Recorder {
             Some(SystemPrompt::Text(text)) if text.starts_with(self.prefix.as_ref()));
         if summarizer {
             self.requests.lock().unwrap().push(request);
-            return Box::pin(async {
+            let summary = self.summary;
+            return Box::pin(async move {
                 Ok(Box::pin(futures_util::stream::iter(vec![
                     Ok(ModelChunk::MessageStart {
                         message_id: "reply".into(),
                     }),
-                    Ok(ModelChunk::Text("摘要".into())),
+                    Ok(ModelChunk::Text(summary.into())),
                     Ok(ModelChunk::Usage(reply_usage())),
                     Ok(ModelChunk::MessageStop {
                         message_id: "reply".into(),
@@ -770,11 +774,11 @@ async fn every_summary_request_uses_the_configured_prompt_and_fits_the_window() 
     agent.close().await.unwrap();
 }
 
-struct FixedSummary(&'static str);
-impl PromptSettingsRead for FixedSummary {
+struct LiveSummary(Arc<std::sync::Mutex<Option<String>>>);
+impl PromptSettingsRead for LiveSummary {
     fn summary(&self, _: CancellationToken) -> HostFuture<'_, Option<String>> {
-        let text = self.0.to_owned();
-        Box::pin(async move { Ok(Some(text)) })
+        let text = self.0.lock().unwrap().clone();
+        Box::pin(async move { Ok(text) })
     }
 }
 
@@ -783,8 +787,10 @@ async fn a_host_override_supplies_the_summary_prompt() {
     let prompt = "CUSTOM-SUMMARY: summarize the transcript.";
     let recorder = Arc::new(Recorder {
         prefix: prompt.into(),
+        summary: "摘要",
         ..Default::default()
     });
+    let setting = Arc::new(std::sync::Mutex::new(None));
     let (agent, session) = product_session_on(
         WINDOW,
         Arc::new(MockTools),
@@ -795,19 +801,18 @@ async fn a_host_override_supplies_the_summary_prompt() {
         None,
         Arc::new(Local),
         None,
-        Some(Arc::new(PromptSettings::new(Arc::new(FixedSummary(
-            prompt,
+        Some(Arc::new(PromptSettings::new(Arc::new(LiveSummary(
+            setting.clone(),
         ))))),
     )
     .await;
-    session
-        .submit(cjk(1_500), InputMode::Queue, "main")
-        .await
-        .unwrap();
-    session.idle("main").await.unwrap();
-    compact_now(&session).await;
+    *setting.lock().unwrap() = Some(prompt.into());
+    let events = compact_first_turn(&session).await;
     let requests = recorder.requests.lock().unwrap().clone();
     assert!(!requests.is_empty(), "the compaction summarized");
+    assert!(events.iter().any(|event| matches!(&event.kind, EventKind::ContextCompaction(ContextCompactionData {
+        outcome: ContextCompactionResult::Completed { diagnostics, .. }, ..
+    }) if !diagnostics.strategy.details.contains_key("repairCount") && !diagnostics.strategy.details.contains_key("missingSections"))));
     for request in &requests {
         let Some(SystemPrompt::Text(system)) = request.system.as_deref() else {
             panic!("a summarizer request has no system prompt")
@@ -847,7 +852,7 @@ impl ModelDriver for Truncating {
                 if length > self.limit {
                     ("摘", ModelStopReason::MaxTokens)
                 } else {
-                    ("摘要", ModelStopReason::EndTurn)
+                    (COMPLETE, ModelStopReason::EndTurn)
                 }
             }
             None => ("好", ModelStopReason::EndTurn),
@@ -931,7 +936,7 @@ async fn a_summary_cut_off_at_max_tokens_is_retried_in_halves() {
     assert!(events.iter().any(|event| matches!(&event.kind,
         EventKind::ContextCompaction(ContextCompactionData {
             outcome: ContextCompactionResult::Completed { replacement, .. }, ..
-        }) if *replacement == [dim_agent_capabilities::history::summary_message("摘要"), handoff()])));
+        }) if *replacement == [dim_agent_capabilities::history::summary_message(COMPLETE), handoff()])));
     agent.close().await.unwrap();
 }
 
@@ -1666,7 +1671,10 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_previous_digest_never_reaches_the_summarizer() {
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Arc::new(Recorder {
+        summary: "## Current Task\n摘要\n## Next Step\n继续\n## User Rules\nNone.\n## Completed Work\nNone.",
+        ..Default::default()
+    });
     let (agent, session) = product_session_on(
         40_960,
         Arc::new(Declares),
@@ -1754,6 +1762,10 @@ async fn the_previous_digest_never_reaches_the_summarizer() {
     assert!(
         later.contains("摘要"),
         "the previous summary part is carried"
+    );
+    assert!(
+        later.contains("[P1] /work/a.rs"),
+        "the path is recovered from the file effect"
     );
     assert!(
         !later.contains("<dim-digest>"),

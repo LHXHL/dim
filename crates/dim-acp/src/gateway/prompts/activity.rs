@@ -178,6 +178,7 @@ fn compaction_update(
     start: u64,
     status: v2::CompactionStatus,
     error: Option<String>,
+    missing: &[String],
     turn: Option<&str>,
 ) -> Option<Update> {
     let id = compaction_id(branch, start);
@@ -191,8 +192,13 @@ fn compaction_update(
     if let Some(error) = error {
         update = update.error(error);
     }
-    if let Some(turn) = turn {
-        update = update.meta(crate::lody::turn_meta_v2(turn));
+    let mut meta = turn.map(crate::lody::turn_meta_v2).unwrap_or_default();
+    if !missing.is_empty() {
+        meta.entry(crate::protocol::LODY.to_owned())
+            .or_insert_with(|| json!({}))["missingSections"] = json!(missing);
+    }
+    if !meta.is_empty() {
+        update = update.meta(meta);
     }
     known.insert(id, update.clone());
     Some(Update::CompactionUpdate(update))
@@ -1084,6 +1090,7 @@ impl Session {
                         event.sequence,
                         v2::CompactionStatus::InProgress,
                         None,
+                        &[],
                         self.turn_ids.then_some(data.turn_id.as_deref()).flatten(),
                     ));
                 }
@@ -1109,6 +1116,12 @@ impl Session {
                     start,
                     status,
                     error,
+                    &match &d.outcome {
+                        ContextCompactionResult::Completed { diagnostics, .. } => {
+                            diagnostics.strategy.missing_sections()
+                        }
+                        _ => Vec::new(),
+                    },
                     self.turn_ids.then_some(d.turn_id.as_deref()).flatten(),
                 ));
                 if !self.finish_compaction(d.start, d.command) {
@@ -1132,6 +1145,7 @@ impl Session {
                     start,
                     v2::CompactionStatus::Completed,
                     None,
+                    &d.missing_sections,
                     turn,
                 ));
                 settled = self

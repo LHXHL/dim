@@ -1040,6 +1040,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "follow or change the shown line's goal" => "跟随或修改当前显示线的目标",
         "◎ goal active" => "◎ 目标进行中",
         "◎ goal paused" => "◎ 目标已暂停",
+        "missing sections: {parts}" => "缺少栏目：{parts}",
         "insufficient space: {parts}" => "空间不足：{parts}",
         "system prompt" => "系统提示词",
         "tools" => "工具",

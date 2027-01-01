@@ -100,6 +100,18 @@ fn meta(lody: Option<Value>, turn: Option<&str>) -> Option<acp::Meta> {
     Some(crate::protocol::lody(Value::Object(lody)))
 }
 
+fn compaction_fields(missing: &[String]) -> ToolFields {
+    let fields = ToolFields::default();
+    if missing.is_empty() {
+        fields
+    } else {
+        fields.content(vec![text_content(&format!(
+            "Missing sections: {}",
+            missing.join(", ")
+        ))])
+    }
+}
+
 fn text_content(text: &str) -> acp::ToolCallContent {
     acp::ToolCallContent::from(acp::ContentBlock::Text(acp::TextContent::new(text)))
 }
@@ -819,9 +831,10 @@ impl Projection {
         start: u64,
         status: acp::CompactionStatus,
         error: Option<String>,
+        missing: &[String],
         messages: &mut Messages,
     ) {
-        let meta = messages.meta(None);
+        let meta = messages.meta((!missing.is_empty()).then(|| json!({"missingSections":missing})));
         let mut update =
             acp::CompactionUpdate::new(compaction_id(&self.branch, start), status).meta(meta);
         if let Some(error) = error {
@@ -1034,6 +1047,7 @@ impl Projection {
                         event.sequence,
                         acp::CompactionStatus::InProgress,
                         None,
+                        &[],
                         &mut messages,
                     );
                 } else {
@@ -1058,14 +1072,21 @@ impl Projection {
                     activity["automatic"] = json!(automatic);
                 }
                 if self.compaction_updates {
-                    self.compaction(start, acp::CompactionStatus::Completed, None, &mut messages);
+                    self.compaction(
+                        start,
+                        acp::CompactionStatus::Completed,
+                        None,
+                        &data.missing_sections,
+                        &mut messages,
+                    );
                 } else {
                     self.tool(
                         compaction_id(&self.branch, start),
                         ToolIdentity::new("Context compaction", None),
                         Value::Null,
                         acp::ToolCallStatus::Completed,
-                        ToolFields::default().lody(json!({"activity":activity})),
+                        compaction_fields(&data.missing_sections)
+                            .lody(json!({"activity":activity})),
                         &mut messages,
                     );
                 }
@@ -1108,7 +1129,10 @@ impl Projection {
                 if let Some(automatic) = automatic {
                     activity["automatic"] = json!(automatic);
                 }
-                let mut fields = ToolFields::default();
+                let missing = diagnostics
+                    .map(|d| d.strategy.missing_sections())
+                    .unwrap_or_default();
+                let mut fields = compaction_fields(&missing);
                 if let Some(diagnostics) = diagnostics {
                     activity["usedTokensBefore"] = json!(diagnostics.estimated_input_tokens);
                     if let Some(after) = diagnostics.estimated_output_tokens {
@@ -1131,7 +1155,7 @@ impl Projection {
                         }
                         _ => None,
                     };
-                    self.compaction(start, terminal, error, &mut messages);
+                    self.compaction(start, terminal, error, &missing, &mut messages);
                 } else {
                     self.tool(
                         compaction_id(&self.branch, start),

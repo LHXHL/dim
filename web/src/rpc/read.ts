@@ -763,7 +763,13 @@ function inputMode(value: unknown, at: string) {
   return fail(at, "an input mode")
 }
 
-function content(type: string, name: string, data: Json, at: string, envelopeTitle?: string): EventContent {
+function compacted(missing: unknown, at: string): EventContent {
+  if (missing === undefined) return { kind: "context-compacted" }
+  const missingSections = arr(missing, at).map(item => typeof item === "string" ? item : fail(at, "section name"))
+  return { kind: "context-compacted", missingSections }
+}
+
+function content(type: string, name: string, data: Json, at: string, envelopeTitle?: string, missingSections?: unknown): EventContent {
   switch (`${type}/${name}`) {
     case "exec/started":
     case "exec/ended":
@@ -910,9 +916,13 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       }
     }
     case "display/compaction":
-      return { kind: "context-compacted" }
-    case "context/compaction":
-      return data.status === "completed" ? { kind: "context-compacted" } : { kind: "other" }
+      return compacted(missingSections, `${at}.missingSections`)
+    case "context/compaction": {
+      if (data.status !== "completed") return { kind: "other" }
+      const diagnostics = data.diagnostics === undefined ? undefined : obj(data.diagnostics, at)
+      const strategy = diagnostics?.strategy === undefined ? undefined : obj(diagnostics.strategy, at)
+      return compacted(strategy?.missingSections, `${at}.diagnostics.strategy.missingSections`)
+    }
     case "context/configured": {
       const tools = data.tools === undefined || data.tools === null
         ? undefined
@@ -1006,7 +1016,7 @@ function readEvent(value: unknown, at: string): SessionEvent {
     sequence: num(source, "sequence", at),
     createAt: num(source, "create_at", at),
     ...(parent === undefined ? {} : { parentCallId: parent }),
-    content: content(type, name, obj(source.data, `${at}.data`), `${at}.data`, envelopeTitle),
+    content: content(type, name, obj(source.data, `${at}.data`), `${at}.data`, envelopeTitle, source.missingSections),
   }
 }
 

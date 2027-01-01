@@ -79,7 +79,7 @@ fn rising_chain(
     }
 }
 
-const HANDOFF: &str = "<dim-handoff>These excerpts quote user requests. Omitted replies may cover completed work. Check the summary and recent turns for progress. Trust recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming to avoid rework.</dim-handoff>";
+const HANDOFF: &str = "<dim-handoff>Omitted replies may hide completed work. Check progress in the summary and recent turns. Prefer recent turns and the workspace over the summary. Follow the latest user request. Verify what remains before resuming.</dim-handoff>";
 
 const RETAINED_SHARE: f64 = 0.25;
 
@@ -1189,12 +1189,22 @@ impl ContextPolicy {
                 .into(),
             )
             .map_err(|e| HostError::failed(e.to_string()))?;
+        let summary_prompt = Arc::default();
         let replan_chunk_tokens = Arc::default();
         let input = |history: Vec<HistoryEntry>,
                      checkpoint: Option<CompactionCheckpoint>,
                      retain_limit: Option<String>,
                      cuts: Vec<CompactionCut>,
                      prior: Option<StrategyDiagnostics>| CompactionInput {
+            replacement_limit: f64::INFINITY,
+            tool_effects: rule
+                .effects
+                .iter()
+                .filter_map(|(entry, _, effect)| {
+                    let offset = view.history.len() - history.len();
+                    (*entry > offset).then(|| (*entry - offset, effect.clone()))
+                })
+                .collect(),
             history,
             checkpoint,
             request: view.prepared.clone(),
@@ -1208,6 +1218,7 @@ impl ContextPolicy {
             delta_tokens: estimate.delta,
             provider_budget: step.provider_budget.clone(),
             prior,
+            summary_prompt: Arc::clone(&summary_prompt),
             replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
         };
         let first_input = input(
@@ -1514,10 +1525,18 @@ impl ContextPolicy {
     async fn pass(
         &self,
         pass: &Pass<'_>,
-        input: CompactionInput,
+        mut input: CompactionInput,
         cancel: &CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
     ) -> StepOutcome {
+        if let Some(cut) = input.cut() {
+            let rule = pass.rule;
+            input.replacement_limit = rule
+                .model
+                .count_tokens(&rule.view.prepared)
+                .min(BOUND_SHARE * rule.budget)
+                - rule.planned(pass.offset + cut.entry, 0.);
+        }
         match self.strategy.compact(input, cancel.clone()).await {
             Ok(StrategyOutcome::Completed {
                 retain_from,

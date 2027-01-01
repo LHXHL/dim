@@ -34,7 +34,7 @@ async fn completion(State(provider): State<Arc<Provider>>, Json(body): Json<Valu
         provider
             .summary
             .as_deref()
-            .unwrap_or("SUMMARY OF EARLIER TURNS")
+            .unwrap_or("## Current Task\nSUMMARY OF EARLIER TURNS\n## Next Step\nverify\n## User Rules\nNone.\n## Key Paths\nNone.\n## Ruled-Out Approaches\nNone.\n## Completed Work\nNone.")
     } else {
         provider.reply.as_deref().unwrap_or("ok")
     };
@@ -732,7 +732,7 @@ async fn summary_reasoning_comes_from_factory_configuration() {
 async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_replacement() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let provider = Arc::new(Provider {
-            summary: Some("An intentionally verbose summary with no savings. ".repeat(8)),
+            summary: Some(format!("## Current Task\n{}\n## Next Step\nverify\n## User Rules\nNone.\n## Key Paths\nNone.\n## Ruled-Out Approaches\nNone.\n## Completed Work\nNone.", "An intentionally verbose summary with no savings. ".repeat(8))),
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

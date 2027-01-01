@@ -533,7 +533,7 @@ pub(crate) fn render_shell(
 fn render_compaction(
     state: CompactionState,
     text: &str,
-    insufficient: &[CompactionPartSize],
+    (missing_sections, insufficient): (&[String], &[CompactionPartSize]),
     expanded: bool,
     interactive: bool,
     width: usize,
@@ -553,6 +553,16 @@ fn render_compaction(
         CompactionState::Cancelled => t("Context compaction cancelled").to_owned(),
     };
     if state == CompactionState::Completed {
+        if !missing_sections.is_empty() {
+            header.push_str(" · ");
+            header.push_str(&tf(
+                "missing sections: {parts}",
+                &[(
+                    "parts",
+                    &crate::sanitize::safe(&missing_sections.join(", ")),
+                )],
+            ));
+        }
         if !insufficient.is_empty() {
             let sizes: Vec<String> = insufficient
                 .iter()
@@ -689,6 +699,7 @@ pub(crate) fn render_block(
             state,
             text,
             detail,
+            missing_sections,
             insufficient,
             expanded,
             ..
@@ -712,7 +723,7 @@ pub(crate) fn render_block(
             render_compaction(
                 *state,
                 &shown,
-                insufficient,
+                (missing_sections, insufficient),
                 *expanded,
                 interactive,
                 width,
