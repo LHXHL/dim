@@ -1,4 +1,6 @@
+mod children;
 use super::*;
+pub(super) use children::{Follower, Signal};
 use dim_client::wire::BranchDirectory;
 use prompts::InteractionChange;
 use std::{collections::VecDeque, time::Duration};
@@ -7,7 +9,7 @@ use v2::SessionUpdate as Update;
 pub(super) const UPDATE_OVERHEAD_BYTES: usize = 128;
 const HELD_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(PartialEq,Default)]
+#[derive(PartialEq, Default)]
 pub(super) enum ConfigDelivery {
     #[default]
     Live,
@@ -582,6 +584,11 @@ impl Session {
         root: &str,
         sent: prompts::subagents::Sent,
     ) -> Result<(), Error> {
+        if let Some(followers) = &mut self.followers
+            && children::hold(followers, &sent)
+        {
+            return Ok(());
+        }
         match sent {
             prompts::subagents::Sent::Parent(update) => {
                 let marker = self
@@ -1724,6 +1731,7 @@ async fn snapshot(
     reads: &LiveReads,
 ) -> Result<Snapshot, Error> {
     let mut session = Box::new(Session {
+        followers: children::enabled(rpc).then(HashMap::new),
         v2,
         ..replay_session(branch, cwd, config, turn_ids, false)
     });
@@ -1814,6 +1822,7 @@ struct OutputPosition {
 
 #[derive(Clone)]
 enum Source {
+    Child(Signal),
     Replay(u64),
     Image(CancellationToken),
 }
@@ -1851,7 +1860,7 @@ impl Encoded {
     fn build(id: &str, update: Update, child: bool) -> Result<Self, Error> {
         let notification = Box::new(v2::UpdateSessionNotification::new(id, update));
         let size = size(&notification)? + UPDATE_OVERHEAD_BYTES;
-        if size > crate::FRAME_LIMIT {
+        if !child && size > crate::FRAME_LIMIT {
             return Err(Error::new(
                 -32001,
                 "Session update exceeds the output frame limit",
@@ -1998,18 +2007,25 @@ fn replacement(
     turn: Option<&str>,
 ) -> Update {
     let meta = turn.map(crate::lody::turn_meta_v2);
-    if thought {
-        let mut update = v2::AgentThought::new(format!("thought:{request}")).content(content);
-        if let Some(meta) = meta {
-            update = update.meta(meta);
-        }
-        Update::AgentThought(update)
+    let id = if thought {
+        format!("thought:{request}")
     } else {
-        let mut update = v2::AgentMessage::new(request.to_owned()).content(content);
-        if let Some(meta) = meta {
-            update = update.meta(meta);
-        }
-        Update::AgentMessage(update)
+        request.to_owned()
+    };
+    complete(id.into(), thought, content, meta)
+}
+
+fn complete(
+    id: v2::MessageId,
+    thought: bool,
+    content: Vec<v2::ContentBlock>,
+    meta: Option<acp::Meta>,
+) -> Update {
+    let meta = meta.map_or(MaybeUndefined::Undefined, MaybeUndefined::Value);
+    if thought {
+        Update::AgentThought(v2::AgentThought::new(id).content(content).meta(meta))
+    } else {
+        Update::AgentMessage(v2::AgentMessage::new(id).content(content).meta(meta))
     }
 }
 
@@ -2128,6 +2144,7 @@ impl Publisher {
             };
             data = retry;
             match &self.source {
+                Source::Child(_) => self.outbox.drained().await?,
                 Source::Replay(_) => step(self.outbox.drained()).await?,
                 Source::Image(_) => self.outbox.wait_for_capacity(data.size).await?,
             }
@@ -2343,6 +2360,14 @@ impl Gateway {
     pub(super) async fn deliver_frame(&mut self, id: &str, frame: Frame) -> Result<(), Error> {
         let mut replayed = None;
         match &frame.source {
+            Source::Child(rx) => {
+                if self.resumes.contains_key(id)
+                    || self.closing.contains_key(id)
+                    || !matches!(rx.has_changed(), Ok(false))
+                {
+                    return Ok(());
+                }
+            }
             Source::Replay(token) => {
                 let Some(pending) = self.resumes.get_mut(id).filter(|p| p.preparing(*token)) else {
                     return Ok(());
@@ -2392,7 +2417,7 @@ impl Gateway {
                 }
             }
         }
-        let retry = if self.outbox.replay_fits(frame.data.size) {
+        let retry = if self.outbox.fits(frame.data.size, frame.data.child) {
             let session = match self.sessions.get_mut(id) {
                 Some(Slot::Ready(s)) => Some(s.as_mut()),
                 _ => None,

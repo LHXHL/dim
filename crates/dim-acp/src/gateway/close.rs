@@ -1,32 +1,34 @@
 use super::*;
 use resume::Read;
 
-async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Record {
-        session_id: String,
-        attached_clients: usize,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Filter<'a> {
-        archived: &'static str,
-        #[serde(flatten)]
-        catalog: Option<Catalog<'a>>,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Catalog<'a> {
-        session_ids: [&'a str; 1],
-        with_internal: bool,
-        with_acp_sessions: bool,
-        with_automation_sessions: bool,
-    }
-    #[derive(Deserialize)]
-    struct Page {
-        sessions: Vec<Record>,
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Record {
+    pub origin: Option<String>,
+    pub parent_session_id: Option<String>,
+    session_id: String,
+    attached_clients: usize,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Filter<'a> {
+    archived: &'static str,
+    #[serde(flatten)]
+    catalog: Option<Catalog<'a>>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Catalog<'a> {
+    session_ids: [&'a str; 1],
+    with_internal: bool,
+    with_acp_sessions: bool,
+    with_automation_sessions: bool,
+}
+#[derive(Deserialize)]
+struct Page {
+    sessions: Vec<Record>,
+}
+pub(super) async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error> {
     let catalog = rpc.supports("session.catalog.sessionIds");
     let args = encode_native(Filter {
         archived: "include",
@@ -46,8 +48,12 @@ async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
         struct List {}
         rpc.typed("session.list", encode_native(List {})?).await?
     };
-    rows.into_iter()
-        .find(|r| r.session_id == id)
+    Ok(rows.into_iter().find(|r| r.session_id == id))
+}
+
+async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
+    record(rpc, id)
+        .await?
         .map(|row| row.attached_clients)
         .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))
 }

@@ -806,7 +806,7 @@ impl Session {
         }
         self.snapshot(None)
     }
-    fn background(&self) -> Vec<v2::BackgroundWork> {
+    pub(in crate::gateway) fn background(&self) -> Vec<v2::BackgroundWork> {
         let mut background = self
             .v2
             .tools

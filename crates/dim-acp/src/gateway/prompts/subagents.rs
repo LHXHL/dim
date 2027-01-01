@@ -236,6 +236,13 @@ pub(in crate::gateway) struct Subagents {
 }
 
 impl Subagents {
+    pub(in crate::gateway) fn announced(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.members
+            .iter()
+            .filter(|(_, m)| m.announced)
+            .map(|(id, m)| (id, &m.session))
+    }
+
     pub(in crate::gateway) fn owns_child(&self, id: &str) -> bool {
         self.members
             .values()

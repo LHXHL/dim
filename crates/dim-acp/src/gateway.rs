@@ -85,6 +85,7 @@ pub(crate) struct MemberApprovalReady {
 pub(crate) enum Work {
     PromptV2(String, prompts::Action),
     Frame(String, resume::Frame),
+    Caught(String, String, resume::Signal),
     ImageFailed(String, String, CancellationToken),
     LiveRead(
         String,
@@ -361,9 +362,11 @@ struct PageContext<'a> {
     display: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 struct Ancestor {
+    #[serde(rename = "branchId")]
     branch: String,
+    #[serde(rename = "through")]
     cut: u64,
 }
 
@@ -773,6 +776,7 @@ enum Removal {
 
 #[derive(Default)]
 struct Session {
+    followers: Option<HashMap<String, resume::Follower>>,
     v2: prompts::State,
     turn_ids: bool,
     suggestion: suggestion::State,
@@ -3266,6 +3270,7 @@ impl Gateway {
             }
         }
         match work {
+            Work::Caught(root, child, signal) => return self.caught(root, child, signal),
             Work::Frame(id, frame) => return self.deliver_frame(&id, frame).await,
             Work::ImageFailed(id, key, stop) => {
                 if !stop.is_cancelled()
@@ -6684,6 +6689,7 @@ impl Gateway {
         let outbox = self.outbox.clone();
         let run = async {
             loop {
+                self.follow_children();
                 tokio::select! {
                     message = incoming.recv() => match message {
                         Some(Incoming::Request(request, reply)) => {

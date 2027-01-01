@@ -222,6 +222,7 @@ pub(crate) struct Rpc {
     pinned: Option<(u64, Arc<[String]>)>,
 }
 struct State {
+    owners: HashMap<String, Arc<tokio::sync::OnceCell<bool>>>,
     changed: CancellationToken,
     generation: u64,
     ready: bool,
@@ -286,6 +287,7 @@ impl Rpc {
         let state = Arc::new(RwLock::new(State {
             changed: CancellationToken::new(),
             delivery: Delivery::Waiting(failure),
+            owners: HashMap::new(),
             generation: 0,
             ready: true,
             features: client.features().into(),
@@ -455,6 +457,28 @@ impl Rpc {
         .await;
     }
 
+    pub(crate) async fn child_page<T: DeserializeOwned>(
+        &self,
+        generation: u64,
+        params: Value,
+    ) -> Result<T, Error> {
+        let response = self
+            .request(generation, "session.history.static", params, None)
+            .await?;
+        serde_json::from_value(response.await.map_err(|_| unavailable())??)
+            .map_err(|_| Error::internal_error())
+    }
+
+    pub(crate) fn child_owner(&self, child: &str) -> Arc<tokio::sync::OnceCell<bool>> {
+        self.state
+            .write()
+            .unwrap()
+            .owners
+            .entry(child.into())
+            .or_default()
+            .clone()
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         if let Some((generation, _)) = &self.pinned {
             return *generation;
@@ -481,6 +505,7 @@ impl Rpc {
 }
 
 struct PendingCall {
+    member: Option<String>,
     reply: oneshot::Sender<Result<Value, Error>>,
     detach: Option<String>,
 }
@@ -529,6 +554,15 @@ async fn drive(
                         || call.sent.as_ref().is_some_and(oneshot::Sender::is_closed) {
                         continue;
                     }
+                    let member = if call.method == "session.history.static" {
+                        let id = call.params["sessionId"].as_str().unwrap();
+                        let mut pages = pending.values().filter_map(|p| p.member.as_deref());
+                        if pages.clone().count() >= 4 || pages.any(|m| m == id) {
+                            let _ = call.reply.send(Err(Error::new(-32001,"Child history busy")));
+                            continue;
+                        }
+                        Some(id.to_owned())
+                    } else { None };
                     let detach = track(&mut attached, &call);
                     let sent = tokio::select! {
                         biased;
@@ -541,7 +575,7 @@ async fn drive(
                     };
                     match sent {
                         Ok(id) => {
-                            pending.insert(id, PendingCall { reply: call.reply, detach });
+                            pending.insert(id, PendingCall { reply: call.reply, detach, member });
                             if let Some(sent) = call.sent {
                                 let _ = sent.send(());
                             }
@@ -576,6 +610,7 @@ async fn drive(
         {
             let mut state = state.write().unwrap();
             state.ready = false;
+            state.owners.clear();
             state.generation += 1;
             std::mem::take(&mut state.changed).cancel();
             if let Some(live) = state.delivery.live() {

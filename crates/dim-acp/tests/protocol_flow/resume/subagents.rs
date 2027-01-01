@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "subagents/content.rs"]
+mod content;
 #[path = "subagents/handoff.rs"]
 mod handoff;
 

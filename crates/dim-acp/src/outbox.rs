@@ -146,8 +146,16 @@ impl Outbox {
         }
     }
     pub(crate) fn replay_fits(&self, size: usize) -> bool {
+        self.fits(size, false)
+    }
+    pub(crate) fn fits(&self, size: usize, child: bool) -> bool {
         let pending = self.pending.lock().unwrap().bytes;
-        pending == 0 || pending + size <= SHARED_REPLAY_LIMIT
+        let limit = if child {
+            1024 * 1024
+        } else {
+            SHARED_REPLAY_LIMIT
+        };
+        pending == 0 || pending + size <= limit
     }
     pub(crate) async fn wait_for_room(&self, method: &str, params: &Value) -> Result<(), Error> {
         let size = serde_json::to_vec(params)

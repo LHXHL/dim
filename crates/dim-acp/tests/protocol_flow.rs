@@ -68,6 +68,7 @@ enum Daemon {
     Subagents,
     Script,
     SystemPrompt(&'static str),
+    ChildHistory,
     GoalRuns(bool),
     PendingInputs,
     HoldFirstDetach,
@@ -150,6 +151,7 @@ async fn greeted(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::ChildHistory
             | Daemon::Login { .. }
             | Daemon::SystemPrompt(_)
             | Daemon::GoalRuns(_)
@@ -176,6 +178,7 @@ async fn greeted(
         }
         Daemon::Script
         | Daemon::SystemPrompt(_)
+        | Daemon::ChildHistory
         | Daemon::GoalRuns(_)
         | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
@@ -213,6 +216,13 @@ async fn greeted(
                 if instance == "legacy" {
                     features.retain(|name| *name != "session.fork.appendSystemPrompt");
                 }
+            }
+            if daemon == Daemon::ChildHistory {
+                features.extend([
+                    "session.catalog.sessionIds",
+                    "session.catalog",
+                    "session.history.static",
+                ]);
             }
             if daemon == Daemon::Subagents {
                 features.extend([
@@ -377,6 +387,7 @@ async fn start_at(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::ChildHistory
                 | Daemon::Login { .. }
                 | Daemon::SystemPrompt(_)
                 | Daemon::GoalRuns(_)
