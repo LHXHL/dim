@@ -5,6 +5,8 @@ use v2::{BackgroundSubagent, BackgroundWork, SessionUpdate as Update, StateUpdat
 #[cfg(test)]
 mod tests;
 
+pub(in crate::gateway) const CANCEL: &str = "session.collaboration.cancel.requestEventId";
+
 pub(in crate::gateway) type Reported = HashMap<String, (Option<StateUpdate>, Option<String>)>;
 
 pub(in crate::gateway) enum Sent {
@@ -66,6 +68,8 @@ struct Op {
     outcome: Option<StateUpdate>,
     pending: bool,
     live: bool,
+    assignment: Option<Arc<str>>,
+    confirmed: bool,
     ended: bool,
     stale: bool,
 }
@@ -79,10 +83,27 @@ impl Op {
         self.delivery = self.delivery.or(other.delivery);
         self.result = self.result.or(other.result);
         self.outcome = self.outcome.take().or(other.outcome);
-        self.ended |= other.ended;
-        self.live = !self.ended && (self.live || other.live);
         self.pending = other.pending;
+        if self.ended || other.ended {
+            self.end();
+        } else {
+            self.live |= other.live;
+            self.assignment = self.assignment.take().or(other.assignment);
+            self.confirmed |= other.confirmed;
+        }
         self.stale &= !other.pending;
+    }
+
+    fn delivered(&mut self, id: &str) {
+        self.assignment.get_or_insert_with(|| Arc::from(id));
+        self.confirmed = true;
+    }
+
+    fn end(&mut self) {
+        self.ended = true;
+        self.live = false;
+        self.assignment = None;
+        self.confirmed = false;
     }
 
     fn interval(&self) -> Option<(u64, u64)> {
@@ -126,6 +147,7 @@ struct Member {
     announced: bool,
     state: Option<StateUpdate>,
     candidates: Vec<String>,
+    cancel: Option<Arc<str>>,
 }
 
 impl Member {
@@ -134,6 +156,7 @@ impl Member {
         ops: &HashMap<String, Op>,
         incoming: &[String],
         snapshot: bool,
+        cancel_supported: bool,
         sink: &mut Sink<'_>,
     ) {
         let previous = std::mem::take(&mut self.candidates);
@@ -167,6 +190,21 @@ impl Member {
                 })
                 .map(|id| &ops[id]),
         };
+        let cancel = single
+            .filter(|op| {
+                cancel_supported
+                    && op.confirmed
+                    && !op.ended
+                    && !ops.values().any(|other| {
+                        other.member == op.member
+                            && other.confirmed
+                            && !other.ended
+                            && other.assignment != op.assignment
+                    })
+            })
+            .and_then(|op| op.assignment.clone());
+        let cancel_changed = self.cancel.is_some() != cancel.is_some();
+        self.cancel = cancel;
         let state = if self.candidates.iter().all(|id| ops[id].ended) {
             Some(
                 single
@@ -193,11 +231,21 @@ impl Member {
         if !was_announced || changed {
             self.announce(sink);
         }
-        if let Sink::Live(sent) = sink
-            && (state_changed || changed)
-            && let Some(state) = &self.state
-        {
-            self.report(state.clone(), was_announced && changed, sent);
+        if let Sink::Live(sent) = sink {
+            if (state_changed || changed)
+                && let Some(state) = &self.state
+            {
+                self.report(
+                    state.clone(),
+                    was_announced && changed,
+                    cancel_changed,
+                    sent,
+                );
+            } else if cancel_changed {
+                sent.push(Sent::Parent(Update::SubagentUpdate(
+                    v2::SubagentUpdate::new(self.session.clone()).capabilities(self.capabilities()),
+                )));
+            }
         }
     }
 
@@ -216,12 +264,23 @@ impl Member {
         self.announced = true;
     }
 
-    fn report(&self, state: StateUpdate, include_title: bool, sent: &mut Vec<Sent>) {
+    fn capabilities(&self) -> v2::SubagentSessionCapabilities {
+        v2::SubagentSessionCapabilities::new().cancel(
+            self.cancel
+                .as_ref()
+                .map(|_| v2::SessionCancelCapabilities::new()),
+        )
+    }
+
+    fn report(&self, state: StateUpdate, include_title: bool, revoke: bool, sent: &mut Vec<Sent>) {
         sent.push(Sent::Child(
             self.session.clone(),
             Update::StateUpdate(state.clone()),
         ));
         let mut mirror = v2::SubagentUpdate::new(self.session.clone()).state(state);
+        if self.cancel.is_some() || revoke {
+            mirror = mirror.capabilities(self.capabilities());
+        }
         if include_title && let Some(title) = &self.title {
             mirror = mirror.title(title.clone());
         }
@@ -231,6 +290,7 @@ impl Member {
 
 #[derive(Default)]
 pub(in crate::gateway) struct Subagents {
+    pub(in crate::gateway) cancel_supported: bool,
     ops: HashMap<String, Op>,
     members: BTreeMap<String, Member>,
 }
@@ -385,6 +445,7 @@ impl Subagents {
             &self.ops,
             std::slice::from_ref(key),
             matches!(sink, Sink::Snapshot),
+            self.cancel_supported,
             sink,
         );
     }
@@ -413,7 +474,10 @@ impl Subagents {
                 let Some(op) = self.ops.get_mut(&data.op_event_id) else {
                     return;
                 };
-                op.live |= op.delivery.is_none() && !op.ended && matches!(sink, Sink::Live(_));
+                if op.delivery.is_none() && !op.ended && matches!(sink, Sink::Live(_)) {
+                    op.live = true;
+                    op.delivered(&data.op_event_id);
+                }
                 op.delivery = op.delivery.or(position);
                 op.member = Some(session_id.clone());
                 &data.op_event_id
@@ -422,8 +486,7 @@ impl Subagents {
                 let op = self.op(branch, &data.request_event_id);
                 op.result = op.result.or(position);
                 op.member = Some(data.session_id.clone());
-                op.ended = true;
-                op.live = false;
+                op.end();
                 op.outcome
                     .get_or_insert_with(|| outcome_state(&data.outcome));
                 &data.request_event_id
@@ -438,7 +501,13 @@ impl Subagents {
         for member in self.members.values_mut() {
             member.candidates.retain(|id| self.ops.contains_key(id));
             member.state = None;
-            member.reconcile(&self.ops, &[], false, &mut Sink::Snapshot);
+            member.reconcile(
+                &self.ops,
+                &[],
+                false,
+                self.cancel_supported,
+                &mut Sink::Snapshot,
+            );
         }
     }
 
@@ -463,6 +532,7 @@ impl Subagents {
                 &delegation.delivery
             {
                 op.member = Some(session_id.clone());
+                op.delivered(&delegation.event_id);
             }
             self.register(root, &delegation.event_id, &mut Sink::Snapshot);
         }
@@ -510,8 +580,7 @@ impl Subagents {
                         .is_none_or(|(seq, _)| seq <= *through)
                 })
             {
-                op.ended = true;
-                op.live = false;
+                op.end();
             }
         }
         for (id, next) in &snapshot.members {
@@ -525,7 +594,13 @@ impl Subagents {
                 .members
                 .get(id)
                 .map_or(&[][..], |next| next.candidates.as_slice());
-            member.reconcile(&self.ops, incoming, true, &mut Sink::Live(&mut sent));
+            member.reconcile(
+                &self.ops,
+                incoming,
+                true,
+                self.cancel_supported,
+                &mut Sink::Live(&mut sent),
+            );
         }
         sent
     }
@@ -538,6 +613,7 @@ impl Subagents {
     ) -> Vec<Sent> {
         let mut sent = Vec::new();
         for member in self.members.values_mut() {
+            member.cancel = None;
             if !reported.contains_key(&member.session) {
                 let mut announce = v2::SubagentUpdate::new(member.session.clone());
                 if let Some(title) = &member.title {
@@ -564,7 +640,7 @@ impl Subagents {
                 if title_changed {
                     entry.1 = member.title.clone();
                 }
-                member.report(state, title_changed, &mut sent);
+                member.report(state, title_changed, false, &mut sent);
             } else if title_changed {
                 entry.1 = member.title.clone();
                 if let Some(title) = &member.title {
@@ -578,14 +654,90 @@ impl Subagents {
     }
 
     pub(in crate::gateway) fn disconnected(&mut self) -> Vec<Sent> {
-        let mut sent = Vec::new();
+        self.cancel_supported = false;
         for op in self.ops.values_mut() {
+            op.confirmed = false;
             op.live = false;
             op.stale = !op.ended && op.interval().is_none();
         }
+        self.reconcile_members()
+    }
+
+    pub(in crate::gateway) fn settled(&mut self, branch: &str, supported: bool) -> Vec<Sent> {
+        self.cancel_supported = supported;
+        for op in self.ops.values_mut() {
+            if op.branch == branch && op.assignment.is_some() {
+                op.confirmed = true;
+            }
+        }
+        self.reconcile_members()
+    }
+
+    fn reconcile_members(&mut self) -> Vec<Sent> {
+        let mut sent = Vec::new();
         for member in self.members.values_mut() {
-            member.reconcile(&self.ops, &[], false, &mut Sink::Live(&mut sent));
+            member.reconcile(
+                &self.ops,
+                &[],
+                false,
+                self.cancel_supported,
+                &mut Sink::Live(&mut sent),
+            );
         }
         sent
+    }
+}
+
+impl Gateway {
+    pub(in crate::gateway) fn cancel_child(&self, child: String) -> Result<(), Error> {
+        let mut rpc = self.rpc.clone();
+        if self.recovering || rpc.pin_connection().is_err() || !rpc.supports(CANCEL) {
+            return Ok(());
+        }
+        for (root, slot) in &self.sessions {
+            let Slot::Ready(s) = slot else { continue };
+            let Some((member_id, member)) =
+                s.v2.subagents
+                    .members
+                    .iter()
+                    .find(|(_, m)| m.announced && m.session == child)
+            else {
+                continue;
+            };
+            let Some(request) = member.cancel.as_ref() else {
+                continue;
+            };
+            if s.removal.is_some()
+                || s.archive_check.is_some()
+                || self.closing.contains_key(root)
+                || self.resumes.contains_key(root)
+            {
+                return Ok(());
+            }
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Cancel<'a> {
+                session_id: &'a str,
+                branch_id: &'a str,
+                member_session_id: &'a str,
+                request_event_id: &'a str,
+            }
+            let args = encode_native(Cancel {
+                session_id: root,
+                branch_id: &s.v2.subagents.ops[request.as_ref()].branch,
+                member_session_id: member_id,
+                request_event_id: request,
+            })?;
+            let request = Arc::downgrade(request);
+            let root = root.clone();
+            self.spawn_generation(rpc.generation(), async move {
+                let result = resume::step(rpc.call("session.collaboration.cancel", args))
+                    .await
+                    .map(drop);
+                Work::ChildCancel(root, child, request, result)
+            });
+            break;
+        }
+        Ok(())
     }
 }

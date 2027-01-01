@@ -75,7 +75,7 @@ enum Daemon {
     ToolLive,
     ToolLiveHoldDetach,
     V2Extensions,
-    Subagents,
+    Subagents(bool),
     Script,
     Directories,
     SystemPrompt(&'static str),
@@ -193,7 +193,7 @@ async fn greeted(
             | Daemon::ToolLive
             | Daemon::ToolLiveHoldDetach
             | Daemon::V2Extensions
-            | Daemon::Subagents
+            | Daemon::Subagents(_)
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
             | Daemon::Answer
@@ -224,7 +224,7 @@ async fn greeted(
         | Daemon::ToolLive
         | Daemon::ToolLiveHoldDetach
         | Daemon::V2Extensions
-        | Daemon::Subagents => {
+        | Daemon::Subagents(_) => {
             features.retain(|name| name.starts_with("session."));
             if matches!(
                 daemon,
@@ -280,9 +280,12 @@ async fn greeted(
                     "session.host_config.update",
                 ]);
             }
-            if daemon == Daemon::Subagents {
+            if matches!(daemon, Daemon::Subagents(_)) {
                 if instance != "legacy" {
                     features.push("session.collaboration.cancel.appendReportFor");
+                    if daemon == Daemon::Subagents(true) {
+                        features.push("session.collaboration.cancel.requestEventId");
+                    }
                 }
                 features.extend([
                     "session.rename",
@@ -358,6 +361,9 @@ async fn greeted(
                 }
                 if server != ArchiveServer::Legacy && instance != "legacy" {
                     features.push("session.archive.liveLoops");
+                    if server == ArchiveServer::Current {
+                        features.push("session.collaboration.cancel.requestEventId");
+                    }
                 }
             }
             if daemon == Daemon::CloseCommands {
@@ -490,7 +496,7 @@ async fn start_at(
                 | Daemon::ToolLive
                 | Daemon::ToolLiveHoldDetach
                 | Daemon::V2Extensions
-                | Daemon::Subagents
+                | Daemon::Subagents(_)
         ) {
             let mut hold_detach = matches!(
                 daemon,
@@ -508,7 +514,7 @@ async fn start_at(
                         if scoped && frame["method"]=="session.stop" {
                             assert!(frame["params"]["turnId"].is_string(), "{frame}");
                         }
-                        if frame["method"]=="provider.models.query" && matches!(daemon, Daemon::ResumeConfig | Daemon::Subagents) {
+                        if frame["method"]=="provider.models.query" && matches!(daemon, Daemon::ResumeConfig | Daemon::Subagents(_)) {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
@@ -573,11 +579,11 @@ async fn start_at(
                             ]
                             .map(|name|json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
-                        } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::Subagents|Daemon::ChildPending) {
+                        } else if frame["method"]=="session.methods" && matches!(daemon,Daemon::Subagents(_)|Daemon::ChildPending) {
                             let mut methods = vec![
                                 json!({"name":"session.collaboration.pending","mutating":false}),
                             ];
-                            if daemon == Daemon::Subagents {
+                            if matches!(daemon, Daemon::Subagents(_)) {
                                 methods.push(json!({
                                     "name":"session.collaboration.cancel","mutating":true
                                 }));

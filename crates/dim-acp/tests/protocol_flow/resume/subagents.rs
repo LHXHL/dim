@@ -649,12 +649,12 @@ fn pending_delegation(
 }
 
 async fn initialized_subagents() -> (Harness, Controls) {
-    initialized_with(Daemon::Subagents).await
+    initialized_with(Daemon::Subagents(false)).await
 }
 
 #[tokio::test]
 async fn replay_announces_children_sends_per_child_markers_and_matches_live_state() {
-    let (mut h, mut c) = initialized_subagents().await;
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
     let c1 = child_session_id("m1");
     let c2 = child_session_id("m2");
     let c3 = child_session_id("m3");
@@ -711,7 +711,7 @@ async fn replay_announces_children_sends_per_child_markers_and_matches_live_stat
         );
         assert!(
             u.get("capabilities").is_none(),
-            "children advertise no capabilities: {f}"
+            "historical announcements omit capabilities: {f}"
         );
         before_root_marker.push((
             f["params"]["sessionId"].as_str().unwrap().to_owned(),
@@ -782,6 +782,10 @@ async fn replay_announces_children_sends_per_child_markers_and_matches_live_stat
             "state": {"state": "unknown"}
         })
     );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({"sessionUpdate":"subagent_update","sessionId":c3,"capabilities":{"cancel":{}}})
+    );
 
     let root_state = session_update(&mut h, "session", "state_update").await;
     assert_eq!(root_state["state"], "idle");
@@ -815,6 +819,10 @@ async fn replay_announces_children_sends_per_child_markers_and_matches_live_stat
     );
     session_update(&mut h, "session", "subagent_update").await;
     assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await["capabilities"],
+        json!({"cancel":{}})
+    );
+    assert_eq!(
         session_update(&mut h, "session", "state_update").await["background"],
         json!([{"type": "subagent", "sessionId": c3}])
     );
@@ -824,7 +832,7 @@ async fn replay_announces_children_sends_per_child_markers_and_matches_live_stat
 
 #[tokio::test]
 async fn resume_without_replay_restores_pending_delegations_as_unknown_without_markers() {
-    let (mut h, mut c) = initialized_subagents().await;
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
     let c_live = child_session_id("m-live");
     let c_later = child_session_id("m-later");
 
@@ -871,6 +879,10 @@ async fn resume_without_replay_restores_pending_delegations_as_unknown_without_m
             "sessionId": c_live,
             "state": {"state": "unknown"}
         })
+    );
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await,
+        json!({"sessionUpdate":"subagent_update","sessionId":c_live,"capabilities":{"cancel":{}}})
     );
     let root = session_update(&mut h, "session", "state_update").await;
     assert_eq!(
@@ -5259,4 +5271,751 @@ async fn archive_uncertain_queued_input_is_withdrawn_before_reporting_failure() 
 #[tokio::test]
 async fn archive_uncertain_released_input_keeps_its_message_id() {
     archive_uncertain_submission(false).await;
+}
+
+async fn cancel_child(h: &mut Harness, child: &str) {
+    send(
+        &mut h.writer,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":child}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn child_cancel_targets_one_assignment_and_waits_for_its_result() {
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
+    open_subagents_session(&mut h, &mut c).await;
+    c.event("main", turn("turn", 9, None));
+    session_update(&mut h, "session", "state_update").await;
+    let child = child_session_id("m");
+    for (seq, member, request) in [(10, "other", "sibling"), (12, "m", "first")] {
+        c.event("main", collab_request(request, seq, None));
+        c.event("main", collab_delivered_ok(seq + 1, request, member));
+        session_update(&mut h, "session", "subagent_update").await;
+        session_update(&mut h, &child_session_id(member), "state_update").await;
+        let state = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(state["capabilities"], json!({"cancel":{}}));
+        session_update(&mut h, "session", "state_update").await;
+    }
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(
+        cancel["params"],
+        json!({"sessionId":"session","branchId":"main",
+        "memberSessionId":"m","requestEventId":"first"})
+    );
+    c.reject(&cancel, "unavailable");
+    assert_eq!(
+        session_update(&mut h, &child, "notice").await["severity"],
+        "warning"
+    );
+    cancel_child(&mut h, &child).await;
+    let retry = c.call("session.collaboration.cancel").await;
+    assert_eq!(retry["params"], cancel["params"]);
+    c.event(
+        "main",
+        collab_result(
+            14,
+            "first",
+            "m",
+            json!({"status":"cancelled","reason":"stop"}),
+        ),
+    );
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await["stopReason"],
+        "cancelled"
+    );
+    let mirror = session_update(&mut h, "session", "subagent_update").await;
+    assert_eq!(mirror["state"]["stopReason"], "cancelled");
+    assert_eq!(mirror["capabilities"], json!({}));
+    let parent = session_update(&mut h, "session", "state_update").await;
+    assert_eq!(parent["state"], "running");
+    assert_eq!(
+        parent["background"],
+        json!([{"type":"subagent","sessionId":child_session_id("other")}])
+    );
+    cancel_child(&mut h, &child).await;
+    c.event("main", collab_request("again", 15, None));
+    c.event("main", collab_delivered_ok(16, "again", "m"));
+    session_update(&mut h, &child, "state_update").await;
+    assert_eq!(
+        session_update(&mut h, "session", "subagent_update").await["capabilities"],
+        json!({"cancel":{}})
+    );
+    session_update(&mut h, "session", "state_update").await;
+    c.reject(&retry, "late");
+    cancel_child(&mut h, &child).await;
+    let again = c.call("session.collaboration.cancel").await;
+    assert_eq!(again["params"]["requestEventId"], "again");
+    c.ok(&again, json!({"status":"idle"}));
+    c.event(
+        "main",
+        collab_result(17, "again", "m", json!({"status":"completed"})),
+    );
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_returns_after_catchup_even_when_state_stays_unknown() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    for instance in ["fixture", "legacy"] {
+        c.frames.send(json!(instance)).unwrap();
+        if instance == "fixture" {
+            assert_eq!(
+                session_update(&mut h, &child, "state_update").await["state"],
+                "unknown"
+            );
+        }
+        let revoked = session_update(&mut h, "session", "subagent_update").await;
+        assert_eq!(revoked["capabilities"], json!({}));
+        assert_eq!(c.next_method().await, "reconnected");
+        c.answer("session.attach", json!({"sequence":10})).await;
+        c.directory("main").await;
+        mark_history_end("session");
+        cancel_child(&mut h, &child).await;
+        c.answer("session.history", page(10, json!([]))).await;
+        let updates = h.updates_before_history_end().await;
+        assert!(
+            updates.iter().all(|u| u.get("capabilities").is_none()),
+            "{updates:?}"
+        );
+        if instance == "fixture" {
+            let offer = session_update(&mut h, "session", "subagent_update").await;
+            assert_eq!(offer["sessionId"], child);
+            assert_eq!(offer["capabilities"], json!({"cancel":{}}));
+            cancel_child(&mut h, &child).await;
+            let cancel = c.call("session.collaboration.cancel").await;
+            assert_eq!(cancel["params"]["requestEventId"], "r");
+            c.ok(&cancel, json!({"status":"cancelled"}));
+        }
+    }
+    c.event(
+        "main",
+        collab_result(11, "r", "m", json!({"status":"completed"})),
+    );
+    assert_eq!(
+        session_update(&mut h, &child, "state_update").await["stopReason"],
+        "end_turn"
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    session_update(&mut h, "session", "state_update").await;
+    c.event("main", collab_request("later", 12, None));
+    c.event("main", collab_delivered_ok(13, "later", "m"));
+    session_update(&mut h, &child, "state_update").await;
+    assert!(
+        session_update(&mut h, "session", "subagent_update")
+            .await
+            .get("capabilities")
+            .is_none()
+    );
+    session_update(&mut h, "session", "state_update").await;
+    cancel_child(&mut h, &child).await;
+    h.barrier(&mut c, 4).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_requires_a_unique_open_delivery_and_uses_its_own_branch() {
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
+    h.request(2, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":11})).await;
+    let tree = tree_with_default(11, 8, "main");
+    c.answer("session.branches", tree.clone()).await;
+    c.answer(
+        "session.history",
+        page(
+            11,
+            json!([
+                collab_request("old", 9, None),
+                collab_delivered_ok(10, "old", "history")
+            ]),
+        ),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"main","through":11,
+        "requests":[pending_delegation("a",8,None,Some("ambiguous"))]}),
+    )
+    .await;
+    c.answer(
+        "session.collaboration.pending",
+        json!({"branchId":"other","through":8,
+        "requests":[pending_delegation("b",8,None,Some("ambiguous")),
+                    pending_delegation("target",7,None,Some("m"))]}),
+    )
+    .await;
+    c.answer("session.branches", tree).await;
+    let frames = resume_updates(&mut h, 2).await;
+    let child = child_session_id("m");
+    let offers: Vec<_> = frames
+        .iter()
+        .filter(|f| f["update"]["capabilities"]["cancel"].is_object())
+        .collect();
+    assert_eq!(offers.len(), 1, "{frames:?}");
+    assert_eq!(offers[0]["update"]["sessionId"], child);
+    for member in ["history", "ambiguous", "m"] {
+        cancel_child(&mut h, &child_session_id(member)).await;
+    }
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(
+        cancel["params"],
+        json!({"sessionId":"session","branchId":"other",
+        "memberSessionId":"m","requestEventId":"target"})
+    );
+    c.ok(&cancel, json!({"status":"idle"}));
+    h.barrier(&mut c, 3).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_ignores_archive_in_progress_and_works_after_rejection() {
+    let (mut h, mut c) = initialized_with(Daemon::Archive(ArchiveServer::Current)).await;
+    resume_for_archive(&mut h, &mut c, 2).await;
+    start_running_member(&mut h, &c).await;
+    let child = child_session_id("m");
+    h.request(3, "session/archive", json!({"sessionId":"session"}))
+        .await;
+    let clients = c.call("session.summaries").await;
+    cancel_child(&mut h, &child).await;
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert!(h.answer(4).await["result"].is_object());
+    c.ok(
+        &clients,
+        json!([{"sessionId":"session","attachedClients":1}]),
+    );
+    let branches = c.call("session.branches").await;
+    cancel_child(&mut h, &child).await;
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.summaries", json!([])).await;
+    assert!(h.answer(5).await["result"].is_object());
+    c.reject(&branches, "busy");
+    assert_eq!(h.answer(3).await["error"]["code"], -32001);
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(cancel["params"]["requestEventId"], "r");
+    c.ok(&cancel, json!({"status":"cancelled"}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_failure_does_not_follow_a_shared_session_through_close_and_reopen() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    cancel_child(&mut h, &child).await;
+    let first = c.call("session.collaboration.cancel").await;
+    h.request(3, "session/close", json!({"sessionId":"session"}))
+        .await;
+    c.directory("main").await;
+    cancel_child(&mut h, &child).await;
+    c.clients(2).await;
+    assert_eq!(c.next_method().await, "session.detach");
+    assert_eq!(h.answer(3).await["result"], json!({}));
+    let read = begin(&mut h, &mut c, 4).await;
+    replay_cancellable_member(&mut c, &read).await;
+    resume_updates(&mut h, 4).await;
+    c.reject(&first, "old");
+    cancel_child(&mut h, &child).await;
+    let second = c.call("session.collaboration.cancel").await;
+    assert_eq!(second["params"], first["params"]);
+    c.reject(&second, "current");
+    assert_eq!(
+        session_update(&mut h, &child, "notice").await["severity"],
+        "warning"
+    );
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+async fn cancellable_member() -> (Harness, Controls, String) {
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
+    open_subagents_session(&mut h, &mut c).await;
+    start_running_member(&mut h, &c).await;
+    (h, c, child_session_id("m"))
+}
+
+fn pending_member() -> Value {
+    json!({"branchId":"main","through":10,
+        "requests":[pending_delegation("r",9,None,Some("m"))]})
+}
+
+async fn replay_cancellable_member(c: &mut Controls, read: &Value) {
+    c.ok(
+        read,
+        page(
+            10,
+            json!([
+                collab_request("r", 9, None),
+                collab_delivered_ok(10, "r", "m")
+            ]),
+        ),
+    );
+    c.answer("session.collaboration.pending", pending_member())
+        .await;
+    c.directory("main").await;
+}
+
+async fn no_more_updates(h: &mut Harness, c: &mut Controls) {
+    h.request(5, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert_eq!(h.frame().await["id"], 5);
+}
+
+#[tokio::test]
+async fn child_cancel_does_not_query_without_open_deliveries() {
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
+    open_subagents_session(&mut h, &mut c).await;
+    let read = reconnect_read(&mut c, "fixture", 9).await;
+    c.event("main", turn("t", 10, Some("done")));
+    c.ok(&read, page(9, json!([turn("t", 9, None)])));
+    tokio::select! {
+        call=c.native.recv()=>panic!("unexpected call {call:?}"),
+        _=h.state("running")=>{}
+    }
+    h.state("idle").await;
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_survives_resume_immediately_after_reconnection() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    let read = reconnect_read(&mut c, "fixture", 10).await;
+    mark_history_end("session");
+    c.ok(&read, page(10, json!([])));
+    h.updates_before_history_end().await;
+    h.request(
+        3,
+        "session/resume",
+        json!({"sessionId":"session","cwd":"/tmp"}),
+    )
+    .await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.directory("main").await;
+    let updates = resume_updates(&mut h, 3).await;
+    assert!(
+        updates.iter().any(|f| f["update"]["sessionId"] == child
+            && f["update"]["capabilities"]["cancel"].is_object()),
+        "{updates:?}"
+    );
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(cancel["params"]["requestEventId"], "r");
+    c.ok(&cancel, json!({"status":"cancelled"}));
+    h.finish().await;
+}
+
+async fn reconnect_other(c: &mut Controls, completed: bool) {
+    c.frames.send(json!("fixture")).unwrap();
+    assert_eq!(c.next_method().await, "reconnected");
+    c.answer("session.attach", json!({"sequence":10})).await;
+    let tree = tree_with_default(10, 8, "other");
+    c.answer("session.branches", tree.clone()).await;
+    switch_other(c, tree, completed).await;
+}
+
+async fn switch_other(c: &mut Controls, tree: Value, completed: bool) {
+    c.answer(
+        "session.turn.get",
+        json!({"branchId":"other","through":8,"turn":null}),
+    )
+    .await;
+    c.answer("session.history", page(8, json!([]))).await;
+    let read = c.call("session.collaboration.pending").await;
+    assert_eq!(read["params"]["branchId"], "other");
+    let mut requests = Vec::new();
+    if completed {
+        c.event(
+            "other",
+            collab_result(9, "b", "worker", json!({"status":"completed"})),
+        );
+        requests.push(pending_delegation("b", 8, None, Some("worker")));
+    }
+    c.ok(
+        &read,
+        json!({"branchId":"other","through":8,"requests":requests}),
+    );
+    c.answer("session.branches", tree).await;
+}
+
+async fn until_reload(h: &mut Harness) {
+    loop {
+        let f = h.frame().await;
+        let update = &f["params"]["update"];
+        assert!(!update["capabilities"]["cancel"].is_object(), "{f}");
+        if update["sessionUpdate"] == "notice" {
+            check_reload_warning(update);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn child_cancel_waits_for_the_new_default_after_failed_removal() {
+    for (method, native) in [
+        ("session/close", "session.branches"),
+        ("session/delete", "session.delete"),
+    ] {
+        let (mut h, mut c, child) = cancellable_member().await;
+        c.frames.send(json!("fixture")).unwrap();
+        assert_eq!(c.next_method().await, "reconnected");
+        c.answer("session.attach", json!({"sequence":12})).await;
+        let tree = tree_with_default(12, 8, "other");
+        c.answer("session.branches", tree.clone()).await;
+        let turn = c.call("session.turn.get").await;
+        h.request(3, method, json!({"sessionId":"session"})).await;
+        h.barrier(&mut c, 4).await;
+        c.ok(&turn, json!({"branchId":"other","through":8,"turn":null}));
+        c.answer("session.history", page(8, json!([]))).await;
+        c.answer(
+            "session.collaboration.pending",
+            json!({"branchId":"other","through":8,"requests":[]}),
+        )
+        .await;
+        c.answer("session.branches", tree.clone()).await;
+        let removal = c.call(native).await;
+        c.reject(&removal, "busy");
+        loop {
+            let f = h.frame().await;
+            if f["id"] == 3 {
+                assert!(f["error"].is_object(), "{f}");
+                break;
+            }
+            assert!(
+                !f["params"]["update"]["capabilities"]["cancel"].is_object(),
+                "{method}: {f}"
+            );
+        }
+        c.answer("session.branches", tree.clone()).await;
+        switch_other(&mut c, tree, false).await;
+        until_reload(&mut h).await;
+        cancel_child(&mut h, &child).await;
+        no_more_updates(&mut h, &mut c).await;
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn child_cancel_drops_a_queued_warning_when_replay_confirms_closure() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    let read = begin(&mut h, &mut c, 3).await;
+    c.reject(&cancel, "unavailable");
+    no_more_updates(&mut h, &mut c).await;
+    c.reject(&read, "session_closed");
+    assert_eq!(h.answer(3).await["error"]["code"], -32002);
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let updates = resume_updates(&mut h, 4).await;
+    assert!(
+        updates
+            .iter()
+            .all(|f| f["sessionId"] != child || f["update"]["sessionUpdate"] != "notice"),
+        "{updates:?}"
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_stays_available_across_an_online_switch() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    c.event("main", changed("other", 11));
+    switch_other(&mut c, cross_branch_tree(11, 8), false).await;
+    reload_warning(&mut h).await;
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(cancel["params"]["branchId"], "main");
+    assert_eq!(cancel["params"]["requestEventId"], "r");
+    c.ok(&cancel, json!({"status":"cancelled"}));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_old_branch_waits_for_reload_after_offline_default_change() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    reconnect_other(&mut c, false).await;
+    until_reload(&mut h).await;
+    cancel_child(&mut h, &child).await;
+    no_more_updates(&mut h, &mut c).await;
+    let tree = resume_to_other_branch(
+        &mut h,
+        &mut c,
+        true,
+        json!([]),
+        json!([pending_delegation("r", 9, None, Some("m"))]),
+    )
+    .await;
+    c.ok(&tree, cross_branch_tree(11, 8));
+    let frames = resume_updates(&mut h, 3).await;
+    assert!(
+        frames.iter().any(|f| f["update"]["sessionId"] == child
+            && f["update"]["capabilities"]["cancel"].is_object()),
+        "{frames:?}"
+    );
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    assert_eq!(cancel["params"]["branchId"], "main");
+    assert_eq!(cancel["params"]["requestEventId"], "r");
+    c.ok(&cancel, json!({"status":"cancelled"}));
+    h.finish().await;
+}
+
+async fn open_branches(c: &mut Controls, h: &mut Harness, count: usize) {
+    let mut tree = tree_with_default(10, 8, "main");
+    for i in 2..count {
+        tree["branches"].as_array_mut().unwrap().push(json!({
+            "branchId":format!("branch-{i}"), "head":8,"parentBranchId":"main","branchPoint":5,
+            "state":"open"
+        }));
+    }
+    h.request(2, "session/resume", replay()).await;
+    c.answer("session.attach", json!({"sequence":10})).await;
+    c.answer("session.branches", tree.clone()).await;
+    c.answer("session.history", page(10, json!([]))).await;
+    c.answer("session.collaboration.pending", pending_member())
+        .await;
+    for i in 1..count {
+        let read = c.call("session.collaboration.pending").await;
+        let request = if i == 1 {
+            pending_delegation("b", 8, None, Some("worker"))
+        } else {
+            pending_delegation(&format!("req-{i}"), 8, None, Some(&format!("worker-{i}")))
+        };
+        c.ok(
+            &read,
+            json!({"branchId":read["params"]["branchId"],"through":8,"requests":[request]}),
+        );
+    }
+    c.answer("session.branches", tree).await;
+    let updates = resume_updates(h, 2).await;
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|f| f["update"]["capabilities"]["cancel"].is_object())
+            .count(),
+        count
+    );
+}
+
+#[tokio::test]
+async fn child_cancel_does_not_offer_a_completed_assignment_on_the_new_default() {
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
+    open_branches(&mut c, &mut h, 2).await;
+    reconnect_other(&mut c, true).await;
+    until_reload(&mut h).await;
+    cancel_child(&mut h, &child_session_id("worker")).await;
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_catchup_does_not_query_any_of_64_branches() {
+    let (mut h, mut c) = initialized_with(Daemon::Subagents(true)).await;
+    open_branches(&mut c, &mut h, 64).await;
+    let read = reconnect_read(&mut c, "fixture", 10).await;
+    mark_history_end("session");
+    c.ok(&read, page(10, json!([])));
+    let updates = h.updates_before_history_end().await;
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u["capabilities"] == json!({}))
+            .count(),
+        64
+    );
+    tokio::select! {
+        call=c.native.recv()=>panic!("unexpected call {call:?}"),
+        offer=session_update(&mut h,"session","subagent_update")=>{
+            assert_eq!(offer["sessionId"],child_session_id("m"));
+            assert_eq!(offer["capabilities"],json!({"cancel":{}}));
+        }
+    }
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_does_not_offer_a_completion_in_catchup_history() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    let read = reconnect_read(&mut c, "fixture", 11).await;
+    mark_history_end("session");
+    c.ok(
+        &read,
+        page(
+            11,
+            json!([collab_result(11, "r", "m", json!({"status":"completed"}))]),
+        ),
+    );
+    let updates = h.updates_before_history_end().await;
+    assert!(
+        updates
+            .iter()
+            .all(|u| !u["capabilities"]["cancel"].is_object())
+    );
+    assert!(updates.iter().any(|u| u["stopReason"] == "end_turn"));
+    cancel_child(&mut h, &child).await;
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+async fn rejected_cancel_while_closing(method: &str, native: &str) {
+    let (mut h, mut c, child) = cancellable_member().await;
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    h.request(3, method, json!({"sessionId":"session"})).await;
+    let close = c.call(native).await;
+    c.reject(&cancel, "unavailable");
+    h.request(4, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    let mut frames = resume_updates(&mut h, 4).await;
+    c.reject(&close, "busy");
+    loop {
+        let f = h.frame().await;
+        if f["id"] == 3 {
+            assert!(f["error"].is_object(), "{f}");
+            break;
+        }
+        assert_eq!(f["method"], "session/update", "{f}");
+        frames.push(f["params"].clone());
+    }
+    let warnings: Vec<_> = frames
+        .iter()
+        .filter(|f| f["update"]["sessionUpdate"] == "notice")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{frames:?}");
+    assert_eq!(warnings[0]["sessionId"], child);
+    assert_eq!(warnings[0]["update"]["severity"], "warning");
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_rejection_survives_failed_close() {
+    rejected_cancel_while_closing("session/close", "session.branches").await;
+}
+
+#[tokio::test]
+async fn child_cancel_rejection_survives_failed_delete() {
+    rejected_cancel_while_closing("session/delete", "session.delete").await;
+}
+
+async fn cancel_then_disconnect(answered: bool) {
+    let (mut h, mut c, child) = cancellable_member().await;
+    cancel_child(&mut h, &child).await;
+    let cancel = c.call("session.collaboration.cancel").await;
+    if answered {
+        c.ok(&cancel, json!({"status":"cancelled"}));
+    }
+    c.event("main", turn("t", 11, None));
+    let read = reconnect_read(&mut c, "fixture", 11).await;
+    let mut warnings = 0;
+    loop {
+        let frame = h.frame().await;
+        let params = &frame["params"];
+        let u = &params["update"];
+        if u["sessionUpdate"] == "session_info_update" {
+            break;
+        }
+        if u["sessionUpdate"] == "notice" {
+            assert_eq!(params["sessionId"], child);
+            assert_eq!(u["severity"], "warning");
+            warnings += 1;
+        }
+    }
+    assert_eq!(warnings, usize::from(!answered));
+    mark_history_end("session");
+    c.ok(&read, page(11, json!([])));
+    assert!(
+        h.updates_before_history_end()
+            .await
+            .iter()
+            .all(|u| u["sessionUpdate"] != "notice")
+    );
+    session_update(&mut h, "session", "subagent_update").await;
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_disconnect_warns_once_without_resending() {
+    cancel_then_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn child_cancel_disconnect_after_success_does_not_warn() {
+    cancel_then_disconnect(true).await;
+}
+
+#[tokio::test]
+async fn child_cancel_timeout_warns_once_per_request_and_ignores_late_replies() {
+    let (mut h, mut c, child) = cancellable_member().await;
+    tokio::time::pause();
+    cancel_child(&mut h, &child).await;
+    let first = c.call("session.collaboration.cancel").await;
+    cancel_child(&mut h, &child).await;
+    let second = c.call("session.collaboration.cancel").await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    for _ in 0..2 {
+        assert_eq!(
+            session_update(&mut h, &child, "notice").await["severity"],
+            "warning"
+        );
+    }
+    c.reject(&first, "late");
+    c.reject(&second, "late");
+    no_more_updates(&mut h, &mut c).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn child_cancel_rejection_during_replay_waits_for_child_marker() {
+    for completed in [false, true] {
+        let (mut h, mut c, child) = cancellable_member().await;
+        cancel_child(&mut h, &child).await;
+        let cancel = c.call("session.collaboration.cancel").await;
+        let read = begin(&mut h, &mut c, 3).await;
+        c.reject(&cancel, "unavailable");
+        no_more_updates(&mut h, &mut c).await;
+        if completed {
+            c.event(
+                "main",
+                collab_result(11, "r", "m", json!({"status":"completed"})),
+            );
+        }
+        replay_cancellable_member(&mut c, &read).await;
+        let frames = resume_updates(&mut h, 3).await;
+        let child_updates: Vec<_> = frames
+            .iter()
+            .filter(|f| f["sessionId"] == child)
+            .map(|f| &f["update"])
+            .collect();
+        let marker = child_updates
+            .iter()
+            .position(|u| u["sessionUpdate"] == "replay_complete")
+            .unwrap();
+        let warnings: Vec<_> = child_updates
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u["severity"] == "warning")
+            .collect();
+        if completed {
+            assert!(warnings.is_empty(), "{frames:?}");
+            assert!(
+                frames
+                    .iter()
+                    .all(|f| !f["update"]["capabilities"]["cancel"].is_object()),
+                "{frames:?}"
+            );
+            assert!(child_updates.iter().any(|u| u["stopReason"] == "end_turn"));
+        } else {
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].0 > marker);
+        }
+        h.finish().await;
+    }
 }
