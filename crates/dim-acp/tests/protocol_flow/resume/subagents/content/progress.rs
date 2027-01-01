@@ -605,3 +605,82 @@ async fn prompt_change_precedes_replay_and_child_pages_require_ownership() {
         h.finish().await;
     }
 }
+
+#[tokio::test]
+async fn unresolved_ownership_is_not_reissued_after_timeout_or_cancelled_replay() {
+    let (mut h, mut c) = attached_parent().await;
+    start_running_member(&mut h, &c).await;
+    let lookup = c.call("session.catalog").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(32)).await;
+    let first = begin(&mut h, &mut c, 3).await;
+    c.ok(
+        &first,
+        page(
+            10,
+            json!([
+                collab_request("r", 9, None),
+                collab_delivered_ok(10, "r", "m")
+            ]),
+        ),
+    );
+    c.directory("main").await;
+    h.cancel_request(3).await;
+    assert_eq!(h.reply(3).await["error"]["code"], -32800);
+    for id in 4..8 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        h.request(id, "session/list", json!({})).await;
+        c.answer("session.list", json!([])).await;
+        assert!(h.reply(id).await["result"].is_object());
+    }
+    tokio::time::resume();
+    c.ok(&lookup, ownership("m"));
+    c.answer("session.catalog", ownership("m")).await;
+    head(&mut c, 1, json!([mail(1, "queue", "session", "late")])).await;
+    session_update(&mut h, "session", "subagent_update").await;
+    let update = session_update(&mut h, &child_session_id("m"), "session_message").await;
+    assert_eq!(update["content"][0]["text"], "late");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn unanswered_member_requests_leave_room_for_the_parent_and_expire_waiting_readers() {
+    let (mut h, mut c) = attached_parent().await;
+    tokio::time::pause();
+    h.deadline += Duration::from_secs(1500);
+    c.deadline = h.deadline;
+    for i in 0..=32 {
+        let key = format!("peer-{i}");
+        c.event("main", collab_request(&key, 9 + 2 * i, None));
+        c.event("main", collab_delivered_ok(10 + 2 * i, &key, &key));
+        if i == 32 {
+            break;
+        }
+        let req = c.call("session.catalog").await;
+        assert_eq!(req["params"]["sessionIds"], json!([key]));
+        if i % 2 == 0 {
+            c.ok(&req, ownership(&key));
+            let page = c.call("session.history.static").await;
+            assert_eq!(page["params"]["sessionId"], key);
+        }
+        if i % 4 == 3 {
+            tokio::time::advance(Duration::from_secs(31)).await;
+        }
+    }
+    c.event(
+        "main",
+        collab_result(75, "peer-32", "peer-32", json!({"status":"completed"})),
+    );
+    let child = child_session_id("peer-32");
+    loop {
+        let f = h.frame().await;
+        if f["params"]["sessionId"] == child && f["params"]["update"]["state"] == "idle" {
+            break;
+        }
+    }
+    h.request(3, "session/list", json!({})).await;
+    c.answer("session.list", json!([])).await;
+    assert!(h.reply(3).await["result"].is_object());
+    tokio::time::resume();
+    h.finish().await;
+}

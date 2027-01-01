@@ -311,3 +311,59 @@ async fn member_pages_share_four_slots_without_blocking_other_static_reads() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn unanswered_member_pages_release_all_capacity_on_reconnect() {
+    let (_home, listener, mut peer, rpc) = connect().await;
+    let mut events = rpc.subscribe().unwrap();
+    for generation in 0..2 {
+        for group in 0..8 {
+            let mut readers = Vec::new();
+            for i in 0..4 {
+                let rpc = rpc.clone();
+                readers.push(tokio::spawn(async move {
+                    let key = format!("member-{group}-{i}");
+                    rpc.child_page::<Value>(
+                        generation,
+                        &rpc.child_owner(&key),
+                        json!({"sessionId":key}),
+                    )
+                    .await
+                }));
+            }
+            for _ in 0..4 {
+                timeout(Duration::from_secs(5), peer.read(STATIC))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            for reader in readers {
+                assert!(reader.await.unwrap().is_err());
+            }
+            tokio::time::resume();
+            peer.barrier(&rpc).await;
+        }
+        tokio::time::pause();
+        assert!(
+            rpc.child_page::<Value>(
+                generation,
+                &rpc.child_owner("extra"),
+                json!({"sessionId":"extra"})
+            )
+            .await
+            .is_err()
+        );
+        tokio::time::resume();
+        peer.barrier(&rpc).await;
+        if generation == 0 {
+            drop(peer);
+            assert!(matches!(events.recv().await, Some(Native::Lost)));
+            peer = Peer::greet(&listener, "second").await;
+            assert!(matches!(
+                events.recv().await,
+                Some(Native::Restored { generation: 1, .. })
+            ));
+        }
+    }
+}

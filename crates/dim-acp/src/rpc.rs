@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
-use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) enum Native {
@@ -213,11 +213,13 @@ pub(crate) const STATIC: &str = "session.history.static";
 #[derive(Default)]
 pub(crate) struct Member {
     pub(crate) owned: tokio::sync::OnceCell<bool>,
-    page: Arc<tokio::sync::Mutex<()>>,
+    request: Arc<tokio::sync::Mutex<()>>,
 }
 
+type ChildAdmission = (OwnedMutexGuard<()>, OwnedSemaphorePermit);
+
 struct Call {
-    page_lock: Option<OwnedMutexGuard<()>>,
+    child_admission: Option<ChildAdmission>,
     generation: u64,
     method: &'static str,
     params: Value,
@@ -227,7 +229,8 @@ struct Call {
 
 #[derive(Clone)]
 pub(crate) struct Rpc {
-    pages: Arc<tokio::sync::Semaphore>,
+    child_reads: Arc<Semaphore>,
+    outstanding_children: Arc<Semaphore>,
     tasks: TaskTracker,
     calls: mpsc::Sender<Call>,
     state: Arc<RwLock<State>>,
@@ -316,7 +319,8 @@ impl Rpc {
                 state,
                 pinned: None,
                 tasks: tasks.clone(),
-                pages: Arc::new(tokio::sync::Semaphore::new(4)),
+                child_reads: Arc::new(Semaphore::new(4)),
+                outstanding_children: Arc::new(Semaphore::new(32)),
             },
             failed,
         )
@@ -410,12 +414,12 @@ impl Rpc {
         method: &'static str,
         params: Value,
         sent: Option<oneshot::Sender<()>>,
-        page_lock: Option<OwnedMutexGuard<()>>,
+        child_admission: Option<ChildAdmission>,
     ) -> Result<oneshot::Receiver<Result<Value, Error>>, Error> {
         let (reply, result) = oneshot::channel();
         self.calls
             .send(Call {
-                page_lock,
+                child_admission,
                 generation,
                 method,
                 params,
@@ -480,38 +484,49 @@ impl Rpc {
         member: &Member,
         params: Value,
     ) -> Result<T, Error> {
+        self.child_request(generation, member, STATIC, params).await
+    }
+
+    pub(crate) async fn child_request<T: DeserializeOwned>(
+        &self,
+        generation: u64,
+        member: &Member,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, Error> {
         let lock = member
-            .page
+            .request
             .clone()
             .try_lock_owned()
             .map_err(|_| unavailable())?;
-        let rpc = self.clone();
-        let value = self
-            .child_request(async move {
-                rpc.request(generation, STATIC, params, None, Some(lock))
-                    .await?
-                    .await
-                    .map_err(|_| unavailable())?
-            })
-            .await?;
-        serde_json::from_value(value).map_err(|_| Error::internal_error())
-    }
-
-    pub(crate) async fn child_request<T: Send + 'static>(
-        &self,
-        request: impl Future<Output = Result<T, Error>> + Send + 'static,
-    ) -> Result<T, Error> {
-        let permit = self.pages.clone().acquire_owned().await.unwrap();
         let deadline = tokio::time::Instant::now() + CHILD_REQUEST_TIMEOUT;
-        self.tasks
+        let (permit, response) = tokio::time::timeout_at(deadline, async {
+            let permit = self.child_reads.clone().acquire_owned().await.unwrap();
+            let slot = self
+                .outstanding_children
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            let response = self
+                .request(generation, method, params, None, Some((lock, slot)))
+                .await?;
+            Ok::<_, Error>((permit, response))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let value = self
+            .tasks
             .spawn(async move {
                 let _permit = permit;
-                tokio::time::timeout_at(deadline, request)
+                tokio::time::timeout_at(deadline, response)
                     .await
+                    .map_err(|_| unavailable())?
                     .map_err(|_| unavailable())?
             })
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())??;
+        serde_json::from_value(value).map_err(|_| Error::internal_error())
     }
 
     pub(crate) fn child_owner(&self, child: &str) -> Arc<Member> {
@@ -550,7 +565,7 @@ impl Rpc {
 }
 
 struct PendingCall {
-    page_lock: Option<OwnedMutexGuard<()>>,
+    child_admission: Option<ChildAdmission>,
     reply: oneshot::Sender<Result<Value, Error>>,
     detach: Option<String>,
 }
@@ -614,7 +629,7 @@ async fn drive(
                             pending.insert(id, PendingCall {
                                 reply: call.reply,
                                 detach,
-                                page_lock: call.page_lock,
+                                child_admission: call.child_admission,
                             });
                             if let Some(sent) = call.sent {
                                 let _ = sent.send(());
@@ -631,7 +646,7 @@ async fn drive(
                 message = client.next() => match message {
                     Ok(Message::Response { id, result }) => {
                         let Some(call) = pending.remove(&id) else { break 'connection };
-                        drop(call.page_lock);
+                        drop(call.child_admission);
                         if result.is_ok() && let Some(session) = call.detach {
                             state.write().unwrap().delivery.forget_live(&session);
                         }

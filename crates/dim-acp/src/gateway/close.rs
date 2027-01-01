@@ -28,8 +28,12 @@ struct Catalog<'a> {
 struct Page {
     sessions: Vec<Record>,
 }
-pub(super) async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error> {
-    let catalog = rpc.supports("session.catalog.sessionIds");
+pub(super) async fn record(
+    rpc: &Rpc,
+    id: &str,
+    child: Option<(u64, &rpc::Member)>,
+) -> Result<Option<Record>, Error> {
+    let catalog = child.is_some() || rpc.supports("session.catalog.sessionIds");
     let args = encode_native(Filter {
         archived: "include",
         catalog: catalog.then_some(Catalog {
@@ -40,7 +44,14 @@ pub(super) async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error>
         }),
     })?;
     let rows = if catalog {
-        rpc.typed::<Page>("session.catalog", args).await?.sessions
+        let page: Page = match child {
+            Some((generation, member)) => {
+                rpc.child_request(generation, member, "session.catalog", args)
+                    .await?
+            }
+            None => rpc.typed("session.catalog", args).await?,
+        };
+        page.sessions
     } else if rpc.supports("session.summaries") {
         rpc.typed("session.summaries", args).await?
     } else {
@@ -52,7 +63,7 @@ pub(super) async fn record(rpc: &Rpc, id: &str) -> Result<Option<Record>, Error>
 }
 
 async fn attached_clients(rpc: &Rpc, id: &str) -> Result<usize, Error> {
-    record(rpc, id)
+    record(rpc, id, None)
         .await?
         .map(|row| row.attached_clients)
         .ok_or_else(|| Error::new(-32001, "Session attachment count unavailable"))

@@ -1,12 +1,17 @@
 use super::*;
 
-async fn running(parent: &str) -> (Harness, Controls) {
+async fn attached_parent() -> (Harness, Controls) {
     let (mut h, mut c) = initialized_with(Daemon::ChildHistory).await;
     h.request(2, "session/new", json!({"cwd":"/tmp"})).await;
     c.answer("session.create", json!({"sessionId":"session"}))
         .await;
     c.attach("main").await;
     assert_eq!(h.reply(2).await["result"]["sessionId"], "session");
+    (h, c)
+}
+
+async fn running(parent: &str) -> (Harness, Controls) {
+    let (mut h, mut c) = attached_parent().await;
     start_running_member(&mut h, &c).await;
     let lookup = c.call("session.catalog").await;
     assert_eq!(lookup["params"]["sessionIds"], json!(["m"]));
@@ -957,8 +962,21 @@ async fn seeded_member_transcripts_agree_across_live_and_replay_page_boundaries(
 
 #[tokio::test]
 async fn close_does_not_wait_for_a_member_page_or_publish_its_late_reply() {
-    let (mut h, mut c) = running("session").await;
+    let (h, mut c) = running("session").await;
     let page = c.call("session.history.static").await;
+    let late = member_page(1, json!([mail(1, "queue", "session", "late")]));
+    close_with_pending_read(h, c, page, late).await;
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_an_ownership_check_or_start_its_page() {
+    let (mut h, mut c) = attached_parent().await;
+    start_running_member(&mut h, &c).await;
+    let lookup = c.call("session.catalog").await;
+    close_with_pending_read(h, c, lookup, ownership("m")).await;
+}
+
+async fn close_with_pending_read(mut h: Harness, mut c: Controls, pending: Value, late: Value) {
     h.request(3, "session/close", json!({"sessionId":"session"}))
         .await;
     c.directory("main").await;
@@ -974,10 +992,7 @@ async fn close_does_not_wait_for_a_member_page_or_publish_its_late_reply() {
     }
     assert_eq!(c.next_method().await, "session.detach");
     assert!(h.reply(3).await["result"].is_object());
-    c.ok(
-        &page,
-        member_page(1, json!([mail(1, "queue", "session", "late")])),
-    );
+    c.ok(&pending, late);
     h.request(4, "session/list", json!({})).await;
     c.answer("session.list", json!([])).await;
     assert_eq!(h.frame().await["id"], 4);

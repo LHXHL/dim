@@ -409,6 +409,10 @@ impl Reader {
     async fn scan(&mut self, rpc: &Rpc, pass: Pass<'_>) -> Result<(), Error> {
         let mut fresh = matches!(pass, Pass::Replay(_));
         let owner = rpc.child_owner(&self.child);
+        let generation = match pass {
+            Pass::Head(generation) => generation,
+            Pass::Replay(p) | Pass::Live(p) => p.generation,
+        };
         loop {
             if self.stopped {
                 return match pass {
@@ -422,12 +426,11 @@ impl Reader {
                     return Ok(());
                 }
                 Some(true) => {
-                    let generation = match pass {
-                        Pass::Head(generation) => {
+                    match pass {
+                        Pass::Head(_) => {
                             if !self.path.is_empty() {
                                 return Ok(());
                             }
-                            generation
                         }
                         Pass::Replay(p) | Pass::Live(p) => {
                             self.flush(p).await?;
@@ -439,7 +442,6 @@ impl Reader {
                                     return Ok(());
                                 }
                             }
-                            p.generation
                         }
                     };
                     let head = self.target.is_empty();
@@ -454,9 +456,7 @@ impl Reader {
                         self.stop(None);
                         return Ok(());
                     }
-                    let connection = rpc.clone();
-                    let member = self.member.clone();
-                    rpc.child_request(async move { close::record(&connection, &member).await })
+                    close::record(rpc, &self.member, Some((generation, &owner)))
                         .await
                         .map(|record| {
                             let owned = record.is_some_and(|r| {
