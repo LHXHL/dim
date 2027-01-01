@@ -18,7 +18,7 @@ Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-prima
 | Document | Scope | Status |
 | --- | --- | --- |
 | [documentation-and-governance.md](documentation-and-governance.md) | Code-primary boundary, orthogonal `docs/`, living decision lifecycle (028) | Accepted |
-| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers, pluggable blob storage (030, 037 and 038 Proposed, 031, 036, 039 and 040 Accepted) | Accepted (030, 037, 038 Proposed) |
+| [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers, pluggable blob storage, scheduled work (030, 037, 038 and 041 Proposed, 031, 036, 039 and 040 Accepted) | Accepted (030, 037, 038, 041 Proposed) |
 | [plugin-model-and-routing.md](plugin-model-and-routing.md) | Language-neutral plugin model, PluginManager vs runtime ownership, Session MCP/settings, by-ID cross-scope access | Accepted |
 | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, default-on write-isolated sandbox, file facts/session+workspace grants/outputs, direct-human grant widening, web-fetch address policy, tool consolidation (032 Proposed) | Accepted (032 Proposed) |
 | [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
@@ -71,6 +71,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 038 | In-place Session Skill selection updates and store format markers (`SQLite v74` / `PostgreSQL v14`) | New | **Proposed** | Pending maintainer (`#3223`) | [harness-and-events.md](harness-and-events.md) §12 |
 | 039 | Turn-scoped approvals and store format markers (`SQLite v75` / `PostgreSQL v15`) | New | **Accepted** | `@yyhhyyyyyy` | [harness-and-events.md](harness-and-events.md) §13 |
 | 040 | Reading Session history without opening a Session | New | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §14 |
+| 041 | Scheduled work and Session store formats (`SQLite v76` / `PostgreSQL v16`) | New | **Proposed** | Pending maintainer (`#3497`) | [harness-and-events.md](harness-and-events.md) §15 |
 
 ## Revision and Supersession Log
 
