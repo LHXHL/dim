@@ -354,7 +354,7 @@ impl ConfigurationPublisher {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) enum TurnRecovery {
     #[default]
     Available,
@@ -362,9 +362,128 @@ pub(super) enum TurnRecovery {
     Spent,
 }
 
+impl TurnRecovery {
+    async fn restore(
+        timeline: &Timeline,
+        through: u64,
+        turn: serde_json::Value,
+    ) -> RuntimeResult<Self> {
+        let equal = |path: &str, value: serde_json::Value| QueryFilter::Compare {
+            left: QueryOperand::Field { path: path.into() },
+            comparison: QueryComparison::Eq,
+            right: QueryOperand::Value { value },
+        };
+        let present = |path: &str| QueryFilter::Present {
+            value: QueryOperand::Field { path: path.into() },
+        };
+        let top_level = |condition| QueryFilter::And {
+            conditions: vec![
+                equal("data.turn_id", turn.clone()),
+                QueryFilter::Not {
+                    condition: Box::new(present("parent_call_id")),
+                },
+                condition,
+            ],
+        };
+        let retry = QueryFilter::And {
+            conditions: vec![
+                equal("kind", "context/prepare".into()),
+                present("data.recovery"),
+                QueryFilter::Exists {
+                    condition: Box::new(top_level(QueryFilter::And {
+                        conditions: vec![
+                            equal("kind", "context/compaction-start".into()),
+                            QueryFilter::Compare {
+                                left: QueryOperand::Field {
+                                    path: "data.request_id".into(),
+                                },
+                                comparison: QueryComparison::Eq,
+                                right: QueryOperand::Outer {
+                                    path: "data.request_id".into(),
+                                },
+                            },
+                        ],
+                    })),
+                },
+            ],
+        };
+        let window = QueryFilter::And {
+            conditions: vec![
+                equal("kind", "step/model-output-end".into()),
+                equal("data.failure.kind", "output_limit".into()),
+                equal(
+                    "data.failure.providerCode",
+                    "model_context_window_exceeded".into(),
+                ),
+                present("data.budget"),
+            ],
+        };
+        let mut request = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(through),
+            include_publishing: true,
+            query: QuerySpec {
+                filter: Some(top_level(QueryFilter::Or {
+                    conditions: vec![retry, window],
+                })),
+                select: QuerySelect::Fields {
+                    fields: vec!["kind".into(), "position".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        };
+        let QueryOutput::Rows { rows } = timeline.query(request.clone()).await?.result else {
+            unreachable!("recovery marker")
+        };
+        let Some(row) = rows.first() else {
+            return Ok(Self::Available);
+        };
+        let [
+            QueryValue::Value { value: kind },
+            QueryValue::Value { value: position },
+        ] = row.values.as_slice()
+        else {
+            unreachable!("recovery marker has a position")
+        };
+        if kind == "context/prepare" {
+            return Ok(Self::Spent);
+        }
+        request.from = Some(serde_json::from_value(position.clone()).expect("timeline position"));
+        request.query.pick = None;
+        request.page = None;
+        request.query.select = QuerySelect::Exists;
+        request.query.filter = Some(top_level(QueryFilter::And {
+            conditions: vec![
+                equal("kind", "step/model-output-end".into()),
+                equal("data.status", "completed".into()),
+            ],
+        }));
+        let QueryOutput::Exists { exists } = timeline.query(request).await?.result else {
+            unreachable!("successful restart")
+        };
+        Ok(if exists {
+            Self::Spent
+        } else {
+            Self::Restarting
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "turn_recovery_tests.rs"]
+mod turn_recovery_tests;
+
 #[derive(Default)]
 struct PreparationState {
     recovery: TurnRecovery,
+    retry_request: Option<String>,
     current: Option<(String, CancellationToken)>,
     compaction: Option<u64>,
     steer: SteerMark,
@@ -449,7 +568,24 @@ struct SentSettings {
     request: ModelRequest,
 }
 
+#[derive(Clone, Copy)]
+struct OutputAdjustment {
+    original: Option<f64>,
+    sent: f64,
+}
+
+impl OutputAdjustment {
+    fn restore(self, config: &mut Option<ModelConfig>) {
+        if let Some(config) = config
+            && config.max_tokens == Some(self.sent)
+        {
+            config.max_tokens = self.original;
+        }
+    }
+}
+
 struct PreparedReference {
+    output: Option<OutputAdjustment>,
     request: std::sync::Weak<ModelRequest>,
     estimate: crate::context::usage::PreparedEstimate,
     model: Arc<dyn ContextModel>,
@@ -476,11 +612,22 @@ pub struct ContextPreparationOwner {
 impl ContextPreparationOwner {
     pub(crate) fn record_sent_settings(
         &self,
+        request_id: &str,
         configuration: Option<&PromptReference>,
         projection: Option<&ToolProjection>,
         provider: &CancellationToken,
         request: &ModelRequest,
     ) {
+        let mut config = request.config.clone();
+        if let Some(output) = self
+            .references
+            .lock()
+            .unwrap()
+            .get(request_id)
+            .and_then(|r| r.output)
+        {
+            output.restore(&mut config);
+        }
         *self.sent.lock().unwrap() =
             configuration
                 .zip(projection)
@@ -495,7 +642,7 @@ impl ContextPreparationOwner {
                         messages: Vec::new(),
                         tools: request.tools.clone(),
                         system: request.system.clone(),
-                        config: request.config.clone(),
+                        config,
                         metadata: request.metadata.clone(),
                     },
                 });
@@ -630,45 +777,7 @@ impl ContextPreparationOwner {
                         "missing turn identity",
                     ));
                 };
-                let mut used = request.clone();
-                used.query.pick = None;
-                used.query.select = QuerySelect::Exists;
-                used.page = None;
-                let forced = QueryFilter::And {
-                    conditions: vec![
-                        equal("kind", "context/compaction-start".into()),
-                        equal("data.trigger", "provider_output_budget_exhausted".into()),
-                    ],
-                };
-                let window = QueryFilter::And {
-                    conditions: vec![
-                        equal("kind", "step/model-output-end".into()),
-                        equal("data.failure.kind", "output_limit".into()),
-                        equal(
-                            "data.failure.providerCode",
-                            "model_context_window_exceeded".into(),
-                        ),
-                        QueryFilter::Present {
-                            value: QueryOperand::Field {
-                                path: "data.budget".into(),
-                            },
-                        },
-                    ],
-                };
-                used.query.filter = Some(QueryFilter::And {
-                    conditions: vec![
-                        equal("data.turn_id", turn),
-                        QueryFilter::Or {
-                            conditions: vec![forced, window],
-                        },
-                    ],
-                });
-                let QueryOutput::Exists { exists } = self.timeline.query(used).await?.result else {
-                    unreachable!("turn recovery existence")
-                };
-                if exists {
-                    recovery = TurnRecovery::Spent;
-                }
+                recovery = TurnRecovery::restore(&self.timeline, through, turn).await?;
             }
         }
         let steer = SteerMark::restore(&self.timeline, through).await?;
@@ -1007,7 +1116,13 @@ impl ContextPreparationOwner {
     pub(crate) fn recovery_budget(&self, request_id: &str) -> Option<ProviderOutputBudgetFacts> {
         let references = self.references.lock().unwrap();
         let prepared = references.get(request_id)?;
-        (!prepared.recovered).then(|| prepared.estimate.budget_facts())
+        (!prepared.recovered).then(|| {
+            let mut facts = prepared.estimate.budget_facts();
+            if let Some(output) = prepared.output {
+                facts.requested_max_tokens = output.sent;
+            }
+            facts
+        })
     }
 
     pub(crate) fn overflow_note(&self, call: &ModelCallData) -> Option<String> {
@@ -1025,12 +1140,12 @@ impl ContextPreparationOwner {
     pub async fn validate(
         &self,
         request_id: &str,
-        request: Arc<ModelRequest>,
+        mut request: Arc<ModelRequest>,
         cancel: CancellationToken,
-    ) -> std::result::Result<(), HostError> {
+    ) -> std::result::Result<Arc<ModelRequest>, HostError> {
         validate_capability_snapshot(&request)?;
         let Some(policy) = &self.policy else {
-            return Ok(());
+            return Ok(request);
         };
         let reference = self
             .references
@@ -1038,27 +1153,56 @@ impl ContextPreparationOwner {
             .unwrap()
             .get(request_id)
             .map(|prepared| {
-                let unchanged = prepared
-                    .request
-                    .upgrade()
-                    .is_some_and(|expected| Arc::ptr_eq(&expected, &request));
-                (prepared.estimate.clone(), unchanged)
+                (
+                    prepared.estimate.clone(),
+                    prepared.request.upgrade(),
+                    prepared.output,
+                )
             });
-        let model = policy
-            .resolver
-            .resolve(request.clone(), cancel.clone())
-            .await?;
+        let mut configured = request.clone();
+        let output = reference.as_ref().and_then(|r| r.2);
+        if let Some(output) = output {
+            output.restore(&mut Arc::make_mut(&mut configured).config);
+        }
+        let original = configured.config.as_ref().and_then(|c| c.max_tokens);
+        let model = policy.resolver.resolve(configured, cancel.clone()).await?;
         crate::context::policy::check_cancel(&cancel)?;
         let input = reference
-            .and_then(|(prepared, unchanged)| {
+            .and_then(|(prepared, before, _)| {
                 let Some(input) = prepared.input(model.as_ref()) else {
                     self.usage.exclude_calibration(request_id);
                     return None;
                 };
-                unchanged.then_some(input)
+                let before = before?;
+                if Arc::ptr_eq(&before, &request) {
+                    return Some(input);
+                }
+                let sent = model.count_tokens(&request);
+                Some(if sent == model.count_tokens(&before) {
+                    input
+                } else {
+                    input.max(sent)
+                })
             })
             .unwrap_or_else(|| model.count_tokens(&request));
-        ContextPolicy::validate_input_budget(input, model.as_ref())
+        let limit = ContextPolicy::check_output(input, model.as_ref(), None)?;
+        let planned = output.map_or(model.output_tokens(), |o| o.sent);
+        if limit < planned {
+            Arc::make_mut(&mut request)
+                .config
+                .get_or_insert_default()
+                .max_tokens = Some(limit);
+        }
+        if let Some(prepared) = self.references.lock().unwrap().get_mut(request_id) {
+            prepared.estimate.input = input;
+            if limit < planned {
+                prepared.output = Some(OutputAdjustment {
+                    original,
+                    sent: limit,
+                });
+            }
+        }
+        Ok(request)
     }
 
     fn ensure_open(&self) -> std::result::Result<(), ContextUsageError> {
@@ -1164,7 +1308,6 @@ impl ContextPreparationOwner {
             request,
             estimate,
             model,
-            recovered,
         } = policy
             .prepare(
                 request,
@@ -1178,13 +1321,24 @@ impl ContextPreparationOwner {
                 &cancelled,
             )
             .await?;
+        let limit = ContextPolicy::check_output(estimate.input, model.as_ref(), None)?;
+        let output = (limit < model.output_tokens()).then(|| OutputAdjustment {
+            original: request.config.as_ref().and_then(|c| c.max_tokens),
+            sent: limit,
+        });
+        let request = if output.is_some() {
+            self.usage.limit_output(&source.request_id, request, limit)
+        } else {
+            request
+        };
         self.references.lock().unwrap().insert(
             source.request_id,
             PreparedReference {
+                output,
                 request: Arc::downgrade(&request),
                 estimate: crate::context::usage::PreparedEstimate::new(estimate, model.as_ref()),
                 model,
-                recovered: recovered || recovery != TurnRecovery::Available,
+                recovered: source.recovery.is_some() || recovery != TurnRecovery::Available,
             },
         );
         Ok((request, appended))
@@ -1383,9 +1537,8 @@ impl DynPlugin for ContextPreparationPlugin {
                             if let EventKind::ContextCompactionStart(data) = &event.kind {
                                 let mut state = owner.state.lock().unwrap();
                                 state.compaction = Some(event.sequence);
-                                if state.recovery == TurnRecovery::Available
-                                    && data.trigger
-                                        == CompactionTrigger::ProviderOutputBudgetExhausted
+                                if data.request_id.is_some()
+                                    && data.request_id == state.retry_request
                                 {
                                     state.recovery = TurnRecovery::Spent;
                                 }
@@ -1433,6 +1586,7 @@ impl DynPlugin for ContextPreparationPlugin {
                                     owner.references.lock().unwrap().clear();
                                 }
                                 state.interrupted = None;
+                                state.retry_request = None;
                                 state.recovery = TurnRecovery::Available;
                                 return Ok(());
                             }
@@ -1466,6 +1620,8 @@ impl DynPlugin for ContextPreparationPlugin {
                             }
                             state.stop_reason = None;
                             let cancel = lifecycle.child_token();
+                            state.retry_request =
+                                source.recovery.as_ref().map(|_| source.request_id.clone());
                             state.current = Some((source.request_id.clone(), cancel.clone()));
                             let source = source.clone();
                             let worker = owner.clone();

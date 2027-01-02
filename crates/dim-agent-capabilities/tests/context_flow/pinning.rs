@@ -574,19 +574,20 @@ impl ModelDriver for WaitCycles {
 
 async fn cycles_session(
     cycles: usize,
+    bytes: usize,
     context: Context,
     renderer: HistoryRenderer,
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let model = Arc::new(WaitCycles {
         cycles,
         calls: AtomicUsize::new(0),
-        text: "p".repeat(700),
+        text: "p".repeat(bytes),
     });
     let agent = MinimalHost::start(&builder_with_context(
         model,
         renderer,
         Context {
-            threshold: Some(3_000.),
+            threshold: Some(2_250.),
             ..context
         },
     ))
@@ -656,7 +657,7 @@ pub(super) async fn until(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_turns_pins_do_not_depend_on_a_snapshot() {
     let run = |renderer| async move {
-        let (agent, session) = cycles_session(6, Context::default(), renderer).await;
+        let (agent, session) = cycles_session(6, 300, Context::default(), renderer).await;
         session
             .submit(MARKED.into(), InputMode::Queue, "main")
             .await
@@ -688,8 +689,9 @@ async fn a_running_turns_pins_do_not_depend_on_a_snapshot() {
 async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
     let (agent, session) = cycles_session(
         8,
+        300,
         Context {
-            replacement: Some(1_300.),
+            replacement: Some(450.),
             ..Context::default()
         },
         HistoryRenderer::default(),
@@ -735,8 +737,8 @@ async fn a_steer_after_a_compaction_is_pinned_after_the_carried_pin() {
     agent.close().await.unwrap();
 }
 
-async fn steer_after_large_input(context: Context) -> (Vec<Arc<AgentEvent>>, String) {
-    let (agent, session) = cycles_session(8, context, HistoryRenderer::default()).await;
+async fn steer_after_large_input(bytes: usize, context: Context) -> (Vec<Arc<AgentEvent>>, String) {
+    let (agent, session) = cycles_session(8, bytes, context, HistoryRenderer::default()).await;
     session
         .submit(
             format!("{MARKED} {}", "m".repeat(800)),
@@ -765,11 +767,14 @@ async fn steer_after_large_input(context: Context) -> (Vec<Arc<AgentEvent>>, Str
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_oversized_tool_step_cannot_force_a_second_recovery() {
-    let (events, _) = steer_after_large_input(Context {
-        replacement: Some(1_300.),
-        ..Context::default()
-    })
+async fn each_oversized_tool_step_compacts_once_before_sending() {
+    let (events, _) = steer_after_large_input(
+        700,
+        Context {
+            replacement: Some(1_300.),
+            ..Context::default()
+        },
+    )
     .await;
     let triggers = events
         .iter()
@@ -783,27 +788,34 @@ async fn another_oversized_tool_step_cannot_force_a_second_recovery() {
             .iter()
             .filter(|t| **t == CompactionTrigger::ProviderOutputBudgetExhausted)
             .count(),
-        1,
+        7,
         "{triggers:?}"
     );
-    assert!(
+    assert_eq!(
         events
             .iter()
-            .any(|e| matches!(&e.kind, EventKind::ModelOutputEnd(data)
-                if matches!(&data.outcome, ModelOutputOutcome::Failed {
-                    failure: Some(failure), budget: None, ..
-                } if failure.kind == ModelFailureKind::ContextTooLong)
-            ))
+            .filter(|e| matches!(e.kind, EventKind::ToolResult(_)))
+            .count(),
+        8
     );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(&e.kind,EventKind::ContextPrepare(d) if d.recovery.is_some()))
+    );
+    assert!(events.iter().any(|e|matches!(&e.kind,EventKind::TurnEnd(data) if matches!(data.outcome,TurnOutcome::Completed{..}))));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
-    let (events, steer) = steer_after_large_input(Context {
-        window: 6_144.,
-        compaction: 4_032.,
-        ..Context::default()
-    })
+    let (events, steer) = steer_after_large_input(
+        50,
+        Context {
+            window: 6_144.,
+            compaction: 4_032.,
+            ..Context::default()
+        },
+    )
     .await;
     let all = replacements(&events);
     let second = all
@@ -838,7 +850,7 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
     let model = Arc::new(WaitCycles {
         cycles: 4,
         calls: AtomicUsize::new(0),
-        text: "t".repeat(700),
+        text: "t".repeat(40),
     });
     let agent = MinimalHost::start(&builder_with_context(
         model,
@@ -846,6 +858,7 @@ async fn the_pinned_share_scales_with_the_compaction_budget() {
         Context {
             threshold: Some(500.),
             compaction: 2_800.,
+            replacement: Some(64.),
             ..Context::default()
         },
     ))

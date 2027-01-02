@@ -25,7 +25,7 @@ fn usage(prompt_tokens: f64) -> Usage {
     }
 }
 
-fn stream(text: &str, usage: Usage) -> ModelStream {
+pub(super) fn stream(text: &str, usage: Usage) -> ModelStream {
     Box::pin(futures_util::stream::iter(vec![
         Ok(ModelChunk::MessageStart {
             message_id: "reply".into(),
@@ -43,7 +43,7 @@ fn serialized(request: &ModelRequest) -> f64 {
     serde_json::to_vec(request).unwrap().len() as f64 / 4.
 }
 
-fn summarizer(request: &ModelRequest) -> bool {
+pub(super) fn summarizer(request: &ModelRequest) -> bool {
     request.metadata.as_ref().is_some_and(|m| m.handover)
         || matches!(request.system.as_deref(),
         Some(SystemPrompt::Text(text)) if text.starts_with("You summarize a coding session"))
@@ -715,7 +715,7 @@ async fn a_second_rejection_after_recovery_fails_with_its_contributors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_local_recovery_that_the_provider_still_rejects_does_not_compact_again() {
+async fn a_local_recovery_still_allows_one_provider_retry() {
     let driver = Rejecting::new(40_000.);
     let (agent, session) = session_with(
         driver.clone(),
@@ -733,12 +733,14 @@ async fn a_local_recovery_that_the_provider_still_rejects_does_not_compact_again
         Some(CompactionTrigger::ProviderOutputBudgetExhausted),
         "{turn:?}"
     );
-    assert_eq!(turn.compactions, 1, "{turn:?}");
+    assert_eq!(turn.compactions, 2, "{turn:?}");
+    assert_eq!(turn.completed_compactions, 1);
+    assert_eq!(turn.result, Some("skipped"));
     assert_eq!(turn.ended, Some("failed"), "{turn:?}");
     assert_eq!(
         turn.budgets,
-        [Some(false)],
-        "a locally compacted request cannot ask for another recovery: {turn:?}"
+        [Some(true), Some(false)],
+        "the provider recovery has nothing left to compact: {turn:?}"
     );
     let error = turn.error.as_deref().unwrap();
     assert!(error.contains("Largest estimated parts"), "{error}");
@@ -1139,7 +1141,8 @@ async fn a_final_rejection_needs_no_new_context_resolution() {
     )
     .await;
     let mut fed = Fed::new(session);
-    let turn = fed.feed(step(15_000)).await;
+    let turn = fed.feed(step(9_000)).await;
+    assert_eq!(turn.budgets, [Some(true), Some(false)]);
     assert_eq!(turn.ended, Some("failed"));
     assert!(turn.error.as_deref().unwrap().contains("systemPrompt"));
     assert_eq!(
@@ -3011,7 +3014,7 @@ impl PrepareContext for WindowDriver {
     }
 }
 
-fn window_error() -> HostError {
+pub(super) fn window_error() -> HostError {
     HostError::Failed {
         message: "full".into(),
         kind: HostErrorKind::Other,
@@ -3231,7 +3234,16 @@ async fn run_schedule(s: Schedule) {
         TurnOutcome::Failed { .. } => "failed",
     };
     assert_eq!(observed, outcome, "{s:?}: {turn:?}");
-    assert_eq!(turn.compactions, 1, "{s:?}: {turn:?}");
+    assert_eq!(
+        turn.compactions,
+        1 + usize::from(s.precompact),
+        "{s:?}: {turn:?}"
+    );
+    if s.precompact {
+        assert_eq!(turn.completed_compactions, 1);
+        assert_eq!(turn.result, Some("skipped"));
+        assert_eq!(turn.budgets, [Some(true), Some(false)]);
+    }
     assert_eq!(
         driver.summaries.load(Ordering::SeqCst),
         usize::from(!s.skipped),
@@ -3384,7 +3396,8 @@ async fn window_recovery_matches_the_turn_contract_across_seeded_schedules() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn window_recovery_shares_the_limit_with_preflight_tools_and_queued_compaction() {
+async fn window_recovery_is_available_after_preflight_and_spent_across_tools_and_queued_compaction()
+{
     use Phase::*;
     use Reply::*;
     for s in [
@@ -4171,4 +4184,80 @@ async fn a_full_window_stops_if_host_preparation_outgrows_the_compacted_request(
     assert_window_stop(&events);
     assert_eq!(driver.sent.lock().unwrap().len(), 1);
     agent.close().await.unwrap();
+}
+
+#[derive(Default)]
+struct HoldFirstRetry {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+}
+
+impl PrepareContext for HoldFirstRetry {
+    fn prepare(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ContextSource,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<ModelRequest>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.entered.notify_one();
+                cancel.cancelled().await;
+                return Err(HostError::Cancelled("steered".into()));
+            }
+            Ok(request)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_steer_cancelling_retry_preparation_does_not_spend_recovery() {
+    let driver = Rejecting::new(6500.);
+    let host = Arc::new(HoldFirstRetry::default());
+    let (agent, session) = session_with(
+        driver.clone(),
+        Strategy::Product,
+        host.clone(),
+        32_000,
+        8_000,
+        SessionTools::None,
+    )
+    .await;
+    session
+        .submit(step(12_000), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, host.entered.notified())
+        .await
+        .unwrap();
+    session
+        .submit("keep going".into(), InputMode::Steer, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let turn = Turn::from(&events);
+    assert_eq!(turn.ended, Some("completed"), "{turn:?}");
+    assert_eq!(turn.compactions, 1);
+    assert_eq!(turn.budgets, [Some(true), Some(true)]);
+    assert_eq!(driver.counts().len(), 3);
+    agent.close().await.unwrap();
+}
+
+pub(super) async fn echo_with_system(
+    driver: Arc<dyn ModelDriver>,
+    bytes: usize,
+) -> (MinimalHost, dim_agent_runtime::Session) {
+    session_with(
+        driver,
+        Strategy::Product,
+        Arc::new(BigSystem(bytes)),
+        32_000,
+        8_000,
+        SessionTools::All,
+    )
+    .await
 }

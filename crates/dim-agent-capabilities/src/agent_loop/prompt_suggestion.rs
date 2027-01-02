@@ -3,8 +3,9 @@ use crate::host::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, SessionNotice, notify, session_channel,
 };
 use crate::host::{
-    CancelledFn, HostError, HostFuture, ModelChunk, ModelConnection, ModelHost, ModelStream,
-    ProviderConnectionResolver, ResolvedModelConnection, cancelled_on, read_until_cancelled,
+    CancelledFn, ContextModelHost, HostError, HostFuture, ModelChunk, ModelConnection, ModelHost,
+    ModelStream, ProviderConnectionResolver, ResolveContextModel, ResolvedModelConnection,
+    cancelled_on, read_until_cancelled,
 };
 use crate::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
@@ -419,6 +420,7 @@ impl State {
 }
 
 struct Hosts {
+    context: Option<Arc<dyn ResolveContextModel>>,
     model: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
     settings: Option<Arc<PromptSuggestionSettings>>,
@@ -433,6 +435,7 @@ struct PromptSuggestionPlugin {
     methods: Key<SessionMethods>,
     tree: Key<TimelineTree>,
     model: Key<ModelHost>,
+    context: Option<Key<ContextModelHost>>,
     resolver: Option<Key<ProviderConnectionResolver>>,
     settings: Option<Key<PromptSuggestionSettings>>,
 }
@@ -446,6 +449,10 @@ impl PromptSuggestionPlugin {
             methods: names.key()?,
             tree: names.key()?,
             model: names.key()?,
+            context: names
+                .registered::<ContextModelHost>()
+                .then(|| names.key())
+                .transpose()?,
             resolver: process_resolver.then(|| names.key()).transpose()?,
             settings: names
                 .registered::<PromptSuggestionSettings>()
@@ -506,6 +513,11 @@ impl DynPlugin for PromptSuggestionPlugin {
                 root: config.interactive && config.collaboration_role == CollaborationRole::Leader,
                 state: Mutex::new(State::default()),
                 hosts: Hosts {
+                    context: self
+                        .context
+                        .as_ref()
+                        .and_then(|key| ctx.get_at(key))
+                        .and_then(|host| host.0.clone()),
                     model,
                     resolver,
                     settings,
@@ -1150,7 +1162,22 @@ impl Part {
         max_chars: u32,
         token: &CancellationToken,
     ) -> Result<String, &'static str> {
-        let request = suggestion_request(&call.request, content, &instruction(max_chars));
+        let mut request = suggestion_request(&call.request, content, &instruction(max_chars));
+        if let Some(resolver) = &self.hosts.context {
+            let model = resolver
+                .resolve(request.clone(), token.clone())
+                .await
+                .map_err(|_| "failed")?;
+            let limit = model
+                .output_limit(model.count_tokens(&request))
+                .ok_or("compaction_due")?;
+            if limit < model.output_tokens() {
+                Arc::make_mut(&mut request)
+                    .config
+                    .get_or_insert_default()
+                    .max_tokens = Some(limit);
+            }
+        }
         let resolved = match &self.hosts.resolver {
             Some(resolver) => resolver
                 .0

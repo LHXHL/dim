@@ -102,7 +102,7 @@ pub(crate) fn shaping_budget(
     model: &dyn ContextModel,
     rejected: &ModelRequest,
 ) -> f64 {
-    let full = (model.context_window() - model.output_tokens()).max(0.);
+    let full = super::policy::input_budget(model);
     match provider_budget {
         Some(facts) if trigger != CompactionTrigger::Manual && facts.input_tokens <= full => {
             full.min(model.count_tokens(rejected))
@@ -654,7 +654,7 @@ impl SummaryStrategy {
         cancel: &CancellationToken,
     ) -> Result<Option<String>, HostError> {
         let mut instruction = self.instruction(HANDOVER_PROMPT, custom, stats.target);
-        for purpose in [Purpose::Handover, Purpose::TextOnly] {
+        for text_only in [false, true] {
             let mut request = prepared.clone();
             request.messages.truncate(prefix_len);
             let operator = request
@@ -672,14 +672,25 @@ impl SummaryStrategy {
                 .messages
                 .push(Arc::new(Message::text(Role::User, &instruction)));
             let sent = stats.budget.sent.load(Ordering::SeqCst);
-            if sent >= SUMMARY_RETRY_LIMIT
-                || model.count_tokens(&request) + model.output_tokens() > model.context_window()
-            {
+            if sent >= SUMMARY_RETRY_LIMIT {
                 break;
+            }
+            let Some(limit) = model.output_limit(model.count_tokens(&request)) else {
+                break;
+            };
+            if model.minimum_output_tokens() < model.output_tokens() {
+                request.config.get_or_insert_default().max_tokens = Some(limit);
             }
             stats.handover = true;
             stats.calls = 1;
-            let result = self.summarize(request, stats, cancel, purpose).await;
+            let result = self
+                .summarize(
+                    request,
+                    stats,
+                    cancel,
+                    Purpose::Handover { model, text_only },
+                )
+                .await;
             super::policy::check_cancel(cancel)?;
             match result {
                 Ok(Reply::Text(text)) if custom.is_some() || !Sections::parse(&text).is_empty() => {
@@ -693,7 +704,7 @@ impl SummaryStrategy {
                 }
                 Err(HostError::Failed {
                     model: Some(model), ..
-                }) if purpose == Purpose::TextOnly
+                }) if text_only
                     && matches!(
                         model.kind,
                         ModelFailureKind::Network | ModelFailureKind::ServerError
@@ -707,7 +718,7 @@ impl SummaryStrategy {
                 }) if model.kind == ModelFailureKind::MalformedResponse => {}
                 Err(_) => break,
             }
-            if purpose == Purpose::Handover {
+            if !text_only {
                 instruction.push_str("\nReply with summary text only. Write the handover in your final answer without calling tools.");
             }
         }
@@ -847,9 +858,9 @@ impl SummaryStrategy {
         mut request: ModelRequest,
         stats: &mut Stats,
         cancel: &CancellationToken,
-        purpose: Purpose,
+        purpose: Purpose<'_>,
     ) -> Result<Reply, HostError> {
-        let handover = matches!(purpose, Purpose::Handover | Purpose::TextOnly);
+        let handover = matches!(purpose, Purpose::Handover { .. });
         if !handover && let Some(id) = &self.session_id {
             request.metadata.get_or_insert_default().session_id = Some(id.clone());
         }
@@ -860,8 +871,8 @@ impl SummaryStrategy {
             .resolve(request.clone(), cancel.clone())
             .await
             .map_err(|error| stats.preparation_error(error))?;
-        let request = if handover {
-            match crate::model_provider::images::adapt(
+        let request = if let Purpose::Handover { model, .. } = purpose {
+            let mut adapted = match crate::model_provider::images::adapt(
                 &request,
                 self.files.as_deref(),
                 resolved.connection.image_destination(),
@@ -872,7 +883,19 @@ impl SummaryStrategy {
                 Ok(request) => request,
                 Err(error @ HostError::Cancelled(_)) => return Err(error),
                 Err(_) => return Ok(Reply::ImageUnavailable),
+            };
+            if !Arc::ptr_eq(&request, &adapted) {
+                let Some(limit) = model.output_limit(model.count_tokens(&adapted)) else {
+                    return Ok(Reply::ImageUnavailable);
+                };
+                if model.minimum_output_tokens() < model.output_tokens() {
+                    Arc::make_mut(&mut adapted)
+                        .config
+                        .get_or_insert_default()
+                        .max_tokens = Some(limit);
+                }
             }
+            adapted
         } else {
             request
         };
@@ -881,13 +904,13 @@ impl SummaryStrategy {
         } else {
             self.reasoning
         };
-        if purpose != Purpose::Repair {
+        if !matches!(purpose, Purpose::Repair) {
             stats.reasoning = reasoning;
         }
         let request = stats.apply_reasoning(request, &resolved.connection, reasoning);
         let reserved_for_rejection = u64::from(match purpose {
             Purpose::Chunk => stats.chunk_tokens.is_some(),
-            Purpose::Handover | Purpose::TextOnly => true,
+            Purpose::Handover { .. } => true,
             Purpose::Repair => false,
         });
         stats.budget.limit.store(
@@ -902,7 +925,14 @@ impl SummaryStrategy {
         let reply = invoke_with_recovery(
             &host,
             &request,
-            if matches!(purpose, Purpose::Repair | Purpose::TextOnly) {
+            if matches!(
+                purpose,
+                Purpose::Repair
+                    | Purpose::Handover {
+                        text_only: true,
+                        ..
+                    }
+            ) {
                 crate::model_provider::RecoveryContext::SingleAttempt
             } else {
                 crate::model_provider::RecoveryContext::Standalone
@@ -920,10 +950,12 @@ impl SummaryStrategy {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
-    Handover,
-    TextOnly,
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    Handover {
+        model: &'a dyn ContextModel,
+        text_only: bool,
+    },
     Chunk,
     Repair,
 }

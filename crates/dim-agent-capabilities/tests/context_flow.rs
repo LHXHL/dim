@@ -23,6 +23,15 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn chat_metadata() -> RequestMetadata {
+    let mut metadata = RequestMetadata::default();
+    metadata.extensions.insert(
+        "providerProtocol".into(),
+        serde_json::json!(ModelProtocol::OpenaiCompatible),
+    );
+    metadata
+}
+
 fn handoff() -> Message {
     Message::text(
         Role::User,
@@ -2242,7 +2251,7 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
 #[tokio::test]
 async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
     let context = Context {
-        threshold: Some(200.),
+        threshold: Some(3_500.),
         ..Context::default()
     };
     let agent = MinimalHost::start(&builder_with_context(
@@ -2266,7 +2275,7 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
         )
         .await
         .unwrap();
-    let command = format!("tool:echo {{\"text\":\"{}\"}}", "y".repeat(600));
+    let command = format!("tool:echo {{\"text\":\"{}\"}}", "y".repeat(2_200));
     session
         .submit(command, InputMode::Queue, "main")
         .await

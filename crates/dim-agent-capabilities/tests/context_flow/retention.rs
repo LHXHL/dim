@@ -929,3 +929,68 @@ async fn a_budget_retry_reuses_a_cut_before_the_latest_turn_start() {
     );
     agent.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn both_a_skip_and_a_failure_require_a_full_quarter_of_new_history() {
+    for whole_request_only in [false, true] {
+        for failed in [false, true] {
+            for (bytes, expected) in [(909, 1), (910, 2)] {
+                let agent = MinimalHost::start(&builder_with_context(
+                    super::digest::Script::replies(&["done", "done"]),
+                    HistoryRenderer::default(),
+                    Context {
+                        window: 8_192.,
+                        compaction: 4_000.,
+                        threshold: Some(900.),
+                        whole_request_only,
+                        foreign_cursor: failed,
+                        replacement: (!failed).then_some(4_000.),
+                        ..Context::default()
+                    },
+                ))
+                .await
+                .unwrap();
+                let session = agent
+                    .create_session(SessionConfig::default(), Default::default())
+                    .await
+                    .unwrap();
+                for size in [2000, bytes] {
+                    session
+                        .input(transcript_input("x".repeat(size)), "main")
+                        .await
+                        .unwrap();
+                    session.idle("main").await.unwrap();
+                }
+                let events = chain_events(&session, "main", ..).await.unwrap();
+                let outcomes = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ContextCompaction(data) => Some(&data.outcome),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    outcomes.len(),
+                    expected,
+                    "{whole_request_only} {failed} {bytes} {outcomes:?}"
+                );
+                assert!(
+                    outcomes.iter().all(|outcome| matches!(
+                        (failed, outcome),
+                        (true, ContextCompactionResult::Failed { .. })
+                            | (false, ContextCompactionResult::Skipped { .. })
+                    )),
+                    "{outcomes:?}"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e.kind, EventKind::ContextCompactionStart(_)))
+                        .count(),
+                    expected
+                );
+                agent.close().await.unwrap();
+            }
+        }
+    }
+}

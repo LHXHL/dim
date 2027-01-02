@@ -7055,3 +7055,147 @@ async fn a_root_binding_restart_recovers_a_pending_update_in_the_same_registry()
     .await
     .expect("root binding reload and the next update must complete");
 }
+
+fn small_window() -> Context {
+    Context {
+        window: 8192.,
+        output: 192.,
+        threshold: Some(6000.),
+        ..Context::default()
+    }
+}
+
+async fn first_reads_in_tool_turn(context: Context, sizes: &[usize]) -> Vec<usize> {
+    let texts: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("{i}-{}", "x".repeat(*n)))
+        .collect();
+    let model = Arc::new(ScriptedToolTurns::new(
+        texts.iter().cloned().map(Some).collect(),
+    ));
+    let agent = MinimalHost::start(&builder_with_context(
+        model,
+        HistoryRenderer::default(),
+        context,
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["echo".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    session
+        .submit("start".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let mut starts = Vec::new();
+    let mut calls = 0;
+    let mut ends = 0;
+    for event in events {
+        match &event.kind {
+            EventKind::ContextCompactionStart(d) => {
+                assert_eq!(
+                    d.trigger,
+                    CompactionTrigger::Threshold,
+                    "before model step {calls}"
+                );
+                starts.push(calls);
+            }
+            EventKind::ContextCompaction(d) => assert!(
+                matches!(d.outcome, ContextCompactionResult::Completed { .. }),
+                "{:?}",
+                d.outcome
+            ),
+            EventKind::ModelCall(d) => {
+                if calls > 0 {
+                    let last = d.request.messages.last().unwrap();
+                    assert!(
+                        matches!(&last.content, MessageContent::Parts(parts)
+                            if matches!(parts.as_slice(), [MessagePart::ToolResult {
+                                content: ToolContent::Text(text), tool_use_id, ..
+                            }] if text == &texts[calls - 1] && *tool_use_id == format!(
+                                "call-{}", calls - 1
+                            ))
+                        ),
+                        "first read of result {calls}"
+                    );
+                }
+                calls += 1;
+            }
+            EventKind::TurnEnd(d) => {
+                assert!(
+                    matches!(d.outcome, TurnOutcome::Completed { .. }),
+                    "{:?}",
+                    d.outcome
+                );
+                ends += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((calls, ends), (sizes.len() + 1, 1));
+    agent.close().await.unwrap();
+    starts
+}
+
+#[tokio::test]
+async fn a_long_tool_turn_repeatedly_compacts_without_losing_the_latest_batch() {
+    let starts = first_reads_in_tool_turn(small_window(), &[700; 25]).await;
+    assert!(starts.len() >= 2, "{starts:?}");
+}
+
+#[tokio::test]
+async fn a_large_batch_defers_only_until_the_next_small_step_in_the_same_turn() {
+    assert_eq!(
+        first_reads_in_tool_turn(small_window(), &[3100, 120]).await,
+        [2]
+    );
+}
+
+#[tokio::test]
+async fn repeated_large_batches_compact_the_read_prefix_with_a_narrow_window() {
+    let context = Context {
+        window: 272_000.,
+        output: 16_000.,
+        compaction: 16_000.,
+        threshold: Some(12_800.),
+        ..Context::default()
+    };
+    assert_eq!(
+        first_reads_in_tool_turn(context, &[1_900, 5_000, 5_000]).await,
+        [3]
+    );
+    assert_eq!(
+        first_reads_in_tool_turn(context, &[2_400, 5_000]).await,
+        [2]
+    );
+    let starts = first_reads_in_tool_turn(context, &[2_400; 20]).await;
+    assert!(starts.len() >= 2, "{starts:?}");
+    assert_eq!(starts[0], 3);
+}
+
+#[tokio::test]
+async fn repeated_large_batches_compact_the_read_prefix_with_the_default_window() {
+    let context = Context {
+        window: 272_000.,
+        output: 16_000.,
+        threshold: Some(230_400.),
+        ..Context::default()
+    };
+    let starts = first_reads_in_tool_turn(context, &[38_400; 8]).await;
+    assert!(starts.len() >= 2, "{starts:?}");
+    assert_eq!(starts[0], 3);
+}

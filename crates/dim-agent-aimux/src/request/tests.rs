@@ -1575,6 +1575,32 @@ async fn a_budget_below_the_thinking_room_is_kept() {
 }
 
 #[tokio::test]
+async fn native_thinking_keeps_the_original_answer_and_wire_budget() {
+    for (allowance, budget, wire) in [
+        (8_192, 8_000, 16_192),
+        (16_000, 15_999, 31_999),
+        (32_000, 30_000, 62_000),
+        (8_000, 10_000, 18_000),
+        (8_000, 8_000, 16_000),
+        (20_000, 24_000, 44_000),
+        (2_048, 2_048, 4_096),
+    ] {
+        let config = json!({"maxTokens":allowance,"providerOptions":{
+            "anthropic":{"thinking":{"type":"enabled","budgetTokens":budget}}
+        }});
+        let (body, _) = anthropic_config_body("claude-sonnet-4-5", config).await;
+        assert_eq!(
+            body,
+            json!({
+                "model":"claude-sonnet-4-5",
+                "messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}],
+                "max_tokens":wire,"stream":true,"thinking":{"type":"enabled","budget_tokens":budget}
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn no_model_starts_thinking_because_of_the_split() {
     let (body, _) = anthropic_body("claude-sonnet-4-5", 64_000., 0.).await;
     assert_eq!(body["max_tokens"], json!(64_000), "{body}");
@@ -1668,6 +1694,10 @@ async fn anthropic_body(model: &'static str, allowance: f64, budget: f64) -> (Va
     } else {
         json!({"maxTokens": allowance, "reasoning": {"budgetTokens": budget}})
     };
+    anthropic_config_body(model, config).await
+}
+
+async fn anthropic_config_body(model: &'static str, config: Value) -> (Value, Vec<String>) {
     capture_warnings(
         move |url| {
             Arc::new(
@@ -2315,4 +2345,190 @@ fn a_response_record_replays_only_on_its_endpoint_and_model() {
         last_options(&request, ProviderKind::OpenaiResponses, true).is_none(),
         "a different model does not replay the record"
     );
+}
+
+#[test]
+fn only_the_selected_protocol_controls_the_thinking_reserve() {
+    use ProviderKind::*;
+    use dim_agent_capabilities::context::model::window_facts;
+    let gemini = json!({"gemini":{"thinkingConfig":{"thinkingBudget":0}}});
+    let disabled = json!({"anthropic":{"thinking":{"type":"disabled"}}});
+    let enabled = json!({"anthropic":{"thinking":{"type":"enabled","budgetTokens":30000}}});
+    for (kind, options, threshold) in [
+        (Some(Anthropic), gemini.clone(), 120_000.),
+        (Some(Bedrock), disabled.clone(), 120_000.),
+        (Some(Gemini), disabled, 120_000.),
+        (Some(OpenaiResponses), enabled, 165_600.),
+        (None, gemini, 120_000.),
+    ] {
+        for options in [json!({}), options] {
+            let mut req = request_declaring_mode(
+                json!({"reasoning":{"enabled":true},"providerOptions":options}),
+                "model",
+                Some(json!({"min":0,"max":24576})),
+                Some("budget"),
+                Some(true),
+            );
+            if let Some(kind) = kind {
+                req.metadata
+                    .get_or_insert_default()
+                    .extensions
+                    .insert("providerProtocol".into(), json!(kind));
+            }
+            let model = window_facts(200_000, 64_000., &req);
+            assert_eq!(model.threshold_tokens(), threshold, "{kind:?} {options}");
+        }
+    }
+    assert_eq!(
+        window_facts(200_000, 64_000., &request(json!({}))).threshold_tokens(),
+        120_000.
+    );
+}
+
+#[test]
+fn only_invariant_thinking_budgets_allow_later_compaction() {
+    use ProviderKind::*;
+    use dim_agent_capabilities::context::model::window_facts;
+    assert!(
+        serde_json::from_value::<dim_agent_types::ModelConfig>(
+            json!({"reasoning":{"enabled":false}})
+        )
+        .is_err()
+    );
+    for (kind, config, flexible) in [
+        (Some(Anthropic), json!({}), true),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"effort":"none"}}),
+            true,
+        ),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"effort":"high"}}),
+            true,
+        ),
+        (Some(Bedrock), json!({}), true),
+        (Some(Bedrock), json!({"reasoning":{"enabled":true}}), false),
+        (Some(Gemini), json!({"reasoning":{"effort":"none"}}), true),
+        (Some(Gemini), json!({"reasoning":{"effort":"high"}}), true),
+        (
+            Some(OpenaiChat),
+            json!({"reasoning":{"effort":"medium"}}),
+            true,
+        ),
+        (
+            Some(OpenaiCompatible),
+            json!({"reasoning":{"effort":"high"}}),
+            true,
+        ),
+        (
+            Some(OpenaiResponses),
+            json!({"reasoning":{"effort":"high"}}),
+            true,
+        ),
+        (Some(Xai), json!({}), true),
+        (Some(XaiResponses), json!({}), true),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"enabled":true}}),
+            false,
+        ),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"budgetTokens":11904}}),
+            true,
+        ),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"budgetTokens":11905}}),
+            false,
+        ),
+        (
+            Some(Bedrock),
+            json!({"reasoning":{"budgetTokens":60000}}),
+            false,
+        ),
+        (
+            Some(Bedrock),
+            json!({"reasoning":{"budgetTokens":8192}}),
+            true,
+        ),
+        (
+            Some(Anthropic),
+            json!({"providerOptions":{"anthropic":{"thinking":{"type":"enabled"}}}}),
+            false,
+        ),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"enabled":true},"providerOptions":{"anthropic":{"thinking":{"type":"enabled"}}}}),
+            false,
+        ),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"enabled":true},"providerOptions":{"anthropic":{"thinking":{"type":"enabled","budgetTokens":8192}}}}),
+            false,
+        ),
+        (
+            Some(Anthropic),
+            json!({"reasoning":{"enabled":true},"providerOptions":{"anthropic":{"thinking":{"type":"disabled"}}}}),
+            true,
+        ),
+        (
+            Some(Anthropic),
+            json!({"providerOptions":{"anthropic":{"thinking":{"type":"adaptive"}}}}),
+            true,
+        ),
+        (Some(Gemini), json!({}), false),
+        (
+            Some(Gemini),
+            json!({"reasoning":{"budgetTokens":8192}}),
+            true,
+        ),
+        (
+            Some(Gemini),
+            json!({"reasoning":{"budgetTokens":30000}}),
+            false,
+        ),
+        (
+            Some(Gemini),
+            json!({"providerOptions":{"gemini":{"thinkingConfig":{"thinkingBudget":-1}}}}),
+            true,
+        ),
+        (
+            Some(Gemini),
+            json!({"providerOptions":{"gemini":{"thinkingConfig":{"thinkingBudget":0}}}}),
+            true,
+        ),
+        (
+            Some(Gemini),
+            json!({"providerOptions":{"gemini":{"thinkingConfig":{"thinkingBudget":30000}}}}),
+            false,
+        ),
+        (None, json!({}), false),
+    ] {
+        let mut request = request_declaring_mode(
+            config.clone(),
+            "model",
+            Some(json!({"min":0,"max":24576})),
+            Some("budget"),
+            Some(true),
+        );
+        if let Some(kind) = kind {
+            request
+                .metadata
+                .get_or_insert_default()
+                .extensions
+                .insert("providerProtocol".into(), json!(kind));
+        }
+        let model = window_facts(200_000, 64_000., &request);
+        assert_eq!(
+            model.threshold_tokens(),
+            if flexible { 165_600. } else { 120_000. },
+            "{kind:?} {config}"
+        );
+        assert_eq!(
+            model.minimum_output_tokens(),
+            if flexible { 16_000. } else { 64_000. }
+        );
+    }
 }

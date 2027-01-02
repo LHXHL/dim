@@ -525,7 +525,7 @@ async fn product_session_on(
                 model_id: "small".into(),
                 capability_snapshot: Some(snapshot),
                 config: stored_config,
-                metadata: None,
+                metadata: (output > 16_000).then(chat_metadata),
             }),
         }),
     );
@@ -1141,8 +1141,8 @@ async fn the_trigger_reserves_a_bounded_share_of_the_input_budget() {
     for (window, output, threshold) in [
         (32_000, 8_000, 19_200.),
         (128_000, 8_000, 104_000.),
-        (200_000, 64_000, 120_000.),
-        (1_000_000, 128_000, 784_800.),
+        (200_000, 64_000, 165_600.),
+        (1_000_000, 128_000, 885_600.),
     ] {
         let snapshot: ModelCapabilitySnapshot = serde_json::from_value(serde_json::json!({
             "target": {"providerId": "local", "modelId": "small"},
@@ -1152,6 +1152,7 @@ async fn the_trigger_reserves_a_bounded_share_of_the_input_budget() {
         }))
         .unwrap();
         let request = ModelRequest {
+            metadata: Some(chat_metadata()),
             capability_snapshot: Some(snapshot),
             config: Some(ModelConfig {
                 max_tokens: Some(output as f64),
@@ -2005,7 +2006,7 @@ fn startup_selection(adopted: ModelSelection, auto_compact_window: u64) -> Model
             auto_compact_window: Some(auto_compact_window),
             auto_compact_window_explicit: false,
         }),
-        ..Default::default()
+        ..selected.metadata.unwrap_or_default()
     });
     selected
 }
@@ -3619,3 +3620,216 @@ async fn handover_includes_the_intact_tail_and_never_becomes_a_turn() {
     );
     agent.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn unread_batches_survive_cancellation_and_fork_without_spending_an_attempt() {
+    parallel_batches(64_000, 12).await;
+}
+
+#[tokio::test]
+async fn an_oversized_parallel_batch_keeps_both_results_and_the_attachment() {
+    parallel_batches(80_000, 34_000).await;
+}
+
+async fn parallel_batches(window: u64, second_bytes: usize) {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+
+    #[derive(Default)]
+    struct Parallel(tokio::sync::Notify);
+    impl ToolDriver for Parallel {
+        fn definitions(&self) -> Vec<ToolDefinition> {
+            MockTools.definitions()
+        }
+        fn concurrency(&self, _: &ToolCall) -> ToolConcurrency {
+            ToolConcurrency::Concurrent
+        }
+        fn execute(
+            &self,
+            call: ToolCall,
+            _: ToolExecutionContext,
+            _: CancellationToken,
+        ) -> HostFuture<'_, ToolResult> {
+            Box::pin(async move {
+                let text = "x".repeat(call.input["text"].as_str().unwrap().parse().unwrap());
+                if call.id == "call-0" {
+                    self.0.notified().await;
+                    Ok(ToolResult::text(text))
+                } else {
+                    self.0.notify_one();
+                    let mut result = ToolResult::error(text);
+                    result.context_messages = Some(vec![Message::text(Role::User, "attachment")]);
+                    Ok(result)
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CancelOnce(Recorder, AtomicUsize);
+    impl ModelDriver for CancelOnce {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Box::pin(async { Err(HostError::Cancelled("stopped".into())) });
+            }
+            Box::pin(async move {
+                let stream = self.0.invoke(request, connection, cancel).await?;
+                Ok(Box::pin(
+                    stream.filter(|chunk| {
+                        std::future::ready(!matches!(chunk, Ok(ModelChunk::Usage(_))))
+                    }),
+                ) as ModelStream)
+            })
+        }
+    }
+
+    let driver = Arc::new(CancelOnce::default());
+    for text in [80_000, second_bytes].map(|n| n.to_string()) {
+        driver.0.calls.lock().unwrap().push_back(vec![
+            (
+                "echo".into(),
+                serde_json::json!({"text":text})
+            );
+            2
+        ]);
+    }
+    let (agent, session) = product_session_on(
+        ProductContextModel,
+        window,
+        Arc::new(Parallel::default()),
+        driver.clone(),
+        32_000,
+        Default::default(),
+        SessionConfig {
+            tools: Some(vec!["echo".into()]),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    session
+        .input(transcript_input("start"), "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let child = session
+        .branch(
+            "main".into(),
+            session.sequence("main").unwrap(),
+            BranchOptions {
+                prompt: "continue".into(),
+                source: BranchSource::Host {
+                    operation_id: "fork-while-unread".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, session.idle(&child))
+        .await
+        .unwrap()
+        .unwrap();
+    let events = chain_events(&session, &child, ..).await.unwrap();
+    let mut batches = 0;
+    let mut reads = 0;
+    let mut input = 0.;
+    for event in events {
+        match &event.kind {
+            EventKind::ContextCompactionStart(start) => {
+                assert_eq!((batches, reads), (2, 2));
+                assert_eq!(start.trigger, CompactionTrigger::Threshold);
+            }
+            EventKind::ContextCompaction(d) => {
+                assert_eq!((batches, reads), (2, 2));
+                assert!(matches!(
+                    d.outcome,
+                    ContextCompactionResult::Completed { .. }
+                ));
+            }
+            EventKind::ToolResult(d) => {
+                assert_eq!(d.results.len(), 2);
+                assert_eq!(d.results[0].call_id, "call-0");
+                assert_eq!(d.results[1].result.is_error, Some(true));
+                batches += 1;
+            }
+            EventKind::ContextBudget(d) => {
+                assert_eq!(d.output_tokens, 32_000.);
+                input = d.estimated_input_tokens;
+            }
+            EventKind::ModelCall(d) if batches > 0 => {
+                if window == 64_000 || batches == 1 {
+                    assert!((38_400. ..=46_976.).contains(&input), "{input}");
+                } else {
+                    assert!((51_200. ..=62_976.).contains(&input), "{input}");
+                }
+                assert_eq!(
+                    d.request.config.as_ref().unwrap().max_tokens,
+                    Some(if batches == 1 {
+                        (window as f64 - 1024. - input.ceil()).min(32_000.)
+                    } else {
+                        32_000.
+                    })
+                );
+                let results = d
+                    .request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == Role::ToolResult)
+                    .collect::<Vec<_>>();
+                assert_eq!(results.len(), 2);
+                let expected = "x".repeat(if batches == 1 { 80_000 } else { second_bytes });
+                for result in results {
+                    assert!(
+                        matches!(&result.content, MessageContent::Parts(parts) if matches!(parts.as_slice(),
+                        [MessagePart::ToolResult{content: ToolContent::Text(text), ..}] if text == &expected))
+                    );
+                }
+                assert!(
+                    d.request
+                        .messages
+                        .iter()
+                        .any(|m| matches!(&m.content,MessageContent::Text(t) if t=="attachment"))
+                );
+                reads += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((batches, reads), (2, 3));
+    session
+        .input(transcript_input("next"), &child)
+        .await
+        .unwrap();
+    session.idle(&child).await.unwrap();
+    let events = chain_events(&session, &child, ..).await.unwrap();
+    let starts = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ContextCompactionStart(s) => Some(s.trigger),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts, [CompactionTrigger::Threshold]);
+    assert!(
+        driver.0.requests.lock().unwrap()[0]
+            .metadata
+            .as_ref()
+            .unwrap()
+            .handover
+    );
+    agent.close().await.unwrap();
+}
+
+#[path = "local_overflow.rs"]
+mod local_overflow;

@@ -27,6 +27,110 @@ pub fn thinking_tokens(allowance: u64) -> u64 {
     allowance.saturating_sub(answer_tokens(allowance))
 }
 
+const MIN_GENERATION: u64 = 16_000;
+const ESTIMATE_MARGIN: f64 = 1_024.;
+
+pub fn gemini_thinks_without_budget(request: &ModelRequest, effort: Option<&str>) -> bool {
+    effort.is_none()
+        && request
+            .capability_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.reasoning.as_ref())
+            .is_some_and(|r| {
+                r.mode.as_deref() == Some("budget") && r.default_enabled != Some(false)
+            })
+}
+
+pub fn native_gemini_budget(config: &ModelConfig) -> Option<f64> {
+    config
+        .provider_options
+        .as_ref()?
+        .gemini
+        .as_ref()?
+        .thinking_config
+        .as_ref()?
+        .thinking_budget
+}
+
+fn stable_thinking(request: &ModelRequest) -> bool {
+    let protocol = request.metadata.as_ref().and_then(|m| {
+        m.startup
+            .as_ref()
+            .and_then(|s| s.connection.as_ref())
+            .map(|c| c.api_format)
+            .or_else(|| m.provider_protocol())
+    });
+    let config = request.config.as_ref();
+    let generic = config.and_then(|c| c.reasoning.as_ref());
+    let budget = generic.and_then(|r| r.budget_tokens);
+    let room = thinking_tokens(MIN_GENERATION) as f64;
+    match protocol {
+        Some(ModelProtocol::Anthropic | ModelProtocol::Bedrock) => {
+            if protocol == Some(ModelProtocol::Anthropic)
+                && let Some(thinking) = config
+                    .and_then(|c| c.provider_options.as_ref())
+                    .and_then(|p| p.anthropic.as_ref())
+                    .and_then(|p| p.thinking.as_ref())
+            {
+                return matches!(
+                    thinking.thinking_type,
+                    Some(AnthropicThinkingType::Disabled | AnthropicThinkingType::Adaptive)
+                );
+            }
+            budget.map_or_else(
+                || generic.is_none_or(|r| r.enabled.is_none()),
+                |n| n <= room,
+            )
+        }
+        Some(ModelProtocol::Gemini) => {
+            if let Some(native) = config.and_then(native_gemini_budget) {
+                return native <= room;
+            }
+            if budget.is_none()
+                && !gemini_thinks_without_budget(request, generic.and_then(|r| r.effort.as_deref()))
+            {
+                return true;
+            }
+            let bounds = request
+                .capability_snapshot
+                .as_ref()
+                .and_then(|s| s.reasoning.as_ref())
+                .and_then(|r| r.budget.as_ref());
+            budget.is_some_and(|n| n <= room)
+                || (bounds
+                    .and_then(|b| b.max)
+                    .is_some_and(|n| n >= 0. && n <= room)
+                    && bounds.and_then(|b| b.min).is_none_or(|n| n <= room))
+        }
+        Some(
+            ModelProtocol::OpenaiChat
+            | ModelProtocol::OpenaiCompatible
+            | ModelProtocol::OpenaiResponses
+            | ModelProtocol::Xai
+            | ModelProtocol::XaiResponses,
+        ) => true,
+        Some(ModelProtocol::Jev) | None => false,
+    }
+}
+
+impl dyn ContextModel {
+    pub(crate) fn estimate_margin(&self) -> f64 {
+        ESTIMATE_MARGIN.min(self.output_tokens() - self.minimum_output_tokens())
+    }
+
+    pub(crate) fn available_output(&self, input: f64) -> f64 {
+        let margin = self.estimate_margin();
+        let counted = if margin > 0. { input.ceil() } else { input };
+        (self.context_window() - counted - margin).max(0.)
+    }
+
+    pub(crate) fn output_limit(&self, input: f64) -> Option<f64> {
+        let available = self.available_output(input);
+        (input >= 0. && available >= self.minimum_output_tokens())
+            .then(|| available.min(self.output_tokens()))
+    }
+}
+
 pub fn adopted_config(
     snapshot: Option<&ModelCapabilitySnapshot>,
     config: Option<&ModelConfig>,
@@ -136,6 +240,15 @@ pub fn window_facts_for_route(
     Arc::new(WindowFacts {
         context_window: context_window as f64,
         output_tokens,
+        minimum_output: if output_tokens > MIN_GENERATION as f64
+            && output_tokens <= f64::from(u32::MAX)
+            && output_tokens.fract() == 0.
+            && stable_thinking(request)
+        {
+            MIN_GENERATION as f64
+        } else {
+            output_tokens
+        },
         auto_compact_window: request
             .metadata
             .as_ref()
@@ -149,6 +262,7 @@ pub fn window_facts_for_route(
 struct WindowFacts {
     context_window: f64,
     output_tokens: f64,
+    minimum_output: f64,
     auto_compact_window: Option<u64>,
     official_route: bool,
     model_id: String,
@@ -160,6 +274,9 @@ impl ContextModel for WindowFacts {
     fn output_tokens(&self) -> f64 {
         self.output_tokens
     }
+    fn minimum_output_tokens(&self) -> f64 {
+        self.minimum_output
+    }
     fn threshold_tokens(&self) -> f64 {
         let budget = self.compaction_budget();
         budget
@@ -168,9 +285,9 @@ impl ContextModel for WindowFacts {
                 .min(RESERVE_MAX_RATIO * budget)
     }
     fn compaction_budget(&self) -> f64 {
-        let budget = (self.context_window - self.output_tokens).max(0.);
+        let budget = (self.context_window - self.minimum_output).max(0.);
         self.auto_compact_window.map_or(budget, |window| {
-            let reserve = self.output_tokens.min(window as f64 / 2.);
+            let reserve = self.minimum_output.min(window as f64 / 2.);
             budget.min((window as f64 - reserve).max(0.))
         })
     }
@@ -291,3 +408,6 @@ pub(crate) fn size(value: &impl serde::Serialize) -> u64 {
     serde_json::to_writer(&mut size, value).expect("JSON value serializes");
     size.0
 }
+
+#[cfg(test)]
+mod tests;

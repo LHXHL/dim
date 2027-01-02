@@ -7406,3 +7406,107 @@ async fn handover_requests_text_immediately_after_a_thinking_only_stop() {
     );
     root.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn handover_and_text_retry_fit_their_own_prompt_or_switch_to_full_allowance_chunks() {
+    use dim_agent_capabilities::context::{model::window_facts, summary_strategy::SummaryStrategy};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(AimuxPlugin::default()).await.unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(|request: &wiremock::Request| {
+            let text = requested_text(&request.body_json().unwrap());
+            text.contains("Write only the handover") && !text.contains("summary text only")
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    frame(
+                        json!({"reasoning_content":"thinking","content":""}),
+                        Value::Null,
+                    ) + &frame(json!({}), json!("stop"))
+                        + "data: [DONE]\n\n",
+                ),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let connection = ModelConnection::Http(HttpModelConnection {
+        protocol: ModelProtocol::OpenaiCompatible,
+        base_url: server.uri(),
+        network: Default::default(),
+        headers: Default::default(),
+        bearer: None,
+        api_key: None,
+        preset: None,
+    });
+    let strategy = SummaryStrategy::new(
+        root.get::<ModelHost>().unwrap(),
+        Arc::new(ProviderConnectionResolver(Arc::new(HandoverConnection(
+            connection,
+        )))),
+        Default::default(),
+    );
+    for (window, full, threshold, last, first, retry) in [
+        (272_000, 128_000, 230_400, 254_725, 40_325, 40_301),
+        (200_000, 64_000, 165_600, 182_725, 33_125, 33_101),
+        (1_000_000, 128_000, 885_600, 982_725, 113_125, 113_101),
+        (32_000, 8_000, 19_200, 23_749, 8_000, 8_000),
+    ] {
+        for tokens in [threshold, last, last + 1] {
+            let mut request = ModelRequest::new(
+                "local",
+                "test-model",
+                vec![Message::text(Role::User, "x".repeat(tokens * 4 - 36))],
+            );
+            request.config.get_or_insert_default().max_tokens = Some(full as f64);
+            request.metadata.get_or_insert_default().extensions.insert(
+                "providerProtocol".into(),
+                serde_json::json!(ModelProtocol::OpenaiCompatible),
+            );
+            let mut input = handover_input(request);
+            input.model = window_facts(window, full as f64, &input.request);
+            let before = server.received_requests().await.unwrap().len();
+            let result = strategy
+                .compact(input, CancellationToken::new())
+                .await
+                .unwrap();
+            let captured = server.received_requests().await.unwrap();
+            let calls = &captured[before..];
+            assert_eq!(calls.len(), if tokens > last { 1 } else { 2 }, "{result:?}");
+            let body = |i: usize| calls[i].body_json::<Value>().unwrap();
+            if tokens <= last {
+                let start = body(0);
+                assert!(requested_text(&start).contains("Write only the handover"));
+                assert_eq!(
+                    start["messages"][0]["content"].as_str().unwrap().len(),
+                    tokens * 4 - 36
+                );
+                assert_eq!(
+                    start["max_tokens"],
+                    if tokens == threshold {
+                        first
+                    } else {
+                        full.min(16_000)
+                    }
+                );
+            }
+            let end = body(calls.len() - 1);
+            if tokens == threshold {
+                assert!(requested_text(&end).contains("summary text only"));
+                assert_eq!(end["max_tokens"], retry);
+            } else {
+                assert!(requested_text(&end).contains("<transcript>"));
+                assert_eq!(end["max_tokens"], full);
+            }
+        }
+    }
+    root.shutdown().await.unwrap();
+}

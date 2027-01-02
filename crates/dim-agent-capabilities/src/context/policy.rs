@@ -274,7 +274,6 @@ pub(super) struct PreparedRequest {
     pub request: Arc<ModelRequest>,
     pub estimate: Estimate,
     pub model: Arc<dyn ContextModel>,
-    pub recovered: bool,
 }
 
 struct Composed {
@@ -721,6 +720,130 @@ impl ContextPolicy {
         }))
     }
 
+    fn plan_cuts(
+        rule: &Retention<'_>,
+        history: &[HistoryEntry],
+        mut cuts: Vec<CompactionCut>,
+        replacement_size: f64,
+    ) -> Option<CutPlan> {
+        let offset = rule.view.history.len() - history.len();
+        let mut limit = rule.limit(history, &cuts, replacement_size);
+        let selected = limit.or_else(|| {
+            cuts.iter()
+                .rposition(|cut| rule.recovery || cut.entry < history.len())
+        });
+        if offset > 0 && selected.is_none() {
+            return None;
+        }
+        if let Some(end) = rule.latest_batch.filter(|end| *end > offset)
+            && selected.is_some_and(|i| offset + cuts[i].entry >= end)
+        {
+            let index = cuts.iter().rposition(|cut| offset + cut.entry < end);
+            if rule.recovery {
+                let kept = offset + index.map_or(0, |i| cuts[i].entry);
+                let size = if offset == 0 {
+                    rule.cost(&crate::history::summary_message(""))
+                } else {
+                    replacement_size
+                };
+                if kept > 0 && rule.planned(kept, size) <= rule.recovery_ceiling() {
+                    limit = Some(index?);
+                }
+            } else {
+                let index = index?;
+                if offset == 0
+                    && rule.model.count_tokens(&rule.view.prepared)
+                        - rule.planned(cuts[index].entry, replacement_size)
+                        < regrowth_gate(rule.model)
+                {
+                    return None;
+                }
+                limit = Some(index);
+            }
+        }
+        if let Some(index) = limit {
+            for cut in &mut cuts[..=index] {
+                cut.within_limit = true;
+            }
+        }
+        Some(CutPlan {
+            limit: limit.map(|index| cuts[index].retain_from.clone()),
+            cuts,
+        })
+    }
+
+    async fn unread_batch(
+        &self,
+        batch: &TimelinePosition,
+        through: u64,
+    ) -> Result<bool, HostError> {
+        let mut query = rising_chain(
+            Some(batch.clone()),
+            through,
+            &["context/prepare", "model/call", "step/model-output-end"],
+            QuerySelect::Fields {
+                fields: [
+                    "kind",
+                    "position.branch_id",
+                    "data.request_id",
+                    "data.through",
+                    "data.status",
+                    "parent_call_id",
+                ]
+                .map(String::from)
+                .into(),
+            },
+            QueryPage {
+                limit: WINDOW_PAGE_EVENTS,
+                after: None,
+            },
+        );
+        let mut prepared = None;
+        let mut called = None;
+        loop {
+            let page = self
+                .timeline
+                .query(query.clone())
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?;
+            let QueryOutput::Rows { rows } = page.result else {
+                unreachable!("request fields")
+            };
+            for row in rows {
+                let [
+                    QueryValue::Value { value: kind },
+                    QueryValue::Value { value: branch },
+                    QueryValue::Value { value: id },
+                    through,
+                    status,
+                    QueryValue::Missing,
+                ] = row.values.as_slice()
+                else {
+                    continue;
+                };
+                if kind == "context/prepare" {
+                    let QueryValue::Value { value: through } = through else {
+                        unreachable!("preparation boundary")
+                    };
+                    let covered = branch != &batch.branch_id
+                        || through.as_u64().is_some_and(|n| n >= batch.sequence);
+                    prepared = covered.then(|| id.clone());
+                } else if kind == "model/call" && prepared.as_ref() == Some(id) {
+                    called = prepared.take();
+                } else if kind == "step/model-output-end"
+                    && called.as_ref() == Some(id)
+                    && matches!(status, QueryValue::Value { value } if value == "completed")
+                {
+                    return Ok(false);
+                }
+            }
+            let Some(next) = page.next else {
+                return Ok(true);
+            };
+            query.page.as_mut().unwrap().after = Some(next);
+        }
+    }
+
     async fn regrown(&self, view: &View, model: &dyn ContextModel) -> Result<bool, HostError> {
         let start = self.latest_start(view.through).await?;
         Ok(regrown(
@@ -897,7 +1020,6 @@ impl ContextPolicy {
                         request,
                         estimate: estimate.clone(),
                         model,
-                        recovered: false,
                     });
                 }
             }
@@ -1031,17 +1153,12 @@ impl ContextPolicy {
                 })
             });
             self.record_budget(source, boundary, &automatic, model.as_ref())?;
-            let provider_budget = source.recovery.clone().or_else(|| {
-                (estimate.input > input_budget(model.as_ref())).then(|| ProviderOutputBudgetFacts {
-                    input_tokens: estimate.input,
-                    context_window: model.context_window(),
-                    requested_max_tokens: model.output_tokens(),
-                    allowed_max_tokens: (model.context_window() - estimate.input).max(0.),
-                    ratio: 1.,
-                })
-            });
-            let recovery = provider_budget.is_some();
-            if recovery && turn_recovery != TurnRecovery::Available {
+            let recovery =
+                source.recovery.is_some() || estimate.input > input_budget(model.as_ref());
+            if recovery
+                && (turn_recovery == TurnRecovery::Restarting
+                    || (source.recovery.is_some() && turn_recovery == TurnRecovery::Spent))
+            {
                 if turn_recovery == TurnRecovery::Restarting
                     && let Some(compaction) = view.compaction()
                     && !view.history.iter().any(|entry| {
@@ -1079,14 +1196,14 @@ impl ContextPolicy {
                         Some(regrown) => regrown,
                         None => self.regrown(&view, model.as_ref()).await?,
                     });
+            let original = |model, estimate| PreparedRequest {
+                appended: basis,
+                request: view.prepared.clone(),
+                estimate,
+                model,
+            };
             if !compact {
-                return Ok(PreparedRequest {
-                    appended: basis,
-                    request: view.prepared.clone(),
-                    estimate,
-                    model,
-                    recovered: false,
-                });
+                return Ok(original(model, estimate));
             }
             let step = CompactionStep {
                 handover_request: Some(view.prepared.clone()),
@@ -1099,7 +1216,7 @@ impl ContextPolicy {
                 } else {
                     CompactionTrigger::Threshold
                 },
-                provider_budget,
+                provider_budget: source.recovery.clone(),
             };
             let compacted = self
                 .compact_step(
@@ -1112,6 +1229,9 @@ impl ContextPolicy {
                 )
                 .await?;
             check_cancel(&cancel)?;
+            let Some(compacted) = compacted else {
+                return Ok(original(model, estimate));
+            };
             let EventKind::ContextCompaction(data) = &compacted.fact.kind else {
                 unreachable!("a compaction step commits a compaction")
             };
@@ -1146,7 +1266,6 @@ impl ContextPolicy {
                             delta: None,
                         },
                         model,
-                        recovered: recovery,
                     })
                 }
                 (ContextCompactionResult::Cancelled { reason }, _) => {
@@ -1162,13 +1281,7 @@ impl ContextPolicy {
                         model.as_ref(),
                     ))
                 }
-                _ => Ok(PreparedRequest {
-                    appended: basis,
-                    request: view.prepared.clone(),
-                    estimate,
-                    model,
-                    recovered: false,
-                }),
+                _ => Ok(original(model, estimate)),
             }
         }
         .await?;
@@ -1201,18 +1314,36 @@ impl ContextPolicy {
         estimate: &Estimate,
         cancel: CancellationToken,
         cancelled: &(dyn Fn() -> String + Sync),
-    ) -> Result<Compacted, HostError> {
+    ) -> Result<Option<Compacted>, HostError> {
         let started = Instant::now();
         let order = self.cut_order(view, model.as_ref()).await?;
+        let provider_budget = step.provider_budget.clone().or_else(|| {
+            (step.trigger == CompactionTrigger::ProviderOutputBudgetExhausted).then(|| {
+                ProviderOutputBudgetFacts {
+                    input_tokens: estimate.input,
+                    context_window: model.context_window(),
+                    requested_max_tokens: model.output_tokens(),
+                    allowed_max_tokens: model.available_output(estimate.input),
+                    ratio: 1.,
+                }
+            })
+        });
         let budget = crate::context::summary_strategy::shaping_budget(
             step.trigger,
-            step.provider_budget.as_ref(),
+            provider_budget.as_ref(),
             model.as_ref(),
             &view.prepared,
         );
         let mut rule = Retention::new(self, view, model.as_ref(), &step, &order, budget).await?;
+        if let Some(end) = rule.latest_batch
+            && !self
+                .unread_batch(&view.history[end - 1].position, view.through)
+                .await?
+        {
+            rule.latest_batch = None;
+        }
         let replacement_size = rule.summary_estimate;
-        let mut cuts = legal_cuts(&order, &view.history);
+        let cuts = legal_cuts(&order, &view.history);
         let could_shrink = step.trigger != CompactionTrigger::Threshold
             || cuts.iter().rev().any(|cut| {
                 rule.planned(cut.entry, replacement_size) < model.count_tokens(&view.prepared)
@@ -1220,28 +1351,14 @@ impl ContextPolicy {
         if could_shrink {
             rule.running = running::Running::read(&self.timeline, view.through).await?;
         }
-        let limit = rule.limit(&view.history, &cuts, replacement_size);
-        if let Some(limit) = limit {
-            for cut in &mut cuts[..=limit] {
-                cut.within_limit = true;
-            }
-        }
-        let limit_from = limit.map(|limit| cuts[limit].retain_from.clone());
+        let Some(CutPlan {
+            cuts,
+            limit: limit_from,
+        }) = Self::plan_cuts(&rule, &view.history, cuts, replacement_size)
+        else {
+            return Ok(None);
+        };
         let name = self.strategy.name().to_owned();
-        let start = self
-            .timeline
-            .append(
-                EventKind::ContextCompactionStart(ContextCompactionStartData {
-                    turn_id: step.turn_id.clone(),
-                    request_id: step.request_id.clone(),
-                    command: step.command,
-                    through: step.through,
-                    trigger: step.trigger,
-                    strategy: name.clone(),
-                })
-                .into(),
-            )
-            .map_err(|e| HostError::failed(e.to_string()))?;
         let summary_prompt = Arc::default();
         let replan_chunk_tokens = Arc::default();
         let input = |history: Vec<HistoryEntry>,
@@ -1273,7 +1390,7 @@ impl ContextPolicy {
             baseline_source: estimate.source,
             baseline_prompt_tokens: estimate.baseline,
             delta_tokens: estimate.delta,
-            provider_budget: step.provider_budget.clone(),
+            provider_budget: provider_budget.clone(),
             prior,
             summary_prompt: Arc::clone(&summary_prompt),
             replan_chunk_tokens: Arc::clone(&replan_chunk_tokens),
@@ -1371,6 +1488,20 @@ impl ContextPolicy {
             }
         };
         let initial = first_input(None);
+        let start = self
+            .timeline
+            .append(
+                EventKind::ContextCompactionStart(ContextCompactionStartData {
+                    turn_id: step.turn_id.clone(),
+                    request_id: step.request_id.clone(),
+                    command: step.command,
+                    through: step.through,
+                    trigger: step.trigger,
+                    strategy: name.clone(),
+                })
+                .into(),
+            )
+            .map_err(|e| HostError::failed(e.to_string()))?;
         if step.trigger == CompactionTrigger::Threshold
             && initial.cut().is_some_and(|cut| {
                 rule.planned(cut.entry, replacement_size) >= model.count_tokens(&view.prepared)
@@ -1394,7 +1525,10 @@ impl ContextPolicy {
                     None,
                 ),
             };
-            return self.commit(step, view, model, start, outcome).await;
+            return self
+                .commit(step, view, model, start, outcome)
+                .await
+                .map(Some);
         }
         if rule.recovery
             && let Some(error) = rule.fixed_overflow()
@@ -1410,7 +1544,8 @@ impl ContextPolicy {
                         diagnostics: None,
                     },
                 )
-                .await;
+                .await
+                .map(Some);
         }
         let allow_fallback = rule.recovery
             && !matches!(
@@ -1455,24 +1590,37 @@ impl ContextPolicy {
             }
             first = retry;
         }
-        let (result, limit) = match first {
-            StepOutcome::Completed {
-                composed,
-                diagnostics,
-            } if composed.tokens > BOUND_SHARE * budget
-                && let Some(redo) = replanned(&rule, &composed) =>
-            {
-                let redo_limit = redo.limit.map(|index| redo.cuts[index].retain_from.clone());
+        let redo = match &first {
+            StepOutcome::Completed { composed, .. } if composed.tokens > BOUND_SHARE * budget => {
+                let history = &view.history[composed.kept..];
+                let size = composed.replacement[..composed.parts.strategy as usize]
+                    .iter()
+                    .map(|message| rule.cost(message))
+                    .sum();
+                Self::plan_cuts(&rule, history, legal_cuts(&order, history), size)
+            }
+            _ => None,
+        };
+        let (result, limit) = match (first, redo) {
+            (
+                StepOutcome::Completed {
+                    composed,
+                    diagnostics,
+                },
+                Some(redo),
+            ) => {
+                let history = &view.history[composed.kept..];
+                let redo_limit = redo.limit;
                 let mut second = self
                     .pass(
                         &Pass {
                             rule: &rule,
-                            history: &redo.history,
+                            history,
                             offset: composed.kept,
                             cuts: &redo.cuts,
                         },
                         input(
-                            redo.history.clone(),
+                            history.to_vec(),
                             Some(CompactionCheckpoint {
                                 retain_from: composed.retain_from.clone(),
                                 replacement: composed.replacement[..composed.replacement.len() - 1]
@@ -1531,7 +1679,7 @@ impl ContextPolicy {
                     (second, redo_limit)
                 }
             }
-            other => (other, limit_from),
+            (other, _) => (other, limit_from),
         };
         let outcome = if cancel.is_cancelled() && matches!(result, StepOutcome::Failed { .. }) {
             ContextCompactionResult::Cancelled {
@@ -1543,7 +1691,19 @@ impl ContextPolicy {
             && let Some(composed) = rule.fallback(&cuts)
         {
             let diagnostics = result.fallback_diagnostics();
-            completed(composed, diagnostics, None, "fallback")
+            if rule.latest_batch.is_some_and(|end| composed.kept >= end)
+                && let Some(previous) = view.compaction()
+                && previous.turn_id == step.turn_id
+                && matches!(&previous.outcome, ContextCompactionResult::Completed { strategy, .. }
+                    if strategy == "fallback")
+            {
+                ContextCompactionResult::Failed {
+                    error: "The input still exceeds the context window.".into(),
+                    diagnostics: Some(record(None, None, None, 0, diagnostics, None)),
+                }
+            } else {
+                completed(composed, diagnostics, None, "fallback")
+            }
         } else {
             match result {
                 StepOutcome::Completed {
@@ -1578,7 +1738,9 @@ impl ContextPolicy {
                 StepOutcome::Cancelled { reason } => ContextCompactionResult::Cancelled { reason },
             }
         };
-        self.commit(step, view, model, start, outcome).await
+        self.commit(step, view, model, start, outcome)
+            .await
+            .map(Some)
     }
 
     async fn commit(
@@ -1688,6 +1850,20 @@ impl ContextPolicy {
                 replacement,
                 diagnostics,
             }) => match pass.compose(retain_from.clone(), replacement) {
+                Ok(composed)
+                    if pass.offset == 0
+                        && pass.rule.recovery
+                        && pass
+                            .rule
+                            .latest_batch
+                            .is_some_and(|end| composed.kept < end)
+                        && composed.tokens > input_budget(pass.rule.model) =>
+                {
+                    StepOutcome::Completed {
+                        composed,
+                        diagnostics,
+                    }
+                }
                 Ok(composed) => match pass
                     .rule
                     .view
@@ -1755,9 +1931,15 @@ impl ContextPolicy {
         }
     }
 
-    pub fn validate_input_budget(input: f64, model: &dyn ContextModel) -> Result<(), HostError> {
-        if input <= input_budget(model) {
-            return Ok(());
+    pub fn check_output(
+        input: f64,
+        model: &dyn ContextModel,
+        sent: Option<f64>,
+    ) -> Result<f64, HostError> {
+        if let Some(limit) = model.output_limit(input)
+            && sent.is_none_or(|tokens| tokens <= limit)
+        {
+            return Ok(limit);
         }
         Err(HostError::Failed {
             kind: crate::host::HostErrorKind::Other,
@@ -1765,8 +1947,8 @@ impl ContextPolicy {
             budget: Some(ProviderOutputBudgetFacts {
                 input_tokens: input,
                 context_window: model.context_window(),
-                requested_max_tokens: model.output_tokens(),
-                allowed_max_tokens: (model.context_window() - input).max(0.),
+                requested_max_tokens: sent.unwrap_or(model.output_tokens()),
+                allowed_max_tokens: model.available_output(input),
                 ratio: 1.,
             }),
             model: None,
@@ -1891,8 +2073,8 @@ fn regrown(view: &View, start: Option<(&TimelinePosition, u64)>, model: &dyn Con
     new >= regrowth_gate(model)
 }
 
-fn input_budget(model: &dyn ContextModel) -> f64 {
-    (model.context_window() - model.output_tokens()).max(0.)
+pub(super) fn input_budget(model: &dyn ContextModel) -> f64 {
+    (model.context_window() - model.minimum_output_tokens() - model.estimate_margin()).max(0.)
 }
 
 fn regrowth_gate(model: &dyn ContextModel) -> f64 {
@@ -1914,7 +2096,7 @@ fn cut_window<'a>(
 ) -> Option<&'a HistoryEntry> {
     let empty = model.count_tokens(&ModelRequest::new("", "", Vec::new()));
     let tail = tail_tokens(history, empty, model);
-    let budget = RETAINED_SHARE * input_budget(model);
+    let budget = RETAINED_SHARE * input_budget(model).max(model.compaction_budget());
     let last = tail[..history.len()]
         .iter()
         .rposition(|tokens| *tokens > budget)?;
@@ -2000,6 +2182,7 @@ struct Retention<'a> {
     budget: f64,
     empty: f64,
     summary_estimate: f64,
+    latest_batch: Option<usize>,
     pins: Vec<Pin>,
     effects: Vec<(usize, usize, ToolEffect)>,
     running: running::Running,
@@ -2041,6 +2224,7 @@ impl<'a> Retention<'a> {
         if let Some(reply) = &latest {
             ids.push(&reply.id);
         }
+        let mut latest_batch = None;
         let mut reply_request = None;
         let mut tools = HashMap::new();
         for (index, entry) in view.history.iter().enumerate() {
@@ -2106,13 +2290,13 @@ impl<'a> Retention<'a> {
                         }
                     }
                     EventKind::ToolResult(data) if tools.contains_key(row.event.id.as_str()) => {
+                        let end = tools[row.event.id.as_str()];
+                        if data.call_event_id.is_some() && row.event.parent_call_id.is_none() {
+                            latest_batch = latest_batch.max(Some(end));
+                        }
                         for (result_index, result) in data.results.iter().enumerate() {
                             for effect in result.result.effects.iter().flatten() {
-                                effects.push((
-                                    tools[row.event.id.as_str()],
-                                    result_index,
-                                    effect.shortened(),
-                                ));
+                                effects.push((end, result_index, effect.shortened()));
                             }
                         }
                     }
@@ -2226,11 +2410,14 @@ impl<'a> Retention<'a> {
             view,
             model,
             manual: step.trigger == CompactionTrigger::Manual,
-            recovery: step.provider_budget.is_some(),
+            recovery: step.trigger == CompactionTrigger::ProviderOutputBudgetExhausted,
             order,
             budget,
             empty,
             summary_estimate: policy.strategy.replacement_size(model, budget),
+            latest_batch: latest_batch.filter(|_| {
+                step.provider_budget.is_none() && step.trigger != CompactionTrigger::Manual
+            }),
             pins,
             effects,
             running: running::Running::default(),
@@ -2551,39 +2738,9 @@ impl<'a> Retention<'a> {
     }
 }
 
-struct Replan {
-    history: Vec<HistoryEntry>,
+struct CutPlan {
     cuts: Vec<CompactionCut>,
-    limit: Option<usize>,
-}
-
-fn replanned(rule: &Retention<'_>, first: &Composed) -> Option<Replan> {
-    let history = &rule.view.history[first.kept..];
-    let mut cuts = legal_cuts(rule.order, history);
-    let strategy = first.parts.strategy as usize;
-    let limit = rule.limit(
-        history,
-        &cuts,
-        first.replacement[..strategy]
-            .iter()
-            .map(|message| rule.cost(message))
-            .sum(),
-    );
-    if let Some(index) = limit {
-        for cut in &mut cuts[..=index] {
-            cut.within_limit = true;
-        }
-    } else if !cuts
-        .iter()
-        .any(|cut| rule.recovery || cut.entry < history.len())
-    {
-        return None;
-    }
-    Some(Replan {
-        history: history.to_vec(),
-        cuts,
-        limit,
-    })
+    limit: Option<String>,
 }
 
 fn resident_parts(
@@ -2854,23 +3011,28 @@ fn legal_cuts(order: &CutOrder, history: &[HistoryEntry]) -> Vec<CompactionCut> 
 }
 
 fn separates_nothing(history: &[HistoryEntry], kept: usize) -> bool {
-    let replaced: std::collections::HashSet<_> = history[..kept]
-        .iter()
-        .flat_map(|entry| match &entry.message.content {
-            MessageContent::Parts(parts) => parts.iter(),
-            MessageContent::Text(_) => [].iter(),
-        })
-        .filter_map(|part| match part {
-            MessagePart::ToolUse { id, .. } => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
+    let mut pending = std::collections::HashSet::new();
+    for entry in &history[..kept] {
+        if let MessageContent::Parts(parts) = &entry.message.content {
+            for part in parts {
+                match part {
+                    MessagePart::ToolUse { id, .. } => {
+                        pending.insert(id);
+                    }
+                    MessagePart::ToolResult { tool_use_id, .. } => {
+                        pending.remove(tool_use_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     !history[kept..]
         .iter()
         .any(|entry| match &entry.message.content {
             MessageContent::Parts(parts) => parts.iter().any(|part| {
                 matches!(part, MessagePart::ToolResult { tool_use_id, .. }
-                if replaced.contains(tool_use_id.as_str()))
+                if pending.contains(tool_use_id))
             }),
             MessageContent::Text(_) => false,
         })

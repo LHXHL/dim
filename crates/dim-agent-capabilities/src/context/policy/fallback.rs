@@ -88,7 +88,14 @@ impl Retention<'_> {
         };
         if let Some(index) = limit
             && index + 1 < cuts.len()
+            && self.latest_batch.is_none_or(|end| cuts[index].entry < end)
             && let Some(composed) = attempt(&cuts[index], message.clone())
+        {
+            return Some(composed);
+        }
+        if let Some(end) = self.latest_batch
+            && let Some(cut) = cuts.iter().rfind(|cut| cut.entry < end)
+            && let Some(composed) = attempt(cut, message.clone())
         {
             return Some(composed);
         }

@@ -85,7 +85,7 @@ fn memory() -> Arc<dyn TimelineStore> {
     Arc::new(MemoryTimelineStore::default())
 }
 
-async fn quiet() -> Fixture {
+fn quiet_builder() -> AgentBuilder {
     use dim_agent_capabilities::{
         prompt::guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
@@ -129,6 +129,29 @@ async fn quiet() -> Fixture {
         )))
     }));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(memory()));
+    builder
+}
+
+#[tokio::test]
+async fn prompt_suggestions_install_without_a_context_model_host() {
+    use dim_agent_capabilities::{
+        agent_loop::prompt_suggestion, host::ModelHost, methods::SessionMethodsPlugin,
+    };
+    let mut builder = quiet_builder();
+    builder.process_value(Arc::new(ModelHost(Arc::new(defaults::adapters::EchoModel))));
+    builder.require_feature(
+        Feature::new("SessionMethods").session("SessionMethods", SessionMethodsPlugin::part),
+    );
+    prompt_suggestion::install_local(&mut builder);
+    let host = MinimalHost::start(&builder).await.unwrap();
+    host.create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    host.close().await.unwrap();
+}
+
+async fn quiet() -> Fixture {
+    let builder = quiet_builder();
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host
         .create_session(SessionConfig::default(), Default::default())

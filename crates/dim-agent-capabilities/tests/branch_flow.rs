@@ -10008,18 +10008,23 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
     soon(agent.close()).await.unwrap();
 }
 
+use TestWindow::Compact;
+
 #[derive(Clone, Copy)]
-struct Compact;
-impl ResolveContextModel for Compact {
+enum TestWindow {
+    Compact,
+    LargeToolResults,
+}
+impl ResolveContextModel for TestWindow {
     fn resolve(
         &self,
         _: Arc<ModelRequest>,
         _: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
-        Box::pin(async { Ok(Arc::new(Compact) as Arc<dyn ContextModel>) })
+        Box::pin(async move { Ok(Arc::new(*self) as Arc<dyn ContextModel>) })
     }
 }
-impl ContextModel for Compact {
+impl ContextModel for TestWindow {
     fn context_window(&self) -> f64 {
         4096.
     }
@@ -10030,7 +10035,17 @@ impl ContextModel for Compact {
         2000.
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
-        serde_json::to_vec(&request.messages).unwrap().len() as f64
+        let bytes = serde_json::to_vec(&request.messages).unwrap().len() as f64;
+        if matches!(self, Self::LargeToolResults)
+            && request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+        {
+            bytes + 3000.
+        } else {
+            bytes
+        }
     }
 }
 fn diagnostics() -> StrategyDiagnostics {
@@ -10043,7 +10058,7 @@ fn diagnostics() -> StrategyDiagnostics {
         },
     }
 }
-impl CompactionStrategy for Compact {
+impl CompactionStrategy for TestWindow {
     fn name(&self) -> &str {
         "test"
     }
@@ -12504,7 +12519,9 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
         .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
         .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(
+            TestWindow::LargeToolResults,
+        )))))
         .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
         .require_feature(
             Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
