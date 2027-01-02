@@ -256,6 +256,7 @@ async fn greeted(
                 features.extend([
                     "session.host_config.get",
                     "session.host_config.update",
+                    "session.fork.cwd",
                     "session.fork",
                     "session.fork.appendSystemPrompt",
                     "mcp.temporary.stdio",

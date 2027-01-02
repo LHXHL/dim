@@ -5,6 +5,8 @@ use super::*;
 struct Fork<'a> {
     session_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     branch_id: Option<&'a str>,
     at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,8 +56,12 @@ pub(super) async fn create(
     turn_id: Option<&str>,
     expected_config: Option<SessionConfigExpectation>,
     admission: Arc<RwLock<()>>,
-    (append_system_prompt, additional_directories): (Option<String>, &[PathBuf]),
+    (cwd, append_system_prompt, additional_directories): (&str, Option<String>, &[PathBuf]),
 ) -> Result<(Created, OwnedRwLockReadGuard<()>), Error> {
+    let cwd = (source.cwd != cwd).then_some(cwd);
+    if cwd.is_some() && !rpc.supports("session.fork.cwd") {
+        return Err(Error::invalid_params());
+    }
     if append_system_prompt.is_some() {
         system_prompt::target(
             source.agent_id.as_deref(),
@@ -128,6 +134,7 @@ pub(super) async fn create(
     }
     let params = encode_native(Fork {
         session_id,
+        cwd,
         branch_id: (branch != ROOT_BRANCH_ID).then_some(&branch),
         at,
         expected_config,

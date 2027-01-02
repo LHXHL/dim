@@ -9906,3 +9906,64 @@ async fn additional_directories_never_cross_connections_after_fork_admission() {
         assert!(c.native.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn fork_sends_only_a_changed_and_negotiated_directory_and_never_retries() {
+    for v2 in [false, true] {
+        for supported in [false, true] {
+            let missing = if supported { "" } else { "session.fork.cwd" };
+            let (mut h, mut c) =
+                start_with(Daemon::SystemPrompt(missing), v2, 65536, String::new()).await;
+            let args = if v2 {
+                json!({"protocolVersion":2,"info":{"name":"test","version":"1"}})
+            } else {
+                json!({"protocolVersion":1,"clientCapabilities":{}})
+            };
+            assert!(h.initialize(1, args).await.get("result").is_some());
+            let source = h._home.path().canonicalize().unwrap();
+            let target = source.join("destination");
+            std::fs::create_dir(&target).unwrap();
+            let alias = source.join("link");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            h.request(
+                2,
+                "session/fork",
+                json!({"sessionId":"source","cwd":".","mcpServers":[]}),
+            )
+            .await;
+            assert_eq!(h.answer(2).await["error"]["code"], -32602);
+            for (id, path, changed) in [(3, alias, true), (4, target.join(".."), false)] {
+                h.request(
+                    id,
+                    "session/fork",
+                    json!({"sessionId":"source","cwd":path,"mcpServers":[]}),
+                )
+                .await;
+                c.answer(
+                    "session.list",
+                    json!([{"sessionId":"other","cwd":target},{"sessionId":"source","cwd":source}]),
+                )
+                .await;
+                if supported || !changed {
+                    c.answer(
+                        "session.turn.get",
+                        json!({"branchId":"main","through":8,"turn":null}),
+                    )
+                    .await;
+                    let fork = c.call("session.fork").await;
+                    let mut expected = json!({"sessionId":"source","at":8});
+                    if changed {
+                        expected["cwd"] = json!(target);
+                    }
+                    assert_eq!(fork["params"], expected);
+                    c.reject(&fork, "destination_refused");
+                    assert!(h.answer(id).await.get("error").is_some());
+                } else {
+                    assert_eq!(h.answer(id).await["error"]["code"], -32602);
+                }
+                assert!(c.native.try_recv().is_err());
+            }
+            h.finish().await;
+        }
+    }
+}

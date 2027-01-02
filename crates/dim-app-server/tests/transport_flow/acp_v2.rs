@@ -3050,12 +3050,27 @@ async fn fork_accepts_archived_source_session_on_real_server() {
     let listed = peer.ok("session/list", json!({"cwd": cwd})).await;
     assert_eq!(listed["sessions"], json!([]), "{listed}");
 
-    peer.error(
+    let mut v1 = Peer::connect(&server).await;
+    v1.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    v1.error(
         "session/fork",
-        json!({"sessionId": sid, "cwd": other_cwd}),
+        json!({"sessionId":sid,"cwd":other_cwd,"mcpServers":[]}),
         -32602,
     )
     .await;
+    v1.finish().await;
+    let moved = peer
+        .ok("session/fork", json!({"sessionId":sid,"cwd":other_cwd}))
+        .await;
+    assert_ne!(moved["sessionId"], sid);
+    let listed = peer.ok("session/list", json!({"cwd":other_cwd})).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["sessionId"], moved["sessionId"]);
+    assert_eq!(listed["sessions"][0]["cwd"], json!(other_cwd));
 
     let preview = peer
         .ok("session/options", json!({"sessionId":sid,"cwd":cwd}))
