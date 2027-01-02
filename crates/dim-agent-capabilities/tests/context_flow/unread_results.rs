@@ -215,6 +215,7 @@ async fn unread_results_open_by_request_and_call_after_fork_and_restore() {
     let id = session.id().to_owned();
     session.close().await.unwrap();
     let session = agent.restore_session(id, Default::default()).await.unwrap();
+    session.ensure_line(&child).await.unwrap();
     for branch in ["main", &child] {
         assert!(
             projected(&session, branch)
