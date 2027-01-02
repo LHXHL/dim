@@ -1214,7 +1214,11 @@ impl RpcService {
                 )
                 .await
             {
-                Ok(fork) => rpc_line(self.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
+                Ok((fork, Some(sequence))) => Ok(Reply::Fork(ForkResult {
+                    session_id: fork.id().to_owned(),
+                    sequence,
+                })),
+                Ok((fork, None)) => rpc_line(self.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
                     .map(|line| line.sequence())
                     .map(|sequence| {
                         Reply::Fork(ForkResult {

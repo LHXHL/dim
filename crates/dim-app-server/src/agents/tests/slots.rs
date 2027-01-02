@@ -1022,7 +1022,7 @@ impl DynPlugin for HeldForkRestored {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fork_into_another_directory_stays_published_when_restore_notification_fails() {
+async fn a_fork_into_another_directory_succeeds_when_restore_notification_fails() {
     let store = Store::new();
     let root = store.0.canonicalize().unwrap();
     let source = root.join("source");
@@ -1105,7 +1105,9 @@ async fn a_fork_into_another_directory_stays_published_when_restore_notification
         .await
         .expect("fork finishes after release")
         .unwrap();
-    assert!(reply.get("error").is_some(), "{reply}");
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["sessionId"], fork_id, "{reply}");
+    assert!(reply["result"]["sequence"].as_u64().is_some(), "{reply}");
     assert_eq!(client_b.listed("session.summaries").await, expected_ids);
     client_a
         .ok(
@@ -1124,6 +1126,122 @@ async fn a_fork_into_another_directory_stays_published_when_restore_notification
         "{after}"
     );
     drop((client_a, client_b));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_into_another_directory_succeeds_when_closed_before_restore_notification_fails() {
+    let store = Store::new();
+    let root = store.0.canonicalize().unwrap();
+    let source = root.join("source");
+    let destination = root.join("destination");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&destination).unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+    let mut builder_with_hook = builder();
+    builder_with_hook.plugin(move |_| {
+        Ok(Box::new(HeldForkRestored {
+            entered: entered.clone(),
+            release: release.clone(),
+        }))
+    });
+    let server = store.serve(builder_with_hook).await;
+    let mut client_a = Client::new(&server).await;
+    let mut client_b = Client::new(&server).await;
+    let source_id = client_a
+        .ok("session.create", json!({"cwd":source,"tools":[]}))
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client_a
+        .ok(
+            "session.submit",
+            json!({
+                "sessionId":source_id,"branchId":"main",
+                "text":"source message before fork","mode":"queue"
+            }),
+        )
+        .await;
+    client_a
+        .ok(
+            "session.idle",
+            json!({"sessionId":source_id,"branchId":"main"}),
+        )
+        .await;
+    let source_history = client_a
+        .ok(
+            "session.history",
+            json!({"sessionId":source_id,"branchId":"main"}),
+        )
+        .await;
+    let at = source_history["through"].as_u64().unwrap();
+    assert!(at > 0, "{source_history}");
+    let fork_task = tokio::spawn({
+        let source_id = source_id.clone();
+        let destination = destination.clone();
+        async move {
+            let reply = client_a
+                .rpc(
+                    "session.fork",
+                    json!({
+                        "sessionId":source_id,
+                        "at":at,
+                        "cwd":destination,
+                        "appendSystemPrompt":"forked instructions"
+                    }),
+                )
+                .await;
+            (reply, client_a)
+        }
+    });
+    let fork_id = tokio::time::timeout(DEADLINE, entered_rx)
+        .await
+        .expect("fork reaches restore notification")
+        .unwrap();
+    client_b
+        .ok("session.close", json!({"sessionId":fork_id}))
+        .await;
+    release_tx.send(()).unwrap();
+    let (reply, client_a) = tokio::time::timeout(DEADLINE, fork_task)
+        .await
+        .expect("fork finishes after release")
+        .unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["sessionId"], fork_id, "{reply}");
+    let sequence = reply["result"]["sequence"].as_u64().unwrap();
+    assert!(sequence > at, "sequence {sequence} should exceed cut {at}");
+    drop((client_a, client_b));
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = store.serve(builder()).await;
+    let mut client = Client::new(&server).await;
+    client
+        .ok(
+            "session.attach",
+            json!({"sessionId":fork_id,"expectedCwd":destination}),
+        )
+        .await;
+    let reopened = client
+        .ok(
+            "session.history",
+            json!({"sessionId":fork_id,"branchId":"main"}),
+        )
+        .await;
+    assert!(
+        reopened["through"].as_u64().unwrap() >= sequence,
+        "reopened head should include fork sequence {sequence}: {reopened}"
+    );
+    assert!(
+        reopened.to_string().contains("source message before fork"),
+        "{reopened}"
+    );
+    drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }

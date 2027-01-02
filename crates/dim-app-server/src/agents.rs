@@ -4094,7 +4094,7 @@ impl AgentIndex {
         server: &ServerConfig,
         closed: CancellationToken,
         scope: Option<(&crate::provider::ProviderService, &str)>,
-    ) -> Result<Session, RpcError> {
+    ) -> Result<(Session, Option<u64>), RpcError> {
         let source = params.session_id.as_str();
         let at = params.at;
         let append_system_prompt = params.append_system_prompt;
@@ -4286,6 +4286,7 @@ impl AgentIndex {
                 })
             },
         );
+        let mut sequence = None;
         let creation = async {
             self.seed_directories(&id, directories);
             let fork = usage.host.agent.create_session(config, options).await?;
@@ -4322,6 +4323,9 @@ impl AgentIndex {
                         "Fork destination changed during setup".into(),
                     ));
                 }
+                if destination.is_some() {
+                    sequence = Some(fork.line(ROOT_BRANCH_ID)?.sequence());
+                }
                 if unpublished {
                     publisher
                         .publish_fork(&id, &usage.host.agent_id, version)
@@ -4355,16 +4359,27 @@ impl AgentIndex {
                 }
                 other => other.into(),
             })?;
-        self.ctx
+        let restored = self
+            .ctx
             .get()
             .expect("AgentsPlugin apply sets its context")
             .parallel(SessionRestored {
                 agent_id: usage.host.agent_id.clone(),
                 session_id: id,
             })
-            .await
-            .map_err(AgentError::from)?;
-        Ok(fork)
+            .await;
+        if let Err(error) = restored {
+            if destination.is_some() {
+                tracing::error!(
+                    %error,
+                    session_id = %fork.id(),
+                    "Fork restore notification failed"
+                );
+            } else {
+                return Err(AgentError::from(error).into());
+            }
+        }
+        Ok((fork, sequence))
     }
     pub(crate) async fn create(
         &self,
