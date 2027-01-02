@@ -687,6 +687,7 @@ fn test_directory() -> Arc<AgentDirectory> {
         paused: Mutex::new(Vec::new()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),
+        persisted: std::sync::atomic::AtomicBool::new(false),
         draining: std::sync::atomic::AtomicBool::new(false),
         default_agent_id: std::sync::OnceLock::new(),
         server_instance_id: "test".to_owned(),

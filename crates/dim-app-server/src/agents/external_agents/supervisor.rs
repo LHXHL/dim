@@ -117,9 +117,10 @@ impl SupervisorInner {
             }
             (generation, cancel, previous.map(|prev| prev.generation))
         };
+        let agent_id = external_agent_id(&driver_id);
+        self.index.begin_external_starting(&agent_id, generation);
         self.registry.register_driver(generation, dispatch.clone());
         if let Some(previous_generation) = replaced {
-            let agent_id = external_agent_id(&driver_id);
             self.index
                 .retire_external_generation(&agent_id, previous_generation);
             let reason = format!("External agent driver `{driver_id}` replaced");

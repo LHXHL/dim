@@ -20,6 +20,16 @@ impl From<dim_agent_types::ModelConfiguration> for ModelConfigurationView {
     }
 }
 
+fn external_model_preferences(
+    config: Option<&dim_agent_types::ModelConfig>,
+) -> Option<dim_agent_types::ModelPreferences> {
+    let effort = config?.reasoning.as_ref()?.effort.clone()?;
+    Some(dim_agent_types::ModelPreferences {
+        reasoning_effort: Some(effort),
+        service_tier: None,
+    })
+}
+
 impl From<dim_agent_types::ModelSelection> for ModelConfigurationView {
     fn from(selection: dim_agent_types::ModelSelection) -> Self {
         let metadata = selection.metadata.as_ref();
@@ -529,7 +539,7 @@ impl RpcService {
                 .await
             {
                 Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(admission_error(error.into()))),
+                Err(error) => return Some(Err(admission_error(error.into_rpc_error()))),
             }
         } else {
             None
@@ -1362,7 +1372,7 @@ impl RpcService {
                 if self
                     .index
                     .host(Some(&params.agent_id))
-                    .is_some_and(|host| host.driver.is_some())
+                    .is_some_and(|host| host.is_external())
                 {
                     return Some(Err(RpcError::app(
                         -32000,
@@ -1463,11 +1473,25 @@ impl RpcService {
                 .index
                 .preview_configuration(&id, std::path::Path::new(&cwd))
                 .await
-                .map_err(RpcError::from_session_read)?;
+                .map_err(crate::agents::AcquireSessionError::into_read_rpc_error)?;
+            let external = crate::agents::external_agents::is_external_agent_id(&agent);
             let mut view = match model {
-                PreviewModel::Adopted(settings) => ModelConfigurationView::from(settings),
+                PreviewModel::Adopted(settings) => {
+                    let prefs = external
+                        .then(|| external_model_preferences(settings.config.as_ref()))
+                        .flatten();
+                    let mut view = ModelConfigurationView::from(settings);
+                    if view.model_preferences.is_none() {
+                        view.model_preferences = prefs;
+                    }
+                    view
+                }
                 PreviewModel::Initial(initial) => {
-                    if initial.capability_snapshot.is_none()
+                    let prefs = external
+                        .then(|| external_model_preferences(initial.config.as_ref()))
+                        .flatten();
+                    if !external
+                        && initial.capability_snapshot.is_none()
                         && let Some(provider) = self.ctx.get::<crate::provider::ProviderService>()
                     {
                         let mut view = ModelConfigurationView::from(initial.clone());
@@ -1476,7 +1500,11 @@ impl RpcService {
                         );
                         view
                     } else {
-                        ModelConfigurationView::from(initial)
+                        let mut view = ModelConfigurationView::from(initial);
+                        if view.model_preferences.is_none() {
+                            view.model_preferences = prefs;
+                        }
+                        view
                     }
                 }
             };
@@ -1501,7 +1529,42 @@ impl RpcService {
         let mut config =
             crate::agents::session_config(&host_profile, &self.config.session_defaults);
         config.cwd = cwd;
-        let provider = self.ctx.get::<crate::provider::ProviderService>();
+        if let Some(driver) = host.driver() {
+            if params.startup.is_some() {
+                return Err(RpcError::invalid(
+                    "External driver sessions manage their own models",
+                ));
+            }
+            config.model = dim_agent_types::ModelSelection {
+                provider_id: params
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.provider.clone())
+                    .unwrap_or_else(|| driver.driver_id.clone()),
+                model_id: params
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.model_id.clone())
+                    .unwrap_or_default(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            };
+            if let Some(preferences) = params.model_preferences {
+                let update: ModelPreferenceUpdate = preferences.into();
+                super::apply_external_reasoning_preference(&mut config.model, &update);
+            }
+            let prefs = external_model_preferences(config.model.config.as_ref());
+            let mut view = ModelConfigurationView::from(config.model);
+            view.model_preferences = prefs;
+            return Ok(Reply::ModelPreview(ModelPreviewResult::selection(
+                None,
+                view,
+                config.permission_policy,
+                None,
+            )));
+        }
+        let provider = host.native_provider(&self.ctx);
         let scope = provider
             .as_ref()
             .filter(|provider| params.startup.is_none() && provider.has_scoped_routes(scope))

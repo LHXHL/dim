@@ -169,6 +169,7 @@ impl Connection {
     pub(super) async fn prepare_input(
         &self,
         rpc: &RpcService,
+        host: &crate::agents::AgentHost,
         session: &Session,
         branch: &str,
         adopted: Option<&dim_agent_types::ModelConfiguration>,
@@ -189,7 +190,7 @@ impl Connection {
                 selected.capability_snapshot.as_ref(),
             ),
         };
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+        if let Some(provider) = host.native_provider(&rpc.ctx) {
             provider.scoped_connection_owner(&self.id, metadata, false)?;
         }
         if data
@@ -212,12 +213,15 @@ impl Connection {
             if count > 20 {
                 return Err(RpcError::invalid("At most 20 images may be submitted"));
             }
-            let mut destination = rpc
-                .config
-                .model_catalog
-                .as_ref()
-                .and_then(|models| models.image_destination(provider_id, model_id))
-                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
+            let mut destination = if host.is_external() {
+                crate::provider::image_destination(provider_id, metadata)
+            } else {
+                rpc.config
+                    .model_catalog
+                    .as_ref()
+                    .and_then(|models| models.image_destination(provider_id, model_id))
+                    .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata))
+            };
             let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
             let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
             let interrupted = || {
@@ -273,7 +277,7 @@ impl Connection {
                         return Ok(Some(event));
                     }
                     if destination.protocol.is_none()
-                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                        && let Some(provider) = host.native_provider(&rpc.ctx)
                     {
                         destination.protocol = provider
                             .stored_protocol(provider_id, model_id, &rpc.unloading)
@@ -407,6 +411,10 @@ impl Connection {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
         }
         let session = self.session(rpc, &params.session_id)?;
+        let host = rpc
+            .index
+            .host_by_session(&params.session_id)
+            .ok_or_else(RpcError::closed)?;
         let branch = match params.branch_id {
             Some(branch) => branch,
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
@@ -532,7 +540,7 @@ impl Connection {
             ..InputMessageData::default()
         };
         let (data, checked, target) = match self
-            .prepare_input(rpc, &session, &branch, adopted.as_ref(), data)
+            .prepare_input(rpc, &host, &session, &branch, adopted.as_ref(), data)
             .await?
         {
             PreparedInput::Ready(ready) => (ready.data, ready.warnings, ready.target),
@@ -545,10 +553,7 @@ impl Connection {
         };
         let prepared = if let Some((through, authorization)) = guard {
             use dim_agent_capabilities::host::{HostError, HostErrorKind};
-            let provider = rpc
-                .ctx
-                .get::<crate::provider::ProviderService>()
-                .ok_or_else(unavailable)?;
+            let provider = host.native_provider(&rpc.ctx).ok_or_else(unavailable)?;
             let cancel = rpc.unloading.child_token();
             let _drop = cancel.clone().drop_guard();
             let connection = tokio::select! {
@@ -1364,6 +1369,10 @@ impl Connection {
         mut params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
+        let host = rpc
+            .index
+            .host_by_session(&params.session_id)
+            .ok_or_else(RpcError::closed)?;
         let tree = crate::agents::session_tree::tree(&session)?;
         let keyed = params.creation_key.is_some();
         let parent_line = if keyed {
@@ -1421,7 +1430,7 @@ impl Connection {
             open: None,
         };
         if keyed {
-            self.check_branch_provider(rpc, &session, &tree, &params)
+            self.check_branch_provider(rpc, &host, &session, &tree, &params)
                 .await?;
             if let Some(id) = tree
                 .resolve_existing(
@@ -1450,7 +1459,7 @@ impl Connection {
         .map_err(RpcError::from)?;
         boundary.map_err(RpcError::invalid)?;
         if !keyed {
-            self.check_branch_provider(rpc, &session, &tree, &params)
+            self.check_branch_provider(rpc, &host, &session, &tree, &params)
                 .await?;
         }
         let checked = self
@@ -1483,11 +1492,12 @@ impl Connection {
     async fn check_branch_provider(
         &self,
         rpc: &RpcService,
+        host: &crate::agents::AgentHost,
         session: &Session,
         tree: &TimelineTree,
         params: &BranchCreate,
     ) -> Result<(), RpcError> {
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+        if let Some(provider) = host.native_provider(&rpc.ctx) {
             let adopted = tree
                 .adopted_configuration(params.parent_branch_id.clone(), Some(params.at))
                 .await?

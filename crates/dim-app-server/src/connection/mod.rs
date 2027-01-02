@@ -1968,7 +1968,7 @@ impl Connection {
         action: &str,
     ) -> Result<(), RpcError> {
         if let Some(host) = rpc.index.host_by_session(session_id)
-            && let Some(driver) = &host.driver
+            && let Some(driver) = host.driver()
             && !driver.prior_history
         {
             return Err(RpcError::app(
@@ -2586,13 +2586,13 @@ impl Connection {
                 )
                 .await?,
             ),
-            Call::BasePromptGet(_) | Call::BasePromptRefresh(_) if usage.host.driver.is_some() => {
+            Call::BasePromptGet(_) | Call::BasePromptRefresh(_) if usage.host.is_external() => {
                 return Err(RpcError::app(
                     -32000,
                     "unsupported",
                     format!(
                         "External agent driver `{}` manages its own base prompt",
-                        usage.host.driver.as_ref().expect("driver").driver_id
+                        usage.host.driver().expect("driver").driver_id
                     ),
                 ));
             }
@@ -2747,7 +2747,7 @@ impl Connection {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
-                if let Some(driver) = usage.host.driver.as_ref() {
+                if let Some(driver) = usage.host.driver() {
                     if p.startup.is_some() || p.expected_model.is_some() || p.require_expired_route
                     {
                         return Err(RpcError::invalid(
@@ -2811,7 +2811,7 @@ impl Connection {
                         auto_compact_window_elevation: None,
                     }));
                 }
-                let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
+                let route_owner = usage.host.native_provider(&rpc.ctx);
                 let _update = rpc.index.model_update(session.id()).await;
                 let current = if let Some(expected) = &p.expected_model {
                     use dim_agent_capabilities::prompt::{Prompt, adopted_configuration};
@@ -3316,7 +3316,7 @@ impl Connection {
         let directories = (params.additional_directories, self.closed.clone());
         let held;
         let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(driver) =
-            host.driver.as_ref()
+            host.driver()
         {
             if params.startup.is_some() || params.model_from_session.is_some() {
                 return Err(RpcError::invalid(
@@ -3632,9 +3632,8 @@ impl Connection {
                     .and_then(|metadata| metadata.startup.as_ref())
                     .and_then(|startup| startup.connection.as_ref())
                 {
-                    let provider = rpc
-                        .ctx
-                        .get::<crate::provider::ProviderService>()
+                    let provider = host
+                        .native_provider(&rpc.ctx)
                         .ok_or_else(RpcError::reloading)?;
                     provider.scoped_connection_owner(
                         &self.id,
@@ -3656,7 +3655,7 @@ impl Connection {
                 )
                 .await?;
             }
-            if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+            if let Some(provider) = host.native_provider(&rpc.ctx)
                 && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
             {
                 config.model = admission.model.clone();
