@@ -1025,7 +1025,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              DROP TABLE timeline_member_terminals;
              DROP TABLE timeline_member_nodes;
              DROP TABLE IF EXISTS workspace_grants;
-             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE plugin_records; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 23));
              INSERT INTO agent_store_format VALUES (23);",
         )
@@ -1408,6 +1408,9 @@ async fn migration_writes_supported_provider_settings_accounts_and_schedule_as_n
     .unwrap();
     db.execute_batch("CREATE TABLE scheduled_jobs(jobId TEXT PRIMARY KEY,name TEXT,prompt TEXT,status TEXT,rrule TEXT,cwd TEXT,providerId TEXT,modelId TEXT,reasoningEffort TEXT,sessionMode TEXT,boundSessionId TEXT,nextRunAt TEXT,lastRunAt TEXT,createdAt TEXT);").unwrap();
     db.execute("INSERT INTO scheduled_jobs VALUES ('paused','Paused job','do work','paused','FREQ=DAILY;BYHOUR=9;BYMINUTE=15',?1,'mock','deterministic',NULL,'new',NULL,NULL,NULL,'2026-01-01T00:00:00Z')",[source.to_str().unwrap()]).unwrap();
+    let long_id = "z".repeat(253);
+    db.execute("INSERT INTO scheduled_jobs SELECT ?1,name,prompt,status,rrule,cwd,providerId,modelId,reasoningEffort,sessionMode,boundSessionId,nextRunAt,lastRunAt,createdAt FROM scheduled_jobs WHERE jobId='paused'",[&long_id]).unwrap();
+    let long_job = format!("legacy-desktop:{long_id}");
     let before = snapshot(&source);
     let target = directory.path().join("target");
     std::fs::create_dir_all(&target).unwrap();
@@ -1533,6 +1536,71 @@ async fn migration_writes_supported_provider_settings_accounts_and_schedule_as_n
                 && item.id == "legacy-desktop:paused"
                 && item.outcome == Outcome::Deleted),
         "{cleared:?}"
+    );
+    native
+        .execute_batch(
+            "INSERT INTO plugin_records VALUES ('scheduler','',1,''),
+        ('scheduler','config',1,'{\"max_concurrent_runs\":4,\"order\":[]}');
+        DELETE FROM settings_documents WHERE source GLOB 'migration/schedule/*'",
+        )
+        .unwrap();
+    let imported = migration
+        .run(source.clone(), true, Some(cleared.task.id))
+        .await
+        .unwrap();
+    assert!(
+        imported
+            .objects
+            .iter()
+            .any(|item| item.id == "legacy-desktop:paused" && item.outcome == Outcome::Imported),
+        "{imported:?}"
+    );
+    let revisions: (i64, i64, String) = native
+        .query_row(
+            "SELECT h.revision, j.revision, json_extract(j.body,'$.id')
+             FROM plugin_records h JOIN plugin_records j ON h.store=j.store
+             WHERE h.store='scheduler' AND h.key='' AND j.key='job/legacy-desktop:paused'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(revisions, (3, 2, "legacy-desktop:paused".into()));
+    let long_key =
+        dim_agent_capabilities::file_storage::plugin_records::record_key("job", &long_job);
+    let stored: String = native
+        .query_row(
+            "SELECT body FROM plugin_records WHERE store='scheduler' AND key=?1",
+            [long_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()["id"],
+        long_job
+    );
+    assert!(
+        imported
+            .objects
+            .iter()
+            .any(|item| item.id == long_job && item.outcome == Outcome::Imported)
+    );
+    let again = migration
+        .run(source.clone(), true, Some(imported.task.id))
+        .await
+        .unwrap();
+    assert!(
+        again
+            .objects
+            .iter()
+            .any(|item| item.id == "legacy-desktop:paused"
+                && item.outcome == Outcome::AlreadyImported),
+        "{again:?}"
+    );
+    assert!(
+        again
+            .objects
+            .iter()
+            .any(|item| item.id == long_job && item.outcome == Outcome::AlreadyImported)
     );
     let config: Value =
         serde_json::from_slice(&std::fs::read(target.join("config.json")).unwrap()).unwrap();

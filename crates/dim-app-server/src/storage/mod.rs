@@ -24,6 +24,7 @@ mod metadata;
 mod migrate;
 pub mod postgres;
 pub use postgres::{PostgresStorage, PostgresTimelineStore};
+mod plugin_records;
 mod prompt_migration;
 mod query;
 mod reclaim;

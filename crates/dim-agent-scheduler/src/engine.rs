@@ -1,5 +1,5 @@
 use crate::{
-    document::{Job, Mode, Schedule, Target, canonical_instant},
+    document::{Job, Schedule, Target, canonical_instant},
     methods::{Shared, read_document, window_after},
     runs,
     runs::{Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
@@ -115,84 +115,100 @@ async fn record(
         };
         let spawn_target = target.clone();
         let clock = shared.clock.clone();
-        let run = match runs::update(&shared.files, &shared.stop, move |history| {
-            if window != MANUAL
-                && history
-                    .iter()
-                    .any(|run| run.job_id == job.id && run.window == window)
-            {
-                return Ok((false, None));
-            }
-            let now = clock.now();
-            let (state, detail) = if missed {
-                (DeliveryState::Missed, "missed")
-            } else if history
-                .iter()
-                .any(|run| run.job_id == job.id && run.state == DeliveryState::Delivering)
-            {
-                (DeliveryState::Missed, PREVIOUS_DELIVERY_UNSETTLED)
-            } else {
-                (DeliveryState::Delivering, "")
-            };
-            let run_id = uuid::Uuid::new_v4().to_string();
-            let (session_id, branch_id) = match (&state, &target) {
-                (
-                    DeliveryState::Delivering,
-                    Target::Session {
+        let run =
+            match shared
+                .store
+                .update(&shared.stop, move |state| {
+                    if !state.document.jobs.contains(&job) {
+                        if window == MANUAL {
+                            return Err(SchedulerError::schedule_conflict(
+                                "job changed before manual run",
+                            ));
+                        }
+                        return Ok((false, None));
+                    }
+                    if window != MANUAL {
+                        if state.windows.get(&job.id).is_some_and(|last| {
+                            canonical_instant(last) >= canonical_instant(&window)
+                        }) {
+                            return Ok((false, None));
+                        }
+                        state.windows.insert(job.id.clone(), window.clone());
+                    }
+                    let history = &mut state.runs;
+                    let now = clock.now();
+                    let (state, detail) = if missed {
+                        (DeliveryState::Missed, "missed")
+                    } else if history
+                        .iter()
+                        .any(|run| run.job_id == job.id && run.state == DeliveryState::Delivering)
+                    {
+                        (DeliveryState::Missed, PREVIOUS_DELIVERY_UNSETTLED)
+                    } else {
+                        (DeliveryState::Delivering, "")
+                    };
+                    let run_id = uuid::Uuid::new_v4().to_string();
+                    let (session_id, branch_id) = match (&state, &target) {
+                        (
+                            DeliveryState::Delivering,
+                            Target::Session {
+                                session_id,
+                                branch_id,
+                                ..
+                            },
+                        ) => (Some(session_id.clone()), Some(branch_id.clone())),
+                        _ => (None, None),
+                    };
+                    let deadline_at = match (&state, &target) {
+                        (
+                            DeliveryState::Delivering,
+                            Target::Launch {
+                                max_run_minutes, ..
+                            },
+                        ) => Some(stamp(launch_deadline(now, *max_run_minutes)?)),
+                        _ => None,
+                    };
+                    let run = Delivery {
+                        run_id: run_id.clone(),
+                        job_id: job.id.clone(),
+                        window: window.clone(),
+                        state,
+                        deadline_at,
                         session_id,
                         branch_id,
-                        ..
-                    },
-                ) => (Some(session_id.clone()), Some(branch_id.clone())),
-                _ => (None, None),
-            };
-            let deadline_at = match (&state, &target) {
-                (
-                    DeliveryState::Delivering,
-                    Target::Launch {
-                        max_run_minutes, ..
-                    },
-                ) => Some(stamp(launch_deadline(now, *max_run_minutes)?)),
-                _ => None,
-            };
-            let run = Delivery {
-                run_id: run_id.clone(),
-                job_id: job.id.clone(),
-                window,
-                state,
-                deadline_at,
-                session_id,
-                branch_id,
-                session_origin: None,
-                policy: None,
-                input_event_id: None,
-                submission_id: format!("scheduler:{run_id}"),
-                report_to: None,
-                created_at: stamp(now),
-                ended_at: state.is_terminal().then(|| stamp(now)),
-                detail: detail.into(),
-                attempts: None,
-                released: false,
-                job_revision: Some(job.revision),
-            };
-            run.validate().map_err(SchedulerError::invalid_data)?;
-            history.push(run.clone());
-            Ok((true, Some(run)))
-        })
-        .await
-        {
-            Ok(run) => run,
-            Err(error) => {
-                pending.release().await;
-                if shared.stop.is_cancelled() {
-                    return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                        session_origin: None,
+                        policy: None,
+                        input_event_id: None,
+                        submission_id: format!("scheduler:{run_id}"),
+                        report_to: None,
+                        created_at: stamp(now),
+                        ended_at: state.is_terminal().then(|| stamp(now)),
+                        detail: detail.into(),
+                        attempts: None,
+                        released: false,
+                        job_revision: Some(job.revision),
+                    };
+                    run.validate().map_err(SchedulerError::invalid_data)?;
+                    history.push(run.clone());
+                    Ok((true, Some(run)))
+                })
+                .await
+            {
+                Ok(run) => run,
+                Err(error) => {
+                    pending.release().await;
+                    if shared.stop.is_cancelled() {
+                        return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         if let Some(run) = &run {
             shared.notify_run(run);
             if run.state == DeliveryState::Delivering {
+                if shared.store.shared && run.session_id.is_none() {
+                    shared.owned.lock().unwrap().insert(run.run_id.clone());
+                }
                 let entry = shared.deliveries.attach(run.run_id.clone(), pending).await;
                 let owner = shared.clone();
                 let run = run.clone();
@@ -220,7 +236,7 @@ async fn record(
 
 pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, SchedulerError> {
     let cancel = CancellationToken::new();
-    let document = read_document(&shared, &cancel).await?.document;
+    let document = read_document(&shared, &cancel).await?.document.clone();
     let job = document
         .jobs
         .iter()
@@ -242,18 +258,15 @@ pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
 
 async fn tick_inner(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
     let cancel = CancellationToken::new();
-    let document = read_document(shared, &cancel).await?.document;
+    let snapshot = read_document(shared, &cancel).await?;
+    let document = &snapshot.document;
     if !document.jobs.iter().any(|job| job.enabled) {
         return Ok(());
     }
-    let history = runs::read(&shared.files, &shared.stop).await?;
+    let history = &snapshot.runs;
     let now = shared.now();
     for job in document.jobs.iter().filter(|job| job.enabled) {
-        if let Some(run) = latest_terminal(&history, &job.id)
-            && run.state == DeliveryState::Failed
-            && target_gone_code(&run.detail)
-            && claim_current(job, run)
-        {
+        if let Some(run) = failed_target(job, history) {
             let at = run
                 .ended_at
                 .clone()
@@ -261,7 +274,7 @@ async fn tick_inner(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
             disable_gone(shared, run, &run.detail, at).await;
             continue;
         }
-        let Ok(next) = job.next_window(window_after(shared, job, &history)) else {
+        let Ok(next) = job.next_window(window_after(shared, job, &snapshot)) else {
             continue;
         };
         if let Some(due) = next
@@ -283,28 +296,28 @@ async fn tick_inner(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
                 .iter()
                 .any(|run| run.job_id == job.id && !run.state.is_terminal())
         {
-            disable(shared, &job.id).await?;
+            disable(shared, job).await?;
         }
     }
     Ok(())
 }
 
-async fn disable(shared: &Arc<Shared>, job_id: &str) -> Result<(), SchedulerError> {
+async fn disable(shared: &Arc<Shared>, expected: &Job) -> Result<(), SchedulerError> {
     let cancel = CancellationToken::new();
     let snapshot = read_document(shared, &cancel).await?;
-    let mut document = snapshot.document;
+    let mut document = snapshot.document.clone();
     let Some(job) = document
         .jobs
         .iter_mut()
-        .find(|job| job.id == job_id && job.enabled)
+        .find(|job| **job == *expected && job.enabled)
     else {
         return Ok(());
     };
     job.enabled = false;
     job.enabled_at = None;
     job.revision += 1;
-    match crate::methods::replace_document(shared, &snapshot.revision, document, &cancel).await {
-        Ok(_) | Err(dim_agent_capabilities::settings::SettingsFaceError::Conflict) => Ok(()),
+    match crate::methods::replace_document(shared, &snapshot.document, document, &cancel).await {
+        Ok(_) | Err(SchedulerError::ScheduleConflict { .. }) => Ok(()),
         Err(error) => Err(SchedulerError::service_unavailable(error.to_string())),
     }
 }
@@ -330,6 +343,14 @@ fn latest_terminal<'a>(history: &'a [Delivery], job_id: &str) -> Option<&'a Deli
         .max_by(|a, b| a.ended_at.cmp(&b.ended_at).then(a.run_id.cmp(&b.run_id)))
 }
 
+pub(crate) fn failed_target<'a>(job: &Job, history: &'a [Delivery]) -> Option<&'a Delivery> {
+    latest_terminal(history, &job.id).filter(|run| {
+        run.state == DeliveryState::Failed
+            && target_gone_code(&run.detail)
+            && claim_current(job, run)
+    })
+}
+
 fn claim_current(job: &Job, run: &Delivery) -> bool {
     job.enabled && same_target(job, run) && run.job_revision == Some(job.revision)
 }
@@ -344,7 +365,7 @@ async fn disable_gone(shared: &Arc<Shared>, run: &Delivery, code: &str, at: Stri
         if let Some(holds) = &shared.holds {
             holds.before_disable_write().await;
         }
-        let mut document = snapshot.document;
+        let mut document = snapshot.document.clone();
         let Some(job) = document.jobs.iter_mut().find(|job| job.id == run.job_id) else {
             return;
         };
@@ -358,10 +379,10 @@ async fn disable_gone(shared: &Arc<Shared>, run: &Delivery, code: &str, at: Stri
             at: at.clone(),
         });
         job.revision += 1;
-        match crate::methods::replace_document(shared, &snapshot.revision, document, &cancel).await
+        match crate::methods::replace_document(shared, &snapshot.document, document, &cancel).await
         {
             Ok(_) => return,
-            Err(dim_agent_capabilities::settings::SettingsFaceError::Conflict) if attempt < 2 => {
+            Err(SchedulerError::ScheduleConflict { .. }) if attempt < 2 => {
                 continue;
             }
             Err(_) => return,
@@ -385,10 +406,10 @@ pub(crate) fn requested_policy(policy: Option<PermissionPreset>) -> PermissionPo
 async fn update_run(
     shared: &Shared,
     run_id: &str,
-    change: impl FnOnce(&mut Delivery) + Send + 'static,
+    change: impl Fn(&mut Delivery) + Send + 'static,
 ) -> Result<(), SchedulerError> {
     let run_id = run_id.to_owned();
-    runs::update(&shared.files, &CancellationToken::new(), move |history| {
+    runs::update(&shared.store, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == run_id)
@@ -408,10 +429,10 @@ async fn record_session(
     policy: PermissionPolicy,
 ) -> Result<(), SchedulerError> {
     update_run(shared, run_id, move |run| {
-        run.session_id = Some(session_id);
+        run.session_id = Some(session_id.clone());
         run.branch_id = Some(ROOT_BRANCH_ID.into());
         run.session_origin = Some(SessionOrigin::Launch);
-        run.policy = Some(policy);
+        run.policy = Some(policy.clone());
     })
     .await
 }
@@ -424,7 +445,7 @@ async fn finish(
 ) -> Result<(), SchedulerError> {
     let run_id = run_id.to_owned();
     let clock = shared.clock.clone();
-    let settled = runs::update(&shared.files, &CancellationToken::new(), move |history| {
+    let settled = runs::update(&shared.store, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == run_id)
@@ -434,7 +455,7 @@ async fn finish(
         }
         run.state = state;
         run.ended_at = Some(stamp(clock.now()));
-        run.detail = detail;
+        run.detail = detail.clone();
         run.validate().map_err(SchedulerError::invalid_data)?;
         Ok((true, Some(run.clone())))
     })
@@ -468,7 +489,14 @@ pub async fn prune(shared: Arc<Shared>) {
         &shared.ctx,
         || async {
             let _pass = shared.pruning.lock().await;
-            let pending = match prune_once(&shared).await {
+            let mut result = prune_once(&shared).await;
+            for _ in 0..2 {
+                if !matches!(result, Err(SchedulerError::ScheduleConflict { .. })) {
+                    break;
+                }
+                result = prune_once(&shared).await;
+            }
+            let pending = match result {
                 Ok(pending) => pending,
                 Err(error) => {
                     tracing::warn!(%error, "scheduler retention failed");
@@ -496,8 +524,15 @@ pub async fn prune(shared: Arc<Shared>) {
 
 async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
     let cancel = CancellationToken::new();
-    let runs = runs::read(&shared.files, &shared.stop).await?;
-    let document = read_document(shared, &cancel).await?.document;
+
+    let snapshot = read_document(shared, &cancel).await?;
+    let document = &snapshot.document;
+    let runs = &snapshot.runs;
+    shared
+        .armed
+        .lock()
+        .unwrap()
+        .retain(|id| runs.iter().any(|run| &run.run_id == id));
     let releases: HashSet<(String, String)> = document
         .jobs
         .iter()
@@ -535,22 +570,7 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
                 .map(|run| run.run_id.clone()),
         );
     }
-    let mut references: HashSet<String> = document
-        .jobs
-        .iter()
-        .filter(|job| job.target.is_none() && job.mode == Some(Mode::Reuse))
-        .filter_map(|job| job.session_id.clone())
-        .collect();
-    references.extend(
-        document
-            .jobs
-            .iter()
-            .filter_map(|job| job.effective_target())
-            .filter_map(|target| match target {
-                Target::Session { session_id, .. } => Some(session_id),
-                Target::Launch { .. } => None,
-            }),
-    );
+    let mut references: HashSet<String> = document.referenced_sessions().collect();
     references.extend(
         runs.iter()
             .filter(|run| keep.contains(&run.run_id))
@@ -573,67 +593,101 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
         .iter()
         .filter(|run| !keep.contains(&run.run_id))
         .collect();
-    let deletions: HashSet<String> = expired
-        .iter()
-        .filter(|run| is_launched(run) && !retire.contains(&run.run_id))
-        .filter_map(|run| run.session_id.clone())
-        .filter(|session_id| !references.contains(session_id))
-        .collect();
-    let mut pending = false;
-    for session_id in deletions {
-        match shared
+    let mut deletions = snapshot.pending_deletions.clone();
+    deletions.extend(
+        expired
+            .iter()
+            .filter(|run| is_launched(run) && !retire.contains(&run.run_id))
+            .filter_map(|run| run.session_id.as_ref())
+            .filter(|id| !id.is_empty() && !references.contains(*id))
+            .cloned(),
+    );
+    #[cfg(feature = "testing")]
+    let hold = shared
+        .holds
+        .as_ref()
+        .and_then(|holds| holds.take_retention());
+    #[cfg(feature = "testing")]
+    if let Some(hold) = &hold {
+        hold.decision.notify_one();
+        hold.resume.notified().await;
+    }
+    if !expired.is_empty() || !retire.is_empty() {
+        shared
+            .store
+            .update(&shared.stop, |state| {
+                if *state != *snapshot {
+                    return Err(SchedulerError::schedule_conflict(
+                        "scheduler changed during retention",
+                    ));
+                }
+                runs::retire_launch_ownership(&mut state.runs, &retire);
+                state.pending_deletions.clone_from(&deletions);
+                state.runs.retain(|run| {
+                    keep.contains(&run.run_id)
+                        || (is_launched(run)
+                            && run
+                                .session_id
+                                .as_ref()
+                                .is_some_and(|id| deletions.contains(id)))
+                });
+                Ok((true, ()))
+            })
+            .await?;
+    }
+    #[cfg(feature = "testing")]
+    if let Some(hold) = &hold {
+        hold.delete.notify_one();
+        hold.resume.notified().await;
+    }
+    let mut deleted = HashSet::new();
+    for session_id in &deletions {
+        if shared
             .sessions
             .delete(SessionRequest {
                 session_id: session_id.clone(),
             })
             .await
+            .is_ok()
         {
-            Ok(_) => {}
-            Err(_) => {
-                pending = true;
-                keep.extend(
-                    expired
-                        .iter()
-                        .filter(|run| {
-                            is_launched(run)
-                                && !retire.contains(&run.run_id)
-                                && run.session_id.as_deref() == Some(session_id.as_str())
-                        })
-                        .map(|run| run.run_id.clone()),
-                );
-            }
+            deleted.insert(session_id);
         }
     }
-    let remove: HashSet<String> = runs
-        .iter()
-        .filter(|run| !keep.contains(&run.run_id))
-        .map(|run| run.run_id.clone())
-        .collect();
-    if !remove.is_empty() || !retire.is_empty() {
-        runs::update(&shared.files, &shared.stop, move |history| {
-            let before = history.len();
-            let released = runs::retire_launch_ownership(history, &retire);
-            history.retain(|run| !remove.contains(&run.run_id));
-            Ok((released || history.len() != before, ()))
-        })
-        .await?;
+    if !deleted.is_empty() {
+        shared
+            .store
+            .update(&shared.stop, |state| {
+                state.runs.retain(|run| {
+                    !run.session_id.as_ref().is_some_and(|id| {
+                        state.pending_deletions.contains(id) && deleted.contains(id)
+                    })
+                });
+                state.pending_deletions.retain(|id| !deleted.contains(id));
+                Ok((true, ()))
+            })
+            .await?;
     }
-    Ok(pending)
+    Ok(deleted.len() != deletions.len())
 }
 
-pub fn recover(shared: &Arc<Shared>, launches: Vec<Delivery>) {
-    for run in launches {
-        let Some(deadline) = run.deadline_at.as_deref().and_then(canonical_instant) else {
-            continue;
-        };
-        let Some(session_id) = run.session_id.clone() else {
-            continue;
-        };
-        let owner = shared.clone();
-        shared.spawn(async move {
-            stop_at(owner, run.run_id, session_id, deadline).await;
-        });
+pub fn recover(shared: &Arc<Shared>, runs: &[Delivery]) {
+    for run in runs.iter().filter(|run| run.has_stop_timer()) {
+        if let Some(deadline) = run.deadline_at.as_deref().and_then(canonical_instant)
+            && let Some(session) = &run.session_id
+        {
+            arm_stop(shared, run.run_id.clone(), session.clone(), deadline);
+        }
     }
+}
+
+fn arm_stop(shared: &Arc<Shared>, id: String, session: String, deadline: Timestamp) {
+    if !shared.armed.lock().unwrap().insert(id.clone()) {
+        return;
+    }
+    let owner = shared.clone();
+    shared.spawn(async move {
+        stop_at(owner, id, session, deadline).await;
+    });
 }
 
 async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadline: Timestamp) {
@@ -709,10 +763,13 @@ fn ended(shared: &Shared) {
 }
 
 async fn record_exists(shared: &Shared, run_id: &str) -> bool {
-    runs::read(&shared.files, &shared.stop)
+    shared
+        .store
+        .state()
         .await
-        .map(|history| history.iter().any(|run| run.run_id == run_id))
-        .unwrap_or(true)
+        .runs
+        .iter()
+        .any(|run| run.run_id == run_id)
 }
 
 pub(crate) async fn line(
@@ -817,18 +874,22 @@ pub async fn settle_delivering(shared: &Arc<Shared>) {
         &shared.ctx,
         || async {
             let _pass = shared.settling.lock().await;
-            let deliveries = match runs::read(&shared.files, &shared.stop).await {
-                Ok(deliveries) => deliveries,
-                Err(error) => {
-                    tracing::warn!(%error, "scheduler lookup pass failed");
-                    return;
-                }
-            };
+            let state = shared.store.state().await;
+            let deliveries = &state.runs;
+            shared.owned.lock().unwrap().retain(|id| {
+                deliveries.iter().any(|run| {
+                    &run.run_id == id
+                        && run.state == DeliveryState::Delivering
+                        && run.session_id.is_none()
+                })
+            });
             for run in deliveries
                 .iter()
                 .filter(|run| run.state == DeliveryState::Delivering)
             {
-                lookup_now(shared, &run.run_id).await;
+                if !shared.defer_launch(run) {
+                    lookup_now(shared, &run.run_id).await;
+                }
             }
         },
     )
@@ -844,7 +905,7 @@ enum LookupStep {
 async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), SchedulerError> {
     let found = run_id.to_owned();
     let clock = shared.clock.clone();
-    let step = runs::update(&shared.files, &CancellationToken::new(), move |history| {
+    let step = runs::update(&shared.store, &CancellationToken::new(), move |history| {
         let Some(run) = history.iter_mut().find(|run| run.run_id == found) else {
             return Ok((false, LookupStep::Settled));
         };
@@ -946,7 +1007,7 @@ async fn settle_delivered(
     let target = run_id.to_owned();
     let input_id = input_id.to_owned();
     let clock = shared.clock.clone();
-    let settled = runs::update(&shared.files, &CancellationToken::new(), move |history| {
+    let settled = runs::update(&shared.store, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == target)
@@ -955,7 +1016,7 @@ async fn settle_delivered(
             return Ok((false, None));
         }
         run.state = DeliveryState::Delivered;
-        run.input_event_id = Some(input_id);
+        run.input_event_id = Some(input_id.clone());
         run.ended_at = Some(stamp(clock.now()));
         run.validate().map_err(SchedulerError::invalid_data)?;
         Ok((true, Some(run.clone())))
@@ -976,7 +1037,7 @@ async fn settle_lost(
 ) -> Result<(), SchedulerError> {
     let target = run_id.to_owned();
     let clock = shared.clock.clone();
-    let settled = runs::update(&shared.files, &CancellationToken::new(), move |history| {
+    let settled = runs::update(&shared.store, &CancellationToken::new(), move |history| {
         let run = history
             .iter_mut()
             .find(|run| run.run_id == target)
@@ -986,7 +1047,7 @@ async fn settle_lost(
         }
         run.state = DeliveryState::Lost;
         run.ended_at = Some(stamp(clock.now()));
-        run.detail = answer;
+        run.detail = answer.clone();
         run.validate().map_err(SchedulerError::invalid_data)?;
         Ok((true, Some(run.clone())))
     })
@@ -1078,12 +1139,7 @@ async fn launch_target(
         .as_deref()
         .and_then(canonical_instant)
         .ok_or_else(|| SchedulerError::invalid_data("a launch delivery has no stop time"))?;
-    let owner = shared.clone();
-    let stopped = session_id.clone();
-    let run_id = run.run_id.clone();
-    shared.spawn(async move {
-        stop_at(owner, run_id, stopped, deadline).await;
-    });
+    arm_stop(shared, run.run_id.clone(), session_id.clone(), deadline);
     write_input(shared, job, run, &session_id).await
 }
 

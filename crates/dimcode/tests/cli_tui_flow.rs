@@ -8440,7 +8440,7 @@ fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() 
              DROP TABLE agent_sessions_v68;
              CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
-             DROP TABLE agent_store_format;
+             DROP TABLE plugin_records; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
              INSERT INTO agent_sessions(session_id, config, created_at_ms) VALUES ('s', '{}', 0);

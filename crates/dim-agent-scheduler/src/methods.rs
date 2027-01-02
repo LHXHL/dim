@@ -6,19 +6,14 @@ use crate::{
     loops::{Lookup, LoopView, Loops, wire_loop},
     runs::{self, Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
-use dim_agent_capabilities::{
-    LaunchModelRequest, ProcessActivity, ProcessActivityError, SessionRequest, Sessions,
-    SessionsErrorKind,
-    file_storage::plugin_files::PluginFiles,
-    methods::ManagementMethods,
-    settings::{Settings, SettingsChanged, settings_changes},
+use dim_agent_capabilities::methods::{
+    Caller as RpcCaller, Handler, Interruption, MethodCall, MethodDecl, NotifyError, RpcError,
+    params, reply,
 };
 use dim_agent_capabilities::{
-    methods::{
-        Caller as RpcCaller, Handler, Interruption, MethodCall, MethodDecl, NotifyError, RpcError,
-        params, reply,
-    },
-    settings::SettingsScope,
+    LaunchModelRequest, ProcessActivity, ProcessActivityError, SessionRequest, Sessions,
+    SessionsErrorKind, file_storage::plugin_records::PluginRecords, methods::ManagementMethods,
+    settings::Settings,
 };
 use dim_agent_runtime::{
     CancelledFn, Names, PartRegistry, PartScope, cancelled_on, read_until_cancelled,
@@ -314,6 +309,7 @@ impl DynPlugin for SchedulerDeliveryHost {
 pub struct SchedulerPlugin {
     activity: Key<ProcessActivity>,
     pub(crate) deliveries: DeliveryHolds,
+    records: Key<PluginRecords>,
     settings: Key<Settings>,
     files: Key<dim_agent_capabilities::file_storage::plugin_files::PluginFiles>,
     methods: Key<ManagementMethods>,
@@ -330,6 +326,7 @@ impl SchedulerPlugin {
         Ok(Self {
             activity: names.key()?,
             deliveries: Default::default(),
+            records: names.key()?,
             settings: names.key()?,
             files: names.key()?,
             methods: names.key()?,
@@ -363,6 +360,7 @@ impl DynPlugin for SchedulerPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.activity.erase(),
+            self.records.erase(),
             self.settings.erase(),
             self.files.erase(),
             self.methods.erase(),
@@ -373,6 +371,7 @@ impl DynPlugin for SchedulerPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let activity = ctx.require_at(&self.activity)?;
+            let records = ctx.require_at(&self.records)?;
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
@@ -392,18 +391,25 @@ impl DynPlugin for SchedulerPlugin {
                     crate::document::source_declaration(),
                     crate::document::check_document,
                 )?;
+                let store = crate::storage::Store::open(records, apply_ctx.cancellation_token())
+                    .await
+                    .map_err(|error| {
+                        rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                            format!("scheduler storage: {error}").into(),
+                        ))
+                    })?;
                 let shared = Arc::new(Shared {
                     ctx: apply_ctx.clone(),
                     activity: apply_activity.clone(),
                     clock,
                     deliveries,
                     sessions,
-                    settings,
-                    files,
+                    store,
+                    owned: Default::default(),
+                    armed: Default::default(),
                     pruning: tokio::sync::Mutex::new(()),
                     settling: tokio::sync::Mutex::new(()),
                     loops: tokio::sync::Mutex::new(()),
-                    live_loops: std::sync::atomic::AtomicBool::new(false),
                     loop_lookup: std::sync::atomic::AtomicBool::new(false),
                     stop: apply_ctx.cancellation_token(),
                     tasks: TaskTracker::new(),
@@ -458,49 +464,27 @@ impl DynPlugin for SchedulerPlugin {
                     vec![MethodDecl::new("loop.list", false, Interruption::Report)],
                     loop_handler(loops.clone()),
                 )?;
-                let jobs_notifier = shared.clone();
-                let settings_disposer = apply_ctx
-                    .listen::<SettingsChanged>()
-                    .name(settings_changes(crate::document::SCHEDULE_SOURCE))
-                    .on(move |_, _| {
-                        jobs_notifier.notify_jobs();
-                        async { Ok(None) }
-                    })?;
                 let reset_subscribers = shared.clone();
                 apply_ctx.effect(move || async move {
-                    if let Err(error) = settings_disposer.dispose().await {
-                        tracing::warn!(%error, "scheduler settings listener disposal failed");
-                    }
                     reset_subscribers.close_subscribers_with_reset();
                     Ok(())
                 })?;
-                let active = runs::read(&shared.files, &shared.stop)
+                shared
+                    .store
+                    .initialize(&settings, &files)
                     .await
                     .map_err(|error| {
                         rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                            format!("scheduler delivery history: {error}").into(),
+                            format!("scheduler import: {error}").into(),
                         ))
                     })?;
+                let initial = shared.store.state().await;
+                let active = &initial.runs;
                 shared
                     .deliveries
-                    .reconcile(&active, &apply_ctx, &apply_activity)
+                    .reconcile(active, &apply_ctx, &apply_activity)
                     .await;
-                let looped = crate::loops::read(&shared.files, &shared.stop)
-                    .await
-                    .map_err(|error| {
-                        rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                            format!("scheduler loops: {error}").into(),
-                        ))
-                    })?;
-                loops.note_live(&looped);
-                crate::engine::recover(
-                    &shared,
-                    active
-                        .iter()
-                        .filter(|run| run.has_stop_timer())
-                        .cloned()
-                        .collect(),
-                );
+                crate::engine::recover(&shared, active);
                 {
                     let startup = shared.clone();
                     let loops_startup = loops.clone();
@@ -551,13 +535,32 @@ impl DynPlugin for SchedulerPlugin {
                         if !timer.pause_until(until).await {
                             break;
                         }
+                        ticks += 1;
+                        if timer.store.shared
+                            && ticks.is_multiple_of(15)
+                            && let Err(error) = timer.store.refresh().await
+                        {
+                            tracing::warn!(%error, "scheduler refresh failed");
+                        }
+                        if timer
+                            .store
+                            .reloaded
+                            .swap(false, std::sync::atomic::Ordering::Acquire)
+                        {
+                            let current = timer.store.state().await;
+                            timer
+                                .deliveries
+                                .reconcile(&current.runs, &timer.ctx, &timer.activity)
+                                .await;
+                            crate::engine::recover(&timer, &current.runs);
+                            timer.notify_jobs();
+                        }
                         if let Err(error) = crate::engine::tick(&timer).await {
                             tracing::warn!(%error, "scheduler tick failed");
                         }
                         if let Err(error) = loops.evaluate().await {
                             tracing::warn!(%error, "scheduler loop pass failed");
                         }
-                        ticks += 1;
                         let minute = ticks.is_multiple_of(60);
                         if minute {
                             crate::engine::settle_delivering(&timer).await;
@@ -565,7 +568,7 @@ impl DynPlugin for SchedulerPlugin {
                         if minute || timer.loop_lookup_pending() {
                             note_loop_lookup(&timer, loops.settle_delivering().await);
                         }
-                        if minute && timer.retention_pending() {
+                        if minute && timer.retention_pending().await {
                             crate::engine::prune(timer.clone()).await;
                         }
                         #[cfg(feature = "testing")]
@@ -592,12 +595,12 @@ pub(crate) struct Shared {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) deliveries: DeliveryHolds,
     pub(crate) sessions: Arc<Sessions>,
-    pub(crate) settings: Arc<Settings>,
-    pub(crate) files: Arc<PluginFiles>,
+    pub(crate) store: crate::storage::Store,
+    pub(crate) owned: Mutex<HashSet<String>>,
+    pub(crate) armed: Mutex<HashSet<String>>,
     pub(crate) pruning: tokio::sync::Mutex<()>,
     pub(crate) settling: tokio::sync::Mutex<()>,
     pub(crate) loops: tokio::sync::Mutex<()>,
-    pub(crate) live_loops: std::sync::atomic::AtomicBool,
     pub(crate) loop_lookup: std::sync::atomic::AtomicBool,
     pub(crate) stop: CancellationToken,
     pub(crate) tasks: TaskTracker,
@@ -626,8 +629,9 @@ impl Shared {
         }
     }
 
-    pub(crate) fn retention_pending(&self) -> bool {
+    async fn retention_pending(&self) -> bool {
         self.retention.load(std::sync::atomic::Ordering::Relaxed)
+            || !self.store.state().await.pending_deletions.is_empty()
     }
 
     pub(crate) fn loop_lookup_pending(&self) -> bool {
@@ -932,84 +936,51 @@ impl From<SchedulerError> for RpcError {
     }
 }
 
-fn read_failure(error: dim_agent_capabilities::settings::SettingsFaceError) -> SchedulerError {
-    use dim_agent_capabilities::settings::SettingsFaceError;
-    match error {
-        SettingsFaceError::Invalid | SettingsFaceError::InvalidDocument { .. } => {
-            SchedulerError::invalid_data(error.to_string())
-        }
-        error => SchedulerError::service_unavailable(error.to_string()),
-    }
-}
-
-fn write_failure(error: dim_agent_capabilities::settings::SettingsFaceError) -> SchedulerError {
-    use dim_agent_capabilities::settings::SettingsFaceError;
-    match error {
-        SettingsFaceError::Conflict => SchedulerError::schedule_conflict(error.to_string()),
-        SettingsFaceError::Invalid | SettingsFaceError::InvalidDocument { .. } => {
-            SchedulerError::schedule_invalid(error.to_string())
-        }
-        error => SchedulerError::service_unavailable(error.to_string()),
-    }
-}
-
 pub(crate) async fn read_document(
     shared: &Shared,
     cancel: &CancellationToken,
-) -> Result<
-    dim_agent_capabilities::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
-    SchedulerError,
-> {
-    let snapshot = dim_agent_capabilities::settings::read_private(
-        &shared.settings,
-        crate::document::SCHEDULE_SOURCE,
-        SettingsScope::User,
-        cancel,
-    )
-    .await
-    .map_err(dim_agent_capabilities::settings::SettingsFaceError::from)
-    .map_err(read_failure)?;
-    let document: crate::document::ScheduleDocument = serde_json::from_value(snapshot.document)
-        .map_err(|error| SchedulerError::invalid_data(error.to_string()))?;
-    Ok(dim_agent_capabilities::settings::SettingsSnapshot {
-        revision: snapshot.revision,
-        document,
-    })
+) -> Result<Arc<crate::storage::State>, SchedulerError> {
+    if cancel.is_cancelled() {
+        return Err(SchedulerError::cancelled("scheduler read cancelled"));
+    }
+    tokio::select! { _=cancel.cancelled()=>Err(SchedulerError::cancelled("scheduler read cancelled")), value=shared.store.state()=>Ok(value)}
 }
 
 pub(crate) async fn replace_document(
     shared: &Shared,
-    expected_revision: &str,
+    expected: &crate::document::ScheduleDocument,
     document: crate::document::ScheduleDocument,
     cancel: &CancellationToken,
-) -> Result<
-    dim_agent_capabilities::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
-    dim_agent_capabilities::settings::SettingsFaceError,
-> {
-    let value = serde_json::to_value(&document).map_err(|error| {
-        dim_agent_capabilities::settings::SettingsFaceError::InvalidDocument {
-            message: error.to_string(),
-        }
-    })?;
-    let snapshot = dim_agent_capabilities::settings::replace_private(
-        &shared.settings,
-        crate::document::SCHEDULE_SOURCE,
-        SettingsScope::User,
-        expected_revision,
-        value,
-        cancel,
-    )
-    .await?;
-    let document: crate::document::ScheduleDocument = serde_json::from_value(snapshot.document)
-        .map_err(
-            |error| dim_agent_capabilities::settings::SettingsFaceError::InvalidDocument {
-                message: error.to_string(),
-            },
-        )?;
-    Ok(dim_agent_capabilities::settings::SettingsSnapshot {
-        revision: snapshot.revision,
-        document,
-    })
+) -> Result<(), SchedulerError> {
+    document
+        .validate()
+        .map_err(|error| SchedulerError::schedule_invalid(error.to_string()))?;
+    shared
+        .store
+        .update(cancel, |state| {
+            if !state.pending_deletions.is_empty()
+                && let Some(id) = document
+                    .referenced_sessions()
+                    .find(|id| state.pending_deletions.contains(id))
+            {
+                return Err(SchedulerError::schedule_conflict(format!(
+                    "Session {id} is being deleted by the scheduler"
+                )));
+            }
+            if state.document != *expected {
+                return Err(SchedulerError::schedule_conflict(
+                    "schedule changed during update",
+                ));
+            }
+            state.document.clone_from(&document);
+            state
+                .windows
+                .retain(|id, _| document.jobs.iter().any(|job| job.id == *id));
+            Ok((true, ()))
+        })
+        .await?;
+    shared.notify_jobs();
+    Ok(())
 }
 
 async fn dispatch(
@@ -1305,12 +1276,11 @@ fn not_found(job_id: &str) -> SchedulerError {
     SchedulerError::schedule_not_found(format!("no job {job_id}"))
 }
 
-pub(crate) fn window_after(shared: &Shared, job: &Job, runs: &[Delivery]) -> Timestamp {
-    let last = runs
-        .iter()
-        .filter(|run| run.job_id == job.id)
-        .filter_map(|run| canonical_instant(&run.window))
-        .max();
+pub(crate) fn window_after(shared: &Shared, job: &Job, state: &crate::storage::State) -> Timestamp {
+    let last = state
+        .windows
+        .get(&job.id)
+        .and_then(|instant| canonical_instant(instant));
     if last.is_none() && matches!(job.schedule, Schedule::At(_)) {
         return Timestamp::MIN;
     }
@@ -1324,8 +1294,9 @@ pub(crate) fn window_after(shared: &Shared, job: &Job, runs: &[Delivery]) -> Tim
 }
 
 async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<JobListReply, SchedulerError> {
-    let document = read_document(shared, cancel).await?.document;
-    let runs = runs::read(&shared.files, cancel).await?;
+    let state = read_document(shared, cancel).await?;
+    let document = &state.document;
+    let runs = &state.runs;
     let jobs = document
         .jobs
         .iter()
@@ -1337,7 +1308,7 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<JobListRepl
                     .then(b.run_id.cmp(&a.run_id))
             });
             let (next_window, schedule_error) =
-                match job.next_window(window_after(shared, job, &runs)) {
+                match job.next_window(window_after(shared, job, &state)) {
                     Ok(next) => (next.map(stamp), None),
                     Err(error) => (None, Some(error)),
                 };
@@ -1418,7 +1389,7 @@ async fn release_owned_runs(shared: &Shared, job: &Job) -> Result<(), SchedulerE
         return Err(SchedulerError::io("injected release failure"));
     }
     let job_id = job.id.clone();
-    runs::update(&shared.files, &CancellationToken::new(), move |history| {
+    runs::update(&shared.store, &CancellationToken::new(), move |history| {
         let retire: HashSet<String> = history
             .iter()
             .filter(|run| {
@@ -1444,7 +1415,7 @@ async fn save_job(
     make: impl FnOnce(Option<&Job>) -> Result<JobInput, SchedulerError>,
 ) -> Result<(Job, Option<Job>), SchedulerError> {
     let snapshot = read_document(shared, cancel).await?;
-    let mut document = snapshot.document;
+    let mut document = snapshot.document.clone();
     admit(&document.jobs)?;
     let position = id
         .map(|id| {
@@ -1501,9 +1472,7 @@ async fn save_job(
         None => document.jobs.push(job.clone()),
     }
     document.update_version();
-    replace_document(shared, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    replace_document(shared, &snapshot.document, document, cancel).await?;
     Ok((job, previous))
 }
 
@@ -1594,7 +1563,7 @@ async fn delete(
     cancel: &CancellationToken,
 ) -> Result<DeleteJobReply, SchedulerError> {
     let snapshot = read_document(shared, cancel).await?;
-    let mut document = snapshot.document;
+    let mut document = snapshot.document.clone();
     let index = document
         .jobs
         .iter()
@@ -1606,9 +1575,7 @@ async fn delete(
     }
     document.jobs.remove(index);
     document.update_version();
-    replace_document(shared, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    replace_document(shared, &snapshot.document, document, cancel).await?;
     shared.spawn(crate::engine::prune(shared.clone()));
     Ok(DeleteJobReply {
         job_id: input.job_id,
@@ -1621,7 +1588,7 @@ async fn set_enabled(
     cancel: &CancellationToken,
 ) -> Result<Job, SchedulerError> {
     let snapshot = read_document(shared, cancel).await?;
-    let mut document = snapshot.document;
+    let mut document = snapshot.document.clone();
     let index = document
         .jobs
         .iter()
@@ -1640,9 +1607,7 @@ async fn set_enabled(
     }
     job.revision += 1;
     let job = job.clone();
-    replace_document(shared, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    replace_document(shared, &snapshot.document, document, cancel).await?;
     Ok(job)
 }
 
@@ -1657,8 +1622,10 @@ async fn history(
             "limit must be between 1 and {MAX_HISTORY_LIMIT}"
         )));
     }
-    let mut own: Vec<Delivery> = runs::read(&shared.files, cancel)
+    let mut own: Vec<Delivery> = read_document(shared, cancel)
         .await?
+        .runs
+        .clone()
         .into_iter()
         .filter(|run| run.job_id == input.job_id)
         .collect();
@@ -1704,6 +1671,11 @@ pub struct JobHistoryReply {
 
 pub struct ScheduleJobs {
     shared: Arc<Shared>,
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn scheduler_for_test(jobs: &ScheduleJobs) -> &Shared {
+    &jobs.shared
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1788,7 +1760,7 @@ impl ScheduleJobs {
                 cancelled,
                 || SchedulerError::cancelled("scheduleJobs.get cancelled"),
                 |cancel| async move {
-                    let document = read_document(&self.shared, &cancel).await?.document;
+                    let document = read_document(&self.shared, &cancel).await?.document.clone();
                     let job = document
                         .jobs
                         .iter()

@@ -407,8 +407,7 @@ async fn archive_preserves_protocol_version_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_reports_unreadable_loop_records_in_both_versions() {
     let store = crate::deletion::Store::new();
-    let path = store.0.join(dim_agent_scheduler::LOOPS_FILE);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(store.0.join("scheduler")).unwrap();
     let server = launch_inner_with_model(
         Arc::new(MockTools),
         Some(Arc::new(defaults::adapters::EchoModel)),
@@ -435,11 +434,28 @@ async fn archive_reports_unreadable_loop_records_in_both_versions() {
         }
     })
     .await;
-    std::fs::write(
-        &path,
-        json!({"version":1,"text":"private-invalid-record"}).to_string(),
-    )
-    .unwrap();
+    let write = |body: Option<&str>| {
+        let mut db = store.connection();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            r#"INSERT OR IGNORE INTO plugin_records VALUES
+                ('scheduler','',1,''),
+                ('scheduler','config',1,'{"max_concurrent_runs":4,"order":[]}');
+               UPDATE plugin_records SET revision=revision+1 WHERE store='scheduler' AND key='';
+               DELETE FROM plugin_records WHERE store='scheduler' AND key='loop/broken';"#,
+        )
+        .unwrap();
+        if let Some(body) = body {
+            tx.execute(
+                "INSERT INTO plugin_records SELECT store,'loop/broken',revision,?1
+                 FROM plugin_records WHERE store='scheduler' AND key=''",
+                [body],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    write(Some("private-invalid-record"));
     let read = native.rpc("loop.list", json!({})).await;
     assert_eq!(read["error"]["data"]["appError"], "invalid_data", "{read}");
     drop(native);
@@ -461,23 +477,15 @@ async fn archive_reports_unreadable_loop_records_in_both_versions() {
         assert_eq!(list["sessions"][0]["archived"], false);
         peer.finish().await;
     }
-    let bad = json!({"version":1,"loops":"private-invalid-record"});
-    let good = json!({"version":1,"loops":[]});
-    let write = |records: &Value| {
-        std::fs::write(
-            &path,
-            json!({"version":1,"text":records.to_string()}).to_string(),
-        )
-        .unwrap()
-    };
+    let bad = r#"{"record":"private-invalid-record","claim":null}"#;
     for v2 in [false, true] {
-        write(&good);
+        write(None);
         let mut peer = connect(&server, v2).await;
         let opened = peer
             .ok("session/new", json!({"cwd":store.0,"mcpServers":[]}))
             .await;
         let target = json!({"sessionId":opened["sessionId"]});
-        write(&bad);
+        write(Some(bad));
         let request = peer.send("session/archive", target.clone()).await;
         let frame = peer.reply(request).await;
         let error = &frame["error"];
@@ -497,7 +505,7 @@ async fn archive_reports_unreadable_loop_records_in_both_versions() {
                 .iter()
                 .any(|s| s["sessionId"] == opened["sessionId"] && s["archived"] == false)
         );
-        write(&good);
+        write(None);
         assert_eq!(peer.ok("session/archive", target).await, json!({}));
         peer.finish().await;
     }

@@ -28,7 +28,15 @@ pub(crate) use timeline::{
     append_batch, fork_branch_timeline, fork_timeline, insert_root, save_snapshot,
 };
 
-pub const FORMAT: i32 = 15;
+pub const FORMAT: i32 = 16;
+
+const ADD_PLUGIN_RECORDS: &str = r#"CREATE TABLE plugin_records (
+    store TEXT COLLATE "C" NOT NULL,
+    key TEXT COLLATE "C" NOT NULL,
+    revision BIGINT NOT NULL CHECK (revision > 0),
+    body TEXT NOT NULL,
+    PRIMARY KEY (store, key)
+)"#;
 
 const ADD_SESSION_ARCHIVE: &str = "ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS archived_at_ms BIGINT CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0);";
 
@@ -297,6 +305,9 @@ impl PostgresStorage {
             tx.batch_execute(include_str!("postgres/import.sql"))
                 .await
                 .map_err(db_error)?;
+            tx.batch_execute(ADD_PLUGIN_RECORDS)
+                .await
+                .map_err(db_error)?;
             tx.execute(
                 "INSERT INTO dim_store_format VALUES (true,$1,$2)",
                 &[&FORMAT, &self.store_id],
@@ -318,6 +329,11 @@ impl PostgresStorage {
             }
             if matches!(version, Some(1..=8)) {
                 tx.batch_execute(ADD_SESSION_ARCHIVE)
+                    .await
+                    .map_err(db_error)?;
+            }
+            if matches!(version, Some(1..=15)) {
+                tx.batch_execute(ADD_PLUGIN_RECORDS)
                     .await
                     .map_err(db_error)?;
             }

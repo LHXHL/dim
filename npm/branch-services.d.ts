@@ -439,6 +439,58 @@ export interface PluginFiles {
   remove(request: NameRequest): Promise<void>
 }
 
+export type ReadRecords = {
+  store: string
+  after?: string | null
+  at?: string | null
+  limit: number
+}
+
+export type PluginRecord = {
+  key: string
+  revision: string
+  body: string
+}
+
+export type RecordPage = {
+  revision: string
+  records: PluginRecord[]
+  next?: string | null
+  shared: boolean
+}
+
+export type RecordError =
+  | { code: "invalid" }
+  | { code: "conflict" }
+  | { code: "corrupt" }
+  | { code: "closed" }
+  | { code: "busy" }
+  | { code: "cancelled" }
+  | { code: "storage"; message: string }
+  | { code: "commit_unknown"; message: string }
+
+export type RecordChange =
+  | { op: "insert"; key: string; body: string }
+  | { op: "replace"; key: string; body: string }
+  | { op: "delete"; key: string }
+
+export type CommitRecords = {
+  store: string
+  base: string
+  changes: RecordChange[]
+}
+
+export type RecordsCommitted = {
+  revision: string
+}
+
+export interface PluginRecords {
+  /** @throws {RecordErrorThrown} */
+  read(request: ReadRecords): Promise<RecordPage>
+  /** @throws {RecordErrorThrown} */
+  commit(request: CommitRecords): Promise<RecordsCommitted>
+}
+
 export type ReadRequest = {
   path: string
   offset?: number | bigint | null
@@ -4871,6 +4923,9 @@ export type PromptSettingsErrorThrown = RustError<"PromptSettingsError", "failed
 /** What a method returning `Err(PromptSuggestionSettingsError)` throws. */
 export type PromptSuggestionSettingsErrorThrown = RustError<"PromptSuggestionSettingsError", "failed" | "cancelled", PromptSuggestionSettingsError>
 
+/** What a method returning `Err(RecordError)` throws. */
+export type RecordErrorThrown = RustError<"RecordError", "invalid" | "conflict" | "corrupt" | "closed" | "busy" | "cancelled" | "storage" | "commit_unknown", RecordError>
+
 /** What a method returning `Err(ReservedMethodsError)` throws. */
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
 
@@ -4968,6 +5023,7 @@ export interface Services {
   sessionEnvironments: SessionEnvironments
   sessionFiles: SessionFiles
   pluginFiles: PluginFiles
+  pluginRecords: PluginRecords
   fileStorage: FileStorage
   hookSources: HookSources
   credentialVariables: CredentialVariables
@@ -5064,6 +5120,7 @@ export type ProcessServices = {
   modalityTasks: ModalityTasks
   partRegistry: PartRegistry
   pluginFiles: PluginFiles
+  pluginRecords: PluginRecords
   processActivity: ProcessActivity
   promptSettings: PromptSettings
   promptSuggestionSettings: PromptSuggestionSettings

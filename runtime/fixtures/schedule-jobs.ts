@@ -71,15 +71,17 @@ export default definePlugin({
       expectError(error, 'schedule_not_found')
     }
 
-    await files.withLock({ name: 'scheduler/runs.json' }, async () => {
-      try {
-        await jobs.list({}, () => Promise.resolve())
-        throw new Error('expected cancelled')
-      } catch (error) {
-        expectError(error, 'cancelled')
-      }
-      return { value: null }
-    })
+    await files.replaceBytes({ name: 'ready', bytes: '' })
+    while (await files.readBytes({ name: 'locked' }) === null) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    try {
+      await jobs.list({}, () => Promise.resolve())
+      throw new Error('expected cancelled')
+    } catch (error) {
+      expectError(error, 'cancelled')
+    }
+    await files.replaceBytes({ name: 'cancelled', bytes: '' })
 
     const removed = await jobs.delete({ jobId })
     if (removed.job_id !== jobId) {

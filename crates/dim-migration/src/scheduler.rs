@@ -4,6 +4,7 @@ use crate::{
     source::{ScheduledJob, Source, fingerprint},
 };
 use jiff::{Timestamp, Zoned, tz::TimeZone};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -75,8 +76,16 @@ pub(crate) async fn import(
             let result=async {
                 let job=source.job(terminal,&id)?;let digest=fingerprint(&job)?;
                 let key=format!("migration/schedule/{}",fingerprint(&source_id)?);
+                let record_key = dim_agent_capabilities::file_storage::plugin_records::record_key("job", &source_id);
+                let current = target.db.lock().unwrap().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM plugin_records WHERE store='scheduler' AND key=?1)
+                     FROM plugin_records WHERE store='scheduler' AND key=''",
+                    [&record_key], |row| row.get::<_, bool>(0)).optional().map_err(failure)?;
                 if let Some(previous)=target.document(&key)? {
                     if previous["digest"]!=digest {return Ok(Outcome::Conflict);}
+                    if let Some(exists) = current {
+                        return Ok(if exists {Outcome::AlreadyImported} else {Outcome::Deleted});
+                    }
                     let document=target.settings("schedule",&owner.stopping).await?;
                     let empty = document.as_object().is_some_and(|document| document.is_empty());
                     if empty {
@@ -93,13 +102,28 @@ pub(crate) async fn import(
                     let imported=sessions.get(&bound).filter(|s|matches!(s.outcome,Outcome::Imported|Outcome::AlreadyImported)).and_then(|s|s.target_id.as_ref()).ok_or_else(||Error::Deferred("Bound Session is unavailable; job retained in source".into()))?;
                     native["session_id"]=json!(imported);
                 }
-                let mut document=target.settings("schedule",&owner.stopping).await?;
-                if document.as_object().is_some_and(|d|d.is_empty()) {document=json!({"jobs":[],"max_concurrent_runs":4});}
-                let jobs=document["jobs"].as_array_mut().ok_or_else(||Error::Object("Invalid native schedule document is preserved".into()))?;
-                if jobs.iter().any(|job|job["id"]==source_id){return Ok(Outcome::Conflict);}
-                jobs.push(native);
+                let legacy = match current {
+                    Some(true) => return Ok(Outcome::Conflict),
+                    Some(false) => None,
+                    None => {
+                        let mut document=target.settings("schedule",&owner.stopping).await?;
+                        if document.as_object().is_some_and(|d|d.is_empty()) {document=json!({"jobs":[],"max_concurrent_runs":4});}
+                        let jobs=document["jobs"].as_array_mut().ok_or_else(||Error::Object("Invalid native schedule document is preserved".into()))?;
+                        if jobs.iter().any(|job|job["id"]==source_id){return Ok(Outcome::Conflict);}
+                        jobs.push(native.clone());
+                        Some(document)
+                    }
+                };
                 let mut db=target.db.lock().unwrap();let tx=db.transaction().map_err(failure)?;
-                Native::save_document(&tx,"user/schedule",&document)?;
+                if let Some(document) = legacy {
+                    Native::save_document(&tx,"user/schedule",&document)?;
+                } else {
+                    let revision: i64 = tx.query_row("UPDATE plugin_records SET revision=revision+1
+                        WHERE store='scheduler' AND key='' RETURNING revision",[],|row|row.get(0)).map_err(failure)?;
+                    tx.execute("INSERT INTO plugin_records(store,key,revision,body) VALUES ('scheduler',?1,?2,?3)",
+                        rusqlite::params![record_key, revision, native.to_string()])
+                        .map_err(failure)?;
+                }
                 Native::save_document(&tx,&key,&json!({"digest":digest}))?;
                 tx.commit().map_err(failure)?;
                 Ok(Outcome::Imported)

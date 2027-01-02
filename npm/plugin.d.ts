@@ -229,6 +229,7 @@ export type {
   ToolRegistry, ToolRegistrationOptions, Declarations, Adoption, Released, Claimed, RunCall, ResolveWrite, ClaimCalls, ReleaseClaims,
   ToolConcurrency, ToolMode, ToolError, ToolErrorThrown,
   PluginFiles, PluginFileError, PluginFileErrorThrown,
+  PluginRecords, RecordError, RecordErrorThrown,
   SessionFiles, StoredSessionFile, SessionFileFailure, SessionFileFailureThrown,
   StoreService, StoreError, StoreErrorThrown,
   ManagedWorktreesService, WorktreeServiceError, WorktreeServiceErrorThrown,

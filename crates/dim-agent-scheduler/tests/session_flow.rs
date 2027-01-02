@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use support::*;
 
+mod storage;
+
 async fn branch_events(client: &mut dim_client::Client, session_id: &str) -> Vec<Value> {
     branch_events_on(client, session_id, "main").await
 }
@@ -1276,13 +1278,7 @@ async fn legacy_jobs_map_to_their_targets_and_keep_their_bytes() {
         job("user-reuse", json!("user"), "reuse", Some(&second)),
         job("user-reuse-none", json!("user"), "reuse", None),
     ]});
-    rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
-        .unwrap()
-        .execute(
-            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [legacy.to_string()],
-        )
-        .unwrap();
+    crate::support::legacy_jobs(home.path(), legacy);
 
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = support::connect(&server).await;
@@ -1378,11 +1374,7 @@ async fn legacy_jobs_map_to_their_targets_and_keep_their_bytes() {
         .unwrap();
     let document: String = rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
         .unwrap()
-        .query_row(
-            "SELECT document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(crate::support::STORED_JOBS, [], |row| row.get(1))
         .unwrap();
     let document: Value = serde_json::from_str(&document).unwrap();
     let stored = document["jobs"]
@@ -1503,10 +1495,14 @@ const LEGACY_STATES: [&str; 8] = [
     "launching",
 ];
 
-fn runs_text(home: &std::path::Path) -> String {
-    let envelope: Value =
-        serde_json::from_slice(&std::fs::read(home.join("scheduler/runs.json")).unwrap()).unwrap();
-    envelope["text"].as_str().unwrap().to_owned()
+fn runs_text(home: &std::path::Path) -> Vec<(String, i64, String)> {
+    let db = rusqlite::Connection::open(home.join("dimcode.sqlite")).unwrap();
+    db.prepare("SELECT key,revision,body FROM plugin_records WHERE store='scheduler' AND key GLOB 'run[/#]*' ORDER BY key")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_,_>>()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1532,6 +1528,7 @@ async fn legacy_deliveries_load_show_in_history_and_keep_their_bytes() {
             ));
         }
     });
+    crate::support::refresh(&server).await;
     let seeded = runs_text(home.path());
 
     let history: Value = client
@@ -1605,6 +1602,7 @@ async fn legacy_non_terminal_deliveries_survive_retention_as_written() {
             }));
         }
     });
+    crate::support::refresh(&server).await;
 
     client
         .typed::<Value>("schedule.delete", json!({"job_id": dummy}))
@@ -1705,13 +1703,7 @@ async fn an_explicit_target_ignores_the_legacy_top_level_fields() {
         job("policy-job", None),
         job("agent-job", Some("00000000-0000-7000-8000-0000000000ff")),
     ]});
-    rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
-        .unwrap()
-        .execute(
-            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [legacy.to_string()],
-        )
-        .unwrap();
+    crate::support::legacy_jobs(home.path(), legacy);
 
     let server = start_with(
         home.path(),
@@ -1767,13 +1759,7 @@ fn seed_legacy_reuse_job(home: &std::path::Path, launched: &str) {
         "created_by": "user",
         "policy_cap": policy.clone(),
     }]});
-    rusqlite::Connection::open(home.join("dimcode.sqlite"))
-        .unwrap()
-        .execute(
-            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [legacy.to_string()],
-        )
-        .unwrap();
+    crate::support::legacy_jobs(home, legacy);
     edit_runs(home, |runs| {
         runs.push(json!({
             "run_id": "run-1",
@@ -1885,11 +1871,7 @@ async fn a_save_that_replaces_a_legacy_reuse_target_releases_its_session() {
     );
     let document: String = rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
         .unwrap()
-        .query_row(
-            "SELECT document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(crate::support::STORED_JOBS, [], |row| row.get(1))
         .unwrap();
     let document: Value = serde_json::from_str(&document).unwrap();
     let stored = &document["jobs"][0];
@@ -1944,12 +1926,8 @@ async fn a_failed_release_heals_at_the_next_retention_pass() {
     )
     .await;
     retention(home.path(), startup_retention).await;
-    let valid = std::fs::read(home.path().join("scheduler/runs.json")).unwrap();
-    std::fs::write(
-        home.path().join("scheduler/runs.json"),
-        br#"{"version":1,"text":"not json"}"#,
-    )
-    .unwrap();
+    let failure = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
+    failure.execute_batch("CREATE TRIGGER fail_release BEFORE UPDATE ON plugin_records WHEN OLD.key LIKE 'run/%' BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
     let failed_save_retention = signals(home.path()).retention();
     client
         .typed::<Value>(
@@ -1960,7 +1938,7 @@ async fn a_failed_release_heals_at_the_next_retention_pass() {
         .await
         .unwrap();
     retention(home.path(), failed_save_retention).await;
-    std::fs::write(home.path().join("scheduler/runs.json"), &valid).unwrap();
+    failure.execute_batch("DROP TRIGGER fail_release").unwrap();
     let runs = stored_runs(home.path());
     let still_owned = runs.iter().find(|run| run["run_id"] == "run-1").unwrap();
     assert_eq!(still_owned["session_origin"], "launch", "{still_owned}");
@@ -2091,11 +2069,8 @@ async fn a_failed_target_gone_disable_is_retried() {
         .to_owned();
 
     let lock = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
-    lock.busy_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     lock.execute(
-        "UPDATE settings_documents SET version = version + 1 WHERE source = 'user/schedule'",
+        "UPDATE plugin_records SET revision=revision+1 WHERE store='scheduler' AND key=''",
         [],
     )
     .unwrap();
@@ -2103,8 +2078,6 @@ async fn a_failed_target_gone_disable_is_retried() {
         .typed("schedule.run_now", json!({"job_id": first}))
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    lock.execute_batch("COMMIT").unwrap();
     drop(lock);
     let run = settled(&mut client, &first, accepted["run_id"].as_str().unwrap()).await;
     assert_eq!(run["state"], "failed", "{run}");
@@ -2118,8 +2091,8 @@ async fn a_failed_target_gone_disable_is_retried() {
     let trigger = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
     trigger
         .execute_batch(
-            "CREATE TRIGGER \"fail-disable\" BEFORE UPDATE ON settings_documents \
-             WHEN OLD.source = 'user/schedule' BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            "CREATE TRIGGER \"fail-disable\" BEFORE UPDATE ON plugin_records \
+             WHEN OLD.store='scheduler' AND OLD.key LIKE 'job/%' BEGIN SELECT RAISE(ABORT, 'injected'); END",
         )
         .unwrap();
     let accepted: Value = client
@@ -2422,11 +2395,7 @@ fn listed_job_value(listed: &Value, job_id: &str) -> Value {
 fn stored_document(home: &std::path::Path) -> Value {
     let document: String = rusqlite::Connection::open(home.join("dimcode.sqlite"))
         .unwrap()
-        .query_row(
-            "SELECT document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(crate::support::STORED_JOBS, [], |row| row.get(1))
         .unwrap();
     serde_json::from_str(&document).unwrap()
 }
@@ -2684,8 +2653,7 @@ async fn a_later_save_of_a_retargeted_job_releases_nothing_again() {
         )
         .await
         .unwrap();
-    let path = home.path().join("scheduler/runs.json");
-    let before = std::fs::read(&path).unwrap();
+    let before = runs_text(home.path());
     let holds = support::holds(home.path());
     holds.fail_next_release();
     client
@@ -2695,7 +2663,7 @@ async fn a_later_save_of_a_retargeted_job_releases_nothing_again() {
         )
         .await
         .unwrap();
-    let after = std::fs::read(&path).unwrap();
+    let after = runs_text(home.path());
     assert_eq!(before, after, "the ownership records are not rewritten");
     assert!(
         holds.release_failure_armed(),
@@ -2785,11 +2753,7 @@ async fn a_new_scheduled_job_records_the_default_branch_and_keeps_it_after_a_mov
     let database = home.path().join("dimcode.sqlite");
     let document: String = rusqlite::Connection::open(&database)
         .unwrap()
-        .query_row(
-            "SELECT document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(crate::support::STORED_JOBS, [], |row| row.get(1))
         .unwrap();
     let mut document: Value = serde_json::from_str(&document).unwrap();
     document["jobs"].as_array_mut().unwrap().push(json!({
@@ -2803,13 +2767,7 @@ async fn a_new_scheduled_job_records_the_default_branch_and_keeps_it_after_a_mov
         "revision": 1,
         "created_by": "user",
     }));
-    rusqlite::Connection::open(&database)
-        .unwrap()
-        .execute(
-            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [document.to_string()],
-        )
-        .unwrap();
+    crate::support::legacy_jobs(home.path(), document);
 
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = support::connect(&server).await;
@@ -3224,7 +3182,7 @@ async fn scheduled_prompt(change: QueueChange) {
             }),
         );
     let home = home();
-    let server = serve_scheduler(home.path(), builder, Default::default(), None).await;
+    let server = serve_scheduler(home.path(), builder, Default::default()).await;
     let mut client = connect(&server).await;
     let sid = create_session(&mut client, home.path(), true).await;
     let live = server.agent().unwrap().get_session(&sid).unwrap();

@@ -36,6 +36,22 @@ impl Default for ScheduleDocument {
 }
 
 impl ScheduleDocument {
+    pub(crate) fn referenced_sessions(&self) -> impl Iterator<Item = String> + '_ {
+        let bindings = self
+            .jobs
+            .iter()
+            .filter(|job| job.target.is_none() && job.mode == Some(Mode::Reuse))
+            .filter_map(|job| job.session_id.clone());
+        bindings.chain(
+            self.jobs
+                .iter()
+                .filter_map(|job| match job.effective_target()? {
+                    Target::Session { session_id, .. } => Some(session_id),
+                    Target::Launch { .. } => None,
+                }),
+        )
+    }
+
     fn required_version(&self) -> Option<u32> {
         self.jobs
             .iter()
@@ -511,6 +527,9 @@ impl Schedule {
             Self::Every(_) => Err(SettingsError::Invalid(
                 "every_minutes must be a positive integer, e.g. {\"every_minutes\":30}",
             )),
+            Self::At(at) if at.at.to_zoned(TimeZone::UTC).year() < 0 => Err(
+                SettingsError::Invalid("a one-time schedule needs a non-negative UTC year"),
+            ),
             Self::At(_) => Ok(()),
         }
     }

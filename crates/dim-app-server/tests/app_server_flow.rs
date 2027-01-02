@@ -28,6 +28,7 @@ mod model_catalog_flow;
 mod named_pipe_flow;
 #[cfg(any(unix, windows))]
 mod plugin_files_flow;
+mod plugin_records_flow;
 mod portable_session_flow;
 mod postgres_timeline_flow;
 mod prompt_settings_flow;
