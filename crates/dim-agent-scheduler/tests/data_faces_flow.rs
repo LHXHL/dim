@@ -772,9 +772,8 @@ async fn node_a_typescript_row_manages_schedule_jobs_through_the_face() {
                 rows: vec![json!({
                     "id": "schedule-jobs-fixture",
                     "name": root.join("runtime/fixtures/schedule-jobs.ts"),
-                    "inject": ["scheduleJobs"],
+                    "inject": ["scheduleJobs", "pluginFiles"],
                     "provides": {},
-                    "config": {"directory":home.path()},
                 })],
             }),
             ..Default::default()
