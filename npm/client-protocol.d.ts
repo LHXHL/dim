@@ -238,6 +238,8 @@ export type BranchReplaceParams = {
 
 /** Params for `session.fork`. */
 export type ForkParams = {
+  cwd?: string
+  additionalDirectories?: string[]
   sessionId: string
   branchId?: string
   at: number

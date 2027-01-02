@@ -1125,6 +1125,8 @@ pub struct SessionUnarchive {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fork {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cwd: Option<String>,
     #[serde(default)]
     pub additional_directories: Vec<std::path::PathBuf>,
     pub session_id: String,

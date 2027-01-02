@@ -376,6 +376,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         "session.stop",
         "session.create.worktree",
         "session.fork",
+        "session.fork.cwd",
         "provider.refresh",
     ] {
         assert!(
@@ -383,6 +384,14 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
             "{blocked}"
         );
     }
+    let denied = mobile
+        .rpc(
+            "session.fork",
+            json!({"sessionId":id,"at":0,"cwd":home.join("other")}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&denied), Some("unknown_method"));
     let inventory = mobile
         .rpc("session.methods", json!({"sessionId":id}))
         .await

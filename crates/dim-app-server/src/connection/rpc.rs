@@ -1204,14 +1204,9 @@ impl RpcService {
             Call::Fork(params) => match self
                 .index
                 .fork(
-                    &params.session_id,
-                    params.branch_id.as_deref(),
-                    params.at,
-                    (
-                        params.append_system_prompt,
-                        (params.additional_directories, connection.closed.clone()),
-                    ),
-                    params.expected_config.as_ref(),
+                    params,
+                    &self.config,
+                    connection.closed.clone(),
                     self.ctx
                         .get::<crate::provider::ProviderService>()
                         .as_deref()

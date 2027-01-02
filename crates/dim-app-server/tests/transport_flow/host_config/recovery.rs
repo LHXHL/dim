@@ -1028,7 +1028,7 @@ async fn failed_fork_instructions(postgres: Option<PathBuf>) {
                 .rpc(
                     "session.fork",
                     json!({
-                        "sessionId":id,"at":0,"appendSystemPrompt":text
+                        "sessionId":id,"at":0,"appendSystemPrompt":text,"cwd":home.join("user")
                     }),
                 )
                 .await;

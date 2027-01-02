@@ -3410,3 +3410,168 @@ async fn clear_during_command(another_client: bool) {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_destinations_obey_creation_boundaries_and_replace_the_writable_roots() {
+    use dim_agent_capabilities::{
+        host_platform::FileToolBoundary,
+        permission::{Decision, DecisionRequest, Permission, session_grants::SessionGrants},
+    };
+    let temp = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    let target = root.join("target");
+    let extra = root.join("extra");
+    let old = root.join("old");
+    let outside = root.join("outside");
+    for dir in [&source, &target, &old, &extra, &outside] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let file = source.join("file");
+    std::fs::write(&file, "unchanged").unwrap();
+    let alias = source.join("escape");
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+    let boundary = FileToolBoundary {
+        workspace: source.clone(),
+        home: source.clone(),
+        write_roots: vec![target.clone(), extra.clone(), old.clone()],
+        read_only_roots: vec![],
+    };
+    let (server, mut client) = directory_server_with(&root, Some(boundary), None).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":source,"additionalDirectories":[old],
+                "permissionPolicy":{"preset":"workspace-write","allowedTools":["exec"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = &created["result"]["sessionId"];
+    assert_ok(
+        &client
+            .rpc(
+                "session.grants.add",
+                json!({
+                    "sessionId":id,"path":extra.join("granted"),"kind":"file","mode":"write"
+                }),
+            )
+            .await,
+    );
+    for cwd in [
+        json!(outside),
+        json!(alias),
+        json!(file),
+        json!(target.join("missing")),
+        json!("relative"),
+        Value::Null,
+    ] {
+        let new = client.rpc("session.create", json!({"cwd":cwd})).await;
+        let copy = client
+            .rpc("session.fork", json!({"sessionId":id,"at":0,"cwd":cwd}))
+            .await;
+        assert_eq!(new["error"]["code"], -32602, "{new}");
+        assert_eq!(copy["error"]["code"], -32602, "{copy}");
+    }
+    let invalid = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId":id,"at":0,"cwd":target,"additionalDirectories":[extra,outside]
+            }),
+        )
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let listed = client
+        .rpc("session.summaries", json!({"includeClosed":true}))
+        .await;
+    assert_eq!(listed["result"].as_array().unwrap().len(), 1);
+    let copy = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId":id,"at":0,"cwd":target,"additionalDirectories":[extra,target]
+            }),
+        )
+        .await;
+    assert_ok(&copy);
+    let fid = copy["result"]["sessionId"].as_str().unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
+    let fork = server.agent().unwrap().get_session(fid).unwrap();
+    let grants = fork.session_service::<SessionGrants>().unwrap();
+    assert_eq!(grants.additional_directories().await, vec![extra]);
+    let permission = fork.line("main").unwrap().service::<Permission>().unwrap();
+    let decide = async |path: &std::path::Path| {
+        permission
+            .decide(
+                DecisionRequest {
+                    call: dim_agent_types::ApprovalCallData {
+                        name: "write".into(),
+                        input: json!({"path":path,"content":"data"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    },
+                    risk: Some("write_filesystem".into()),
+                },
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await
+            .unwrap()
+    };
+    assert!(matches!(
+        decide(&source.join("probe")).await,
+        Decision::Ask { .. }
+    ));
+    assert!(matches!(
+        decide(&old.join("probe")).await,
+        Decision::Ask { .. }
+    ));
+    for (session, expected) in [(id.as_str().unwrap(), 1), (fid, 0)] {
+        let grants = server
+            .agent()
+            .unwrap()
+            .get_session(session)
+            .unwrap()
+            .session_service::<SessionGrants>()
+            .unwrap();
+        let snapshot = grants
+            .read(
+                Default::default(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.grants.len(), expected);
+    }
+    deletion::turn(
+        &mut client,
+        fid,
+        r#"tool:write {"path":"local","content":"here"}"#,
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(target.join("local")).unwrap(),
+        "here"
+    );
+    assert!(!source.join("local").exists());
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_ok(&backend);
+    if backend["result"]["available"] == true {
+        deletion::turn(
+            &mut client,
+            fid,
+            r#"tool:exec {"command":"pwd > location","title":"Check working directory"}"#,
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(target.join("location"))
+                .unwrap()
+                .trim(),
+            target.to_str().unwrap()
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}

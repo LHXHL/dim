@@ -5355,6 +5355,21 @@ async fn on_demand_mark_survives_restart_and_fork() {
         .expect("turn end")["sequence"]
         .as_u64()
         .expect("sequence is a number");
+    let rejected = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId":session_id,"at":cut_at,"cwd":home.local_dir()
+            }),
+        )
+        .await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("local-only")
+    );
     let forked = client
         .rpc(
             "session.fork",
