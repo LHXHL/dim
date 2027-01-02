@@ -353,6 +353,31 @@ fn app_error(reply: &Value) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_follows_the_contributed_method_declaration() {
+    let store = super::deletion::Store::new();
+    let (id, _) = super::first_use::create_stored(&store).await;
+    super::first_use::seed(store.database(), &id, 2, vec![]).await;
+    let notes = Notes::default();
+    let (server, agent) = launch_with(Arc::new(MockTools), store.config(), |builder| {
+        notes.install(builder)
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = agent.get_session(&id).unwrap();
+    let target = json!({"sessionId":id, "branchId":"idle-1"});
+    assert_ok(&client.rpc("notes.echo", target.clone()).await);
+    super::first_use::sleeping(&session, 2);
+    client.send("notes.wait", target).await;
+    settled("contributed write entered", notes.0.entered.notified()).await;
+    assert!(session.line("idle-1").is_ok());
+    super::first_use::sleeping(&session, 1);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contributed_session_methods_dispatch_through_the_session_they_name() {
     let notes = Notes::default();
     let (server, _) = launch_with(Arc::new(MockTools), ServerConfig::default(), |builder| {

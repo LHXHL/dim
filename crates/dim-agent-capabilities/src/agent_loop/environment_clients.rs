@@ -2,9 +2,10 @@ use crate::{
     agent_loop::branch_input::{append_own, append_own_dispatched},
     context::block as context_block,
 };
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, Dispatcher, Names, OpeningKind,
-    PartRegistry, PartScope, SessionScope, Timeline,
+    PartRegistry, SessionScope, Timeline,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -117,7 +118,7 @@ impl Connection {
 }
 
 pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error> {
-    parts.register(ctx, PartScope::Branch, BRANCH_PART, |mount| {
+    parts.register(ctx, TimelineRecoverableBranch, BRANCH_PART, |mount| {
         Ok(Some(Box::new(ClientsBranchPlugin::new(mount.names)?)))
     })
 }

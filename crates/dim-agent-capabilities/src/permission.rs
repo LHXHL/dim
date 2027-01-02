@@ -1855,42 +1855,74 @@ impl PermissionState {
         timeline: &Timeline,
         through: u64,
         include_publishing: bool,
-        mut state: Self,
+        state: Self,
     ) -> dim_agent_runtime::Result<Self> {
         let reply = timeline
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Chain,
-                from: None,
-                through: Some(through),
-                include_publishing,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::Compare {
-                        left: QueryOperand::Field {
-                            path: "kind".into(),
-                        },
-                        comparison: QueryComparison::Eq,
-                        right: QueryOperand::Value {
-                            value: "permission/changed".into(),
-                        },
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec![
-                            "data.policy".into(),
-                            "position.branch_id".into(),
-                            "position.sequence".into(),
-                        ],
-                    },
-                    group_by: Vec::new(),
-                    pick: Some(QueryPick::Last),
-                    order_by: Vec::new(),
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::MIN,
-                    after: None,
-                }),
-            })
+            .query(Self::policy_query(through, include_publishing))
             .await?;
-        let QueryOutput::Rows { rows } = reply.result else {
+        state.at(&timeline.branch_id(), reply.result)
+    }
+
+    pub async fn read(
+        session: &dim_agent_runtime::Session,
+        branch: &str,
+    ) -> dim_agent_runtime::Result<Self> {
+        match session.line(branch) {
+            Ok(line) => line
+                .get::<Self>()
+                .ok_or_else(|| AgentError::Reloading("Permission".into())),
+            Err(AgentError::Reloading(_)) => {
+                let tree = session.session_service::<crate::timeline_tree::TimelineTree>()?;
+                let head = tree.line(branch.into())?.head;
+                let reply = tree
+                    .read(branch.into(), Self::policy_query(head, false))
+                    .await?;
+                Self {
+                    version: 0,
+                    policy: session.config().permission_policy.clone(),
+                }
+                .at(branch, reply.result)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn policy_query(through: u64, include_publishing: bool) -> TimelineQuery {
+        TimelineQuery {
+            scope: TimelineQueryScope::Chain,
+            from: None,
+            through: Some(through),
+            include_publishing,
+            query: QuerySpec {
+                filter: Some(QueryFilter::Compare {
+                    left: QueryOperand::Field {
+                        path: "kind".into(),
+                    },
+                    comparison: QueryComparison::Eq,
+                    right: QueryOperand::Value {
+                        value: "permission/changed".into(),
+                    },
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec![
+                        "data.policy".into(),
+                        "position.branch_id".into(),
+                        "position.sequence".into(),
+                    ],
+                },
+                group_by: Vec::new(),
+                pick: Some(QueryPick::Last),
+                order_by: Vec::new(),
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        }
+    }
+
+    fn at(mut self, branch: &str, result: QueryOutput) -> dim_agent_runtime::Result<Self> {
+        let QueryOutput::Rows { rows } = result else {
             unreachable!("permission recovery selects the latest policy and position")
         };
         if let Some(row) = rows.into_iter().next() {
@@ -1911,15 +1943,15 @@ impl PermissionState {
                     "a policy change has no policy or position",
                 ));
             };
-            state.policy = serde_json::from_value(policy)
+            self.policy = serde_json::from_value(policy)
                 .map_err(|error| AgentError::fault("Permission", error.to_string()))?;
-            if branch_id == timeline.branch_id() {
-                state.version = sequence
+            if branch_id == branch {
+                self.version = sequence
                     .as_u64()
                     .expect("policy versions are unsigned sequences");
             }
         }
-        Ok(state)
+        Ok(self)
     }
 }
 

@@ -1684,7 +1684,9 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
         .await
         .unwrap();
     restored.idle("main").await.unwrap();
+    restored.ensure_line(&host_branch).await.unwrap();
     restored.idle(&host_branch).await.unwrap();
+    restored.ensure_line(&user_branch).await.unwrap();
     restored.idle(&user_branch).await.unwrap();
 
     let admit_request = || dim_agent_capabilities::permission::approval::AdmitRequest {

@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 mod catalog;
 pub(crate) mod content;
 mod discovery;
@@ -67,7 +68,7 @@ pub fn register_parts(ctx: &Ctx, parts: &std::sync::Arc<PartRegistry>) -> Result
     parts.register(ctx, PartScope::Session, PARTS[0], |mount| {
         Ok(Some(Box::new(SkillsPlugin::new(mount.names)?)))
     })?;
-    parts.register(ctx, PartScope::Branch, PARTS[1], |mount| {
+    parts.register(ctx, TimelineRecoverableBranch, PARTS[1], |mount| {
         Ok(Some(Box::new(SkillsBranchPlugin::new(mount.names)?)))
     })
 }

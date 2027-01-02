@@ -39,7 +39,7 @@ impl Connection {
             return self.replaced_reply(&tree, retry.branch, retry.event, Vec::new());
         }
         self.reject_without_prior_history(rpc, &params.session_id, "replacing a message")?;
-        let parent = self.line_ended_aware(&session, &params.parent_branch_id)?;
+        let parent = session.ensure_line(&params.parent_branch_id).await?;
         let checked = parent.timeline().committed();
         published(&parent, checked).await?;
         replaced_message(&parent, params.at, checked).await?;

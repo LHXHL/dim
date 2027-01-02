@@ -439,7 +439,7 @@ impl PeerMemberService {
                         use dim_agent_capabilities::agent_loop::input_queue::{
                             InputQueue, Withdrawal,
                         };
-                        if let Ok(owner) = usage.session.line(&line)
+                        if let Ok(owner) = usage.session.ensure_line(&line).await
                             && let Ok(queue) = owner.service::<InputQueue>()
                             && let Ok(withdrawn) = queue
                                 .withdraw(InputWithdrawData {

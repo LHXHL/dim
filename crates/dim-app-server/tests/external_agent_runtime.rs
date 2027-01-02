@@ -7732,8 +7732,38 @@ async fn start_configured_model_external_server(
         .expect("serve configured-model external server")
 }
 
+async fn update_idle_branch(
+    server: &RunningServer,
+    client: &mut RpcClient,
+    session_id: &str,
+    branch: &str,
+) {
+    let (_, session) = server
+        .service::<dim_app_server::agents::AgentIndex>()
+        .unwrap()
+        .session(session_id)
+        .unwrap();
+    assert!(matches!(
+        session.line(branch),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    let update = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId": session_id, "branchId": branch, "modelId": "gemini-neon"}),
+        )
+        .await;
+    assert_ok(&update);
+    assert!(session.line(branch).is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_preflight() {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    use dim_agent_runtime::{BranchOptions, Timeline, TimelineKey};
+    use dim_agent_types::{BranchSource, EventKind, InputAppliedData, InputMessageData, InputMode};
+    use dim_app_server::storage::SessionStore;
+
     #[cfg(unix)]
     let dir = {
         use std::os::unix::fs::PermissionsExt;
@@ -7816,11 +7846,37 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
     submit_and_wait_turn_end(&mut client, &sid, "turn 1").await;
     assert_external_session_preflight_healthy(&server, &sid);
 
-    drop(client);
     let index = server
         .root()
         .get::<dim_app_server::agents::AgentIndex>()
         .expect("agent index");
+    let (_, session) = index.session(&sid).unwrap();
+    let create = |prompt: &str| {
+        session.branch(
+            ROOT_BRANCH_ID.into(),
+            0,
+            BranchOptions {
+                prompt: prompt.into(),
+                source: BranchSource::User {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                },
+                title: None,
+            },
+        )
+    };
+    let idle = create("idle child").await.unwrap();
+    let pending = create("queued child").await.unwrap();
+    for child in [&idle, &pending] {
+        assert_ok(
+            &client
+                .rpc("session.idle", json!({"sessionId": sid, "branchId": child}))
+                .await,
+        );
+    }
+    let head = session.line(&idle).unwrap().timeline().committed();
+    let update = json!({"sessionId": sid, "branchId": idle, "modelId": "gemini-neon"});
+    drop(session);
+    drop(client);
     let unload_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while index.session(&sid).is_some() {
         assert!(
@@ -7830,11 +7886,55 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    let saved = Timeline::restore(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: sid.clone(),
+            branch_id: pending.clone(),
+        },
+        vec![(ROOT_BRANCH_ID.into(), 0)],
+        server.service::<SessionStore>().unwrap().timeline_store(),
+    )
+    .await
+    .unwrap();
+    let input = saved
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "pending on reload",
+                Some(InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
+    saved
+        .append(
+            EventKind::InputApplied(InputAppliedData {
+                input_id: input.id.clone(),
+                mode: Some(InputMode::Queue),
+            })
+            .into(),
+        )
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&saved)
+        .await
+        .unwrap();
+    drop(saved);
     let mut client = RpcClient::connect_local(&server).await;
     let reattached = client
         .rpc("session.attach", json!({ "sessionId": sid }))
         .await;
     assert_ok(&reattached);
+    let turns = wait_for_recorded_turns(&state_gen1, 4).await;
+    assert!(turn_input_text(&turns[3]).contains("pending on reload"));
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": pending}),
+            )
+            .await,
+    );
+    update_idle_branch(&server, &mut client, &sid, &idle).await;
     assert_external_session_preflight_healthy(&server, &sid);
     submit_and_wait_turn_end(&mut client, &sid, "turn 2 after idle unload").await;
 
@@ -7860,6 +7960,23 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
         "offline external attach must report external_driver_unavailable: {offline_attach}"
     );
     assert_eq!(offline_attach["error"]["data"]["driverId"], "antigravity");
+
+    let offline = client.rpc("session.model.update", update.clone()).await;
+    assert_eq!(app_error(&offline), "external_driver_unavailable");
+    let child_history = client
+        .rpc(
+            "session.history.static",
+            json!({"sessionId": sid, "branchId": idle, "after": 0, "through": head}),
+        )
+        .await;
+    assert_ok(&child_history);
+    assert!(
+        !child_history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(index.session(&sid).is_none());
 
     let static_history = client
         .rpc(
@@ -7902,6 +8019,8 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
         "starting external driver must report retryable service_reloading: {starting_attach}"
     );
 
+    let starting = client.rpc("session.model.update", update.clone()).await;
+    assert_eq!(app_error(&starting), "service_reloading");
     describe_release.notify_waiters();
     wait_for_agent(&mut client, "external:antigravity", true).await;
 
@@ -7909,6 +8028,7 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
         .rpc("session.attach", json!({ "sessionId": sid }))
         .await;
     assert_ok(&hot_reloaded);
+    update_idle_branch(&server, &mut client, &sid, &idle).await;
     assert_external_session_preflight_healthy(&server, &sid);
     submit_and_wait_turn_end(&mut client, &sid, "turn 3 after hot reload").await;
 
@@ -7928,6 +8048,8 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
     );
     assert_eq!(before_driver["error"]["data"]["driverId"], "antigravity");
 
+    let offline = client.rpc("session.model.update", update).await;
+    assert_eq!(app_error(&offline), "external_driver_unavailable");
     let static_before_driver = client
         .rpc(
             "session.history.static",
@@ -7971,6 +8093,7 @@ async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_pre
         .rpc("session.attach", json!({ "sessionId": sid }))
         .await;
     assert_ok(&reopened);
+    update_idle_branch(&restarted, &mut client, &sid, &idle).await;
     assert_external_session_preflight_healthy(&restarted, &sid);
     submit_and_wait_turn_end(&mut client, &sid, "turn 4 after daemon restart").await;
 

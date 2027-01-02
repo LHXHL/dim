@@ -847,6 +847,288 @@ async fn startup_admission_rejects_unsafe_connections_and_ambiguous_models_witho
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_keeps_the_first_sessions_rebound_headers() {
+    check_rebind(Rebind::Both).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_retains_the_shared_connection_when_the_other_session_closes() {
+    check_rebind(Rebind::CloseOther).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_overlapping_a_rebind_sends_one_request() {
+    check_rebind(Rebind::Concurrent).await;
+}
+
+enum Rebind {
+    Both,
+    CloseOther,
+    Concurrent,
+}
+
+async fn check_rebind(case: Rebind) {
+    let home = temp_dir("dim-rebind-");
+    let seen = Seen::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/gateway/v1", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(endpoint).with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let connection = |base: &str, marker: &str| {
+        json!({
+            "connection":{"baseUrl":base,"apiFormat":"openai-compatible","headers":{"X-Dummy":marker}},
+            "contextWindow":64000,"maxOutputTokens":2048
+        })
+    };
+    let server = start(home.path()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.path(),"model":{"modelId":"startup-fixture"},
+                "startup":connection(&base,"original"),"tools":["branch"],
+                "permissionPolicy":{"allowedTools":["branch"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    submit(&mut client, sid, "main").await;
+    let child = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId":sid,"parentBranchId":"main","prompt":"child",
+                "at":server.agent().unwrap().get_session(sid).unwrap().sequence("main").unwrap()
+            }),
+        )
+        .await;
+    assert_ok(&child);
+    let branch = child["result"]["branch"]["branchId"].as_str().unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":branch}))
+            .await,
+    );
+    let other = if matches!(case, Rebind::Concurrent) {
+        None
+    } else {
+        let copy = client
+            .rpc(
+                "session.create",
+                json!({"cwd":home.path(),"modelFromSession":sid}),
+            )
+            .await;
+        assert_ok(&copy);
+        Some(copy["result"]["sessionId"].as_str().unwrap().to_owned())
+    };
+    let update = |id: &str, base: &str, marker: &str| json!({"sessionId":id,"branchId":"main","startup":connection(base,marker)});
+    assert_ok(
+        &client
+            .rpc(
+                "session.model.update",
+                update(sid, &base.replace("/gateway/", "/other/"), "other"),
+            )
+            .await,
+    );
+    for (id, target) in [(sid, branch)]
+        .into_iter()
+        .chain(other.as_deref().map(|id| (id, "main")))
+    {
+        submit(&mut client, id, target).await;
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap().1["x-dummy"],
+            "original"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start(home.path()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let first = update(sid, &base, "first_session");
+    if let Some(other) = other {
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId":other}))
+                .await,
+        );
+        if matches!(case, Rebind::Both) {
+            assert_ok(&client.rpc("session.model.update", first).await);
+        }
+        assert_ok(
+            &client
+                .rpc(
+                    "session.model.update",
+                    update(&other, &base, "second_session"),
+                )
+                .await,
+        );
+        submit(&mut client, &other, "main").await;
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap().1["x-dummy"],
+            "second_session"
+        );
+        if matches!(case, Rebind::CloseOther) {
+            assert_ok(
+                &client
+                    .rpc("session.close", json!({"sessionId":other}))
+                    .await,
+            );
+        } else {
+            submit(&mut client, sid, "main").await;
+            assert_eq!(
+                seen.lock().unwrap().last().unwrap().1["x-dummy"],
+                "first_session"
+            );
+        }
+    } else {
+        use dim_app_server::provider::{ProviderService, testing::hold_before_startup_retain};
+        let mut peer = Client::new_version(&server, false, 3).await;
+        assert_ok(&peer.rpc("session.attach", json!({"sessionId":sid})).await);
+        let provider = server.service::<ProviderService>().unwrap();
+        let retain = hold_before_startup_retain(&provider);
+        let rebind = peer.send("session.model.update", first).await;
+        settled("connection ready to retain", retain.entered.notified()).await;
+        let mut resume = dim_app_server::storage::timeline_testing::hold_publication(
+            sid,
+            branch,
+            "branch/resume",
+        );
+        let stop = client
+            .send(
+                "session.stop",
+                json!({"sessionId":sid,"branchId":branch,
+                    "submissionId":uuid::Uuid::new_v4().to_string()}),
+            )
+            .await;
+        let stopped = tokio::select! {
+            reply = client.response(stop) => Some(reply),
+            _ = resume.arrived() => None,
+        };
+        retain.release.notify_one();
+        assert_ok(&peer.response(rebind).await);
+        resume.release();
+        assert_ok(&match stopped {
+            Some(reply) => reply,
+            None => client.response(stop).await,
+        });
+    }
+    let before = seen.lock().unwrap().len();
+    submit(&mut client, sid, branch).await;
+    {
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), before + 1);
+        assert_eq!(requests[before].0.path(), "/gateway/v1/chat/completions");
+        assert_eq!(
+            requests[before].1["x-dummy"],
+            if matches!(case, Rebind::CloseOther) {
+                "second_session"
+            } else {
+                "first_session"
+            }
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_restores_inherited_connections_but_skips_local_ordinary_models() {
+    let home = temp_dir("dim-inherited-");
+    let server = start(home.path()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut client, "http://127.0.0.1:1/v1").await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home.path(),"model":{"provider":provider,"modelId":"alpha"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    let direct = startup("http://127.0.0.1:1/temp", "openai-compatible", "fixture");
+    assert_ok(&client.rpc(
+        "session.model.update",
+        json!({"sessionId":sid,"branchId":"main","modelId":"startup-fixture","startup":direct}),
+    ).await);
+    server.shutdown();
+    server.join().await.unwrap();
+    super::first_use::seed(home.path().join("native/dimcode.sqlite"), sid, 3, vec![]).await;
+    let server = start(home.path()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    for branch in ["main", "idle-0", "idle-1"] {
+        if branch == "idle-1" {
+            assert_ok(
+                &client
+                    .rpc(
+                        "provider.routes.set",
+                        json!({"providerId":provider,"connection":{
+                            "apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:1/scoped"
+                        }}),
+                    )
+                    .await,
+            );
+        }
+        let updated = client
+            .rpc(
+                "session.model.update",
+                json!({"sessionId":sid,"branchId":branch,
+                    "providerId":provider,"modelId":"alpha"}),
+            )
+            .await;
+        assert_ok(&updated);
+        if branch == "idle-1" {
+            assert_ne!(
+                updated["result"]["model"]["providerId"], provider,
+                "{updated}"
+            );
+        }
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = start(home.path()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let session = server.agent().unwrap().get_session(sid).unwrap();
+    super::first_use::sleeping(&session, 2);
+    let state = session
+        .line("idle-2")
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert!(
+        state
+            .configuration
+            .unwrap()
+            .metadata
+            .unwrap()
+            .startup
+            .unwrap()
+            .connection
+            .is_some()
+    );
+    assert!(
+        !branch_events(&session, "idle-2", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ContextConfigured(_)))
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn temporary_startup_rebinds_after_restart_and_preserves_parent_cut_connections() {
     let home = std::env::temp_dir().join(format!("dim-rebind-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
@@ -1030,12 +1312,15 @@ async fn temporary_startup_rebinds_after_restart_and_preserves_parent_cut_connec
         )
         .await;
     assert_ok(&rebound);
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    assert!(session.line(&child_id).is_ok());
+    let requests = seen.lock().unwrap().len();
     submit(&mut client, &sid, &child_id).await;
+    assert_eq!(seen.lock().unwrap().len(), requests + 1);
     assert_eq!(
         seen.lock().unwrap().last().unwrap().1["authorization"],
         "Bearer private-original"
     );
-    let session = server.agent().unwrap().get_session(&sid).unwrap();
     let state = session
         .line(&child_id)
         .map(|owner| owner.get::<PromptSnapshot>())

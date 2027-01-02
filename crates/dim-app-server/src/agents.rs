@@ -3166,12 +3166,13 @@ impl AgentIndex {
         query: TimelineQuery,
     ) -> dim_agent_runtime::Result<QueryOutput> {
         let loaded = match self.session(id) {
-            Some((_, session)) => match self.line(id, branch) {
+            Some((_, session)) => match session.line(branch) {
                 Ok(line) => match line.query(query.clone()).await {
                     Ok(reply) => Some(reply.result),
                     Err(_) if session.is_unloading() => None,
                     Err(error) => return Err(error),
                 },
+                Err(AgentError::Reloading(_)) => None,
                 Err(_) if session.is_unloading() => None,
                 Err(error) => return Err(error),
             },
@@ -4231,7 +4232,7 @@ impl AgentIndex {
         }
         let target = fork::fork_branch(&usage.session, branch_id, None)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
-        let line = self.line(source, &target)?;
+        let line = usage.session.ensure_line(&target).await?;
         let tree = usage
             .session
             .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
@@ -4297,7 +4298,7 @@ impl AgentIndex {
         }
         let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID), Some(at))
             .map_err(|error| RpcError::invalid(error.to_string()))?;
-        let branch = self.line(source, &target)?;
+        let branch = session.ensure_line(&target).await?;
         let tree =
             session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
         let prepared: std::result::Result<u64, AgentError> = async {
@@ -4328,19 +4329,18 @@ impl AgentIndex {
             Some(segments) => {
                 let mut consumed = BTreeSet::new();
                 for (branch, through) in segments {
-                    let line = self.line(source, branch)?;
-                    consumed.extend(fork::consumed_inputs(&line, *through).await?);
+                    consumed.extend(fork::consumed_inputs(&tree, branch, *through).await?);
                 }
                 let mut facts = crate::storage::fork_chain::ForkFacts::default();
                 for (branch, through) in &segments[..segments.len() - 1] {
-                    let line = self.line(source, branch)?;
                     facts
                         .unfinished_execs
-                        .extend(fork::unfinished_execs(&line, *through, &consumed).await?);
+                        .extend(fork::unfinished_execs(&tree, branch, *through, &consumed).await?);
                 }
                 facts.consumed_inputs = consumed;
                 let root = root.as_ref().expect("branch forks hold the root line");
-                facts.host_updates = fork::host_updates(&branch, root, at, segments[0].1).await?;
+                facts.host_updates =
+                    fork::host_updates(&tree, &target, root, at, segments[0].1).await?;
                 if !facts.host_updates.is_empty() {
                     facts.missing_creation = missing.take().map(|(_, event)| event);
                 }

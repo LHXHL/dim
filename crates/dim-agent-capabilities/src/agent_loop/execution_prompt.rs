@@ -7,6 +7,7 @@ use crate::{
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, Dispatcher, Names, OpeningKind,
     PartRegistry, PartScope, Timeline,
@@ -31,7 +32,7 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
     parts.register(ctx, PartScope::Session, SESSION_PART, |mount| {
         Ok(Some(Box::new(SettingsTool::new(mount.names)?)))
     })?;
-    parts.register(ctx, PartScope::Branch, BRANCH_PART, |mount| {
+    parts.register(ctx, TimelineRecoverableBranch, BRANCH_PART, |mount| {
         Ok(Some(Box::new(SettingsSnapshotBranch::new(mount.names)?)))
     })
 }

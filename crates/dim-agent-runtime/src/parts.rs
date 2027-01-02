@@ -29,7 +29,7 @@ pub type Generator =
     Arc<dyn Fn(&Mount<'_>) -> Result<Option<Box<dyn DynPlugin>>, Error> + Send + Sync>;
 
 enum Source {
-    Generator(Generator),
+    Generator(Generator, bool),
     Definition(Definition),
 }
 
@@ -43,7 +43,7 @@ struct Entry {
 impl Entry {
     fn build(&self, ctx: &Ctx, site: &MountSite) -> Result<Option<Box<dyn DynPlugin>>, Error> {
         match &self.source {
-            Source::Generator(generator) => site.with_mount(|mount| generator(mount)),
+            Source::Generator(generator, _) => site.with_mount(|mount| generator(mount)),
             Source::Definition(definition) => {
                 Ok(Some(Box::new(definition.at(ctx, serde_json::json!({}))?)))
             }
@@ -101,20 +101,50 @@ impl std::fmt::Debug for PartRegistry {
     }
 }
 
+pub(crate) fn requires_all_branches_on_open(
+    registry: &PartRegistry,
+    excluded: &HashSet<String>,
+) -> bool {
+    let state = registry.shared.state.lock().unwrap();
+    state.entries.iter().any(|entry| {
+        entry.scope == PartScope::Branch
+            && !excluded.contains(&entry.name)
+            && !matches!(entry.source, Source::Generator(_, true))
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum PartRegistration {
+    OnOpen(PartScope),
+    TimelineRecoverableBranch,
+}
+
+impl From<PartScope> for PartRegistration {
+    fn from(scope: PartScope) -> Self {
+        Self::OnOpen(scope)
+    }
+}
+
 impl PartRegistry {
     pub fn register(
         self: &Arc<Self>,
         ctx: &Ctx,
-        scope: PartScope,
+        registration: impl Into<PartRegistration>,
         name: impl Into<String>,
         generator: impl Fn(&Mount<'_>) -> Result<Option<Box<dyn DynPlugin>>, Error>
         + Send
         + Sync
         + 'static,
     ) -> Result<(), Error> {
-        let id = self
-            .shared
-            .add(scope, name.into(), Source::Generator(Arc::new(generator)));
+        let (scope, recoverable) = match registration.into() {
+            PartRegistration::OnOpen(scope) => (scope, false),
+            PartRegistration::TimelineRecoverableBranch => (PartScope::Branch, true),
+        };
+        let id = self.shared.add(
+            scope,
+            name.into(),
+            Source::Generator(Arc::new(generator), recoverable),
+        );
         let shared = self.shared.clone();
         let registered = ctx.effect(move || async move {
             shared.withdraw(id).await;
@@ -457,6 +487,7 @@ struct FeaturePart {
 pub struct Feature {
     name: String,
     parts: Vec<FeaturePart>,
+    timeline_recoverable: bool,
 }
 
 impl Feature {
@@ -464,7 +495,13 @@ impl Feature {
         Self {
             name: name.into(),
             parts: vec![],
+            timeline_recoverable: false,
         }
+    }
+
+    pub fn timeline_recoverable_branches(mut self) -> Self {
+        self.timeline_recoverable = true;
+        self
     }
 
     pub fn session(
@@ -537,7 +574,13 @@ impl DynPlugin for FeaturePlugin {
             let registry = ctx.require_at(&self.registry)?;
             for part in &self.feature.parts {
                 let generator = part.generator.clone();
-                registry.register(ctx, part.scope, part.name.clone(), move |mount| {
+                let registration =
+                    if self.feature.timeline_recoverable && part.scope == PartScope::Branch {
+                        PartRegistration::TimelineRecoverableBranch
+                    } else {
+                        part.scope.into()
+                    };
+                registry.register(ctx, registration, part.name.clone(), move |mount| {
                     generator(mount)
                 })?;
             }

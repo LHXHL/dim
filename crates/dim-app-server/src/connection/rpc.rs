@@ -115,7 +115,21 @@ impl Connection {
             Some(branch) => branch,
             None => self.unnamed_branch(&session)?,
         };
-        let line = self.line_ended_aware(&session, &branch)?;
+        let tree = crate::agents::session_tree::tree(&session)?;
+        if let Some(head) =
+            dim_agent_capabilities::timeline_tree::read::unstarted_head(&tree, &branch)
+        {
+            return if params.turn_id.is_some() {
+                Ok(Reply::StopTurn(StopTurnResult {
+                    stopped: false,
+                    outcome: None,
+                    sequence: None,
+                }))
+            } else {
+                self.barrier(head, delivery, &rpc.unloading).await
+            };
+        }
+        let line = session.ensure_line(&branch).await?;
         let reason = params
             .reason
             .unwrap_or_else(|| "User interrupted the run.".into());
@@ -187,12 +201,15 @@ impl Connection {
         };
         let none = || reply(StopSubmissionOutcome::None, None);
 
+        if let Some(branch) = branch_id.as_deref() {
+            session.ensure_line(branch).await?;
+        }
         let found = {
             let gate = self.hub.submission_gate(session_id, &submission_id);
             let _guard = gate.lock().await;
             let found = match branch_id.as_deref() {
                 Some(branch) => {
-                    let line = self.line_ended_aware(session, branch)?;
+                    let line = session.line(branch)?;
                     line.context()
                         .lookup(submission_id.clone())
                         .await?
@@ -235,7 +252,7 @@ impl Connection {
                 )
             }
         };
-        let line = match self.line(session, &branch) {
+        let line = match session.ensure_line(&branch).await.map_err(RpcError::from) {
             Ok(line) => line,
             Err(_) if ended_head(session, &branch).unwrap_or(None).is_some() => return none(),
             Err(error) => return Err(error),
@@ -986,6 +1003,10 @@ impl RpcService {
                                 return Err(RpcError::from(
                                     dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
                                 ));
+                            }
+                            if matches!(session.line(&branch), Err(AgentError::Reloading(_))) {
+                                let tree = crate::agents::session_tree::tree(&session)?;
+                                return Ok(tree.line(branch)?.head);
                             }
                             let line = rpc_line(self.index.as_ref(), session.id(), &branch)?;
                             line.context().idle().await.map_err(RpcError::from)

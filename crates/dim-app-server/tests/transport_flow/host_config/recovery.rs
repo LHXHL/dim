@@ -1149,3 +1149,93 @@ async fn postgres_failed_fork_instructions_never_publish_a_copy() {
     ))
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_use_after_reload_adopts_the_current_host_prompt() {
+    let home = private_temp_dir("dh-");
+    let (server, mut client, _) = product(home.path(), None).await;
+    let id = create_host_with(&mut client, home.path(), &["branch"]).await;
+    let mut branches = Vec::new();
+    for name in ["early", "sibling"] {
+        let opened = client
+            .rpc(
+                "session.branch_create",
+                json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":name}),
+            )
+            .await;
+        assert_ok(&opened);
+        let child = opened["result"]["branch"]["branchId"].as_str().unwrap();
+        let line = json!({"sessionId":id,"branchId":child});
+        assert_ok(&client.rpc("session.idle", line).await);
+        branches.push(child.to_owned());
+    }
+    let child = branches[0].as_str();
+    let sibling = branches[1].as_str();
+    let line = json!({"sessionId":id,"branchId":child});
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, mut client, model) = product(home.path(), None).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let loaded = server.agent().unwrap().get_session(&id).unwrap();
+    assert!(matches!(
+        loaded.line(child),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":0,"appendSystemPrompt":"NEW_HOST"}),
+            )
+            .await,
+    );
+    assert!(matches!(
+        loaded.line(child),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    let skills = client.rpc("session.skills", line.clone()).await;
+    assert_ok(&skills);
+    assert!(skills["result"]["skills"].is_array());
+    assert!(loaded.line(child).is_ok());
+    let profile = client
+        .rpc(
+            "agent.create",
+            json!({"profile":{
+                "name":"child", "description":"", "systemPrompt":"CHILD_PROFILE", "tools":[]
+            }}),
+        )
+        .await;
+    assert_ok(&profile);
+    assert!(matches!(
+        loaded.line(sibling),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    let changed = client
+        .rpc(
+            "session.agent.update",
+            json!({"sessionId":id,"branchId":sibling,"agentId":profile["result"]["agentId"]}),
+        )
+        .await;
+    assert_ok(&changed);
+    assert!(loaded.line(sibling).is_ok());
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":child,"text":"resume"}),
+            )
+            .await,
+    );
+    assert_ok(&client.rpc("session.idle", line).await);
+    let system =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().system).unwrap();
+    assert!(
+        system.contains("NEW_HOST") && !system.contains("OLD_HOST"),
+        "{system}"
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

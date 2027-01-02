@@ -12,13 +12,14 @@ use dim_agent_types::{
     BranchCreateAt, BranchCreateData, BranchCreateFailedData, BranchEndData, BranchEndedData,
     BranchStartData,
 };
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 
 type PendingWrite = (Arc<PostgresTimelineStore>, Vec<StoredEvent>);
 
 struct RestoreStore {
     store: Arc<dyn TimelineStore>,
-    queries: AtomicUsize,
+    queries: Mutex<Vec<(TimelineReadScope, QuerySpec)>>,
+    roster_reads: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     largest: AtomicUsize,
     after_directory: Mutex<Option<PendingWrite>>,
 }
@@ -27,7 +28,8 @@ impl RestoreStore {
     fn new(store: Arc<dyn TimelineStore>) -> Arc<Self> {
         Arc::new(Self {
             store,
-            queries: AtomicUsize::default(),
+            queries: Mutex::default(),
+            roster_reads: Mutex::default(),
             largest: AtomicUsize::default(),
             after_directory: Mutex::default(),
         })
@@ -41,9 +43,23 @@ impl TimelineStore for RestoreStore {
         query: &'a QuerySpec,
         page: Option<&'a QueryPage>,
     ) -> BoxFuture<'a, dim_agent_runtime::Result<QueryResult>> {
-        self.queries.fetch_add(1, Ordering::Relaxed);
+        self.queries
+            .lock()
+            .unwrap()
+            .push((scope.clone(), query.clone()));
         Box::pin(async move {
             let reply = self.store.query(scope, query, page).await?;
+            if matches!(query.select, QuerySelect::Exists)
+                && matches!(&query.filter, Some(QueryFilter::In {
+                    value: QueryOperand::Field { path }, values
+                }) if path == "kind" && values.as_slice() == ["branch/create"])
+            {
+                let barrier = self.roster_reads.lock().unwrap().clone();
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                }
+            }
             if let QueryOutput::Rows { rows } = &reply.result {
                 for field in rows.iter().flat_map(|r| &r.values) {
                     if let QueryValue::Value {
@@ -256,6 +272,240 @@ async fn seed(
     id
 }
 
+async fn measure_restore(
+    agent: &MinimalHost,
+    store: &RestoreStore,
+    traffic: &Traffic,
+    id: &str,
+    running: &[String],
+) -> (
+    dim_agent_runtime::Session,
+    Vec<(TimelineReadScope, QuerySpec)>,
+    usize,
+) {
+    store.queries.lock().unwrap().clear();
+    let roster_reads = Arc::new(tokio::sync::Barrier::new(running.len() + 1));
+    *store.roster_reads.lock().unwrap() = Some(roster_reads.clone());
+    traffic.statements.store(0, Ordering::Relaxed);
+    let session = agent
+        .restore_session(id.to_owned(), Default::default())
+        .await
+        .unwrap();
+    let at_restore = store.queries.lock().unwrap().len();
+    for line in running {
+        session.line(line).unwrap().context().idle().await.unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(20), roster_reads.wait())
+        .await
+        .expect("each running branch should check its child roster");
+    let queries = std::mem::take(&mut *store.queries.lock().unwrap());
+    let statements = traffic.statements.load(Ordering::Relaxed);
+    store.roster_reads.lock().unwrap().take();
+    roster_reads.wait().await;
+    eprintln!(
+        "queries on return={at_restore}, at roster={}, after return={:?}",
+        queries.len(),
+        &queries[at_restore..]
+    );
+    (session, queries, statements)
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct RestoreReads {
+    session: Vec<QuerySelect>,
+    main: BTreeSet<String>,
+    default: BTreeSet<String>,
+}
+
+fn collect_kinds(filter: &QueryFilter, kinds: &mut BTreeSet<String>) {
+    match filter {
+        QueryFilter::In {
+            value: QueryOperand::Field { path },
+            values,
+        } if path == "kind" => {
+            kinds.extend(values.iter().map(|v| v.as_str().unwrap().to_owned()));
+        }
+        QueryFilter::Compare {
+            left: QueryOperand::Field { path },
+            right: QueryOperand::Value { value },
+            ..
+        } if path == "kind" => {
+            kinds.insert(value.as_str().unwrap().to_owned());
+        }
+        QueryFilter::And { conditions } | QueryFilter::Or { conditions } => {
+            for condition in conditions {
+                collect_kinds(condition, kinds);
+            }
+        }
+        QueryFilter::Not { condition }
+        | QueryFilter::Exists { condition }
+        | QueryFilter::Any { condition, .. } => collect_kinds(condition, kinds),
+        _ => {}
+    }
+}
+
+fn restore_reads(
+    queries: &[(TimelineReadScope, QuerySpec)],
+    default: &str,
+    parent: &str,
+) -> RestoreReads {
+    let field_is = |path: &str, value: &str| QueryFilter::In {
+        value: QueryOperand::Field { path: path.into() },
+        values: vec![value.into()],
+    };
+    let creation = QueryFilter::And {
+        conditions: vec![
+            field_is("kind", "branch/create"),
+            field_is("data.branch", default),
+        ],
+    };
+    let mut reads = RestoreReads::default();
+    for (scope, query) in queries {
+        let id = scope.key.branch_id.as_str();
+        let filter = query.filter.as_ref().unwrap();
+        let fields = match &query.select {
+            QuerySelect::Fields { fields } => fields.as_slice(),
+            _ => &[],
+        };
+        if fields.first().is_some_and(|f| f == "position.branch_id") {
+            assert!(
+                scope.segments.len() > 1 || id == "main",
+                "{scope:?} {query:?}"
+            );
+        } else if fields == ["kind", "data.branch", "data.from"] {
+            assert_eq!(id, "main");
+        } else if filter == &creation {
+            assert_eq!(id, parent);
+            assert!(matches!(&scope.segments[..], [segment] if segment.from == segment.through));
+        } else {
+            let kinds = if id == "main" {
+                &mut reads.main
+            } else {
+                assert_eq!(
+                    id, default,
+                    "individual read of an idle branch: {scope:?} {query:?}"
+                );
+                &mut reads.default
+            };
+            collect_kinds(filter, kinds);
+            continue;
+        }
+        reads.session.push(query.select.clone());
+    }
+    reads
+}
+
+async fn open_branch_restore_counts(store: Arc<RestoreStore>, traffic: &Traffic) {
+    use dim_agent_types::{BranchDefaultData, InputConsumedData, InputMessageData, InputMode};
+    let mut costs = Vec::new();
+    let mut flat = Vec::new();
+    for (chain, count, default) in [
+        (false, 10, 10),
+        (false, 80, 80),
+        (true, 10, 10),
+        (true, 80, 80),
+        (true, 11, 1),
+        (true, 81, 1),
+    ] {
+        let first_in_chain = if default == 1 { 2 } else { 1 };
+        let parent = |child| {
+            if chain && child > first_in_chain {
+                child - 1
+            } else {
+                0
+            }
+        };
+        let id = Uuid::new_v4().to_string();
+        store
+            .create_session(&id, &SessionConfig::default())
+            .await
+            .unwrap();
+        let mut before = 0;
+        let source = BranchSource::User {
+            operation_id: "restore".into(),
+        };
+        for i in 0..=count {
+            let mut events = vec![start(
+                (i > 0).then(|| branch(parent(i))),
+                (i > 0).then_some(if parent(i) == 0 { i + 1 } else { 2 }),
+            )];
+            for j in (i + 1..=count).filter(|&child| parent(child) == i) {
+                let EventKind::BranchCreate(mut data) = create(j, branch(j), false) else {
+                    unreachable!()
+                };
+                data.source = source.clone();
+                events.push(EventKind::BranchCreate(data));
+            }
+            if i == 0 {
+                events.push(EventKind::BranchDefault(BranchDefaultData {
+                    branch: branch(default),
+                    from: None,
+                    source: source.clone(),
+                }));
+            } else {
+                events.push(EventKind::InputMessage(InputMessageData::text(
+                    "ready",
+                    Some(InputMode::Queue),
+                )));
+            }
+            let mut records = rows(1, events);
+            if i > 0 {
+                let first = &records.last().unwrap().event;
+                records.extend(rows(
+                    first.sequence + 1,
+                    vec![EventKind::InputConsumed(InputConsumedData {
+                        input_id: first.id.clone(),
+                    })],
+                ));
+            }
+            before += records.len() as u64;
+            publish(store.as_ref(), &key(&id, &branch(i)), &records)
+                .await
+                .unwrap();
+        }
+        let agent = host(store.clone()).await;
+        let (session, queries, statements) =
+            measure_restore(&agent, &store, traffic, &id, &[branch(0), branch(default)]).await;
+        let directory = session.directory();
+        assert_eq!(directory.len() as u64, count + 1);
+        let writes = directory.iter().map(|e| e.head).sum::<u64>() - before;
+        let starts = directory
+            .iter()
+            .filter(|e| session.line(&e.info.id).is_ok())
+            .count();
+        let reads = restore_reads(&queries, &branch(default), &branch(parent(default)));
+        eprintln!(
+            "open branches chain={chain} count={count} default={default} starts={starts} \
+             queries={} session={} main_kinds={} default_kinds={} writes={writes} \
+             statements={statements}",
+            queries.len(),
+            reads.session.len(),
+            reads.main.len(),
+            reads.default.len()
+        );
+        assert_eq!(starts, 2);
+        assert!(session.line("main").is_ok());
+        assert!(session.line(&branch(default)).is_ok());
+        for i in (1..=count).filter(|&i| i != default) {
+            let entry = directory.iter().find(|e| e.info.id == branch(i)).unwrap();
+            assert_eq!(entry.state, BranchDirectoryState::Open);
+            assert_eq!(entry.head, if chain && i < count { 4 } else { 3 });
+            assert_eq!(entry.info.source.as_ref(), Some(&source));
+            assert_eq!(entry.info.title.as_ref(), Some(&branch(i)));
+        }
+        if !chain {
+            flat.push(statements);
+        }
+        costs.push((reads, starts, writes));
+        agent.close().await.unwrap();
+        store.rollback_session(&id).await.unwrap();
+    }
+    assert_eq!(flat[0], flat[1]);
+    for cost in &costs[1..] {
+        assert_eq!(cost, &costs[0]);
+    }
+}
+
 async fn ended_branch_restore_counts(
     store: Arc<RestoreStore>,
     traffic: &Traffic,
@@ -278,17 +528,10 @@ async fn ended_branch_restore_counts(
         )
         .await;
         let agent = host(store.clone()).await;
-        store.queries.store(0, Ordering::Relaxed);
-        traffic.statements.store(0, Ordering::Relaxed);
-        let session = agent
-            .restore_session(id.clone(), Default::default())
-            .await
-            .unwrap();
+        let (session, queries, statements) =
+            measure_restore(&agent, &store, traffic, &id, &[branch(0)]).await;
         if count <= 80 {
-            counts.push((
-                store.queries.load(Ordering::Relaxed),
-                traffic.statements.load(Ordering::Relaxed),
-            ));
+            counts.push((queries.len(), statements));
         }
         let directory = session.directory();
         assert_eq!(directory.len() as u64, count + 1);
@@ -324,7 +567,9 @@ async fn sqlite_batches_ended_branch_restore() {
     let home = tempfile::tempdir().unwrap();
     let db = SqliteStorage::open(home.path().join("restore.sqlite")).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
-    ended_branch_restore_counts(RestoreStore::new(store.clone()), &Traffic::default(), None).await;
+    let observed = RestoreStore::new(store.clone());
+    open_branch_restore_counts(observed.clone(), &Traffic::default()).await;
+    ended_branch_restore_counts(observed, &Traffic::default(), None).await;
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
@@ -337,6 +582,7 @@ async fn postgres_batches_ended_branch_restore() {
     let db = PostgresStorage::open(url.as_str()).await.unwrap();
     let store = PostgresTimelineStore::new(db);
     let observed = RestoreStore::new(store.clone());
+    open_branch_restore_counts(observed.clone(), &traffic).await;
     ended_branch_restore_counts(observed.clone(), &traffic, None).await;
     ended_branch_restore_counts(observed, &traffic, Some("hello\0world")).await;
     store.shutdown().await.unwrap();
@@ -617,6 +863,98 @@ async fn postgres_rechecks_terminals_committed_after_the_directory_read() {
         .await
         .unwrap();
     assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (1, 1));
+    store.rollback_session(&id).await.unwrap();
+    writer.shutdown().await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable loopback PostgreSQL database with sslmode=disable"]
+async fn postgres_rejects_changed_heads_before_first_use() {
+    for first in [1, 2] {
+        reject_changed_head(first).await;
+    }
+}
+
+async fn reject_changed_head(first: u64) {
+    use dim_agent_types::{InputConsumedData, InputMessageData, InputMode};
+    let url = postgres_url();
+    let store = PostgresTimelineStore::new(PostgresStorage::open(&url).await.unwrap());
+    let writer = PostgresTimelineStore::new(PostgresStorage::open(&url).await.unwrap());
+    let id = Uuid::new_v4().to_string();
+    store
+        .create_session(&id, &SessionConfig::default())
+        .await
+        .unwrap();
+    publish(
+        store.as_ref(),
+        &key(&id, "main"),
+        &rows(1, vec![start(None, None), create(1, branch(1), false)]),
+    )
+    .await
+    .unwrap();
+    for child in 1..=2 {
+        let mut records = rows(1, vec![start(Some(branch(child - 1)), Some(2))]);
+        if child == 1 {
+            let EventKind::BranchCreate(mut data) = create(2, branch(2), false) else {
+                unreachable!()
+            };
+            data.source = BranchSource::User {
+                operation_id: branch(2),
+            };
+            records.extend(rows(2, vec![EventKind::BranchCreate(data)]));
+        }
+        let input = rows(
+            records.len() as u64 + 1,
+            vec![EventKind::InputMessage(InputMessageData::text(
+                "ready",
+                Some(InputMode::Queue),
+            ))],
+        );
+        let consumed = EventKind::InputConsumed(InputConsumedData {
+            input_id: input[0].event.id.clone(),
+        });
+        records.extend(input);
+        records.extend(rows(records.len() as u64 + 1, vec![consumed]));
+        publish(store.as_ref(), &key(&id, &branch(child)), &records)
+            .await
+            .unwrap();
+    }
+    let agent = host(store.clone()).await;
+    let session = agent
+        .restore_session(id.clone(), Default::default())
+        .await
+        .unwrap();
+    for i in 1..=2 {
+        assert!(matches!(
+            session.line(&branch(i)),
+            Err(dim_agent_runtime::AgentError::Reloading(_))
+        ));
+    }
+    publish(
+        writer.as_ref(),
+        &key(&id, &branch(2)),
+        &rows(4, vec![end()]),
+    )
+    .await
+    .unwrap();
+    publish(
+        writer.as_ref(),
+        &key(&id, &branch(1)),
+        &rows(5, vec![ended(2, 4)]),
+    )
+    .await
+    .unwrap();
+    let expected = "conflicting replay of a committed Timeline batch";
+    assert!(matches!(session.ensure_line(&branch(first)).await,
+        Err(dim_agent_runtime::AgentError::Storage(message)) if message == expected));
+    assert!(
+        matches!(session.failure(), Some(dim_agent_runtime::AgentError::Storage(message)) if message == expected)
+    );
+    assert!(session.closed().await.is_err());
+    assert_eq!(writer.head(&key(&id, &branch(1))).await.unwrap(), 5);
+    assert_eq!(writer.head(&key(&id, &branch(2))).await.unwrap(), 4);
+    agent.close().await.unwrap();
     store.rollback_session(&id).await.unwrap();
     writer.shutdown().await.unwrap();
     store.shutdown().await.unwrap();

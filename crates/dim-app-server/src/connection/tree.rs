@@ -448,10 +448,10 @@ impl Connection {
             if stale {
                 return Err(branch_not_default());
             }
-            (self.line_ended_aware(&session, &branch)?, tree)
+            (session.ensure_line(&branch).await?, tree)
         } else {
             let tree = crate::agents::session_tree::tree(&session)?;
-            let line = match self.line(&session, &branch) {
+            let line = match session.ensure_line(&branch).await.map_err(RpcError::from) {
                 Ok(line) => line,
                 Err(_) if ended_head(&session, &branch).unwrap_or(None).is_some() => {
                     if let Some(id) = submission.as_deref()
@@ -734,6 +734,12 @@ impl Connection {
             let row = self
                 .submission_read(rpc, SubmissionRead::Lookup, found.published())
                 .await?;
+            if matches!(
+                session.line(&row.position.branch_id),
+                Err(AgentError::Reloading(_))
+            ) {
+                session.ensure_line(&row.position.branch_id).await?;
+            }
             let receipt = submission_receipt(&tree, row.position.branch_id, &row.event.id);
             let receipt = self
                 .submission_read(rpc, SubmissionRead::Lookup, receipt)
@@ -741,8 +747,9 @@ impl Connection {
             (row.event, Some(receipt))
         } else {
             let branch = params.branch_id.as_deref().expect("validated branchId");
-            let Some(event) = self
-                .line_ended_aware(&session, branch)?
+            let Some(event) = session
+                .ensure_line(branch)
+                .await?
                 .context()
                 .lookup(params.submission_id)
                 .await?
@@ -924,9 +931,12 @@ impl Connection {
         let dispatched = line.as_ref().map(|line| line.dispatch());
         let head = match &line {
             Some(line) => line.sequence(),
-            None => ended_head(&session, branch)
-                .map_err(RpcError::from_session_read)?
-                .ok_or_else(RpcError::closed)?,
+            None => {
+                crate::agents::session_tree::tree(&session)?
+                    .line(branch.into())
+                    .map_err(RpcError::from_session_read)?
+                    .head
+            }
         };
         let position = dispatched
             .as_ref()
@@ -980,13 +990,7 @@ impl Connection {
         let tree = session
             .session_service::<TimelineTree>()
             .map_err(history_error)?;
-        let open = match ended_head(&session, branch).map_err(RpcError::from_session_read)? {
-            Some(_) => None,
-            None => match line {
-                Some(line) => Some(line),
-                None => Some(self.line(&session, branch)?),
-            },
-        };
+        let open = line.filter(|line| !line.ended());
         let read = self.history_read(HistorySource::Live(&tree), open.as_ref());
         if window {
             let turn = if params.latest_turn {
@@ -1078,9 +1082,12 @@ impl Connection {
         let branch = params.branch_id.as_deref().expect("validated branchId");
         let head = match self.line(&session, branch) {
             Ok(line) => line.sequence(),
-            Err(error) => ended_head(&session, branch)
-                .map_err(RpcError::from_session_read)?
-                .ok_or(error)?,
+            Err(error) => {
+                crate::agents::session_tree::tree(&session)?
+                    .line(branch.into())
+                    .map_err(|_| error)?
+                    .head
+            }
         };
         if params.sequence > head {
             return Err(RpcError::invalid("Future detail position"));
@@ -1172,16 +1179,11 @@ impl Connection {
     pub(super) async fn keys(&self, rpc: &RpcService, params: Keys) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        let ended = ended_head(&session, branch)?;
-        let line = match ended {
-            Some(_) => None,
-            None => Some(self.line(&session, branch)?),
-        };
-        let head = match (&line, ended) {
-            (Some(line), _) => line.sequence(),
-            (None, Some(head)) => head,
-            (None, None) => return Err(RpcError::closed()),
-        };
+        let tree = session
+            .session_service::<TimelineTree>()
+            .map_err(keys_error)?;
+        let line = self.line(&session, branch).ok();
+        let head = tree.line(branch.into()).map_err(keys_error)?.head;
         let through = match params.through {
             Some(through) if through > head => {
                 return Err(RpcError::invalid("Future keyed-block position"));
@@ -1189,9 +1191,6 @@ impl Connection {
             Some(through) => through,
             None => head,
         };
-        let tree = session
-            .session_service::<TimelineTree>()
-            .map_err(keys_error)?;
         let read = self.history_read(HistorySource::Live(&tree), line.as_ref());
         let entries = match scan_keys(&read, branch, through).await {
             Err(error)
@@ -1289,11 +1288,9 @@ impl Connection {
         let live = match params.through {
             Some(_) => None,
             None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
-            None => match session
-                .line(&branch)
-                .and_then(|owner| owner.service::<Prompt>())
-            {
-                Ok(prompt) => {
+            None => match session.line(&branch) {
+                Ok(owner) => {
+                    let prompt = owner.service::<Prompt>()?;
                     match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
                         Err(AgentError::BranchEnded(_))
                         | Err(AgentError::Cancelled(_))
@@ -1301,6 +1298,7 @@ impl Connection {
                         read => Some(read),
                     }
                 }
+                Err(AgentError::Reloading(_)) => None,
                 Err(error) => match tree.end_committed(branch.clone()) {
                     Ok(true) => None,
                     _ => return Err(RpcError::from(error)),
@@ -1378,7 +1376,7 @@ impl Connection {
         let parent_line = if keyed {
             None
         } else {
-            let line = self.line_ended_aware(&session, &params.parent_branch_id)?;
+            let line = session.ensure_line(&params.parent_branch_id).await?;
             line.context().state().map_err(RpcError::from)?;
             Some(line)
         };
@@ -1446,7 +1444,7 @@ impl Connection {
         let parent_line = match parent_line {
             Some(line) => line,
             None => {
-                let line = self.line_ended_aware(&session, &params.parent_branch_id)?;
+                let line = session.ensure_line(&params.parent_branch_id).await?;
                 line.context().state().map_err(RpcError::from)?;
                 line
             }
