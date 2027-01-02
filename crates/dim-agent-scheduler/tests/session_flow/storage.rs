@@ -681,6 +681,28 @@ async fn postgres_import_then_overlapping_servers_claim_one_window(file: &Path) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_rejects_a_one_time_schedule_that_serializes_to_a_negative_utc_year() {
+    let temp = home();
+    let path = temp.path();
+    let mut job = old_job("j", "one time".into());
+    job["schedule"] = json!({"at":"0000-01-01T00:00:00+01:00"});
+    std::fs::write(
+        path.join("schedule.json"),
+        json!({"jobs":[job]}).to_string(),
+    )
+    .unwrap();
+    seed_history(path, 1);
+    let server = start_store(path, None).await;
+    assert!(rows(&server).await.is_empty());
+    let mut client = connect(&server).await;
+    let error = client.rpc("schedule.list", json!({})).await.unwrap_err();
+    assert_eq!(dim_client::app_error(&error), Some("service_unavailable"));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trimming_runs_preserves_the_latest_legacy_window_until_the_job_is_deleted() {
     let temp = home();
     let path = temp.path();
@@ -1172,6 +1194,34 @@ async fn sqlite_retention_blocks_a_new_reference() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_retention_discards_an_empty_legacy_session_id_before_restart() {
+    let temp = home();
+    let path = temp.path();
+    let job = old_job("normal", "keep".into());
+    std::fs::write(
+        path.join("schedule.json"),
+        json!({"jobs":[job]}).to_string(),
+    )
+    .unwrap();
+    let mut run = super::legacy_delivery_record("expired", "removed", "completed");
+    run["session_origin"] = json!("launch");
+    run["session_id"] = json!("");
+    legacy_file(path, "runs", vec![run]);
+    let server = start_store(path, None).await;
+    retention(path, 0).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = start_store(path, None).await;
+    let mut client = connect(&server).await;
+    assert_eq!(job_row(&mut client, "normal").await["name"], "keep");
+    assert!(history(&mut client, "removed", 0).await.is_empty());
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_retention_retries_a_failed_deletion_after_restart() {
     let a = home();
     let path = a.path();
@@ -1179,6 +1229,11 @@ async fn sqlite_retention_retries_a_failed_deletion_after_restart() {
     let mut client = connect(&server).await;
     let (job, run) = expired_launch(path, &mut client).await;
     let session = run["session_id"].as_str().unwrap();
+    let mut reuse = super::legacy_delivery_record("reuse", &job, "completed");
+    reuse["session_id"] = json!(session);
+    edit_runs(path, |runs| runs.push(reuse));
+    refresh(&server).await;
+    assert_eq!(history(&mut client, &job, 2).await.len(), 2);
     let db = rusqlite::Connection::open(path.join("dimcode.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON agent_sessions BEGIN SELECT RAISE(ABORT,'delete failed'); END").unwrap();
     let before = signals(path).retention();

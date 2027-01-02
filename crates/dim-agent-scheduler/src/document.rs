@@ -527,6 +527,9 @@ impl Schedule {
             Self::Every(_) => Err(SettingsError::Invalid(
                 "every_minutes must be a positive integer, e.g. {\"every_minutes\":30}",
             )),
+            Self::At(at) if at.at.to_zoned(TimeZone::UTC).year() < 0 => Err(
+                SettingsError::Invalid("a one-time schedule needs a non-negative UTC year"),
+            ),
             Self::At(_) => Ok(()),
         }
     }

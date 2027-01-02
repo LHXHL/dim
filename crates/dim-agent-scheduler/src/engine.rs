@@ -599,7 +599,7 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
             .iter()
             .filter(|run| is_launched(run) && !retire.contains(&run.run_id))
             .filter_map(|run| run.session_id.as_ref())
-            .filter(|id| !references.contains(*id))
+            .filter(|id| !id.is_empty() && !references.contains(*id))
             .cloned(),
     );
     #[cfg(feature = "testing")]
@@ -625,10 +625,11 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
                 state.pending_deletions.clone_from(&deletions);
                 state.runs.retain(|run| {
                     keep.contains(&run.run_id)
-                        || run
-                            .session_id
-                            .as_ref()
-                            .is_some_and(|id| deletions.contains(id))
+                        || (is_launched(run)
+                            && run
+                                .session_id
+                                .as_ref()
+                                .is_some_and(|id| deletions.contains(id)))
                 });
                 Ok((true, ()))
             })
