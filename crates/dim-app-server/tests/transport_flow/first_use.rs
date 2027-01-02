@@ -601,3 +601,112 @@ async fn stopping_a_stored_branch_during_a_default_retry() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_into_another_directory_starts_an_unstarted_ancestor_branch() {
+    let store = Store::new();
+    let destination = store.0.join("destination");
+    std::fs::create_dir_all(&destination).unwrap();
+    let destination = destination.canonicalize().unwrap();
+    let (id, _) = create_stored(&store).await;
+    seed(store.database(), &id, 1, vec![]).await;
+    let db = SqliteStorage::open(store.database()).unwrap();
+    let native = SqliteTimelineStore::new(db.clone());
+    let root = Timeline::restore(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: id.clone(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        native.clone(),
+    )
+    .await
+    .unwrap();
+    let ancestor = seed_child(
+        &native,
+        &id,
+        &root,
+        "ancestor".into(),
+        BranchSource::User {
+            operation_id: "ancestor".into(),
+        },
+    )
+    .await;
+    let at = ancestor.committed();
+    let leaf = seed_child(
+        &native,
+        &id,
+        &ancestor,
+        "leaf".into(),
+        BranchSource::User {
+            operation_id: "leaf".into(),
+        },
+    )
+    .await;
+    ancestor.published(ancestor.committed()).await.unwrap();
+    leaf.published(leaf.committed()).await.unwrap();
+    native.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let (server, _) = launch(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":id,"branchId":"leaf"}),
+            )
+            .await,
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let loaded = agent.get_session(&id).unwrap();
+    assert!(loaded.line("leaf").is_ok());
+    assert!(matches!(
+        loaded.line("ancestor"),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    sleeping(&loaded, 1);
+
+    let forked = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId":id,
+                "branchId":"ancestor",
+                "at":at,
+                "cwd":destination
+            }),
+        )
+        .await;
+    assert_ok(&forked);
+    let fork_id = forked["result"]["sessionId"].as_str().unwrap();
+    assert!(loaded.line("ancestor").is_ok());
+    sleeping(&loaded, 1);
+    assert_ok(
+        &client
+            .rpc(
+                "session.attach",
+                json!({"sessionId":fork_id,"expectedCwd":destination}),
+            )
+            .await,
+    );
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":fork_id,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&history);
+    assert!(history.to_string().contains("ancestor"), "{history}");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
