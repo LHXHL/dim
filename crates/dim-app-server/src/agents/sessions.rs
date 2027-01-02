@@ -36,11 +36,9 @@ impl SessionPermissionsService for PermissionsBackend {
             index
                 .until_unloaded(async {
                     let lease = index.acquire(&request.session_id).await?;
-                    lease
-                        .session
-                        .line(&request.branch_id)
-                        .map(|owner| owner.get::<PermissionState>())?
-                        .ok_or_else(|| SessionsError::reloading("Permission"))
+                    PermissionState::read(&lease.session, &request.branch_id)
+                        .await
+                        .map_err(Into::into)
                 })
                 .await
         })
@@ -297,7 +295,8 @@ impl AgentIndex {
                             let lease = self.acquire(&starter.session_id).await?;
                             lease
                                 .session
-                                .line(&starter.branch_id)
+                                .ensure_line(&starter.branch_id)
+                                .await
                                 .map(|owner| owner.get::<PermissionState>())?
                                 .ok_or_else(|| {
                                     SessionsError::reloading("the starter's Permission")

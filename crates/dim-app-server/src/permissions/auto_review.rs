@@ -13,8 +13,9 @@ use dim_agent_capabilities::{
     permission::{AdviceReply, AdviceRequest, Decision, DecisionRequest, Permission},
     workspace_tools::is_human_required_tool,
 };
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 use dim_agent_runtime::{
-    AgentBuilder, BranchLifecycle, CollaborationRole, Names, PartRegistry, PartScope, QueryFilter,
+    AgentBuilder, BranchLifecycle, CollaborationRole, Names, PartRegistry, QueryFilter,
     QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, SessionScope, Timeline,
     TimelineQuery, TimelineQueryScope,
 };
@@ -206,7 +207,7 @@ impl DynPlugin for AutoReviewPlugin {
                 .register(ctx, settings_declaration())?;
             ctx.require_at(&self.parts)?.register(
                 ctx,
-                PartScope::Branch,
+                TimelineRecoverableBranch,
                 "AutoReview",
                 |mount| {
                     if !mount.names.registered::<Permission>()

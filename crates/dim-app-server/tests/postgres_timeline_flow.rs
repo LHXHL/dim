@@ -2093,6 +2093,7 @@ async fn postgres_upgrades_format_8_to_10_and_preserves_agent_and_session_skill_
     observer
         .batch_execute(&format!(
             "ALTER TABLE {schema}.agent_sessions DROP COLUMN archived_at_ms;
+             DROP TABLE {schema}.plugin_records;
              UPDATE {schema}.dim_store_format SET version = 8 WHERE singleton;"
         ))
         .await
@@ -2277,6 +2278,10 @@ async fn postgres_upgrades_format_9_to_10_and_preserves_archived_skill_selection
     drop(pg);
     drop(first);
     observer
+        .batch_execute(&format!("DROP TABLE {schema}.plugin_records"))
+        .await
+        .unwrap();
+    observer
         .execute(
             &format!("UPDATE {schema}.dim_store_format SET version = 9 WHERE singleton"),
             &[],
@@ -2380,6 +2385,10 @@ async fn postgres_upgrades_format_10_to_11_and_refuses_future_format() {
     drop(first);
 
     observer
+        .batch_execute(&format!("DROP TABLE {schema}.plugin_records"))
+        .await
+        .unwrap();
+    observer
         .execute(
             &format!("UPDATE {schema}.dim_store_format SET version = 10 WHERE singleton"),
             &[],
@@ -2468,6 +2477,10 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
     assert_eq!(version, dim_app_server::storage::postgres::FORMAT);
     drop(first);
 
+    observer
+        .batch_execute(&format!("DROP TABLE {schema}.plugin_records"))
+        .await
+        .unwrap();
     observer
         .execute(
             &format!("UPDATE {schema}.dim_store_format SET version = 4 WHERE singleton"),
@@ -3014,6 +3027,7 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
             "DROP TABLE {schema}.workspace_grants;
              ALTER TABLE {schema}.session_grants DROP CONSTRAINT IF EXISTS session_grants_pkey;
              ALTER TABLE {schema}.session_grants ADD PRIMARY KEY (session_id, path);
+             DROP TABLE {schema}.plugin_records;
              UPDATE {schema}.dim_store_format SET version = 6 WHERE singleton;"
         ))
         .await
@@ -3144,6 +3158,10 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         "{refused}"
     );
 
+    observer
+        .batch_execute(&format!("DROP TABLE {schema}.plugin_records"))
+        .await
+        .unwrap();
     observer
         .execute(
             &format!("UPDATE {schema}.dim_store_format SET version = 7 WHERE singleton"),
@@ -3398,6 +3416,10 @@ async fn postgres_upgrades_format_12_to_13_and_refuses_future_format() {
     drop(first);
 
     observer
+        .batch_execute(&format!("DROP TABLE {schema}.plugin_records"))
+        .await
+        .unwrap();
+    observer
         .execute(
             &format!("UPDATE {schema}.dim_store_format SET version = 12 WHERE singleton"),
             &[],
@@ -3452,8 +3474,8 @@ async fn postgres_upgrades_format_12_to_13_and_refuses_future_format() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn postgres_upgrades_v13_and_v14_and_refuses_future_format() {
-    for from in [13, 14] {
+async fn postgres_upgrades_v13_through_v15_and_refuses_future_format() {
+    for from in [13, 14, 15] {
         check_approval_upgrade(from).await;
     }
 }
@@ -3512,6 +3534,10 @@ async fn check_approval_upgrade(from: i32) {
     drop(pg);
     drop(first);
 
+    observer
+        .batch_execute(&format!("DROP TABLE {schema}.plugin_records"))
+        .await
+        .unwrap();
     observer
         .execute(
             &format!("UPDATE {schema}.dim_store_format SET version = $1 WHERE singleton"),

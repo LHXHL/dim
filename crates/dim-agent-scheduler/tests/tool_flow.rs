@@ -367,11 +367,9 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
 
     let database = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
     let persisted: (i64, String) = database
-        .query_row(
-            "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .query_row(crate::support::STORED_JOBS, [], |row| {
+            Ok((row.get(0)?, row.get(2)?))
+        })
         .unwrap();
     let invalid_schedules = [
         (json!({}), "exactly one schedule object"),
@@ -457,11 +455,9 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
                 "{id} has an actionable object example: {content}"
             );
             let after: (i64, String) = database
-                .query_row(
-                    "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+                .query_row(crate::support::STORED_JOBS, [], |row| {
+                    Ok((row.get(0)?, row.get(2)?))
+                })
                 .unwrap();
             assert_eq!(
                 after, persisted,
@@ -774,13 +770,7 @@ async fn deleting_a_disabled_tool_job_releases_its_sessions_slot() {
             })
         })
         .collect::<Vec<_>>();
-    rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
-        .unwrap()
-        .execute(
-            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [json!({"jobs": jobs, "max_concurrent_runs": 4}).to_string()],
-        )
-        .unwrap();
+    crate::support::legacy_jobs(home.path(), json!({"jobs": jobs, "max_concurrent_runs": 4}));
 
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);

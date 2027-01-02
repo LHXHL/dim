@@ -147,6 +147,12 @@ async fn export_from_loaded(
     if matches!(ended_head(session, &branch_id), Ok(Some(_))) {
         return Err(LoadedExportError::FallbackToStore);
     }
+    if matches!(session.line(&branch_id), Err(AgentError::Reloading(_))) {
+        session
+            .ensure_line(&branch_id)
+            .await
+            .map_err(|error| LoadedExportError::Rpc(error.into()))?;
+    }
     let line = match index.line(&params.session_id, &branch_id) {
         Ok(line) => line,
         Err(AgentError::Closed(_) | AgentError::BranchEnded(_) | AgentError::UnknownBranch(_)) => {
@@ -736,7 +742,7 @@ pub(crate) async fn rpc_import(
             None => agent_unknown(),
         }
     })?;
-    if let Some(driver) = &host.driver
+    if let Some(driver) = host.driver()
         && !driver.prior_history
     {
         return Err(RpcError::app(
@@ -812,7 +818,7 @@ pub(crate) async fn rpc_import(
         }
     }
 
-    if let Some(driver) = host.driver.as_ref() {
+    if let Some(driver) = host.driver() {
         config.model = dim_agent_types::ModelSelection {
             provider_id: params
                 .model

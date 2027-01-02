@@ -1512,20 +1512,7 @@ fn user_full(user: &UserInput) -> String {
 }
 
 fn result_text(result: &ToolResult) -> String {
-    let mut text = match &result.content {
-        ToolContent::Text(text) => text.clone(),
-        ToolContent::Blocks(blocks) => blocks
-            .iter()
-            .map(|block| block.text().unwrap_or("[image]"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
-    for _ in result.blob_refs.iter().flatten() {
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        text.push_str("[file]");
-    }
+    let mut text = crate::history::tool_result_text(result);
     if let Some(messages) = &result.context_messages
         && !messages.is_empty()
     {

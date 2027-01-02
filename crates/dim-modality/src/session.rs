@@ -31,6 +31,7 @@ const MAX_REPLY_TEXT_BYTES: usize = 32 * 1024;
 
 pub fn feature() -> Feature {
     Feature::new("ModalitySession")
+        .timeline_recoverable_branches()
         .session(TOOL, |names| {
             Ok(Box::new(ModalitySessionPlugin::new(names)?))
         })

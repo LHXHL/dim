@@ -2156,6 +2156,7 @@ struct TestStore {
 }
 
 enum BranchRead {
+    Resume,
     RestoreFacts,
     Idle,
     Identity,
@@ -2167,6 +2168,7 @@ impl BranchRead {
             return false;
         };
         match self {
+            Self::Resume => kinds == ["input/message"],
             Self::RestoreFacts => {
                 kinds == ["branch/ended", "branch/create-failed"] && query.pick.is_none()
             }
@@ -19189,3 +19191,5 @@ async fn recovery_final_delivery_reconciles_background_exec_up_to_child_head() {
     );
     soon(agent.close()).await.unwrap();
 }
+
+mod first_use;

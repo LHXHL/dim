@@ -407,8 +407,7 @@ async fn archive_preserves_protocol_version_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_reports_unreadable_loop_records_in_both_versions() {
     let store = crate::deletion::Store::new();
-    let path = store.0.join(dim_agent_scheduler::LOOPS_FILE);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(store.0.join("scheduler")).unwrap();
     let server = launch_inner_with_model(
         Arc::new(MockTools),
         Some(Arc::new(defaults::adapters::EchoModel)),
@@ -435,11 +434,28 @@ async fn archive_reports_unreadable_loop_records_in_both_versions() {
         }
     })
     .await;
-    std::fs::write(
-        &path,
-        json!({"version":1,"text":"private-invalid-record"}).to_string(),
-    )
-    .unwrap();
+    let write = |body: Option<&str>| {
+        let mut db = store.connection();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            r#"INSERT OR IGNORE INTO plugin_records VALUES
+                ('scheduler','',1,''),
+                ('scheduler','config',1,'{"max_concurrent_runs":4,"order":[]}');
+               UPDATE plugin_records SET revision=revision+1 WHERE store='scheduler' AND key='';
+               DELETE FROM plugin_records WHERE store='scheduler' AND key='loop/broken';"#,
+        )
+        .unwrap();
+        if let Some(body) = body {
+            tx.execute(
+                "INSERT INTO plugin_records SELECT store,'loop/broken',revision,?1
+                 FROM plugin_records WHERE store='scheduler' AND key=''",
+                [body],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    write(Some("private-invalid-record"));
     let read = native.rpc("loop.list", json!({})).await;
     assert_eq!(read["error"]["data"]["appError"], "invalid_data", "{read}");
     drop(native);
@@ -461,23 +477,15 @@ async fn archive_reports_unreadable_loop_records_in_both_versions() {
         assert_eq!(list["sessions"][0]["archived"], false);
         peer.finish().await;
     }
-    let bad = json!({"version":1,"loops":"private-invalid-record"});
-    let good = json!({"version":1,"loops":[]});
-    let write = |records: &Value| {
-        std::fs::write(
-            &path,
-            json!({"version":1,"text":records.to_string()}).to_string(),
-        )
-        .unwrap()
-    };
+    let bad = r#"{"record":"private-invalid-record","claim":null}"#;
     for v2 in [false, true] {
-        write(&good);
+        write(None);
         let mut peer = connect(&server, v2).await;
         let opened = peer
             .ok("session/new", json!({"cwd":store.0,"mcpServers":[]}))
             .await;
         let target = json!({"sessionId":opened["sessionId"]});
-        write(&bad);
+        write(Some(bad));
         let request = peer.send("session/archive", target.clone()).await;
         let frame = peer.reply(request).await;
         let error = &frame["error"];
@@ -497,7 +505,7 @@ async fn archive_reports_unreadable_loop_records_in_both_versions() {
                 .iter()
                 .any(|s| s["sessionId"] == opened["sessionId"] && s["archived"] == false)
         );
-        write(&good);
+        write(None);
         assert_eq!(peer.ok("session/archive", target).await, json!({}));
         peer.finish().await;
     }
@@ -925,12 +933,10 @@ async fn waiting_loop(
     id.to_owned()
 }
 
-async fn archive_workload(v2: bool) {
+async fn archive_server(store: &crate::deletion::Store) -> RunningServer {
     use dim_agent_capabilities::{
         model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
     };
-    use dim_agent_types::CollaborationOutcome;
-    let store = crate::deletion::Store::new();
     let socket = private_temp_dir("archive-");
     let home = store.0.join("home");
     std::fs::create_dir_all(home.join(dim_agent_scheduler::LOOPS_FILE).parent().unwrap()).unwrap();
@@ -967,6 +973,12 @@ async fn archive_workload(v2: bool) {
     )
     .await
     .unwrap();
+    hold_temp_dir(socket);
+    server
+}
+
+async fn new_archive_server(store: &crate::deletion::Store) -> (RunningServer, Client) {
+    let server = archive_server(store).await;
     let mut native = Client::new_version(&server, false, 3).await;
     let provider = add_plain_model(&mut native, "fixture").await;
     assert_ok(
@@ -978,6 +990,126 @@ async fn archive_workload(v2: bool) {
             .await,
     );
     assert_ok(&native.rpc("loop.list", json!({})).await);
+    (server, native)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_output_reads_start_only_the_requested_branch() {
+    let store = crate::deletion::Store::new();
+    let (server, mut client) = new_archive_server(&store).await;
+    let opened = client
+        .rpc("session.create", json!({"cwd":store.0,"tools":[]}))
+        .await;
+    let id = opened["result"]["sessionId"].as_str().unwrap();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    crate::first_use::seed(store.database(), id, 3, vec![]).await;
+    let server = archive_server(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    for (i, method) in [(2, "session.exec.output"), (1, "session.exec.output.page")] {
+        crate::first_use::sleeping(&session, i + 1);
+        let branch = format!("idle-{i}");
+        let reply = client
+            .rpc(
+                method,
+                json!({"sessionId":id,"branchId":branch,"taskId":"absent"}),
+            )
+            .await;
+        assert_eq!(
+            reply["error"]["data"]["appError"], "exec_task_unknown",
+            "{reply}"
+        );
+        assert!(session.line(&branch).is_ok(), "{method}");
+    }
+    crate::first_use::sleeping(&session, 1);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn first_use_shutdown(v2: bool, method: &str, unreadable: bool) {
+    use crate::first_use::{seed, sleeping};
+    let store = crate::deletion::Store::new();
+    let (server, native) = new_archive_server(&store).await;
+    let mut peer = connect(&server, v2).await;
+    let opened = peer
+        .ok("session/new", json!({"cwd":store.0,"mcpServers":[]}))
+        .await;
+    let id = opened["sessionId"].as_str().unwrap();
+    peer.finish().await;
+    drop(native);
+    server.shutdown();
+    server.join().await.unwrap();
+    let count = if unreadable { 1 } else { 80 };
+    seed(store.database(), id, count, vec![]).await;
+    let server = archive_server(&store).await;
+    let mut peer = connect(&server, v2).await;
+    let resume = if v2 {
+        json!({"sessionId":id,"cwd":store.0,"replayFrom":{"type":"start"}})
+    } else {
+        json!({"sessionId":id,"cwd":store.0,"mcpServers":[]})
+    };
+    peer.ok("session/resume", resume).await;
+    let loaded = server.agent().unwrap().get_session(id).unwrap();
+    sleeping(&loaded, count);
+    if unreadable {
+        assert_eq!(store.connection().execute(
+            "UPDATE timeline_events SET body='broken' WHERE session_id=?1 AND branch_id='idle-0' AND sequence=1",
+            [id],
+        ).unwrap(), 1);
+        assert!(loaded.ensure_line("idle-0").await.is_err());
+        sleeping(&loaded, count);
+    }
+    peer.ok(method, json!({"sessionId":id})).await;
+    sleeping(&loaded, count);
+    peer.finish().await;
+    server.shutdown();
+    server.join().await.unwrap();
+    let unchanged: i64 = store.connection().query_row(
+        "SELECT count(*) FROM timeline_branches WHERE session_id=?1 AND branch_id LIKE 'idle-%' AND sequence=3",
+        [id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(unchanged, count as i64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_close_v1() {
+    first_use_shutdown(false, "session/close", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_close_v2() {
+    first_use_shutdown(true, "session/close", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_close_unreadable() {
+    first_use_shutdown(true, "session/close", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_archive_v1() {
+    first_use_shutdown(false, "session/archive", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_archive_v2() {
+    first_use_shutdown(true, "session/archive", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_archive_unreadable() {
+    first_use_shutdown(true, "session/archive", true).await;
+}
+
+async fn archive_workload(v2: bool) {
+    use dim_agent_types::CollaborationOutcome;
+    let store = crate::deletion::Store::new();
+    let (server, mut native) = new_archive_server(&store).await;
     let mut peer = connect(&server, v2).await;
     let deleted = waiting_loop(&mut native, &server, &store.0).await;
     let removed = json!({"sessionId":deleted});

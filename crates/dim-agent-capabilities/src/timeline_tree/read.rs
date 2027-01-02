@@ -1,5 +1,13 @@
 use super::*;
 
+pub fn unstarted_head(tree: &TimelineTree, id: &str) -> Option<u64> {
+    let state = tree.state.lock().unwrap();
+    match state.nodes.get(id)?.phase {
+        Phase::Stored(head) => Some(head),
+        _ => None,
+    }
+}
+
 pub(crate) fn configuration_query(through: Option<u64>) -> TimelineQuery {
     TimelineQuery {
         scope: TimelineQueryScope::Chain,
@@ -183,6 +191,8 @@ pub async fn submission(
                     publishing.insert(segment.branch_id.clone(), timeline.clone());
                 }
                 segments.push(segment);
+            } else if let Some(head) = node.phase.head() {
+                segments.extend(tree.stored().scope(&node.info.id, 1, head).segments);
             }
         }
         for line in state.ended.values() {

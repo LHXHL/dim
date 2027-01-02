@@ -130,6 +130,7 @@ pub fn install(builder: &mut dim_agent_runtime::AgentBuilder) {
     crate::register_names(builder);
     builder.require_feature(
         dim_agent_runtime::Feature::new("Hooks")
+            .timeline_recoverable_branches()
             .session("HooksSession", |names| {
                 Ok(Box::new(runner::HooksSessionPlugin::new(names)?))
             })

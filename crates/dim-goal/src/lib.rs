@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 mod branch;
 mod fold;
 mod read;
@@ -85,7 +86,7 @@ impl DynPlugin for GoalPlugin {
                 ))
             })?;
             let branch = self.texts.clone();
-            parts.register(ctx, PartScope::Branch, BRANCH_PART, move |mount| {
+            parts.register(ctx, TimelineRecoverableBranch, BRANCH_PART, move |mount| {
                 Ok(Some(
                     Box::new(branch::GoalBranch::new(mount.names, branch.clone())?)
                         as Box<dyn DynPlugin>,

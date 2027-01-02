@@ -993,8 +993,10 @@ async fn agent_sessions_restore_owners_branches_and_continue_with_original_ids()
             .iter()
             .any(|branch| branch.id == child_id)
     );
-    let child_history = chain_events(&recovered, &child_id, ..=0).await.unwrap();
-    assert_eq!(&child_history[..before.len()], &before);
+    assert!(matches!(
+        recovered.line(&child_id),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId": session_id}))
@@ -1016,6 +1018,8 @@ async fn agent_sessions_restore_owners_branches_and_continue_with_original_ids()
             )
             .await,
     );
+    let child_history = chain_events(&recovered, &child_id, ..=0).await.unwrap();
+    assert_eq!(&child_history[..before.len()], &before);
     assert!(branch_events(&recovered, &child_id, ..).await.unwrap().iter().any(|event|
         matches!(&event.kind, dim_agent_types::EventKind::Text(data) if data.delta.contains("after restart"))));
     drop(client);

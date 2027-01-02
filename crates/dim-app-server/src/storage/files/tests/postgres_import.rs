@@ -55,7 +55,7 @@ async fn publish(store: &SqliteTimelineStore, key: &TimelineKey, kinds: Vec<Even
     .await;
 }
 
-async fn isolated_schema() -> (Arc<PostgresStorage>, String, url::Url) {
+async fn empty_schema() -> (String, url::Url) {
     let config =
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
     let admin = PostgresStorage::open_url_file(Path::new(&config))
@@ -71,6 +71,11 @@ async fn isolated_schema() -> (Arc<PostgresStorage>, String, url::Url) {
     let mut url = url::Url::parse(connection.trim()).expect("expected a PostgreSQL URI");
     url.query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={schema}"));
+    (schema, url)
+}
+
+async fn isolated_schema() -> (Arc<PostgresStorage>, String, url::Url) {
+    let (schema, url) = empty_schema().await;
     let pg = PostgresStorage::open(url.as_str()).await.unwrap();
     let client = pg.client().await.unwrap();
     assert_eq!(
@@ -82,6 +87,66 @@ async fn isolated_schema() -> (Arc<PostgresStorage>, String, url::Url) {
         schema
     );
     (pg, schema, url)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
+async fn legacy_jobs_do_not_block_resuming_the_original_postgres_import() {
+    let fixture = Fixture::new().await;
+    fixture.session("origin").await;
+    fixture.files.close().await;
+    fixture.timeline.close().await.unwrap();
+    fixture.db.close().await.unwrap();
+    let database = fixture.home.join("dimcode.sqlite");
+    let marker = fixture.home.join("dimcode.sqlite.session-store");
+    fixture.connection().execute_batch(
+        r#"INSERT INTO settings_documents VALUES ('user/schedule',1,'{"jobs":[{"id":"legacy"}]}','test');
+           DROP TABLE plugin_records;
+           DROP TABLE agent_store_format;
+           CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 75));
+           INSERT INTO agent_store_format VALUES (75);"#,
+    ).unwrap();
+    let (schema, url) = empty_schema().await;
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config.path(), url.as_str()).unwrap();
+    let pg = PostgresStorage::prepare_url_file(config.path())
+        .await
+        .unwrap();
+    let error = import_postgres(&database, &pg).await.unwrap_err();
+    assert!(error.to_string().contains("original home"), "{error}");
+    assert!(!marker.exists());
+    let tables: i64 = pg
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(tables, 0);
+    pg.admit().await.unwrap();
+    crate::storage::binding::begin_import(&database, pg.store_id()).unwrap();
+    let pending = std::fs::read(&marker).unwrap();
+    assert_eq!(import_postgres(&database, &pg).await.unwrap(), 1);
+    let bound = std::fs::read(&marker).unwrap();
+    assert_eq!(bound, pending[1..]);
+    std::fs::write(&marker, pending).unwrap();
+    assert_eq!(import_postgres(&database, &pg).await.unwrap(), 1);
+    assert_eq!(std::fs::read(&marker).unwrap(), bound);
+    assert_eq!(import_postgres(&database, &pg).await.unwrap(), 1);
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(import_postgres(&database, &pg).await.unwrap(), 1);
+    assert_eq!(std::fs::read(&marker).unwrap(), bound);
+    pg.client()
+        .await
+        .unwrap()
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -228,6 +293,32 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
     fixture.timeline.close().await.unwrap();
     fixture.db.close().await.unwrap();
 
+    fixture
+        .connection()
+        .execute(
+            "INSERT INTO settings_documents VALUES ('user/schedule',1,?1,'test'),
+                ('user/private',1,'{\"token\":\"local-only-fixture\"}','test')",
+            [r#"{"jobs":[{"id":"existing"}]}"#],
+        )
+        .unwrap();
+    let reason = import_postgres(&database, &pg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(reason.contains("original home"), "{reason}");
+    assert!(!marker.exists());
+    fixture
+        .connection()
+        .execute_batch(
+            "INSERT INTO plugin_records VALUES ('scheduler','',2,''),('scheduler','job/a',1,'job'),
+          ('scheduler','loop/b',2,'loop'), ('scheduler','run/c',2,'run'),
+          ('other','',1,''),('other','key',1,'source')",
+        )
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO plugin_records VALUES ('other','',3,'')")
+        .await
+        .unwrap();
     client
         .batch_execute("INSERT INTO worktree_directories VALUES ('occupied','occupied',NULL)")
         .await
@@ -258,7 +349,8 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .query_one(
             "SELECT NOT EXISTS(SELECT 1 FROM agent_sessions)
              AND NOT EXISTS(SELECT 1 FROM session_files)
-             AND NOT EXISTS(SELECT 1 FROM sqlite_import)",
+             AND NOT EXISTS(SELECT 1 FROM sqlite_import)
+             AND NOT EXISTS(SELECT 1 FROM plugin_records WHERE store='scheduler')",
             &[],
         )
         .await
@@ -301,6 +393,40 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .contains("pending PostgreSQL Session import")
     );
     assert_eq!(import_postgres(&database, &pg).await.unwrap(), 2);
+    let copied = client
+        .query(
+            "SELECT store,key,revision,body FROM plugin_records ORDER BY store,key",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(copied.len(), 5);
+    assert!(client.query_one(
+        "SELECT to_regclass('settings_documents') IS NULL AND to_regclass('providers') IS NULL
+         AND NOT EXISTS(SELECT 1 FROM plugin_records WHERE body LIKE '%local-only-fixture%')",
+        &[],
+    ).await.unwrap().get::<_,bool>(0));
+    assert_eq!(copied[0].get::<_, i64>(2), 3);
+    assert_eq!(copied[1].get::<_, i64>(2), 2);
+    assert_eq!(copied[2].get::<_, &str>(3), "job");
+    assert_eq!(copied[3].get::<_, &str>(3), "loop");
+    assert_eq!(copied[4].get::<_, &str>(3), "run");
+    native
+        .execute(
+            "UPDATE plugin_records SET body='changed' WHERE key='job/a'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        import_postgres(&database, &pg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different SQLite snapshot")
+    );
+    native
+        .execute("UPDATE plugin_records SET body='job' WHERE key='job/a'", [])
+        .unwrap();
     let imported = client
         .query_one(
             "SELECT (SELECT count(*) FROM sqlite_import), (SELECT count(*) FROM agent_sessions)",
@@ -705,6 +831,7 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE plugin_records;
              DROP TABLE IF EXISTS workspace_grants;
              PRAGMA legacy_alter_table=ON;
              ALTER TABLE session_grants RENAME TO session_grants_v66;
@@ -888,6 +1015,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
@@ -1056,6 +1184,7 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=2",
         )
         .await
@@ -1248,6 +1377,7 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
     client
         .batch_execute(
             "ALTER TABLE timeline_branches DROP COLUMN title;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=3",
         )
         .await
@@ -1470,6 +1600,7 @@ async fn a_format_one_line_is_named_by_its_prompt_on_a_cold_restore() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
@@ -1565,6 +1696,7 @@ async fn postgres_keeps_nul_titles_across_upgrade_create_import_and_fork() {
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await
@@ -1766,6 +1898,7 @@ async fn postgres_backfills_format_one_titles_in_batches_and_a_second_open_skips
             "ALTER TABLE timeline_branches DROP COLUMN title;
              ALTER TABLE timeline_events DROP COLUMN request_refs;
              DROP TABLE timeline_request_content;
+             DROP TABLE plugin_records;
              UPDATE dim_store_format SET version=1",
         )
         .await

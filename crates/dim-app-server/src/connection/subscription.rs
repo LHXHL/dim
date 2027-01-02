@@ -962,7 +962,7 @@ impl Connection {
         }
         let mut scoped_admission = None;
         let mut catalog_model = None;
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+        if let Some(provider) = host.native_provider(&rpc.ctx) {
             let root = session
                 .line(ROOT_BRANCH_ID)
                 .map_err(RpcError::from_session_read)?;
@@ -1379,24 +1379,31 @@ impl Connection {
                             watches: &mut FuturesUnordered<StateChange>,
                             reported: &mut HashMap<String, BranchStatus>,
                             progress: &mut Option<Progress>| {
-            let Ok(line) = session.line(&branch) else {
-                if ended_head(&session, &branch).unwrap_or(None).is_some() {
-                    let closed = BranchStatus {
-                        closed: true,
-                        ..Default::default()
+            let line = match session.line(&branch) {
+                Ok(line) => line,
+                Err(error) => {
+                    let status = match error {
+                        dim_agent_runtime::AgentError::Reloading(_) => BranchStatus::default(),
+                        _ if ended_head(&session, &branch).unwrap_or(None).is_some() => {
+                            BranchStatus {
+                                closed: true,
+                                ..Default::default()
+                            }
+                        }
+                        _ => return true,
                     };
-                    if reported.get(&branch) != Some(&closed) {
+                    if reported.get(&branch) != Some(&status) {
                         if !self.notify(
                             &id,
                             generation,
-                            state_notice(version, &id, &branch, &closed),
+                            state_notice(version, &id, &branch, &status),
                         ) {
                             return false;
                         }
-                        reported.insert(branch.clone(), closed);
+                        reported.insert(branch, status);
                     }
+                    return true;
                 }
-                return true;
             };
             let mut receiver = line.watch();
             watched.lock().expect("watched").insert(branch.clone());

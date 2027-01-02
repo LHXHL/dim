@@ -162,3 +162,15 @@ Opening a Session to browse its past can start plugins, trigger recovery writes 
 Fix the path and its endpoints on the first read. Use the current default of a loaded Session. For a stored Session, apply the same rule as model preview. Use the recorded default only if every branch on its path completed creation and remains open, falling back to the root otherwise. Each ancestor contributes its prefix through the next fork. The last branch contributes published events through its head, even during a turn. Immutable prefixes let readers continue across a restart without keeping a server-side cursor or waiting for the turn to finish.
 
 Use the same per-Session admission lock as load, idle unload and deletion. Hold it for one page or one stored attachment chunk, releasing it before sending the reply. Deletion can remove rows in stages, so a check before acquiring the lock could mistake partial deletion for the end of history. Check the Session under the lock and fail if a requested endpoint is missing. A delete between pages leaves the reader with a closed or unknown Session error.
+
+## 15. Scheduled Work and Session Store Formats (`SQLite v76` / `PostgreSQL v16`)
+
+**Proposed** for [#3497](https://github.com/arcships/dim/issues/3497).
+
+A job definition alone cannot tell a restored host which windows already ran or which Sessions still have deadlines. Keep jobs, loops and run history in the same database as their Sessions. Leave credentials, unrelated settings and event subscriptions on the original host.
+
+Give plugins a general way to commit related records together. The scheduler owns the meaning of a window and the rules for delivery. A server must claim a window before delivery, including when two servers briefly overlap during a rollout. Keeping the latest window for each job prevents history retention from reopening it. A claim and delivery are separate steps, so recovery still needs evidence of the outcome.
+
+Import existing work together on first use. Once the database has taken ownership, deleting the last item must leave the old files inactive. When moving older local jobs to PostgreSQL, start the upgraded version in the original home first so it can collect the history and loops that the database alone cannot supply.
+
+Advance SQLite from `v75` to `v76` and PostgreSQL from `v15` to `v16`. The first open upgrades supported stores in place. Older builds cannot open the upgraded database.

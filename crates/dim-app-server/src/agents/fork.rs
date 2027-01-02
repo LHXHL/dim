@@ -523,7 +523,8 @@ pub(crate) fn running_background_filter(after: Option<u64>) -> QueryFilter {
 }
 
 async fn read_all(
-    line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
+    branch: &str,
     scope: TimelineQueryScope,
     at: u64,
     filter: QueryFilter,
@@ -531,24 +532,27 @@ async fn read_all(
     let mut events = Vec::new();
     let mut after = None;
     loop {
-        let reply = line
-            .query(TimelineQuery {
-                scope,
-                from: None,
-                through: Some(at),
-                include_publishing: false,
-                query: QuerySpec {
-                    filter: Some(filter.clone()),
-                    select: QuerySelect::Events,
-                    group_by: vec![],
-                    pick: None,
-                    order_by: vec![],
+        let reply = tree
+            .read(
+                branch.into(),
+                TimelineQuery {
+                    scope,
+                    from: None,
+                    through: Some(at),
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(filter.clone()),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: NonZeroU64::new(FACTS_PAGE).expect("pages have a size"),
+                        after,
+                    }),
                 },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::new(FACTS_PAGE).expect("pages have a size"),
-                    after,
-                }),
-            })
+            )
             .await?;
         let QueryOutput::Events { events: page } = reply.result else {
             unreachable!("event selection returns events")
@@ -562,11 +566,13 @@ async fn read_all(
 }
 
 pub(super) async fn consumed_inputs(
-    line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
+    branch: &str,
     through: u64,
 ) -> Result<BTreeSet<String>> {
     Ok(read_all(
-        line,
+        tree,
+        branch,
         TimelineQueryScope::Branch,
         through,
         in_field("kind", &["input/consumed"]),
@@ -581,7 +587,8 @@ pub(super) async fn consumed_inputs(
 }
 
 pub(super) async fn unfinished_execs(
-    line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
+    branch: &str,
     through: u64,
     consumed: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
@@ -590,7 +597,8 @@ pub(super) async fn unfinished_execs(
         return Ok(tasks);
     }
     for event in read_all(
-        line,
+        tree,
+        branch,
         TimelineQueryScope::Branch,
         through,
         QueryFilter::And {
@@ -610,13 +618,14 @@ pub(super) async fn unfinished_execs(
             continue;
         }
         if let Some(ended) = tagged(&event, WAKE_RESULT_TAG)
-            && let Some(task) = wake_task(line, through, ended).await?
+            && let Some(task) = wake_task(tree, branch, through, ended).await?
         {
             tasks.insert(task);
         }
     }
     for event in read_all(
-        line,
+        tree,
+        branch,
         TimelineQueryScope::Branch,
         through,
         running_background_filter(None),
@@ -627,7 +636,15 @@ pub(super) async fn unfinished_execs(
             tasks.insert(data.task_id.clone());
         }
     }
-    for event in read_all(line, TimelineQueryScope::Branch, through, unposted_filter()).await? {
+    for event in read_all(
+        tree,
+        branch,
+        TimelineQueryScope::Branch,
+        through,
+        unposted_filter(),
+    )
+    .await?
+    {
         if let EventKind::ExecEnded(data) = &event.kind {
             tasks.insert(data.task_id.clone());
         }
@@ -636,7 +653,8 @@ pub(super) async fn unfinished_execs(
 }
 
 async fn wake_task(
-    line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
+    branch: &str,
     through: u64,
     ended_id: &str,
 ) -> Result<Option<String>> {
@@ -646,31 +664,34 @@ async fn wake_task(
             field("id", QueryComparison::Eq, ended_id.into()),
         ],
     };
-    let Some(event) = read_one(
-        line,
+    let query = one_event(
         TimelineQueryScope::Branch,
         through,
         filter,
         QueryPick::First,
-    )
-    .await?
-    else {
+    );
+    let QueryOutput::Events { events } = tree.read(branch.into(), query).await?.result else {
+        unreachable!("event selection")
+    };
+    let Some(event) = events.first() else {
         return Ok(None);
     };
-    let EventKind::ExecEnded(data) = &event.kind else {
+    let EventKind::ExecEnded(data) = &event.event.kind else {
         return Ok(None);
     };
     Ok(Some(data.task_id.clone()))
 }
 
 pub(super) async fn host_updates(
-    target: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
+    target: &str,
     root: &dim_agent_runtime::Line,
     at: u64,
     root_through: u64,
 ) -> Result<BTreeMap<u64, AgentEvent>> {
     let mut wanted = BTreeSet::new();
     for event in read_all(
+        tree,
         target,
         TimelineQueryScope::Chain,
         at,

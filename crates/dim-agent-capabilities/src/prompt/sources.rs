@@ -81,6 +81,7 @@ pub fn install_with_config(
     crate::register_names(builder);
     builder.require_feature(
         dim_agent_runtime::Feature::new("PromptSources")
+            .timeline_recoverable_branches()
             .session("PromptSources", move |names| {
                 Ok(Box::new(PromptSourcesPlugin::with_config(
                     names,

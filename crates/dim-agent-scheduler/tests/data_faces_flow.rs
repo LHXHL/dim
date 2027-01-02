@@ -1,7 +1,4 @@
-use dim_agent_capabilities::{
-    defaults,
-    file_storage::plugin_files::{PluginFiles, WithLock, WithLockChange},
-};
+use dim_agent_capabilities::defaults;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines, cancelled_on};
 use dim_agent_scheduler::{
     Caller, JobHistoryRequest, JobListRequest, JobRequest, JobWriteRequest, Loops, Schedule,
@@ -29,7 +26,6 @@ impl DynPlugin for Probe {
             host_key("sessions").erase(),
             host_key("scheduleJobs").erase(),
             TypeKey::of::<ScheduleJobs>(),
-            TypeKey::of::<PluginFiles>(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -185,47 +181,8 @@ impl Rig {
         self.ctx.require::<ScheduleJobs>().unwrap()
     }
 
-    async fn hold_runs_file(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-        let files = self.ctx.require::<PluginFiles>().unwrap();
-        let (release, held) = std::sync::mpsc::channel();
-        let held = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
-        let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
-        let task = tokio::spawn(async move {
-            files
-                .with_lock(
-                    &Ctx::root().unwrap(),
-                    WithLock {
-                        name: "scheduler/runs.json".into(),
-                    },
-                    move |_| {
-                        let held = held.lock().unwrap().take().expect("one hold");
-                        let entered = entered.clone();
-                        Box::pin(async move {
-                            tokio::task::spawn_blocking(move || {
-                                entered
-                                    .lock()
-                                    .unwrap()
-                                    .take()
-                                    .expect("one enter")
-                                    .send(())
-                                    .unwrap();
-                                held.recv_timeout(Duration::from_secs(30)).unwrap();
-                            })
-                            .await
-                            .unwrap();
-                            Ok(Some(WithLockChange {
-                                text: None,
-                                value: serde_json::Value::Null,
-                            }))
-                        })
-                    },
-                )
-                .await
-                .unwrap();
-        });
-        entered_rx.await.unwrap();
-        (release, task)
+    async fn hold_records(&self) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        dim_agent_scheduler::testing::hold_records(self.require_jobs(), false).await
     }
 
     async fn close(self) {
@@ -460,12 +417,14 @@ async fn schedule_jobs_reads_cancel_synchronously_and_mid_flight_over_a_bridge()
         .ctx
         .require_at::<dyn HostDispatch>(&host_key("scheduleJobs"))
         .unwrap();
+    let ready = Value::cancellable_future(async { Ok(Value::Undefined) });
+    settle(ready.clone()).await.unwrap();
     let cancelled_get = settle(
         face.invoke(
             "get",
             Value::List(vec![
                 json!({"jobId": id}).into(),
-                Value::callback(|_| Ok(Value::cancellable_future(async { Ok(Value::Undefined) }))),
+                Value::callback(move |_| Ok(ready.clone())),
             ]),
         )
         .unwrap(),
@@ -481,8 +440,12 @@ async fn schedule_jobs_reads_cancel_synchronously_and_mid_flight_over_a_bridge()
         "{cancelled_get:?}"
     );
 
-    let (release, held) = rig.hold_runs_file().await;
-    for (method, request) in [("list", json!({})), ("history", json!({"jobId": id}))] {
+    let (release, held) = rig.hold_records().await;
+    for (method, request) in [
+        ("get", json!({"jobId":id})),
+        ("list", json!({})),
+        ("history", json!({"jobId": id})),
+    ] {
         let cancel = CancellationToken::new();
         let args = Value::List(vec![request.into(), cancel_callback(&cancel)]);
         let mut call = Box::pin(
@@ -494,7 +457,7 @@ async fn schedule_jobs_reads_cancel_synchronously_and_mid_flight_over_a_bridge()
             tokio::time::timeout(Duration::from_millis(50), &mut call)
                 .await
                 .is_err(),
-            "{method} waits while runs.json is held"
+            "{method} waits while the scheduler snapshot is held"
         );
         cancel.cancel();
         let error = tokio::time::timeout(Duration::from_secs(5), call)
@@ -811,7 +774,6 @@ async fn node_a_typescript_row_manages_schedule_jobs_through_the_face() {
                     "name": root.join("runtime/fixtures/schedule-jobs.ts"),
                     "inject": ["scheduleJobs", "pluginFiles"],
                     "provides": {},
-                    "config": {},
                 })],
             }),
             ..Default::default()
@@ -839,6 +801,16 @@ async fn node_a_typescript_row_manages_schedule_jobs_through_the_face() {
         .expect("Scheduler provides scheduleJobs");
     let never = CancellationToken::new();
     let verified = tokio::time::timeout(Duration::from_secs(30), async {
+        while !home.path().join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (release, held) = dim_agent_scheduler::testing::hold_records(jobs.clone(), false).await;
+        std::fs::write(home.path().join("locked"), []).unwrap();
+        while !home.path().join("cancelled").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        release.send(()).unwrap();
+        held.await.unwrap();
         loop {
             let plugins = client.rpc("plugin.list", json!({})).await.unwrap();
             if let Some(row) = plugins["plugins"].as_array().and_then(|rows| {

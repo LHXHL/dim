@@ -227,6 +227,20 @@ async fn restored_task_branches_are_discovered_locally_and_named_stops_preserve_
                     && event["data"]["status"] == "completed")
         );
     }
+    let stopped = client
+        .rpc(
+            "session.exec.stop",
+            json!({"sessionId":session,"branchId":branches[0],"taskId":receipts[0]}),
+        )
+        .await;
+    assert_eq!(stopped["result"]["status"], "completed", "{stopped}");
+    let output = client
+        .rpc(
+            "session.exec.output.page",
+            json!({"sessionId":session,"branchId":branches[1],"taskId":receipts[1]}),
+        )
+        .await;
+    assert_eq!(output["result"]["text"], "nested", "{output}");
     let mut active = Vec::new();
     for branch in &branches {
         let prompt = format!(

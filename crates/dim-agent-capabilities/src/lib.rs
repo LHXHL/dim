@@ -101,6 +101,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<SessionPermissions>(catalog, None);
     catalog.register_shared(name_of::<SessionPermissions>());
     register::<file_storage::plugin_files::PluginFiles>(catalog, None);
+    register::<file_storage::plugin_records::PluginRecords>(catalog, None);
     register::<settings::Settings>(catalog, None);
     register::<methods::ManagementMethods>(catalog, None);
     catalog.register_shared(name_of::<methods::ManagementMethods>());

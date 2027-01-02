@@ -446,15 +446,7 @@ fn decode(text: Option<&str>) -> Result<Vec<Delivery>, SchedulerError> {
     Ok(file.runs)
 }
 
-fn encode(runs: Vec<Delivery>) -> String {
-    serde_json::to_string(&DeliveryFile {
-        version: FORMAT_VERSION,
-        runs,
-    })
-    .expect("delivery records contain only serializable fields")
-}
-
-pub async fn read(
+pub(crate) async fn read_legacy(
     files: &PluginFiles,
     cancel: &CancellationToken,
 ) -> Result<Vec<Delivery>, SchedulerError> {
@@ -500,55 +492,12 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
     }
 }
 
-pub async fn update<R: Send + 'static>(
-    files: &PluginFiles,
+pub(crate) async fn update<R>(
+    store: &crate::storage::Store,
     cancel: &CancellationToken,
-    change: impl FnOnce(&mut Vec<Delivery>) -> Result<(bool, R), SchedulerError> + Send + 'static,
+    mut change: impl FnMut(&mut Vec<Delivery>) -> Result<(bool, R), SchedulerError>,
 ) -> Result<R, SchedulerError> {
-    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let slot = result.clone();
-    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
-    PluginFiles::with_lock_with_cancel(
-        files,
-        cancel,
-        WithLock {
-            name: RUNS_FILE.into(),
-        },
-        move |current| {
-            let slot = slot.clone();
-            let change = change.lock().unwrap().take().expect("one run change");
-            Box::pin(async move {
-                let mut runs = match decode(current.as_deref()) {
-                    Ok(runs) => runs,
-                    Err(error) => {
-                        return Err(PluginFileError::Rejected {
-                            reason: error.stored_reason().into(),
-                            message: error.message().to_owned(),
-                        });
-                    }
-                };
-                let (text, value) = match change(&mut runs) {
-                    Ok((true, value)) => (Some(encode(runs)), value),
-                    Ok((false, value)) => (None, value),
-                    Err(error) => {
-                        return Err(PluginFileError::Rejected {
-                            reason: error.stored_reason().into(),
-                            message: error.message().to_owned(),
-                        });
-                    }
-                };
-                *slot.lock().unwrap() = Some(value);
-                Ok(Some(WithLockChange {
-                    text,
-                    value: serde_json::Value::Null,
-                }))
-            })
-        },
-    )
-    .await
-    .map_err(scheduler_error)?;
-    Ok(result.lock().unwrap().take().expect("one run change value"))
+    store.update(cancel, |state| change(&mut state.runs)).await
 }
 
 pub fn retire_launch_ownership(

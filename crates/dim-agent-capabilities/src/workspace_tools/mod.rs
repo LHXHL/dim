@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 pub mod background;
 pub mod exec;
 pub mod file_reads;
@@ -26,7 +27,7 @@ use crate::{
 use background::BackgroundExecPlugin;
 use dim_agent_runtime::{
     AgentBuilder, CAPABILITY_RELOADING, CollaborationRole, Names, PartRegistry, PartScope,
-    SessionScope, line_owner,
+    SessionScope, TimelineLifecycle, line_owner,
 };
 use dim_agent_types::*;
 use file_reads::{FileReads, FileReadsPlugin};
@@ -109,12 +110,12 @@ impl DynPlugin for WorkspaceToolsOwner {
                         as Box<dyn DynPlugin>,
                 ))
             })?;
-            parts.register(ctx, PartScope::Branch, "FileReads", |mount| {
+            parts.register(ctx, TimelineRecoverableBranch, "FileReads", |mount| {
                 Ok(Some(
                     Box::new(FileReadsPlugin::new(mount.names)?) as Box<dyn DynPlugin>
                 ))
             })?;
-            parts.register(ctx, PartScope::Branch, "BackgroundExec", |mount| {
+            parts.register(ctx, TimelineRecoverableBranch, "BackgroundExec", |mount| {
                 Ok(Some(
                     Box::new(BackgroundExecPlugin::new(mount.names)?) as Box<dyn DynPlugin>
                 ))
@@ -154,6 +155,32 @@ fn tool_concurrency(name: &str) -> ToolConcurrency {
 }
 
 impl WorkspaceTools {
+    async fn output_owner(
+        &self,
+        branch: &str,
+    ) -> Result<Arc<background::BackgroundExec>, RpcError> {
+        if matches!(
+            self.tree.published(branch),
+            Err(dim_agent_runtime::AgentError::Reloading(_))
+        ) {
+            self.tree.ensure_published(branch).await?;
+        }
+        line_owner(&self.scope, branch).map_err(|error| {
+            match dim_agent_runtime::line_selection(&self.scope, branch) {
+                dim_agent_runtime::LineSelection::Ended => RpcError::from(
+                    dim_agent_runtime::AgentError::BranchEnded(branch.to_owned()),
+                ),
+                dim_agent_runtime::LineSelection::Absent => RpcError::app(
+                    -32000,
+                    "session_invalid_input",
+                    "branchId names no line of this Session",
+                ),
+                dim_agent_runtime::LineSelection::Live
+                | dim_agent_runtime::LineSelection::Closing => RpcError::from(error),
+            }
+        })
+    }
+
     pub(crate) async fn local_sandbox_grants(
         &self,
         cancel: CancellationToken,
@@ -475,25 +502,6 @@ impl WorkspaceToolsPlugin {
         })
     }
 }
-fn line_face_error<'a>(
-    scope: &'a dim_agent_runtime::SessionScope,
-    line: &'a str,
-) -> impl Fn(dim_agent_runtime::RouteError) -> RpcError + 'a {
-    move |error| match dim_agent_runtime::line_selection(scope, line) {
-        dim_agent_runtime::LineSelection::Ended => {
-            RpcError::from(dim_agent_runtime::AgentError::BranchEnded(line.to_owned()))
-        }
-        dim_agent_runtime::LineSelection::Absent => RpcError::app(
-            -32000,
-            "session_invalid_input",
-            "branchId names no line of this Session",
-        ),
-        dim_agent_runtime::LineSelection::Live | dim_agent_runtime::LineSelection::Closing => {
-            RpcError::from(error)
-        }
-    }
-}
-
 impl DynPlugin for WorkspaceToolsPlugin {
     fn name(&self) -> &str {
         "WorkspaceTools"
@@ -760,7 +768,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     Box::pin(async move { pending::finished(&tree, call.params, &cancel).await })
                 }),
             )?;
-            let scope = tools.scope.clone();
+            let output = tools.clone();
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -775,7 +783,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                         params: value,
                         ..
                     } = call;
-                    let identity = scope.clone();
+                    let output = output.clone();
                     Box::pin(async move {
                         if method == PAGE_OUTPUT_METHOD {
                             #[derive(serde::Deserialize)]
@@ -801,12 +809,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                             }
                             let limit =
                                 limit.unwrap_or(crate::host_platform::output::OUTPUT_PAGE_BYTES);
-                            let page = line_owner::<background::BackgroundExec>(
-                                &identity,
-                                &branch_id,
-                            )
-                            .map_err(line_face_error(&identity, &branch_id))?
-                            .output_page(task_id, cursor.unwrap_or(0), limit)
+                            let page = output.output_owner(&branch_id).await?
+                                .output_page(task_id, cursor.unwrap_or(0), limit)
                                 .await
                                 .map_err(|error| match error {
                                     OutputPageError::Unknown => RpcError::app(
@@ -851,8 +855,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                 "sessionId, branchId and taskId must not be empty",
                             ));
                         }
-                        let text = line_owner::<background::BackgroundExec>(&identity, &branch_id)
-                            .map_err(line_face_error(&identity, &branch_id))?
+                        let text = output.output_owner(&branch_id).await?
                             .output(task_id)
                             .await
                             .map_err(|error| match error {

@@ -42,6 +42,8 @@ dim-agent-scheduler = { path = ".", features = ["testing"] }
 dim-app-server = { workspace = true, features = ["testing"] }
 rusqlite = "0.41.1"
 tempfile = "3"
+tokio-postgres = "0.7"
+url = "2"
 tokio.workspace = true
 serde_json.workspace = true
 dim-client.workspace = true

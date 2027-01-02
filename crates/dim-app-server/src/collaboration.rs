@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 mod approvals;
 mod members;
 pub(crate) mod model_policy;
@@ -367,7 +368,8 @@ impl Collaboration {
             InputFate::Pending => {}
         }
         match session
-            .line(line)
+            .ensure_line(line)
+            .await
             .and_then(|owner| {
                 owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
             })?
@@ -1115,11 +1117,17 @@ impl DynPlugin for CollaborationPlugin {
                     Box::new(CollaborationSessionPlugin::new(mount.names)?) as Box<dyn DynPlugin>,
                 ))
             })?;
-            parts.register(ctx, PartScope::Branch, "CollaborationTimeline", |mount| {
-                Ok(Some(
-                    Box::new(CollaborationTimelinePlugin::new(mount.names)?) as Box<dyn DynPlugin>,
-                ))
-            })?;
+            parts.register(
+                ctx,
+                TimelineRecoverableBranch,
+                "CollaborationTimeline",
+                |mount| {
+                    Ok(Some(
+                        Box::new(CollaborationTimelinePlugin::new(mount.names)?)
+                            as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -3551,7 +3559,8 @@ impl CollaborationSession {
             InputFate::Pending => {}
         }
         match session
-            .line(&line)
+            .ensure_line(&line)
+            .await
             .and_then(|owner| {
                 owner.service::<dim_agent_capabilities::agent_loop::input_queue::InputQueue>()
             })?

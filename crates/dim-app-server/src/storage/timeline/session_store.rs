@@ -1973,6 +1973,11 @@ impl DynPlugin for SessionStorePlugin {
                     })
                 },
             ))))?;
+            use dim_agent_capabilities::file_storage::plugin_records::PluginRecords;
+            ctx.provide_as::<PluginRecords>(Arc::new(PluginRecords::new(
+                store.backend.clone(),
+                ctx.cancellation_token(),
+            )))?;
             let binding = Arc::new(SessionFiles::new(Arc::new(files)));
             ctx.provide_as::<SessionFiles>(binding)?;
             Ok(Effect::Done)

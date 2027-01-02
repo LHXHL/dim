@@ -4886,6 +4886,7 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                 .restore_session(id.clone(), Default::default())
                 .await
                 .unwrap();
+            let child_line = session.ensure_line(&child).await.unwrap();
             let rows = store
                 .property_queries
                 .lock()
@@ -4956,10 +4957,8 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
                 "checkpoint rows read (delivered_before_branch={delivered_before_branch}, inputs={:?})",
                 change.inputs
             );
-            let child_snapshot = session
-                .line(&child)
-                .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
-                .unwrap()
+            let child_snapshot = child_line
+                .get::<dim_agent_capabilities::prompt::state::PromptSnapshot>()
                 .expect("the child has a prompt state");
             assert_eq!(
                 child_snapshot
@@ -5146,7 +5145,8 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             .await
             .unwrap();
         let state = session
-            .line(&child)
+            .ensure_line(&child)
+            .await
             .map(|owner| owner.get::<dim_agent_capabilities::prompt::state::PromptSnapshot>())
             .unwrap()
             .unwrap();

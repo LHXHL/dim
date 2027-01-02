@@ -769,6 +769,13 @@ impl Session {
     pub fn line(&self, id: &str) -> Result<crate::route::Line> {
         self.published(id).map(crate::route::Line::of)
     }
+    pub async fn ensure_line(&self, id: &str) -> Result<crate::route::Line> {
+        self.0
+            .tree
+            .ensure_published(id)
+            .await
+            .map(crate::route::Line::of)
+    }
     #[cfg(feature = "testing")]
     pub(crate) fn tree_handle(&self) -> Option<Arc<dyn TimelineLifecycle>> {
         Some(self.0.tree.clone())
@@ -843,13 +850,21 @@ impl Session {
             .into_iter()
             .filter(|branch| !branch.is_closed())
             .collect::<Vec<_>>();
-        let tails = handles
-            .iter()
-            .map(|branch| branch.lock_idle())
-            .collect::<Option<Vec<_>>>()?;
         if !lifecycle.refuse_holds() {
             return None;
         }
+        if branches != self.0.tree.published_ids() {
+            lifecycle.resume_holds();
+            return None;
+        }
+        let Some(tails) = handles
+            .iter()
+            .map(|branch| branch.lock_idle())
+            .collect::<Option<Vec<_>>>()
+        else {
+            lifecycle.resume_holds();
+            return None;
+        };
         tails.into_iter().for_each(TailLock::freeze);
         Some(SessionPause {
             session: self.clone(),

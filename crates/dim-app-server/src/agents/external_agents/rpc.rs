@@ -26,13 +26,15 @@ fn require_driver<'a>(
     registry: &ExternalTurnRegistry,
     host: &'a AgentHost,
 ) -> Result<(&'a DescribeReply, String, Arc<dyn HostDispatch>), RpcError> {
-    let (Some(driver), Some(generation)) = (host.driver.as_ref(), host.driver_generation) else {
+    let Some(external) = host.external() else {
         return Err(RpcError::app(
             -32000,
             "agent_not_external",
             "Agent is not backed by an external driver",
         ));
     };
+    let driver = &external.driver;
+    let generation = external.generation;
     let service_name =
         external_agent_service_name(&driver.driver_id).map_err(map_external_error_to_rpc)?;
     let dispatch = registry

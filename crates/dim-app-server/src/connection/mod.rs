@@ -1506,6 +1506,9 @@ impl Connection {
             .into_iter()
             .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
         {
+            if matches!(session.line(&branch.id), Err(AgentError::Reloading(_))) {
+                continue;
+            }
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
             let dispatched = line.dispatch();
             let publication = line.publication();
@@ -1696,7 +1699,9 @@ impl Connection {
         if rpc.stopping.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        if self.hub.is_draining()
+        let mutating = crate::methods::session_is_mutating(&usage.session, &method);
+        if mutating
+            && self.hub.is_draining()
             && !matches!(
                 method.as_str(),
                 "session.question.respond"
@@ -1704,9 +1709,14 @@ impl Connection {
                     | "shell.stop"
                     | "session.input.withdraw"
             )
-            && crate::methods::session_is_mutating(&usage.session, &method)
         {
             return Err(daemon_draining_error());
+        }
+        if mutating
+            && let Some(branch) = params.get("branchId").and_then(Value::as_str)
+            && matches!(usage.session.line(branch), Err(AgentError::Reloading(_)))
+        {
+            usage.session.ensure_line(branch).await?;
         }
         let accepted = crate::methods::session_call(
             &rpc.loader,
@@ -1969,7 +1979,7 @@ impl Connection {
         action: &str,
     ) -> Result<(), RpcError> {
         if let Some(host) = rpc.index.host_by_session(session_id)
-            && let Some(driver) = &host.driver
+            && let Some(driver) = host.driver()
             && !driver.prior_history
         {
             return Err(RpcError::app(
@@ -2587,13 +2597,13 @@ impl Connection {
                 )
                 .await?,
             ),
-            Call::BasePromptGet(_) | Call::BasePromptRefresh(_) if usage.host.driver.is_some() => {
+            Call::BasePromptGet(_) | Call::BasePromptRefresh(_) if usage.host.is_external() => {
                 return Err(RpcError::app(
                     -32000,
                     "unsupported",
                     format!(
                         "External agent driver `{}` manages its own base prompt",
-                        usage.host.driver.as_ref().expect("driver").driver_id
+                        usage.host.driver().expect("driver").driver_id
                     ),
                 ));
             }
@@ -2604,10 +2614,7 @@ impl Connection {
                 Reply::BasePrompt(host_config::base_prompt_refresh(session).await?)
             }
             Call::PermissionGet(p) => {
-                let state = session
-                    .line(&p.branch_id)
-                    .map(|owner| owner.get::<PermissionState>())?
-                    .ok_or_else(RpcError::reloading)?;
+                let state = PermissionState::read(session, &p.branch_id).await?;
                 Reply::Permission(PermissionResult {
                     version: state.version,
                     policy: state.policy,
@@ -2615,7 +2622,8 @@ impl Connection {
             }
             Call::PermissionUpdate(p) => {
                 let version = session
-                    .line(&p.branch_id)
+                    .ensure_line(&p.branch_id)
+                    .await
                     .and_then(|owner| owner.service::<Permission>())?
                     .update(p.expected_version, p.policy.clone())
                     .await
@@ -2636,10 +2644,11 @@ impl Connection {
             Call::ExecStop(p) => {
                 if p.all {
                     let targets = match p.branch_id {
-                        Some(branch_id) => {
-                            let _ = session.line(&branch_id)?;
-                            vec![branch_id]
-                        }
+                        Some(branch_id) => match session.line(&branch_id) {
+                            Ok(_) => vec![branch_id],
+                            Err(AgentError::Reloading(_)) => vec![],
+                            Err(error) => return Err(error.into()),
+                        },
                         None => crate::agents::session_tree::directory(session)?
                             .lines
                             .into_iter()
@@ -2651,6 +2660,9 @@ impl Connection {
                     };
                     let mut pending = Vec::new();
                     for branch_id in targets {
+                        if matches!(session.line(&branch_id), Err(AgentError::Reloading(_))) {
+                            continue;
+                        }
                         let line = match rpc_line(rpc.index.as_ref(), session.id(), &branch_id) {
                             Ok(line) => line,
                             Err(error)
@@ -2715,7 +2727,8 @@ impl Connection {
                         None => self.unnamed_branch(session).map_err(RpcError::from)?,
                     };
                     let exec = session
-                        .line(&branch_id)
+                        .ensure_line(&branch_id)
+                        .await
                         .and_then(|owner| owner.service::<BackgroundExec>())?;
                     let result = exec.stop(task_id).await.map_err(map_exec_stop_error)?;
                     Reply::ExecEnded(result)
@@ -2723,7 +2736,8 @@ impl Connection {
             }
             Call::SessionSkills(p) => {
                 let skills = session
-                    .line(&p.branch_id)
+                    .ensure_line(&p.branch_id)
+                    .await
                     .and_then(|owner| owner.service::<SkillsBranch>())?
                     .list()
                     .map_err(skills_face_error)?;
@@ -2748,7 +2762,8 @@ impl Connection {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
-                if let Some(driver) = usage.host.driver.as_ref() {
+                session.ensure_line(&branch).await?;
+                if let Some(driver) = usage.host.driver() {
                     if p.startup.is_some() || p.expected_model.is_some() || p.require_expired_route
                     {
                         return Err(RpcError::invalid(
@@ -2812,7 +2827,7 @@ impl Connection {
                         auto_compact_window_elevation: None,
                     }));
                 }
-                let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
+                let route_owner = usage.host.native_provider(&rpc.ctx);
                 let _update = rpc.index.model_update(session.id()).await;
                 let current = if let Some(expected) = &p.expected_model {
                     use dim_agent_capabilities::prompt::{Prompt, adopted_configuration};
@@ -3317,7 +3332,7 @@ impl Connection {
         let directories = (params.additional_directories, self.closed.clone());
         let held;
         let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(driver) =
-            host.driver.as_ref()
+            host.driver()
         {
             if params.startup.is_some() || params.model_from_session.is_some() {
                 return Err(RpcError::invalid(
@@ -3633,9 +3648,8 @@ impl Connection {
                     .and_then(|metadata| metadata.startup.as_ref())
                     .and_then(|startup| startup.connection.as_ref())
                 {
-                    let provider = rpc
-                        .ctx
-                        .get::<crate::provider::ProviderService>()
+                    let provider = host
+                        .native_provider(&rpc.ctx)
                         .ok_or_else(RpcError::reloading)?;
                     provider.scoped_connection_owner(
                         &self.id,
@@ -3657,7 +3671,7 @@ impl Connection {
                 )
                 .await?;
             }
-            if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+            if let Some(provider) = host.native_provider(&rpc.ctx)
                 && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
             {
                 config.model = admission.model.clone();

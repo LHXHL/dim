@@ -1409,12 +1409,15 @@ impl SessionAssembly {
     pub(crate) fn published_result(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
         #[cfg(feature = "testing")]
         crate::testing::lifecycle(&self.id, id);
+        self.tree()?.published(id)
+    }
+
+    pub(crate) fn tree(&self) -> Result<Arc<dyn TimelineLifecycle>> {
         let loaded = self.loaded()?;
-        let tree = loaded
+        loaded
             .ctx
             .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())
-            .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))?;
-        tree.published(id)
+            .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))
     }
 
     pub(crate) fn reach(&self) -> (&rutis_loader::ServiceCatalog, &Faces) {
@@ -1677,6 +1680,22 @@ impl DynPlugin for BranchScopePlugin {
 }
 
 impl TimelineFactory {
+    pub fn hold_session(&self) -> Result<impl Send + use<>> {
+        self.0
+            .upgrade()
+            .and_then(|owner| owner.activity.take_hold())
+            .ok_or_else(|| AgentError::Closed("session".into()))
+    }
+
+    pub fn requires_all_branches_on_open(&self) -> bool {
+        self.0.upgrade().is_none_or(|owner| {
+            crate::parts::requires_all_branches_on_open(
+                &owner.assembly.parts,
+                &owner.assembly.excluded_parts,
+            )
+        })
+    }
+
     pub fn session_closing(&self) -> bool {
         self.0
             .upgrade()
@@ -1695,6 +1714,7 @@ impl TimelineFactory {
         id: String,
         ancestors: Vec<(String, u64)>,
         cancel: CancellationToken,
+        expected_head: Option<u64>,
     ) -> BoxFuture<'_, std::result::Result<Arc<BranchRuntime>, TimelineBuildError>> {
         Box::pin(async move {
             let parent = self
@@ -1720,6 +1740,12 @@ impl TimelineFactory {
                     return Err(AgentError::Cancelled("branch creation".into()).into());
                 }
             };
+            if expected_head.is_some_and(|head| head != sequence) {
+                let error =
+                    AgentError::Storage("conflicting replay of a committed Timeline batch".into());
+                parent.activity.faults().report(error.clone());
+                return Err(error.into());
+            }
             let owner = Arc::new(BranchAssembly {
                 session: parent.clone(),
                 instance: Mutex::new(None),

@@ -1,6 +1,6 @@
 use super::*;
 
-pub const FORMAT: u32 = 75;
+pub const FORMAT: u32 = 76;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 pub(in crate::storage) const FORMAT_MEMBER_INDEX: u32 = 64;
 pub(in crate::storage) const FORMAT_WORKSPACE_GRANTS: u32 = 67;
@@ -84,7 +84,7 @@ pub(in crate::storage) const PROVIDER_V51: &[(&str, &str)] = &[
 pub(in crate::storage) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 75))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 76))",
     ),
     (
         "settings_documents",
@@ -496,6 +496,11 @@ pub(in crate::storage) const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
+pub(in crate::storage) const PLUGIN_RECORDS_SCHEMA: &[(&str, &str)] = &[(
+    "plugin_records",
+    "CREATE TABLE plugin_records (store TEXT NOT NULL, key TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), body TEXT NOT NULL, PRIMARY KEY (store, key))",
+)];
+
 pub(in crate::storage) const WORKSPACE_GRANTS_SCHEMA: &[(&str, &str)] = &[
     (
         "workspace_grants",
@@ -547,6 +552,7 @@ pub(in crate::storage) fn upgrade_additive_format_in_place(
     for (name, sql) in super::super::members::INDEXES
         .iter()
         .chain(WORKSPACE_GRANTS_SCHEMA)
+        .chain(PLUGIN_RECORDS_SCHEMA)
     {
         if !actual.iter().any(|(existing, _)| existing == name) {
             connection.execute_batch(sql).map_err(storage)?;
@@ -596,6 +602,7 @@ pub(in crate::storage) fn schema_of(version: u32) -> Vec<(&'static str, String)>
                     .iter()
                     .filter(|_| version >= FORMAT_WORKSPACE_GRANTS),
             )
+            .chain(PLUGIN_RECORDS_SCHEMA.iter().filter(|_| version >= 76))
             .chain(super::super::arrays::SCHEMA)
             .chain(super::super::identities::SCHEMA)
             .map(|(name, sql)| {

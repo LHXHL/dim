@@ -2,6 +2,7 @@ use crate::{
     branch::CodeModeBranchPlugin, config::CodeModeConfig, memory::SharedMemoryBudget,
     session::CodeModeSessionPlugin,
 };
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 use dim_agent_runtime::{
     CancelledFn, Names, PartRegistry, PartScope, PublicService, call_until_cancelled,
 };
@@ -455,12 +456,17 @@ impl DynPlugin for CodeModeProcessPlugin {
             })?;
 
             let branch_config = self.config.clone();
-            registry.register(ctx, PartScope::Branch, "CodeModeBranch", move |mount| {
-                Ok(Some(Box::new(CodeModeBranchPlugin::with_config(
-                    mount.names,
-                    branch_config.clone(),
-                )?)))
-            })?;
+            registry.register(
+                ctx,
+                TimelineRecoverableBranch,
+                "CodeModeBranch",
+                move |mount| {
+                    Ok(Some(Box::new(CodeModeBranchPlugin::with_config(
+                        mount.names,
+                        branch_config.clone(),
+                    )?)))
+                },
+            )?;
             Ok(Effect::Done)
         })
     }

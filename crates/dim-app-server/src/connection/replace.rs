@@ -39,15 +39,16 @@ impl Connection {
             return self.replaced_reply(&tree, retry.branch, retry.event, Vec::new());
         }
         self.reject_without_prior_history(rpc, &params.session_id, "replacing a message")?;
-        let parent = self.line_ended_aware(&session, &params.parent_branch_id)?;
+        let parent = session.ensure_line(&params.parent_branch_id).await?;
         let checked = parent.timeline().committed();
         published(&parent, checked).await?;
         replaced_message(&parent, params.at, checked).await?;
         let cut = cut_before(&parent, params.at).await?;
-        let external = rpc
+        let host = rpc
             .index
             .host_by_session(&params.session_id)
-            .is_some_and(|host| host.driver.is_some());
+            .ok_or_else(RpcError::closed)?;
+        let external = host.is_external();
         let cut = dim_agent_capabilities::history::resolve_context_boundary_at(
             parent.timeline(),
             cut,
@@ -91,6 +92,7 @@ impl Connection {
         let (data, warnings) = match self
             .prepare_input(
                 rpc,
+                &host,
                 &session,
                 &params.parent_branch_id,
                 adopted.as_ref(),

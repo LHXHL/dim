@@ -313,6 +313,7 @@ async fn preflight(input: Input<'_>, fail: usize, padding: usize) -> Trace {
         ..Default::default()
     });
     let events = driver.turns(input, &["read"]).await;
+    let mut handle = None;
     let mut batch = None;
     let mut trace = Trace {
         delivered: vec![],
@@ -322,6 +323,7 @@ async fn preflight(input: Input<'_>, fail: usize, padding: usize) -> Trace {
     };
     for event in &events {
         match &event.kind {
+            EventKind::ToolUseStart(_) => handle = Some(&event.id),
             EventKind::ToolResult(data) => batch = Some(&data.results[0]),
             EventKind::ContextCompaction(data) => {
                 if let ContextCompactionResult::Completed { strategy, .. } = &data.outcome {
@@ -330,7 +332,17 @@ async fn preflight(input: Input<'_>, fail: usize, padding: usize) -> Trace {
             }
             EventKind::ModelCall(call) => {
                 if let Some(result) = batch.take() {
-                    trace.delivered.push(has_result(&call.request, result))
+                    let intact = has_result(&call.request, result);
+                    let handle = format!("Recall open={}", handle.unwrap());
+                    if !intact {
+                        let excerpt = super::unread_results::excerpt(&call.request.messages);
+                        assert!(excerpt.contains(&handle));
+                    } else {
+                        assert!(!call.request.messages.iter().any(|message| {
+                            matches!(&message.content, MessageContent::Text(text) if text.contains(&handle))
+                        }));
+                    }
+                    trace.delivered.push(intact)
                 }
             }
             EventKind::TurnEnd(end) => match &end.outcome {
@@ -538,4 +550,202 @@ async fn fallback_stops_when_only_the_previous_batch_fit() {
     assert_eq!(trace.delivered, [true, true]);
     assert_eq!(trace.summaries, 2);
     assert_eq!(trace.strategies, ["fallback"]);
+}
+
+#[tokio::test]
+async fn rejected_and_interrupted_calls_keep_the_unread_result_on_recovery() {
+    for fault in [&[(1, Fault::Rejected)][..], &[(1, Fault::Full)][..]] {
+        let driver = Arc::new(Chain {
+            count: 1,
+            faults: fault,
+            ..Default::default()
+        });
+        let events = driver
+            .turns(
+                Input::Read {
+                    window: 32_000,
+                    sizes: &[60_000],
+                },
+                &["read"],
+            )
+            .await;
+        let requests: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ModelCall(call) => Some(&call.request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 3);
+        let handle = events
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::ToolUseStart(_)))
+            .unwrap();
+        let excerpt = super::unread_results::excerpt(&requests[2].messages);
+        assert!(excerpt.contains(&format!("Recall open={}", handle.id)));
+        assert!(excerpt.contains("read-0") && excerpt.ends_with("xxxx\""));
+        assert!(events.iter().any(|event| {
+            matches!(&event.kind, EventKind::TurnEnd(end)
+            if matches!(end.outcome, TurnOutcome::Completed { .. }))
+        }));
+    }
+}
+
+#[tokio::test]
+async fn small_excerpts_leave_the_next_batch_intact() {
+    for fail in [usize::MAX, 1] {
+        let trace = preflight(
+            Input::Read {
+                window: 32_000,
+                sizes: &[96_000, 80_000],
+            },
+            fail,
+            0,
+        )
+        .await;
+        assert_eq!(trace.delivered, [false, true], "{trace:?}");
+        assert!(!trace.stopped);
+        assert_eq!(trace.summaries, 1);
+        assert_eq!(trace.strategies, ["fallback"]);
+    }
+}
+
+#[tokio::test]
+async fn an_already_read_batch_gets_no_excerpt_on_forced_recovery() {
+    let driver = Arc::new(Chain {
+        count: 1,
+        ..Default::default()
+    });
+    let events = driver
+        .turns(
+            Input::Read {
+                window: 32_000,
+                sizes: &[60_000],
+            },
+            &["read", &"x".repeat(48_000)],
+        )
+        .await;
+    let requests = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ModelCall(call) => Some(&call.request),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|m| m.role == Role::ToolResult)
+    );
+    assert!(
+        !requests[2]
+            .messages
+            .iter()
+            .any(|m| m.role == Role::ToolResult)
+    );
+    assert!(
+        !serde_json::to_string(&requests[2].messages)
+            .unwrap()
+            .contains("Recall open=")
+    );
+    assert!(events.iter().any(
+        |e| matches!(&e.kind, EventKind::ContextCompactionStart(data)
+        if data.trigger == CompactionTrigger::ProviderOutputBudgetExhausted)
+    ));
+}
+
+async fn recover_echo(
+    system: usize,
+    argument: usize,
+    input: &str,
+    fail: usize,
+    prior: Option<&str>,
+) -> Vec<Message> {
+    let driver = Arc::new(Chain {
+        count: 1,
+        argument,
+        fail,
+        ..Default::default()
+    });
+    let (agent, session) = super::super::overflow::echo_with_system(driver.clone(), system).await;
+    if let Some(summary) = prior {
+        super::super::overflow::seed_checkpoint(&session, summary, vec![]);
+    }
+    session
+        .submit(input.into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::TurnEnd(end) if matches!(end.outcome, TurnOutcome::Completed { .. })
+    )));
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome:
+                    ContextCompactionResult::Completed {
+                        replacement,
+                        strategy,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(strategy, if fail == 0 { "summary" } else { "fallback" });
+                Some(replacement.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    agent.close().await.unwrap();
+    result
+}
+
+#[tokio::test]
+async fn unread_excerpts_never_shorten_the_user_request() {
+    let input = format!("{}!{}", "x".repeat(4000), "y".repeat(4000));
+    for fail in [0, usize::MAX] {
+        let result = recover_echo(46_000, 30_000, &input, fail, None).await;
+        assert!(result.contains(&Message::text(Role::User, input.clone())));
+        assert!(
+            serde_json::to_string(&result)
+                .unwrap()
+                .contains("Recall open=")
+        );
+    }
+}
+
+#[tokio::test]
+async fn unread_excerpts_never_shorten_the_previous_summary() {
+    let prior = "a".repeat(4_600);
+    let result = recover_echo(90_400, 2_000, "read", usize::MAX, Some(&prior)).await;
+    assert_eq!(
+        result,
+        [
+            summary_message(&prior),
+            Message::text(Role::User, "read"),
+            handoff()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unread_excerpts_that_cannot_fit_leave_the_fallback_unchanged() {
+    let result = recover_echo(95_300, 160, "inspect", usize::MAX, None).await;
+    assert_eq!(
+        result,
+        [
+            Message::text(
+                Role::User,
+                "Earlier conversation has no summary. Use Recall to retrieve it."
+            ),
+            Message::text(Role::User, "inspect"),
+            handoff(),
+        ]
+    );
 }

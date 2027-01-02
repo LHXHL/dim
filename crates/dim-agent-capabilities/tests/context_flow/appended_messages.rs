@@ -2085,7 +2085,8 @@ async fn configure_branch(session: &Session, branch: &str) {
 
 async fn branch_usage(session: &Session, branch: &str, expected: BaselineSource) -> f64 {
     let usage = session
-        .line(branch)
+        .ensure_line(branch)
+        .await
         .unwrap()
         .service::<ContextPreparation>()
         .unwrap()
@@ -2097,7 +2098,12 @@ async fn branch_usage(session: &Session, branch: &str, expected: BaselineSource)
 }
 
 async fn branch_turn(session: &Session, branch: &str, index: usize) -> Turn {
-    let through = session.sequence(branch).unwrap();
+    let through = session
+        .ensure_line(branch)
+        .await
+        .unwrap()
+        .timeline()
+        .sequence();
     session
         .submit(text(index), InputMode::Queue, branch)
         .await

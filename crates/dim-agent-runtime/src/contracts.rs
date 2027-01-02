@@ -152,6 +152,9 @@ pub trait TimelineLifecycle: Send + Sync + 'static {
     fn create_main(&self) -> BoxFuture<'_, Result<()>>;
     fn close(&self) -> BoxFuture<'_, Result<()>>;
     fn published(&self, id: &str) -> Result<Arc<BranchRuntime>>;
+    fn ensure_published<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Arc<BranchRuntime>>> {
+        Box::pin(async move { self.published(id) })
+    }
     fn published_ids(&self) -> Vec<String>;
     fn ended_head(&self, id: &str) -> Option<u64>;
 }

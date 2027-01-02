@@ -1749,7 +1749,7 @@ impl ModelDriver for ShrinkRequest {
     }
 }
 
-fn seed_checkpoint(session: &Session, summary: &str, imported: Vec<Message>) {
+pub(super) fn seed_checkpoint(session: &Session, summary: &str, imported: Vec<Message>) {
     let line = session.line_of("main").unwrap();
     let timeline = line.timeline();
     let mut event =

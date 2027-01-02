@@ -1,3 +1,4 @@
+use dim_agent_runtime::PartRegistration::TimelineRecoverableBranch;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use dim_agent_capabilities::agent_loop::external_agent::{
     DescribeReply, DescribeRequest, parse_external_agent_service_name,
 };
-use dim_agent_runtime::{Names, PartRegistry, PartScope};
+use dim_agent_runtime::{Names, PartRegistry};
 use rutis::Ctx;
 use rutis::host::diagnostics::{ServiceChange, ServiceChanged};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey};
@@ -117,9 +118,10 @@ impl SupervisorInner {
             }
             (generation, cancel, previous.map(|prev| prev.generation))
         };
+        let agent_id = external_agent_id(&driver_id);
+        self.index.begin_external_starting(&agent_id, generation);
         self.registry.register_driver(generation, dispatch.clone());
         if let Some(previous_generation) = replaced {
-            let agent_id = external_agent_id(&driver_id);
             self.index
                 .retire_external_generation(&agent_id, previous_generation);
             let reason = format!("External agent driver `{driver_id}` replaced");
@@ -373,7 +375,7 @@ impl DynPlugin for ExternalAgentsSupervisorPlugin {
 
             parts.register(
                 ctx,
-                PartScope::Branch,
+                TimelineRecoverableBranch,
                 EXTERNAL_PROXY_BRANCH_PART,
                 |mount| {
                     Ok(Some(Box::new(ExternalProxyBranchPlugin::new(mount.names)?)

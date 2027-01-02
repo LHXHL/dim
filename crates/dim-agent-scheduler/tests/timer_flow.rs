@@ -217,11 +217,7 @@ async fn an_at_job_runs_once_when_its_instant_arrives_and_then_disables() {
 
     let body: String = rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
         .unwrap()
-        .query_row(
-            "SELECT document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(crate::support::STORED_JOBS, [], |row| row.get(1))
         .unwrap();
     let document: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(document["max_concurrent_runs"], 17, "{document}");
@@ -301,12 +297,10 @@ async fn scheduled_launches_adopt_pinned_choices_and_reject_unavailable_models()
 
     let before = client.rpc("schedule.list", json!({})).await.unwrap();
     let db = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
-    let stored = |db: &rusqlite::Connection| -> (i64, String) {
-        db.query_row(
-            "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let stored = |db: &rusqlite::Connection| -> (i64, String, String) {
+        db.query_row(crate::support::STORED_JOBS, [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .unwrap()
     };
     let before_db = stored(&db);

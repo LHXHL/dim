@@ -164,6 +164,18 @@ fn completed(
     (data, replacement.clone(), *replacement_parts)
 }
 
+fn assert_unread_result(events: &[Arc<AgentEvent>], message: &Message) {
+    let start = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::ToolUseStart(_)))
+        .unwrap();
+    let MessageContent::Text(text) = &message.content else {
+        panic!("expected an unread result")
+    };
+    assert!(text.contains(&format!("Recall open={}", start.id)));
+    assert!(text.contains("[... truncated ...]"));
+}
+
 #[tokio::test]
 async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
     let model = Arc::new(ToolWait::default());
@@ -176,10 +188,11 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
     let (_, replacement, parts) = completed(&events);
-    assert_eq!(replacement.len(), 3, "{replacement:?}");
+    assert_eq!(replacement.len(), 4, "{replacement:?}");
+    assert_unread_result(&events, &replacement[1]);
     assert_eq!(replacement[0], summary_message("short"));
     assert_eq!(
-        replacement[1],
+        replacement[2],
         Message::text(Role::User, "use the tool"),
         "the running turn's input is pinned verbatim"
     );
@@ -187,7 +200,7 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
     let at = events
@@ -209,8 +222,9 @@ async fn a_cut_inside_the_running_turn_pins_its_input_verbatim() {
         &summary_message("short"),
         "the pin follows the summary"
     );
+    assert_eq!(call.messages[1].as_ref(), &replacement[1]);
     assert_eq!(
-        call.messages[1].as_ref(),
+        call.messages[2].as_ref(),
         &Message::text(Role::User, "use the tool")
     );
     agent.close().await.unwrap();
@@ -373,7 +387,8 @@ async fn a_queued_input_consumed_at_the_next_turns_start_is_pinned() {
             .all(|event| !matches!(event.kind, EventKind::InputMessage(_))),
         "the queued input's message precedes the turn's start"
     );
-    let first = &replacements(&events)[0];
+    let mut first = replacements(&events).remove(0);
+    assert_unread_result(&events, &first.remove(1));
     assert_eq!(
         first,
         &[
@@ -425,7 +440,8 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
     turn_with_steer(&session, "STEER-MARKER").await;
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
-    let (_, replacement, parts) = completed(&events);
+    let (_, mut replacement, parts) = completed(&events);
+    assert_unread_result(&events, &replacement.remove(1));
     assert_eq!(
         replacement,
         vec![
@@ -439,7 +455,7 @@ async fn an_input_consumed_at_the_cut_is_not_duplicated() {
         parts,
         Some(ReplacementParts {
             strategy: 1,
-            digest: 0
+            digest: 1
         })
     );
     let at = events
