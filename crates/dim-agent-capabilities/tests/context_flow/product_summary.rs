@@ -529,6 +529,17 @@ async fn product_session_on(
             }),
         }),
     );
+    if config_session
+        .tools
+        .iter()
+        .flatten()
+        .any(|name| name == "recall")
+    {
+        builder.timeline_store(TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )));
+        dim_agent_capabilities::agent_loop::narrative::recall::install(&mut builder);
+    }
     let agent = MinimalHost::start_with(&builder, |root, _| {
         root.provide(ModelHost(driver.clone()))?;
         root.provide(ProviderConnectionResolver(connection))?;
@@ -3833,3 +3844,6 @@ async fn parallel_batches(window: u64, second_bytes: usize) {
 
 #[path = "local_overflow.rs"]
 mod local_overflow;
+
+#[path = "unread_results.rs"]
+mod unread_results;

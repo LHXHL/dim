@@ -1860,6 +1860,24 @@ pub(crate) fn settled_output_message(
     })
 }
 
+pub(crate) fn tool_result_text(result: &ToolResult) -> String {
+    let mut text = match &result.content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .map(|block| block.text().unwrap_or("[image]"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    for _ in result.blob_refs.iter().flatten() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str("[file]");
+    }
+    text
+}
+
 pub(crate) fn tool_result_message(
     call_id: &str,
     content: &ToolContent,
