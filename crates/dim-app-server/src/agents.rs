@@ -290,18 +290,59 @@ pub(crate) fn validate_skill_names(skills: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
+pub struct ExternalHost {
+    pub driver: dim_agent_capabilities::agent_loop::external_agent::DescribeReply,
+    pub generation: u64,
+}
+
+#[derive(Clone)]
+pub enum HostExecution {
+    Native,
+    External(ExternalHost),
+}
+
 pub struct AgentHost {
     pub agent: Agent,
     pub agent_id: String,
     pub default: bool,
     profile: Arc<std::sync::RwLock<AgentProfile>>,
     pub owner: Option<String>,
-    pub driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
-    pub driver_generation: Option<u64>,
+    pub execution: HostExecution,
     pub(crate) ctx: Ctx,
 }
 
 impl AgentHost {
+    pub fn external(&self) -> Option<&ExternalHost> {
+        match &self.execution {
+            HostExecution::Native => None,
+            HostExecution::External(external) => Some(external),
+        }
+    }
+
+    pub fn driver(
+        &self,
+    ) -> Option<&dim_agent_capabilities::agent_loop::external_agent::DescribeReply> {
+        self.external().map(|external| &external.driver)
+    }
+
+    pub fn driver_generation(&self) -> Option<u64> {
+        self.external().map(|external| external.generation)
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self.execution, HostExecution::External(_))
+    }
+
+    pub(crate) fn native_provider(
+        &self,
+        ctx: &Ctx,
+    ) -> Option<Arc<crate::provider::ProviderService>> {
+        (!self.is_external())
+            .then(|| ctx.get::<crate::provider::ProviderService>())
+            .flatten()
+    }
+
     pub fn profile(&self) -> AgentProfile {
         self.profile.read().expect("agent profile").clone()
     }
@@ -318,7 +359,7 @@ impl AgentHost {
             name: profile.name,
             description: profile.description,
             sessions: self.agent.sessions().len(),
-            driver: self.driver.clone(),
+            driver: self.driver().cloned(),
         }
     }
 
@@ -330,8 +371,64 @@ impl AgentHost {
             name: profile.name.clone(),
             description: profile.description.clone(),
             sessions: self.agent.sessions().len(),
-            driver: self.driver.clone(),
+            driver: self.driver().cloned(),
             profile,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum AcquireSessionError {
+    ExternalDriverUnavailable {
+        session_id: String,
+        agent_id: String,
+        driver_id: String,
+    },
+    Runtime(AgentError),
+}
+
+impl From<AgentError> for AcquireSessionError {
+    fn from(error: AgentError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl AcquireSessionError {
+    pub(crate) fn into_rpc_error(self) -> RpcError {
+        match self {
+            Self::ExternalDriverUnavailable { driver_id, .. } => {
+                let mut error = RpcError::app(
+                    -32000,
+                    "external_driver_unavailable",
+                    format!("External agent driver `{driver_id}` is unavailable"),
+                );
+                if let Some(data) = error.data.as_mut() {
+                    data.details
+                        .insert("driverId".into(), serde_json::Value::String(driver_id));
+                }
+                error
+            }
+            Self::Runtime(error) => RpcError::from(error),
+        }
+    }
+
+    pub(crate) fn into_read_rpc_error(self) -> RpcError {
+        match self {
+            Self::ExternalDriverUnavailable { .. } => self.into_rpc_error(),
+            Self::Runtime(error) => RpcError::from_session_read(error),
+        }
+    }
+
+    pub(crate) fn into_agent_error(self) -> AgentError {
+        match self {
+            Self::ExternalDriverUnavailable {
+                session_id,
+                agent_id,
+                ..
+            } => AgentError::Storage(format!(
+                "Session {session_id} owner {agent_id} is unavailable"
+            )),
+            Self::Runtime(error) => error,
         }
     }
 }
@@ -638,6 +735,7 @@ struct Inner {
     loads: u64,
     instances: HashMap<(String, Option<u64>), FiberView>,
     external_generations: HashMap<String, ExternalGenerationWatermarks>,
+    external_starting: HashSet<(String, u64)>,
 }
 
 impl Inner {
@@ -650,7 +748,7 @@ impl Inner {
         !self
             .agents
             .get(agent_id)
-            .and_then(|entry| entry.host.driver_generation)
+            .and_then(|entry| entry.host.driver_generation())
             .is_some_and(|existing| generation <= existing)
     }
     fn is_external_retired(&self, agent_id: &str, generation: u64) -> bool {
@@ -659,6 +757,8 @@ impl Inner {
             .is_some_and(|marks| generation <= marks.highest_retired)
     }
     fn mark_external_published(&mut self, agent_id: &str, generation: u64) {
+        self.external_starting
+            .remove(&(agent_id.to_owned(), generation));
         let marks = self
             .external_generations
             .entry(agent_id.to_owned())
@@ -666,11 +766,18 @@ impl Inner {
         marks.highest_published = marks.highest_published.max(generation);
     }
     fn mark_external_retired(&mut self, agent_id: &str, generation: u64) {
+        self.external_starting
+            .remove(&(agent_id.to_owned(), generation));
         let marks = self
             .external_generations
             .entry(agent_id.to_owned())
             .or_default();
         marks.highest_retired = marks.highest_retired.max(generation);
+    }
+    fn is_external_transitioning(&self, agent_id: &str) -> bool {
+        self.external_starting.iter().any(|(id, _)| id == agent_id)
+            || self.pending.keys().any(|(id, _)| id == agent_id)
+            || self.closing.keys().any(|(id, _)| id == agent_id)
     }
     fn closed(&self, id: &str) -> bool {
         self.sessions
@@ -711,17 +818,21 @@ impl Inner {
             {
                 return Some(entry.host.clone());
             }
-            if let Some(host) = self
-                .closing
-                .values()
-                .find(|host| host.agent_id == *agent && host.agent.get_session(id).is_some())
-            {
+            if let Some(host) = self.closing.values().find(|host| {
+                host.agent_id == *agent
+                    && !host.is_external()
+                    && host.agent.get_session(id).is_some()
+            }) {
                 return Some(host.clone());
             }
             if let Some(entry) = self.agents.get(agent) {
                 return Some(entry.host.clone());
             }
-            if let Some(host) = self.closing.values().find(|host| host.agent_id == *agent) {
+            if let Some(host) = self
+                .closing
+                .values()
+                .find(|host| host.agent_id == *agent && !host.is_external())
+            {
                 return Some(host.clone());
             }
         }
@@ -769,6 +880,7 @@ pub(crate) struct AgentDirectory {
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
     finished: AtomicBool,
+    persisted: AtomicBool,
     draining: AtomicBool,
     pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
     ctx: Ctx,
@@ -892,7 +1004,7 @@ impl AgentDirectory {
             inner
                 .agents
                 .values()
-                .filter(|entry| entry.host.driver.is_none())
+                .filter(|entry| !entry.host.is_external())
                 .map(|entry| entry.host.clone())
                 .collect()
         };
@@ -975,20 +1087,21 @@ impl AgentDirectory {
     }
     fn register(&self, host: Arc<AgentHost>) {
         let mut inner = self.inner.lock().expect("agent index");
-        let key = (host.agent_id.clone(), host.driver_generation);
+        let generation = host.driver_generation();
+        let key = (host.agent_id.clone(), generation);
         match inner.instances.get(&key).cloned() {
             Some(view) if !inner.pending.contains_key(&key) => {
-                let same_slot = match host.driver_generation {
+                let same_slot = match generation {
                     Some(generation) => {
                         !inner.is_external_retired(&host.agent_id, generation)
                             && inner.agents.get(&host.agent_id).is_some_and(|entry| {
-                                entry.host.driver_generation == Some(generation)
+                                entry.host.driver_generation() == Some(generation)
                             })
                     }
                     None => inner
                         .agents
                         .get(&host.agent_id)
-                        .is_none_or(|entry| entry.host.driver_generation.is_none()),
+                        .is_none_or(|entry| entry.host.driver_generation().is_none()),
                 };
                 if same_slot {
                     inner
@@ -1006,12 +1119,14 @@ impl AgentDirectory {
         let removed_active = inner
             .agents
             .get(agent_id)
-            .is_some_and(|entry| entry.host.driver_generation == generation);
+            .is_some_and(|entry| entry.host.driver_generation() == generation);
         if removed_active {
             inner.agents.remove(agent_id);
         }
         inner.pending.remove(&(agent_id.to_owned(), generation));
-        if !inner.agents.contains_key(agent_id) {
+        let keep_persisted_external = self.persisted.load(Ordering::Acquire)
+            && crate::agents::external_agents::is_external_agent_id(agent_id);
+        if !keep_persisted_external && !inner.agents.contains_key(agent_id) {
             inner.versions.retain(|_, (owner, _)| owner != agent_id);
         }
     }
@@ -1024,7 +1139,7 @@ impl AgentDirectory {
         {
             inner.agents.remove(&host.agent_id);
         }
-        let key = (host.agent_id.clone(), host.driver_generation);
+        let key = (host.agent_id.clone(), host.driver_generation());
         if inner
             .pending
             .get(&key)
@@ -1032,14 +1147,17 @@ impl AgentDirectory {
         {
             inner.pending.remove(&key);
         }
-        if inner.agents.contains_key(&host.agent_id) {
-            inner
-                .versions
-                .retain(|session_id, _| !own_sessions.contains(session_id));
-        } else {
-            inner
-                .versions
-                .retain(|_, (owner, _)| owner != &host.agent_id);
+        let keep_persisted_external = self.persisted.load(Ordering::Acquire) && host.is_external();
+        if !keep_persisted_external {
+            if inner.agents.contains_key(&host.agent_id) {
+                inner
+                    .versions
+                    .retain(|session_id, _| !own_sessions.contains(session_id));
+            } else {
+                inner
+                    .versions
+                    .retain(|_, (owner, _)| owner != &host.agent_id);
+            }
         }
     }
     fn own(self: &Arc<Self>, id: &str, agent: &str, cwd: &str) -> ProjectOwnership {
@@ -1151,6 +1269,7 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            persisted: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             paused: Mutex::new(Vec::new()),
             ctx: ctx.clone(),
@@ -1776,7 +1895,7 @@ impl AgentIndex {
                     if entry.host.default {
                         return Err(AgentOpError::Default);
                     }
-                    if entry.host.driver.is_some() {
+                    if entry.host.is_external() {
                         return Err(AgentOpError::DriverManaged);
                     }
                     Some(entry.host.clone())
@@ -1841,7 +1960,7 @@ impl AgentIndex {
                     if entry.host.default {
                         return Err(AgentOpError::Default);
                     }
-                    if entry.host.driver.is_some() {
+                    if entry.host.is_external() {
                         return Err(AgentOpError::DriverManaged);
                     }
                     if !entry.host.agent.sessions().is_empty()
@@ -1908,7 +2027,7 @@ impl AgentIndex {
                 return Err(AgentOpError::InUse(agent_id.to_owned()));
             }
             let entry = inner.agents.remove(agent_id).expect("checked present");
-            let key = (agent_id.to_owned(), entry.host.driver_generation);
+            let key = (agent_id.to_owned(), entry.host.driver_generation());
             inner.closing.insert(key, entry.host.clone());
             entry
         };
@@ -1918,21 +2037,21 @@ impl AgentIndex {
                 Ok(AgentDeleteOutcome::Deleted) => {}
                 Ok(AgentDeleteOutcome::InUse) => {
                     let mut inner = self.directory.inner.lock().expect("agent index");
-                    let key = (agent_id.to_owned(), entry.host.driver_generation);
+                    let key = (agent_id.to_owned(), entry.host.driver_generation());
                     inner.closing.remove(&key);
                     inner.agents.insert(agent_id.to_owned(), entry);
                     return Err(AgentOpError::InUse(agent_id.to_owned()));
                 }
                 Ok(AgentDeleteOutcome::Missing) => {
                     let mut inner = self.directory.inner.lock().expect("agent index");
-                    let key = (agent_id.to_owned(), entry.host.driver_generation);
+                    let key = (agent_id.to_owned(), entry.host.driver_generation());
                     inner.closing.remove(&key);
                     inner.agents.insert(agent_id.to_owned(), entry);
                     return Err(AgentOpError::Unknown(agent_id.to_owned()));
                 }
                 Err(error) => {
                     let mut inner = self.directory.inner.lock().expect("agent index");
-                    let key = (agent_id.to_owned(), entry.host.driver_generation);
+                    let key = (agent_id.to_owned(), entry.host.driver_generation());
                     inner.closing.remove(&key);
                     inner.agents.insert(agent_id.to_owned(), entry);
                     return Err(error.into());
@@ -2291,33 +2410,70 @@ impl AgentIndex {
     }
 
     pub(crate) async fn acquire(&self, id: &str) -> dim_agent_runtime::Result<SessionUse> {
-        self.acquire_checked(id, None).await
+        self.acquire_checked(id, None)
+            .await
+            .map_err(AcquireSessionError::into_agent_error)
     }
 
-    async fn require_owned_slot(
+    async fn require_owned_slot_checked(
         &self,
         id: &str,
-    ) -> dim_agent_runtime::Result<(Arc<AgentHost>, Arc<SessionSlot>)> {
+    ) -> std::result::Result<(Arc<AgentHost>, Arc<SessionSlot>), AcquireSessionError> {
         if let Some(reason) = self.unavailable_session(id) {
-            return Err(AgentError::Storage(reason));
+            return Err(AgentError::Storage(reason).into());
         }
         let Some((host, slot)) = self.owned_slot(id) else {
+            let known_owner = {
+                let inner = self.directory.inner.lock().expect("agent index");
+                inner.versions.get(id).map(|(agent, _)| agent.clone())
+            };
+            let stored_owner = match known_owner {
+                Some(agent_id) => Some(agent_id),
+                None => match &self.session_store {
+                    Some(store) => store.owner(id).await?,
+                    None => None,
+                },
+            };
+            if let Some(agent_id) = stored_owner
+                && let Some(driver_id) =
+                    crate::agents::external_agents::external_driver_id(&agent_id)
+            {
+                let transitioning = self
+                    .directory
+                    .inner
+                    .lock()
+                    .expect("agent index")
+                    .is_external_transitioning(&agent_id);
+                if transitioning {
+                    return Err(AgentError::Reloading(format!("external agent {agent_id}")).into());
+                }
+                return Err(AcquireSessionError::ExternalDriverUnavailable {
+                    session_id: id.to_owned(),
+                    agent_id: agent_id.clone(),
+                    driver_id: driver_id.to_owned(),
+                });
+            }
             if let Some(store) = &self.session_store
                 && store.has_records(id).await?
             {
-                return Err(AgentError::Storage(format!(
-                    "Session {id} has no available owner"
-                )));
+                return Err(
+                    AgentError::Storage(format!("Session {id} has no available owner")).into(),
+                );
             }
-            return Err(AgentError::Closed(id.into()));
+            return Err(AgentError::Closed(id.into()).into());
         };
         Ok((host, slot))
     }
+
     pub(crate) async fn read_session(
         self: &Arc<Self>,
         id: &str,
     ) -> dim_agent_runtime::Result<SessionRead> {
-        let (_, slot) = self.require_owned_slot(id).await?;
+        let slot = match self.require_owned_slot_checked(id).await {
+            Ok((_, slot)) => slot,
+            Err(AcquireSessionError::ExternalDriverUnavailable { .. }) => self.slot(id),
+            Err(AcquireSessionError::Runtime(error)) => return Err(error),
+        };
         let gate = slot.gate.clone().lock_owned().await;
         let target = self.observe_slot(id, slot);
         let session = match target.lifecycle() {
@@ -2338,24 +2494,24 @@ impl AgentIndex {
         &self,
         id: &str,
         expected_cwd: Option<&std::path::Path>,
-    ) -> dim_agent_runtime::Result<SessionUse> {
+    ) -> std::result::Result<SessionUse, AcquireSessionError> {
         let activity = Arc::new(self.hold_session_use().await?);
-        let (host, slot) = self.require_owned_slot(id).await?;
+        let (host, slot) = self.require_owned_slot_checked(id).await?;
         if self.stopping.is_cancelled() {
-            return Err(AgentError::Reloading("process admission".into()));
+            return Err(AgentError::Reloading("process admission".into()).into());
         }
         let gate = tokio::select! {
             biased;
             _ = self.stopping.cancelled() => {
-                return Err(AgentError::Reloading("process admission".into()));
+                return Err(AgentError::Reloading("process admission".into()).into());
             }
             gate = slot.gate.clone().lock_owned() => gate,
         };
         if slot.closed.load(Ordering::Acquire) {
-            return Err(AgentError::Closed(id.into()));
+            return Err(AgentError::Closed(id.into()).into());
         }
         if self.stopping.is_cancelled() {
-            return Err(AgentError::Reloading("process admission".into()));
+            return Err(AgentError::Reloading("process admission".into()).into());
         }
         let (session, _gate, activity, effective_cwd) = match host.agent.get_session(id) {
             Some(session) => {
@@ -2381,7 +2537,7 @@ impl AgentIndex {
             }
             None if self.session_store.is_some() => {
                 if slot.closing.load(Ordering::Acquire) {
-                    return Err(AgentError::Closed(id.into()));
+                    return Err(AgentError::Closed(id.into()).into());
                 }
                 let config = self
                     .session_store
@@ -2500,7 +2656,7 @@ impl AgentIndex {
                 .map_err(|error| AgentError::fault("Session restoration", error.to_string()))
                 .and_then(|restored| restored)?
             }
-            None => return Err(AgentError::Closed(id.into())),
+            None => return Err(AgentError::Closed(id.into()).into()),
         };
         slot.uses.fetch_add(1, Ordering::AcqRel);
         slot.acquired.fetch_add(1, Ordering::AcqRel);
@@ -3262,7 +3418,7 @@ impl AgentIndex {
         let ctx = self.ctx.get().ok_or_else(RpcError::reloading)?;
         let roots = crate::permissions::session_grants::validate_directories(
             ctx,
-            host.driver.is_some(),
+            host.is_external(),
             PathBuf::from(&config.cwd),
             paths,
         )
@@ -4064,7 +4220,10 @@ impl AgentIndex {
         branch_id: &str,
         anchor: Option<&crate::protocol::ForkAnchor>,
     ) -> Result<u64, RpcError> {
-        let usage = self.acquire(source).await?;
+        let usage = self
+            .acquire_checked(source, None)
+            .await
+            .map_err(AcquireSessionError::into_rpc_error)?;
         if usage.session.config().collaboration_role == CollaborationRole::Member {
             return Err(
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
@@ -4108,7 +4267,10 @@ impl AgentIndex {
             .session_store
             .clone()
             .ok_or_else(|| AgentError::InvalidInput("a fork needs the native store".into()))?;
-        let usage = self.acquire(source).await?;
+        let usage = self
+            .acquire_checked(source, None)
+            .await
+            .map_err(AcquireSessionError::into_rpc_error)?;
         let session = &usage.session;
         if session.config().collaboration_role == CollaborationRole::Member {
             return Err(
@@ -4116,12 +4278,12 @@ impl AgentIndex {
             );
         }
         let with_prompt = append_system_prompt.is_some();
-        if with_prompt && usage.host.driver.is_some() {
+        if with_prompt && usage.host.is_external() {
             return Err(RpcError::invalid(
                 "External agents cannot take fork instructions",
             ));
         }
-        if let Some(driver) = &usage.host.driver
+        if let Some(driver) = usage.host.driver()
             && !driver.prior_history
         {
             return Err(RpcError::app(
@@ -4202,7 +4364,7 @@ impl AgentIndex {
             };
             check_configuration(session, &config, &line, expected, RpcError::from).await?;
         }
-        if usage.host.driver.is_none()
+        if !usage.host.is_external()
             && let Some((provider, scope)) = scope
         {
             let adopted = tree
@@ -4354,7 +4516,7 @@ impl AgentIndex {
         Ok(())
     }
     async fn close_entry(&self, entry: Entry) -> Result<(), AgentOpError> {
-        let key = (entry.host.agent_id.clone(), entry.host.driver_generation);
+        let key = (entry.host.agent_id.clone(), entry.host.driver_generation());
         let own_sessions: HashSet<String> = entry
             .host
             .agent
@@ -4381,7 +4543,7 @@ impl AgentIndex {
             let Some(entry) = inner.agents.remove(agent_id) else {
                 return Err(AgentOpError::Unknown(agent_id.to_owned()));
             };
-            let key = (agent_id.to_owned(), entry.host.driver_generation);
+            let key = (agent_id.to_owned(), entry.host.driver_generation());
             inner.closing.insert(key, entry.host.clone());
             entry
         };
@@ -4408,6 +4570,15 @@ impl AgentIndex {
         errors
     }
 
+    pub(crate) fn begin_external_starting(&self, agent_id: &str, generation: u64) {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .external_starting
+            .insert((agent_id.to_owned(), generation));
+    }
+
     pub(crate) async fn register_external(
         &self,
         binding: crate::agents::external_agents::ExternalDriverBinding,
@@ -4416,10 +4587,10 @@ impl AgentIndex {
         let agent_id = crate::agents::external_agents::external_agent_id(&binding.driver_id);
         let generation = binding.generation;
         let mut builder = self.builder.clone();
+        for part in crate::agents::external_agents::EXTERNAL_EXCLUDED_PARTS {
+            builder.exclude_part(*part);
+        }
         builder
-            .exclude_part("Loop")
-            .exclude_part("ModelProvider")
-            .exclude_part("ToolExecutor")
             .require_part(crate::agents::external_agents::EXTERNAL_PROXY_BRANCH_PART)
             .session_private_value(
                 crate::agents::external_agents::EXTERNAL_DRIVER_BINDING_KEY,
@@ -4439,8 +4610,7 @@ impl AgentIndex {
             false,
             profile,
             None,
-            Some(driver),
-            Some(generation),
+            HostExecution::External(ExternalHost { driver, generation }),
         )
         .await
     }
@@ -4487,7 +4657,7 @@ impl AgentIndex {
             let matches = inner
                 .agents
                 .get(agent_id)
-                .is_some_and(|entry| entry.host.driver_generation == Some(generation));
+                .is_some_and(|entry| entry.host.driver_generation() == Some(generation));
             if !matches {
                 return Ok(());
             }
@@ -4513,16 +4683,11 @@ impl AgentIndex {
             default,
             profile,
             owner,
-            None,
-            None,
+            HostExecution::Native,
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "agent load specification fields for native and external agents"
-    )]
     async fn load_with(
         &self,
         builder: AgentBuilder,
@@ -4530,9 +4695,12 @@ impl AgentIndex {
         default: bool,
         profile: AgentProfile,
         owner: Option<String>,
-        driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
-        driver_generation: Option<u64>,
+        execution: HostExecution,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
+        let driver_generation = match &execution {
+            HostExecution::Native => None,
+            HostExecution::External(external) => Some(external.generation),
+        };
         let (loader, root) = self
             .loader
             .get()
@@ -4544,8 +4712,7 @@ impl AgentIndex {
             default,
             profile: Arc::new(std::sync::RwLock::new(profile)),
             owner,
-            driver,
-            driver_generation,
+            execution,
         };
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
@@ -4706,7 +4873,7 @@ impl AgentIndex {
                     );
                     if let Some(prev) = &previous {
                         inner.closing.insert(
-                            (prev.host.agent_id.clone(), prev.host.driver_generation),
+                            (prev.host.agent_id.clone(), prev.host.driver_generation()),
                             prev.host.clone(),
                         );
                     }
@@ -4722,7 +4889,7 @@ impl AgentIndex {
                 );
                 if let Some(prev) = &previous {
                     inner.closing.insert(
-                        (prev.host.agent_id.clone(), prev.host.driver_generation),
+                        (prev.host.agent_id.clone(), prev.host.driver_generation()),
                         prev.host.clone(),
                     );
                 }
@@ -4892,6 +5059,7 @@ impl DynPlugin for AgentsPlugin {
             builder.exclude_part(crate::agents::external_agents::EXTERNAL_PROXY_BRANCH_PART);
             let (records, session_store) = match stored {
                 Some(store) => {
+                    directory.persisted.store(true, Ordering::Release);
                     builder.timeline_store(store.timeline_store());
                     (Some(store.clone()), Some(store))
                 }
@@ -5033,8 +5201,7 @@ struct AgentSpec {
     default: bool,
     profile: Arc<std::sync::RwLock<AgentProfile>>,
     owner: Option<String>,
-    driver: Option<dim_agent_capabilities::agent_loop::external_agent::DescribeReply>,
-    driver_generation: Option<u64>,
+    execution: HostExecution,
 }
 
 pub(crate) fn register(builtins: &mut Modules) {
@@ -5079,8 +5246,7 @@ impl Plugin for AgentScopePlugin {
             default: spec.default,
             profile: spec.profile.clone(),
             owner: spec.owner.clone(),
-            driver: spec.driver.clone(),
-            driver_generation: spec.driver_generation,
+            execution: spec.execution.clone(),
             ctx: sessions,
         });
         let owner = host.clone();

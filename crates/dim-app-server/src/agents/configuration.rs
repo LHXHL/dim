@@ -352,11 +352,14 @@ impl AgentIndex {
         self: &Arc<Self>,
         id: &str,
         expected: &std::path::Path,
-    ) -> dim_agent_runtime::Result<(String, PreviewModel, dim_agent_types::PermissionPolicy)> {
+    ) -> std::result::Result<
+        (String, PreviewModel, dim_agent_types::PermissionPolicy),
+        super::AcquireSessionError,
+    > {
         use super::ThreadTargetLifecycle;
         use dim_agent_capabilities::timeline_tree::read;
         use dim_agent_runtime::AgentError;
-        let (host, slot) = self.require_owned_slot(id).await?;
+        let (host, slot) = self.require_owned_slot_checked(id).await?;
         let gate = slot.gate.clone();
         let target = self.observe_slot(id, slot);
         let _gate;
@@ -369,7 +372,7 @@ impl AgentIndex {
         };
         let loaded = match state {
             ThreadTargetLifecycle::Closed | ThreadTargetLifecycle::Deleted => {
-                return Err(AgentError::Closed(id.into()));
+                return Err(AgentError::Closed(id.into()).into());
             }
             ThreadTargetLifecycle::Live(session) => Some(session),
             ThreadTargetLifecycle::Unloaded => None,

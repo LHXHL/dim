@@ -962,7 +962,7 @@ impl Connection {
         }
         let mut scoped_admission = None;
         let mut catalog_model = None;
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+        if let Some(provider) = host.native_provider(&rpc.ctx) {
             let root = session
                 .line(ROOT_BRANCH_ID)
                 .map_err(RpcError::from_session_read)?;
