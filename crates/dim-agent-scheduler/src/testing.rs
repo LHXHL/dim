@@ -18,12 +18,20 @@ const BOUND: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Holds {
     disable: Mutex<Option<Arc<DisableHold>>>,
+    retention: Mutex<Option<Arc<RetentionHold>>>,
     launch: Mutex<Option<Arc<Notify>>>,
     fail_release: AtomicBool,
     lose_input_reply: AtomicBool,
     pub loop_start: Notify,
     lookup_failures: AtomicUsize,
     reloading_lookups: AtomicUsize,
+}
+
+#[derive(Default)]
+pub struct RetentionHold {
+    pub decision: Notify,
+    pub delete: Notify,
+    pub resume: Notify,
 }
 
 #[derive(Default)]
@@ -58,6 +66,16 @@ impl Holds {
         if let Some(release) = release {
             release.notified().await;
         }
+    }
+
+    pub fn hold_next_retention(&self) -> Arc<RetentionHold> {
+        let hold = Arc::new(RetentionHold::default());
+        *self.retention.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) fn take_retention(&self) -> Option<Arc<RetentionHold>> {
+        self.retention.lock().unwrap().take()
     }
 
     pub fn hold_next_disable(&self) -> Arc<DisableHold> {

@@ -568,7 +568,7 @@ impl DynPlugin for SchedulerPlugin {
                         if minute || timer.loop_lookup_pending() {
                             note_loop_lookup(&timer, loops.settle_delivering().await);
                         }
-                        if minute && timer.retention_pending() {
+                        if minute && timer.retention_pending().await {
                             crate::engine::prune(timer.clone()).await;
                         }
                         #[cfg(feature = "testing")]
@@ -629,8 +629,9 @@ impl Shared {
         }
     }
 
-    pub(crate) fn retention_pending(&self) -> bool {
+    async fn retention_pending(&self) -> bool {
         self.retention.load(std::sync::atomic::Ordering::Relaxed)
+            || !self.store.state().await.pending_deletions.is_empty()
     }
 
     pub(crate) fn loop_lookup_pending(&self) -> bool {
@@ -957,6 +958,15 @@ pub(crate) async fn replace_document(
     shared
         .store
         .update(cancel, |state| {
+            if !state.pending_deletions.is_empty()
+                && let Some(id) = document
+                    .referenced_sessions()
+                    .find(|id| state.pending_deletions.contains(id))
+            {
+                return Err(SchedulerError::schedule_conflict(format!(
+                    "Session {id} is being deleted by the scheduler"
+                )));
+            }
             if state.document != *expected {
                 return Err(SchedulerError::schedule_conflict(
                     "schedule changed during update",

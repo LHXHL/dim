@@ -995,3 +995,228 @@ async fn postgres_blocked_refresh_does_not_turn_a_due_window_into_a_miss() {
         .await
         .unwrap();
 }
+
+async fn expired_launch(path: &Path, client: &mut Client) -> (String, Value) {
+    retention(path, 0).await;
+    let passes = signals(path).retention();
+    let saved = client
+        .rpc(
+            "schedule.save",
+            json!({"job":{
+                "name":"retire", "prompt":"test", "schedule":{"every_minutes":1440},
+                "target":{"kind":"launch","cwd":path,"max_run_minutes":5}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job = saved["job"]["id"].as_str().unwrap();
+    client
+        .rpc("schedule.run_now", json!({"job_id":job}))
+        .await
+        .unwrap();
+    let run = history(client, job, 1).await.remove(0);
+    assert_eq!(run["state"], "delivered");
+    assert_eq!(run["session_origin"], "launch");
+    client
+        .rpc(
+            "session.idle",
+            json!({"sessionId":run["session_id"],"branchId":"main"}),
+        )
+        .await
+        .unwrap();
+    retention(path, passes + 1).await;
+    advance(
+        path,
+        stamp_of(&run, "deadline_at") + SignedDuration::from_secs(1),
+    )
+    .await;
+    stop_ended(path, 0).await;
+    (job.to_owned(), run)
+}
+
+enum First {
+    Reference,
+    Deletion,
+}
+
+async fn retention_race(postgres: Option<&Path>, first: First) {
+    let a = home();
+    let b = home();
+    let path = a.path();
+    let server = start_store(path, postgres).await;
+    let mut client = connect(&server).await;
+    let (job, run) = expired_launch(path, &mut client).await;
+    let session = run["session_id"].as_str().unwrap();
+    let peer = if postgres.is_some() {
+        let peer = start_store(b.path(), postgres).await;
+        retention(b.path(), 0).await;
+        Some(peer)
+    } else {
+        None
+    };
+    let writer = peer.as_ref().unwrap_or(&server);
+    let mut other = connect(writer).await;
+    let hold = holds(path).hold_next_retention();
+    let before = signals(path).retention();
+    client
+        .rpc("schedule.delete", json!({"job_id":job}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), hold.decision.notified())
+        .await
+        .unwrap();
+    refresh(writer).await;
+    if matches!(first, First::Deletion) {
+        hold.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), hold.delete.notified())
+            .await
+            .unwrap();
+    }
+    let saved = other
+        .rpc(
+            "schedule.save",
+            json!({"job":{
+                "name":"reference","prompt":"keep","schedule":{"every_minutes":60},
+                "target":{"kind":"session","session_id":session,"branch_id":"main"}
+            }}),
+        )
+        .await;
+    let marker = format!("delete/{session}");
+    let pending = rows(&server).await.iter().any(|(key, _)| key == &marker);
+    if pending && postgres.is_some() {
+        step(b.path(), 60).await;
+        assert!(history(&mut other, &job, 0).await.is_empty());
+        assert!(!listed(&mut other, session).await);
+    }
+    hold.resume.notify_one();
+    retention(path, before).await;
+    let remaining = history(&mut client, &job, 0).await;
+    match first {
+        First::Reference => {
+            let saved = saved.unwrap();
+            assert!(
+                listed(&mut client, session).await,
+                "retention deleted a referenced Session"
+            );
+            assert_eq!(remaining.as_slice(), std::slice::from_ref(&run));
+            assert!(!pending);
+            let id = saved["job"]["id"].as_str().unwrap();
+            let due = stamp_of(&job_row(&mut client, id).await, "next_window");
+            advance(path, due).await;
+            let delivered = history(&mut client, id, 1).await;
+            assert_eq!(delivered[0]["state"], "delivered");
+            assert!(
+                scheduled_inputs(&mut client, session)
+                    .await
+                    .iter()
+                    .any(|input| input["data"]["submission_id"] == delivered[0]["submission_id"])
+            );
+        }
+        First::Deletion => {
+            let error = saved.unwrap_err();
+            assert_eq!(
+                dim_client::app_error(&error),
+                Some("schedule_conflict"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("being deleted"), "{error}");
+            assert!(pending);
+            assert!(!listed(&mut client, session).await);
+            assert!(remaining.is_empty());
+        }
+    }
+    assert!(
+        !rows(&server)
+            .await
+            .iter()
+            .any(|(key, _)| key.starts_with("delete/"))
+    );
+    drop(other);
+    drop(client);
+    if let Some(peer) = peer {
+        peer.shutdown();
+        peer.join().await.unwrap();
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn postgres_retention_race(first: First) {
+    let (db, schema, file) = postgres_schema().await;
+    retention_race(Some(&file), first).await;
+    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database in DIM_TEST_POSTGRES_URL_FILE"]
+async fn postgres_retention_preserves_a_new_reference_on_another_server() {
+    postgres_retention_race(First::Reference).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database in DIM_TEST_POSTGRES_URL_FILE"]
+async fn postgres_retention_blocks_a_new_reference_on_another_server() {
+    postgres_retention_race(First::Deletion).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_retention_preserves_a_new_reference() {
+    retention_race(None, First::Reference).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_retention_blocks_a_new_reference() {
+    retention_race(None, First::Deletion).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_retention_retries_a_failed_deletion_after_restart() {
+    let a = home();
+    let path = a.path();
+    let server = start_store(path, None).await;
+    let mut client = connect(&server).await;
+    let (job, run) = expired_launch(path, &mut client).await;
+    let session = run["session_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(path.join("dimcode.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON agent_sessions BEGIN SELECT RAISE(ABORT,'delete failed'); END").unwrap();
+    let before = signals(path).retention();
+    client
+        .rpc("schedule.delete", json!({"job_id":job}))
+        .await
+        .unwrap();
+    retention(path, before).await;
+    assert_eq!(
+        history(&mut client, &job, 0).await.as_slice(),
+        std::slice::from_ref(&run)
+    );
+    let body: String = db
+        .query_row(
+            "SELECT body FROM plugin_records WHERE store='scheduler' AND key=?1",
+            [format!("delete/{session}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<String>(&body).unwrap(), session);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    db.execute_batch("DROP TRIGGER fail_delete").unwrap();
+    drop(db);
+    let before = signals(path).retention();
+    let server = start_store(path, None).await;
+    retention(path, before).await;
+    let mut client = connect(&server).await;
+    assert!(!listed(&mut client, session).await);
+    assert!(history(&mut client, &job, 0).await.is_empty());
+    assert!(
+        !rows(&server)
+            .await
+            .iter()
+            .any(|(key, _)| key.starts_with("delete/"))
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -11,7 +11,11 @@ use dim_agent_capabilities::{
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +29,7 @@ pub(crate) struct State {
     pub runs: Vec<Delivery>,
     pub loops: Vec<Loop>,
     pub windows: HashMap<String, String>,
+    pub pending_deletions: HashSet<String>,
     claims: HashMap<String, Claim>,
 }
 
@@ -63,6 +68,7 @@ enum Row<'a> {
     Loop(StoredLoop<&'a Loop, &'a Claim>),
     Run(&'a Delivery),
     Window(Window<&'a str>),
+    Delete(&'a str),
 }
 
 fn invalid(error: impl std::fmt::Display) -> Error {
@@ -103,6 +109,9 @@ impl State {
                     claim: self.claims.get(&record.loop_id),
                 }),
             );
+        }
+        for id in &self.pending_deletions {
+            rows.insert(record_key("delete", id), Row::Delete(id));
         }
         for (job, at) in &self.windows {
             rows.insert(record_key("window", job), Row::Window(Window { job, at }));
@@ -166,6 +175,13 @@ impl State {
                         state.claims.insert(record.loop_id.clone(), claim);
                     }
                     state.loops.push(record);
+                }
+                "delete" => {
+                    let id: String = decode(&row)?;
+                    if id.is_empty() || record_key(kind, &id) != row.key {
+                        return Err(invalid("invalid scheduler deletion"));
+                    }
+                    state.pending_deletions.insert(id);
                 }
                 "window" => {
                     let Window { job, at } = decode::<Window<String>>(&row)?;

@@ -1,5 +1,5 @@
 use crate::{
-    document::{Job, Mode, Schedule, Target, canonical_instant},
+    document::{Job, Schedule, Target, canonical_instant},
     methods::{Shared, read_document, window_after},
     runs,
     runs::{Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
@@ -570,22 +570,7 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
                 .map(|run| run.run_id.clone()),
         );
     }
-    let mut references: HashSet<String> = document
-        .jobs
-        .iter()
-        .filter(|job| job.target.is_none() && job.mode == Some(Mode::Reuse))
-        .filter_map(|job| job.session_id.clone())
-        .collect();
-    references.extend(
-        document
-            .jobs
-            .iter()
-            .filter_map(|job| job.effective_target())
-            .filter_map(|target| match target {
-                Target::Session { session_id, .. } => Some(session_id),
-                Target::Launch { .. } => None,
-            }),
-    );
+    let mut references: HashSet<String> = document.referenced_sessions().collect();
     references.extend(
         runs.iter()
             .filter(|run| keep.contains(&run.run_id))
@@ -608,63 +593,80 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
         .iter()
         .filter(|run| !keep.contains(&run.run_id))
         .collect();
-    let deletions: HashSet<String> = expired
-        .iter()
-        .filter(|run| is_launched(run) && !retire.contains(&run.run_id))
-        .filter_map(|run| run.session_id.clone())
-        .filter(|session_id| !references.contains(session_id))
-        .collect();
-    let mut pending = false;
-    for session_id in deletions {
-        match shared
+    let mut deletions = snapshot.pending_deletions.clone();
+    deletions.extend(
+        expired
+            .iter()
+            .filter(|run| is_launched(run) && !retire.contains(&run.run_id))
+            .filter_map(|run| run.session_id.as_ref())
+            .filter(|id| !references.contains(*id))
+            .cloned(),
+    );
+    #[cfg(feature = "testing")]
+    let hold = shared
+        .holds
+        .as_ref()
+        .and_then(|holds| holds.take_retention());
+    #[cfg(feature = "testing")]
+    if let Some(hold) = &hold {
+        hold.decision.notify_one();
+        hold.resume.notified().await;
+    }
+    if !expired.is_empty() || !retire.is_empty() {
+        shared
+            .store
+            .update(&shared.stop, |state| {
+                if *state != *snapshot {
+                    return Err(SchedulerError::schedule_conflict(
+                        "scheduler changed during retention",
+                    ));
+                }
+                runs::retire_launch_ownership(&mut state.runs, &retire);
+                state.pending_deletions.clone_from(&deletions);
+                state.runs.retain(|run| {
+                    keep.contains(&run.run_id)
+                        || run
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|id| deletions.contains(id))
+                });
+                Ok((true, ()))
+            })
+            .await?;
+    }
+    #[cfg(feature = "testing")]
+    if let Some(hold) = &hold {
+        hold.delete.notify_one();
+        hold.resume.notified().await;
+    }
+    let mut deleted = HashSet::new();
+    for session_id in &deletions {
+        if shared
             .sessions
             .delete(SessionRequest {
                 session_id: session_id.clone(),
             })
             .await
+            .is_ok()
         {
-            Ok(_) => {}
-            Err(_) => {
-                pending = true;
-                keep.extend(
-                    expired
-                        .iter()
-                        .filter(|run| {
-                            is_launched(run)
-                                && !retire.contains(&run.run_id)
-                                && run.session_id.as_deref() == Some(session_id.as_str())
-                        })
-                        .map(|run| run.run_id.clone()),
-                );
-            }
+            deleted.insert(session_id);
         }
     }
-    let remove: HashSet<String> = runs
-        .iter()
-        .filter(|run| !keep.contains(&run.run_id))
-        .map(|run| run.run_id.clone())
-        .collect();
-    if !remove.is_empty() || !retire.is_empty() {
-        let applied = shared
+    if !deleted.is_empty() {
+        shared
             .store
             .update(&shared.stop, |state| {
-                if *state != *snapshot {
-                    return Ok((false, false));
-                }
-                let history = &mut state.runs;
-                let before = history.len();
-                let released = runs::retire_launch_ownership(history, &retire);
-                history.retain(|run| !remove.contains(&run.run_id));
-                Ok((released || history.len() != before, true))
+                state.runs.retain(|run| {
+                    !run.session_id.as_ref().is_some_and(|id| {
+                        state.pending_deletions.contains(id) && deleted.contains(id)
+                    })
+                });
+                state.pending_deletions.retain(|id| !deleted.contains(id));
+                Ok((true, ()))
             })
             .await?;
-        if !applied {
-            return Err(SchedulerError::schedule_conflict(
-                "scheduler changed during retention",
-            ));
-        }
     }
-    Ok(pending)
+    Ok(deleted.len() != deletions.len())
 }
 
 pub fn recover(shared: &Arc<Shared>, runs: &[Delivery]) {
