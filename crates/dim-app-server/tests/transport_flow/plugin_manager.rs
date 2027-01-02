@@ -6291,3 +6291,79 @@ export default definePlugin({
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_uses_the_destination_project_for_mcp_and_hooks() {
+    let temp = private_temp_dir("fp-");
+    let home = temp.path().canonicalize().unwrap();
+    let mut config = config(&home);
+    config.unix_path = Some(home.join("ipc/server.sock"));
+    let server = serve(hooks_builder(&home), config).await.unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    select_fixture_model(&mut client).await;
+    let source = home.join("source");
+    let destination = home.join("destination");
+    for cwd in [&source, &destination] {
+        std::fs::create_dir_all(cwd.join(".dimcode")).unwrap();
+        std::fs::write(
+            cwd.join(".mcp.json"),
+            json!({"mcpServers":{"docs":{"command":"dim-test-absent-mcp-server"}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(cwd.join(".dimcode/hooks.json"),json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"pwd > hook-ran"}]}]}}).to_string()).unwrap();
+    }
+    let id = session_in(&mut client, &source).await;
+    let hooks = client
+        .rpc("hooks.catalog", json!({"cwd":destination}))
+        .await;
+    assert_ok(&hooks);
+    assert_ok(&client.rpc("hooks.set_enabled",json!({
+        "cwd":destination,"enabled":true,"expectedRevision":hooks["result"]["projectsRevision"]
+    })).await);
+    let mcp = client.rpc("mcp.catalog", json!({"cwd":destination})).await;
+    assert_ok(&mcp);
+    assert_ok(
+        &client
+            .rpc(
+                "mcp.set_enabled",
+                json!({
+                    "cwd":destination,"source":"project","id":"docs","enabled":true,
+                    "expectedVersion":mcp["result"]["projectRevision"]
+                }),
+            )
+            .await,
+    );
+    let fork = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":id,"at":0,"cwd":destination}),
+        )
+        .await;
+    assert_ok(&fork);
+    let copy = fork["result"]["sessionId"].as_str().unwrap();
+    for (session, expected) in [(id.as_str(), "disabled"), (copy, "failed")] {
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId":session}))
+                .await,
+        );
+        loop {
+            let state = client.notice("session.mcp.state").await;
+            let item = &state["params"]["servers"][0];
+            if state["params"]["sessionId"] == session && item["state"] == expected {
+                assert_eq!(item["id"], "docs");
+                break;
+            }
+        }
+        turn(&mut client, session).await;
+    }
+    assert!(!source.join("hook-ran").exists());
+    assert_eq!(
+        std::fs::read_to_string(destination.join("hook-ran"))
+            .unwrap()
+            .trim(),
+        destination.to_str().unwrap()
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}

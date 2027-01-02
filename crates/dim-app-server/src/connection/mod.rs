@@ -1196,6 +1196,7 @@ impl Connection {
                                             }
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
+                                                features.push("session.fork.cwd");
                                                 features.push("session.fork.appendSystemPrompt");
                                                 features.push("session.fork.branch");
                                                 features.push("session.fork.expectedConfig");
@@ -3896,12 +3897,6 @@ impl CreateEnvsPlan {
     }
 }
 
-async fn local_session_cwd(config: &ServerConfig, cwd: &str) -> Result<String, RpcError> {
-    let resolved = session_cwd(cwd).await?;
-    config.check_local_cwd(std::path::Path::new(&resolved))?;
-    Ok(resolved)
-}
-
 async fn plan_create_environments(
     rpc: &RpcService,
     params: &Create,
@@ -3910,7 +3905,7 @@ async fn plan_create_environments(
         if params.default_env.is_some() {
             return Err(RpcError::invalid("defaultEnv requires envs"));
         }
-        let cwd = local_session_cwd(&rpc.config, &params.cwd).await?;
+        let cwd = rpc.config.local_session_cwd(&params.cwd).await?;
         return Ok(CreateEnvsPlan {
             envs: BTreeMap::new(),
             on_demand_envs: BTreeSet::new(),
@@ -3983,9 +3978,9 @@ async fn plan_create_environments(
             continue;
         }
         let cwd = match explicit_cwd {
-            Some(path) if target.is_local() => local_session_cwd(&rpc.config, &path).await?,
+            Some(path) if target.is_local() => rpc.config.local_session_cwd(&path).await?,
             Some(path) => path,
-            None if target.is_local() => local_session_cwd(&rpc.config, &params.cwd).await?,
+            None if target.is_local() => rpc.config.local_session_cwd(&params.cwd).await?,
             None => {
                 let registry = registry.as_ref().ok_or_else(|| {
                     RpcError::app(

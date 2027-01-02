@@ -4813,11 +4813,14 @@ async fn branch_create_and_session_fork_preserve_history_at_cut_and_reject_unsup
         text: "Forked session reply".into(),
         resume_token: Some("tok-fork-1".into()),
     });
+    let destination = dir.path().join("checkout");
+    std::fs::create_dir(&destination).unwrap();
     let forked = client
         .rpc(
             "session.fork",
             json!({
                 "sessionId": session_id,
+                "cwd": destination,
                 "at": cut_at
             }),
         )
@@ -4887,6 +4890,8 @@ async fn branch_create_and_session_fork_preserve_history_at_cut_and_reject_unsup
     let root_turn_a = &turns[0];
     let alt_turn = &turns[2];
     let fork_turn = &turns[3];
+    assert!(std::path::Path::new(&fork_turn.execution.cwd).ends_with("checkout"));
+    assert_eq!(root_turn_a.execution.cwd, turns[4].execution.cwd);
     let parent_followup = &turns[4];
 
     for (label, turn, raw) in [

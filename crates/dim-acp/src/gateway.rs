@@ -2669,12 +2669,7 @@ impl Gateway {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
                         check_roots(&args.additional_directories).await?;
-                        cwd = tokio::fs::canonicalize(&args.cwd)
-                            .await
-                            .map_err(|_| Error::invalid_params())?
-                            .into_os_string()
-                            .into_string()
-                            .map_err(|_| Error::invalid_params())?;
+                        cwd = canonical(&args.cwd).await?;
                         let listed: Vec<SessionInfo> = rpc
                             .typed(
                                 if rpc.supports("session.summaries") {
@@ -2687,7 +2682,7 @@ impl Gateway {
                             .await?;
                         let found = listed
                             .into_iter()
-                            .find(|session| session.session_id == source && session.cwd == cwd)
+                            .find(|session| session.session_id == source)
                             .ok_or_else(Error::invalid_params)?;
                         fork::create(
                             &rpc,
@@ -2696,7 +2691,7 @@ impl Gateway {
                             controls.fork_turn.as_deref(),
                             expected_config,
                             admission,
-                            (fork_prompt, &args.additional_directories),
+                            (&cwd, fork_prompt, &args.additional_directories),
                         )
                         .await
                     }

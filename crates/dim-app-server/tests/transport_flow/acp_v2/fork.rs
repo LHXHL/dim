@@ -107,9 +107,11 @@ async fn fork_keeps_each_loaded_conversation_after_an_external_edit() {
         .unwrap()
         .to_owned();
     assert_ne!(original, edited);
+    let destination = tempfile::tempdir().unwrap();
     for with_turn in [false, true] {
-        let mut one = json!({"sessionId":id,"cwd":cwd,"mcpServers":[]});
-        let mut two = json!({"sessionId":id,"cwd":cwd});
+        let directory = if with_turn { destination.path() } else { &cwd };
+        let mut one = json!({"sessionId":id,"cwd":directory,"mcpServers":[]});
+        let mut two = json!({"sessionId":id,"cwd":directory});
         if with_turn {
             one["_meta"] = json!({"lody":{"forkAtTurn":{"version":1,"turnId":original}}});
             two["_meta"] = json!({"ai.lody/fork_at_turn":{"version":1,"turnId":edited}});
@@ -128,7 +130,7 @@ async fn fork_keeps_each_loaded_conversation_after_an_external_edit() {
         let copy = v2.ok("session/fork", two).await;
         assert_copy(
             &mut replay,
-            &cwd,
+            directory,
             copy,
             &["edited"],
             std::slice::from_ref(&edited),
@@ -142,7 +144,7 @@ async fn fork_keeps_each_loaded_conversation_after_an_external_edit() {
         );
         assert_copy(
             &mut replay,
-            &cwd,
+            directory,
             copy,
             &["original"],
             std::slice::from_ref(&original),

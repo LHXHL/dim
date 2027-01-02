@@ -204,6 +204,15 @@ impl ServerConfig {
         self.product_home.is_some() || self.model_catalog.is_some()
     }
 
+    pub(crate) async fn local_session_cwd(
+        &self,
+        cwd: &str,
+    ) -> std::result::Result<String, RpcError> {
+        let resolved = protocol::session_cwd(cwd).await?;
+        self.check_local_cwd(Path::new(&resolved))?;
+        Ok(resolved)
+    }
+
     pub(crate) fn check_local_cwd(
         &self,
         cwd: &Path,

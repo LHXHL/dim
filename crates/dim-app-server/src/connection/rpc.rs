@@ -1235,14 +1235,9 @@ impl RpcService {
             Call::Fork(params) => match self
                 .index
                 .fork(
-                    &params.session_id,
-                    params.branch_id.as_deref(),
-                    params.at,
-                    (
-                        params.append_system_prompt,
-                        (params.additional_directories, connection.closed.clone()),
-                    ),
-                    params.expected_config.as_ref(),
+                    params,
+                    &self.config,
+                    connection.closed.clone(),
                     self.ctx
                         .get::<crate::provider::ProviderService>()
                         .as_deref()
@@ -1250,7 +1245,11 @@ impl RpcService {
                 )
                 .await
             {
-                Ok(fork) => rpc_line(self.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
+                Ok((fork, Some(sequence))) => Ok(Reply::Fork(ForkResult {
+                    session_id: fork.id().to_owned(),
+                    sequence,
+                })),
+                Ok((fork, None)) => rpc_line(self.index.as_ref(), fork.id(), ROOT_BRANCH_ID)
                     .map(|line| line.sequence())
                     .map(|sequence| {
                         Reply::Fork(ForkResult {

@@ -1919,7 +1919,10 @@ async fn product_with_poll_and_clock(
     (server, client, model)
 }
 
-async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Recorder>) {
+async fn product_with_compaction(
+    home: &Path,
+    postgres: Option<PathBuf>,
+) -> (RunningServer, Client, Arc<Recorder>) {
     use dim_agent_capabilities::{
         context::methods::ContextMethodsPlugin,
         context::model::window_facts,
@@ -2015,6 +2018,7 @@ async fn product_with_compaction(home: &Path) -> (RunningServer, Client, Arc<Rec
     let server = serve(
         builder,
         ServerConfig {
+            session_postgres_url_file: postgres,
             product_home: Some(home.into()),
             platform_home: Some(home.join("user")),
             target_home: Some(native.clone()),
@@ -2472,7 +2476,7 @@ async fn a_failed_mixed_storage_write_leaves_previous_host_config_intact() {
 async fn compaction_preserves_disabled_instructions_across_main_and_child_branches() {
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
-    let (server, mut client, model) = product_with_compaction(&root).await;
+    let (server, mut client, model) = product_with_compaction(&root, None).await;
     let (project, _) = files(&root);
     let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
@@ -2935,7 +2939,7 @@ async fn r3_poll_older_than_busy_refresh() {
 async fn r3_compact_after_revoke_then_restart_and_fork() {
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
-    let (server, mut client, model) = product_with_compaction(&root).await;
+    let (server, mut client, model) = product_with_compaction(&root, None).await;
     let (project, user) = files(&root);
     let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
     let session = server.agent().unwrap().get_session(&id).unwrap();
@@ -2997,7 +3001,7 @@ async fn r3_compact_after_revoke_then_restart_and_fork() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    let (server, mut client, model) = product_with_compaction(&root).await;
+    let (server, mut client, model) = product_with_compaction(&root, None).await;
     let mut new = Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE]).await;
     assert_eq!(
         new.rpc(GET, json!({"sessionId":id})).await["result"]["userInstructions"],
@@ -8453,4 +8457,195 @@ async fn a_reopen_that_swaps_the_token_first_invalidates_the_child_write() {
     server.join().await.unwrap();
     assert!(next.contains("CHILD_REOPEN_C"), "{next}");
     assert!(!next.contains("CHILD_REOPEN_B"), "{next}");
+}
+
+async fn fork_in_another_directory(postgres: Option<PathBuf>) {
+    let home = private_temp_dir("df-");
+    let root = home.path().canonicalize().unwrap();
+    let source = root.join("work");
+    let destination = root.join("checkout");
+    let empty = root.join("empty");
+    let alias = root.join("alias");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::create_dir(&empty).unwrap();
+    std::os::unix::fs::symlink(&destination, &alias).unwrap();
+    let (server, mut client, model) = product_with_compaction(&root, postgres.clone()).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.fork.cwd"))
+    );
+    files(&root);
+    std::fs::write(destination.join("AGENTS.md"), "DESTINATION_RULE").unwrap();
+    create_host(&mut client, &root).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":source,"envs":["local"],"systemPrompt":"KEEP_THIS_PREFIX"
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let original = format!("Discuss {}/before", source.display());
+    let first = turn_messages(&mut client, &model, id, "main", &original).await;
+    assert!(first.contains("PROJECT_RULE_2986"));
+    let turn = client
+        .rpc(
+            "session.turn.get",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    let at = turn["result"]["turn"]["sequence"].as_u64().unwrap();
+    turn_messages(&mut client, &model, id, "main", "AFTER_THE_CUT").await;
+    let n = model.requests.lock().unwrap().len();
+    let copy = client
+        .rpc("session.fork", json!({"sessionId":id,"at":at,"cwd":alias}))
+        .await;
+    assert_ok(&copy);
+    let fid = copy["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(model.requests.lock().unwrap().len(), n);
+    std::fs::remove_file(alias).unwrap();
+    let verify = |body: &str| {
+        assert!(
+            body.contains(&format!("<cwd>{}</cwd>", destination.display())),
+            "{body}"
+        );
+        assert!(
+            body.contains("DESTINATION_RULE") && body.contains("USER_RULE_2986"),
+            "{body}"
+        );
+        assert!(!body.contains("AFTER_THE_CUT"));
+    };
+    let body = turn_messages(&mut client, &model, fid, "main", "continue").await;
+    verify(&body);
+    assert!(body.contains(&original));
+    assert!(body.contains(r#"op=\"replace\""#), "{body}");
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests[0].system, requests[n].system);
+    }
+    let current = turn_messages(&mut client, &model, id, "main", "source").await;
+    assert!(current.contains("PROJECT_RULE_2986") && !current.contains("DESTINATION_RULE"));
+    let mut same_directory = Vec::new();
+    for mut params in [json!({}), json!({"cwd":source.join(".")})] {
+        params["sessionId"] = json!(id);
+        params["at"] = json!(at);
+        let fork = client.rpc("session.fork", params).await;
+        assert_ok(&fork);
+        let copy = fork["result"]["sessionId"].as_str().unwrap();
+        let body = turn_messages(&mut client, &model, copy, "main", "same").await;
+        assert!(body.contains("PROJECT_RULE_2986") && !body.contains("DESTINATION_RULE"));
+        let session = server.agent().unwrap().get_session(copy).unwrap();
+        same_directory.push(session.config().clone());
+    }
+    assert_eq!(same_directory[0], same_directory[1]);
+    let head = server
+        .agent()
+        .unwrap()
+        .get_session(fid)
+        .unwrap()
+        .line("main")
+        .unwrap()
+        .sequence();
+    for cut in [at, head] {
+        let nested = client
+            .rpc(
+                "session.fork",
+                json!({"sessionId":fid,"at":cut,"cwd":empty}),
+            )
+            .await;
+        assert_ok(&nested);
+        let child = nested["result"]["sessionId"].as_str().unwrap();
+        let body = turn_messages(&mut client, &model, child, "main", "third").await;
+        assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+        assert!(body.contains(&format!("<cwd>{}</cwd>", empty.display())));
+        assert_eq!(body.contains("continue on main"), cut == head);
+        assert_ok(
+            &client
+                .rpc("session.delete", json!({"sessionId":child}))
+                .await,
+        );
+    }
+    assert_ok(&client.rpc("session.delete", json!({"sessionId":id})).await);
+    for i in 0..4 {
+        turn_messages(
+            &mut client,
+            &model,
+            fid,
+            "main",
+            &format!("{i} {}", "test ".repeat(600)),
+        )
+        .await;
+    }
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":fid,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    let body = turn_messages(&mut client, &model, fid, "main", "compacted").await;
+    verify(&body);
+    assert!(!body.contains("PROJECT_RULE_2986"));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, mut client, model) = product(&root, postgres).await;
+    let list = client
+        .rpc("session.summaries", json!({"includeClosed":true}))
+        .await;
+    let row = list["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"] == fid)
+        .unwrap();
+    assert_eq!(row["cwd"], json!(destination));
+    let wrong = client
+        .rpc(
+            "session.attach",
+            json!({"sessionId":fid,"expectedCwd":source}),
+        )
+        .await;
+    assert!(wrong.get("error").is_some(), "{wrong}");
+    assert_ok(
+        &client
+            .rpc(
+                "session.attach",
+                json!({"sessionId":fid,"expectedCwd":destination}),
+            )
+            .await,
+    );
+    let session = server.agent().unwrap().get_session(fid).unwrap();
+    let config = session.config();
+    assert_eq!(config.cwd, destination.to_str().unwrap());
+    assert_eq!(
+        config.environments.as_ref().unwrap().envs["local"].cwd,
+        config.cwd
+    );
+    let body = turn_messages(&mut client, &model, fid, "main", "reopened").await;
+    verify(&body);
+    assert!(!body.contains("PROJECT_RULE_2986"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_fork_in_another_directory() {
+    fork_in_another_directory(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_fork_in_another_directory() {
+    fork_in_another_directory(Some(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+            .unwrap()
+            .into(),
+    ))
+    .await;
 }

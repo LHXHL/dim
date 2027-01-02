@@ -166,6 +166,12 @@ async fn setup_preserves_the_cache_and_replaces_instructions_after_restart() {
             (Some(new), true),
         ] {
             let mut params = setup(home, Some(id), text);
+            let destination = if at_original {
+                home.join("user")
+            } else {
+                home.join("work")
+            };
+            params["cwd"] = json!(destination);
             if at_original {
                 let anchor = json!({"version":1,"turnId":original});
                 params["_meta"] = if v2 {
@@ -178,7 +184,10 @@ async fn setup_preserves_the_cache_and_replaces_instructions_after_restart() {
             let copy = copy["sessionId"].as_str().unwrap();
             assert_ok(
                 &client
-                    .rpc("session.attach", json!({"sessionId":copy}))
+                    .rpc(
+                        "session.attach",
+                        json!({"sessionId":copy,"expectedCwd":destination}),
+                    )
                     .await,
             );
             let inherited = if at_original { old } else { new };
@@ -300,7 +309,11 @@ async fn rejected_setup_leaves_no_replay_or_fork_and_keeps_the_original_version(
                     params["replayFrom"] = json!({"type":"start"});
                 }
                 if id == &leader {
-                    params["cwd"] = json!(home);
+                    params["cwd"] = if method == "session/fork" {
+                        json!(home.join("missing"))
+                    } else {
+                        json!(home)
+                    };
                 }
                 let set_mode = id == &legacy && v2 && method == "session/resume";
                 let policy = json!({"sessionId":id,"branchId":"main"});

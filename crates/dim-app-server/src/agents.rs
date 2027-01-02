@@ -4250,13 +4250,14 @@ impl AgentIndex {
 
     pub(crate) async fn fork(
         &self,
-        source: &str,
-        branch_id: Option<&str>,
-        at: u64,
-        (append_system_prompt, directories): (Option<String>, DirectoryRequest),
-        expected: Option<&dim_agent_types::SessionConfigExpectation>,
+        params: crate::protocol::Fork,
+        server: &ServerConfig,
+        closed: CancellationToken,
         scope: Option<(&crate::provider::ProviderService, &str)>,
-    ) -> Result<Session, RpcError> {
+    ) -> Result<(Session, Option<u64>), RpcError> {
+        let source = params.session_id.as_str();
+        let at = params.at;
+        let append_system_prompt = params.append_system_prompt;
         if self.is_draining() {
             return Err(RpcError::app(
                 -32000,
@@ -4296,8 +4297,12 @@ impl AgentIndex {
                 ),
             ));
         }
-        let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID), Some(at))
-            .map_err(|error| RpcError::invalid(error.to_string()))?;
+        let target = fork::fork_branch(
+            session,
+            params.branch_id.as_deref().unwrap_or(ROOT_BRANCH_ID),
+            Some(at),
+        )
+        .map_err(|error| RpcError::invalid(error.to_string()))?;
         let branch = session.ensure_line(&target).await?;
         let tree =
             session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
@@ -4357,7 +4362,7 @@ impl AgentIndex {
             .ok_or_else(|| AgentError::Closed(source.to_owned()))?;
         let mut config = serde_json::from_str::<SessionConfig>(&stored)
             .map_err(|error| AgentError::Storage(format!("the source configuration: {error}")))?;
-        if let Some(expected) = expected {
+        if let Some(expected) = params.expected_config.as_ref() {
             let line = crate::protocol::BranchCursor {
                 branch_id: target.clone(),
                 sequence: at,
@@ -4378,8 +4383,15 @@ impl AgentIndex {
             provider.check_fork_route(scope, provider_id, metadata)?;
         }
         config.exclude_codemode_below(version);
+        let destination = match params.cwd {
+            Some(cwd) if cwd != config.cwd => {
+                let resolved = server.local_session_cwd(&cwd).await?;
+                (resolved != config.cwd).then_some(resolved)
+            }
+            _ => None,
+        };
         let mut record = stored;
-        if config.initial_title.take().is_some() {
+        if config.initial_title.take().is_some() || destination.is_some() {
             let mut value: serde_json::Value = serde_json::from_str(&record).map_err(|error| {
                 AgentError::Storage(format!("the source configuration: {error}"))
             })?;
@@ -4390,15 +4402,36 @@ impl AgentIndex {
                 .into());
             };
             members.remove(INITIAL_TITLE);
+            if let Some(cwd) = &destination {
+                let nonlocal = || RpcError::invalid("Changing cwd requires a local-only Session");
+                if !config.on_demand_envs.is_empty() {
+                    return Err(nonlocal());
+                }
+                if let Some(env) = &mut config.environments {
+                    if env.default_env != "local" || env.envs.len() != 1 {
+                        return Err(nonlocal());
+                    }
+                    let local = env.envs.get_mut("local").ok_or_else(nonlocal)?;
+                    local.cwd.clone_from(cwd);
+                    value["environments"]["envs"]["local"]["cwd"] = cwd.clone().into();
+                }
+                self.check_local_cwd(Path::new(cwd))?;
+                config.cwd.clone_from(cwd);
+                value["cwd"] = cwd.clone().into();
+            }
             record = serde_json::to_string(&value)
                 .map_err(|error| AgentError::Storage(format!("the fork configuration: {error}")))?;
         }
-        let source = source.to_owned();
+        let source = params.session_id;
         let publisher = store.clone();
         let directories = self
-            .initial_directories(&usage.host, &config, directories)
+            .initial_directories(
+                &usage.host,
+                &config,
+                (params.additional_directories, closed),
+            )
             .await?;
-        let unpublished = with_prompt || !directories.roots.is_empty();
+        let unpublished = destination.is_some() || with_prompt || !directories.roots.is_empty();
         let (id, options, ownership) = self.prepared(
             local_project_cwd(&config),
             &usage.host.agent_id,
@@ -4415,6 +4448,7 @@ impl AgentIndex {
                 })
             },
         );
+        let mut sequence = None;
         let creation = async {
             self.seed_directories(&id, directories);
             let fork = usage.host.agent.create_session(config, options).await?;
@@ -4444,6 +4478,16 @@ impl AgentIndex {
                         .await
                         .map_err(|_| invalid())?;
                 }
+                if let Some(cwd) = &destination
+                    && server.local_session_cwd(cwd).await.as_ref().ok() != Some(cwd)
+                {
+                    return Err(AgentError::InvalidInput(
+                        "Fork destination changed during setup".into(),
+                    ));
+                }
+                if destination.is_some() {
+                    sequence = Some(fork.line(ROOT_BRANCH_ID)?.sequence());
+                }
                 if unpublished {
                     publisher
                         .publish_fork(&id, &usage.host.agent_id, version)
@@ -4472,19 +4516,32 @@ impl AgentIndex {
             )
             .await
             .map_err(|error| match error {
-                AgentError::InvalidInput(message) if with_prompt => RpcError::invalid(message),
+                AgentError::InvalidInput(message) if with_prompt || destination.is_some() => {
+                    RpcError::invalid(message)
+                }
                 other => other.into(),
             })?;
-        self.ctx
+        let restored = self
+            .ctx
             .get()
             .expect("AgentsPlugin apply sets its context")
             .parallel(SessionRestored {
                 agent_id: usage.host.agent_id.clone(),
                 session_id: id,
             })
-            .await
-            .map_err(AgentError::from)?;
-        Ok(fork)
+            .await;
+        if let Err(error) = restored {
+            if destination.is_some() {
+                tracing::error!(
+                    %error,
+                    session_id = %fork.id(),
+                    "Fork restore notification failed"
+                );
+            } else {
+                return Err(AgentError::from(error).into());
+            }
+        }
+        Ok((fork, sequence))
     }
     pub(crate) async fn create(
         &self,
