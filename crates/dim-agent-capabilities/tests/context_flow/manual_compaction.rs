@@ -1263,7 +1263,7 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     ));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let main_head = head("main").await;
-    *store.fail_range.lock().unwrap() = Some(("main".into(), 1..=main_head, 1));
+    *store.fail_range.lock().unwrap() = Some(("main".into(), 1..=main_head));
     let failed = agent.restore_session(id.clone(), Default::default()).await;
     assert!(
         matches!(&failed, Err(error) if error.to_string().contains("injected history read failure")),
@@ -1272,7 +1272,7 @@ async fn a_replaced_strategy_is_replayed_by_the_same_rule_and_checked_by_the_pol
     );
     let main_head = head("main").await;
     store.queries.lock().unwrap().clear();
-    *store.hold_range.lock().unwrap() = Some(("main".into(), 1..=main_head, 2));
+    *store.hold_event_range.lock().unwrap() = Some(("main".into(), 1..=main_head));
     armed.store(true, Ordering::SeqCst);
     let session = tokio::time::timeout(
         Duration::from_secs(5),

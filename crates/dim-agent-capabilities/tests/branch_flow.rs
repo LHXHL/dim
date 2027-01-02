@@ -1306,8 +1306,8 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
             .await
             .unwrap();
     }
-    let mut builder = builder(&Arc::new(Probe::default()));
-    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+    let counting = Arc::new(TestStore::for_memory(store));
+    let builder = builder_with_store(&Arc::new(Probe::default()), counting.clone());
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = soon(agent.restore_session("saved".into(), Default::default()))
         .await
@@ -1320,6 +1320,11 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
             .map(|info| info.id.as_str())
             .collect::<Vec<_>>(),
         ["main"]
+    );
+    assert_eq!(
+        counting.pages("C", &["branch/start", "branch/end"]),
+        0,
+        "the freshly completed child end is visible before the directory reaches it"
     );
     assert_eq!(session.ended_head("C"), Some(child_end.sequence + 1));
     assert_eq!(
@@ -2142,6 +2147,7 @@ struct TestStore {
     slow: Mutex<Option<(String, Duration)>>,
     fail_delivery: Mutex<Option<String>>,
     fail_lookup: Mutex<Option<String>>,
+    fail_batch: Mutex<Option<String>>,
     fail_source_lookup: Mutex<Option<String>>,
     source_lookups: Mutex<Vec<String>>,
     seam: Mutex<Seam>,
@@ -2150,6 +2156,7 @@ struct TestStore {
 }
 
 enum BranchRead {
+    RestoreFacts,
     Idle,
     Identity,
     Purpose,
@@ -2160,6 +2167,9 @@ impl BranchRead {
             return false;
         };
         match self {
+            Self::RestoreFacts => {
+                kinds == ["branch/ended", "branch/create-failed"] && query.pick.is_none()
+            }
             Self::Idle => {
                 kinds == ["input/message"]
                     && fields.as_slice() == ["id"]
@@ -2365,7 +2375,19 @@ impl TimelineStore for TestStore {
                 dim_agent_runtime::QuerySelect::Fields { fields }
                     if fields.iter().map(String::as_str).any(|field| field == "data.source")
             );
-            if source_lookup {
+            let batch = matches!(&query.select, QuerySelect::Fields {fields}
+                if fields.iter().any(|f| f=="position.branch_id") && fields.iter().any(|f| f=="data.branch"));
+            if batch
+                && self
+                    .fail_batch
+                    .lock()
+                    .unwrap()
+                    .take_if(|kind| selected.contains(kind))
+                    .is_some()
+            {
+                return Err(AgentError::Storage("injected batch failure".into()));
+            }
+            if source_lookup && !batch {
                 self.source_lookups
                     .lock()
                     .unwrap()
@@ -16883,6 +16905,86 @@ async fn a_restart_settles_an_interrupted_create_with_its_original_source() {
         "the second restore logs no second failure"
     );
     soon(agent.close()).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_branch_batches_recover_open_and_interrupted_creations() {
+    for kind in ["branch/create", "branch/ended"] {
+        let store = Arc::new(TestStore::default());
+        let host = setup_with(&store).await;
+        let session = soon(host.create_session(SessionConfig::default(), Default::default()))
+            .await
+            .unwrap();
+        let child = open_line(&session, "open").await;
+        soon(session.idle(&child)).await.unwrap();
+        let id = session.id().to_owned();
+        soon(host.close()).await.unwrap();
+        seed_interrupted_create(
+            store.clone(),
+            BranchSource::Host {
+                operation_id: "operation".into(),
+            },
+        )
+        .await;
+        let host = setup_with(&store).await;
+        for session_id in [id.as_str(), "saved"] {
+            *store.fail_batch.lock().unwrap() = Some(kind.into());
+            let session = soon(host.restore_session(session_id.into(), Default::default()))
+                .await
+                .unwrap();
+            assert!(store.fail_batch.lock().unwrap().is_none());
+            if session_id == "saved" {
+                let failed = create_failures(&session, "main").await;
+                assert_eq!(failed.len(), 1);
+                assert!(failed[0].retryable());
+            } else {
+                assert!(session.branches().iter().any(|line| line.id == child));
+                soon(session.idle(&child)).await.unwrap();
+            }
+        }
+        soon(host.close()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_and_cancelled_branch_fact_reads_leave_the_session_restorable() {
+    let store = Arc::new(TestStore::default());
+    let host = setup_with(&store).await;
+    let session = soon(host.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let child = open_line(&session, "still open").await;
+    soon(session.idle(&child)).await.unwrap();
+    let id = session.id().to_owned();
+    soon(host.close()).await.unwrap();
+
+    let host = setup_with(&store).await;
+    store.fail_next_source_lookup("main");
+    let failed = soon(host.restore_session(id.clone(), Default::default())).await;
+    assert!(
+        matches!(failed, Err(AgentError::Storage(message)) if message == "injected source lookup failure")
+    );
+    assert!(host.sessions().is_empty());
+
+    let (entered, _held) = store.hold_read("main", BranchRead::RestoreFacts);
+    let close = async {
+        entered.notified().await;
+        host.agent().close().await.unwrap();
+    };
+    let (result, ()) =
+        soon(async { tokio::join!(host.restore_session(id.clone(), Default::default()), close) })
+            .await;
+    assert!(matches!(result, Err(AgentError::Cancelled(_))));
+    assert!(host.sessions().is_empty());
+    soon(host.close()).await.unwrap();
+
+    let host = setup_with(&store).await;
+    let session = soon(host.restore_session(id, Default::default()))
+        .await
+        .unwrap();
+    assert!(session.branches().iter().any(|line| line.id == child));
+    assert!(create_failures(&session, "main").await.is_empty());
+    soon(host.close()).await.unwrap();
 }
 
 #[tokio::test]

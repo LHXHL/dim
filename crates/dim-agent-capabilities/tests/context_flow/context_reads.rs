@@ -25,8 +25,8 @@ pub(super) struct CountContextReads {
     pub(super) event_queries: std::sync::Mutex<Vec<EventQuery>>,
     pub(super) query_kinds: std::sync::Mutex<Vec<Vec<String>>>,
     pub(super) property_queries: std::sync::Mutex<Vec<QuerySpec>>,
-    pub(super) fail_range: std::sync::Mutex<Option<ReadOccurrence>>,
-    pub(super) hold_range: std::sync::Mutex<Option<ReadOccurrence>>,
+    pub(super) fail_range: std::sync::Mutex<Option<ReadRange>>,
+    pub(super) hold_event_range: std::sync::Mutex<Option<ReadRange>>,
     pub(super) context_pages: std::sync::Mutex<Vec<ContextPageRead>>,
     pub(super) hidden_consumptions: std::sync::Mutex<Vec<String>>,
     fail_at: AtomicUsize,
@@ -39,7 +39,7 @@ pub(super) struct CountContextReads {
     pub(super) release: tokio::sync::Notify,
     publication: Option<tokio::sync::mpsc::UnboundedSender<DeferredPublication>>,
 }
-pub(super) type ReadOccurrence = (String, RangeInclusive<u64>, usize);
+pub(super) type ReadRange = (String, RangeInclusive<u64>);
 pub(super) type EventQuery = (String, RangeInclusive<u64>, Option<u64>);
 
 #[derive(Clone, Debug)]
@@ -163,26 +163,25 @@ impl ModelDriver for CancelThenEcho {
     }
 }
 impl CountContextReads {
-    async fn gate(&self, branch: &str, range: &RangeInclusive<u64>) -> Result<()> {
-        let due = |slot: &std::sync::Mutex<Option<ReadOccurrence>>| {
-            let mut slot = slot.lock().unwrap();
-            let Some((read, range_set, occurrence)) = slot.as_mut() else {
-                return false;
-            };
-            if read != branch || range_set != range {
-                return false;
-            }
-            *occurrence -= 1;
-            let due = *occurrence == 0;
-            if due {
-                *slot = None;
-            }
-            due
+    async fn gate(
+        &self,
+        branch: &str,
+        range: &RangeInclusive<u64>,
+        query: &QuerySpec,
+    ) -> Result<()> {
+        let due = |slot: &std::sync::Mutex<Option<ReadRange>>| {
+            slot.lock()
+                .unwrap()
+                .take_if(|(read, range_set)| read == branch && range_set == range)
+                .is_some()
         };
         if due(&self.fail_range) {
             return Err(AgentError::Storage("injected history read failure".into()));
         }
-        if due(&self.hold_range) {
+        if matches!(query.select, QuerySelect::Events)
+            && query.filter.is_none()
+            && due(&self.hold_event_range)
+        {
             self.entered.notify_one();
             self.release.notified().await;
         }
@@ -259,7 +258,7 @@ impl TimelineStore for CountContextReads {
                         page.map(|page| page.limit.get()),
                     ));
                 }
-                self.gate(&segment.branch_id, &(segment.from..=segment.through))
+                self.gate(&segment.branch_id, &(segment.from..=segment.through), query)
                     .await?;
             }
             if matches!(&query.select, QuerySelect::Fields { fields } if fields.iter().any(|field| field == "data.request.providerId"))
