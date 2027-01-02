@@ -418,10 +418,11 @@ async fn a_nested_fork_keeps_the_first_turns_default_note_with_background_writer
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_versions() {
-    let (f, mut native, _) = nested_default().await;
+    let (f, native, _) = nested_default().await;
     let cwd = f.store.0.canonicalize().unwrap();
     let id = &f.id;
     let (mut v1, mut v2, mut replay) = readers(&f).await;
+    drop(native);
     let turns: Vec<_> = v2
         .updates
         .iter()
@@ -454,6 +455,7 @@ async fn fork_follows_the_default_branch_and_its_inherited_turns_in_both_version
             assert_copy(&mut replay, &cwd, copy, &messages[..end], &turns[..end]).await;
         }
     }
+    let mut native = Client::new_version(&f.server, false, 3).await;
     assert_ok(
         &native
             .rpc(
