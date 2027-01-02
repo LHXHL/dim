@@ -100,7 +100,7 @@ pub fn pair(step: u64) -> [StoredEvent; 2] {
 }
 
 pub async fn legacy_rows(client: &tokio_postgres::Client, version: i32, rows: &[StoredEvent]) {
-    client.batch_execute("ALTER TABLE timeline_events DROP COLUMN request_refs; DROP TABLE timeline_request_content; ALTER TABLE timeline_branches DROP COLUMN title").await.unwrap();
+    client.batch_execute("DROP TABLE plugin_records; ALTER TABLE timeline_events DROP COLUMN request_refs; DROP TABLE timeline_request_content; ALTER TABLE timeline_branches DROP COLUMN title").await.unwrap();
     client
         .execute("UPDATE dim_store_format SET version=$1", &[&version])
         .await

@@ -94,12 +94,7 @@ async fn select_model(client: &mut Client) {
         .unwrap();
 }
 
-fn stored_runs(home: &Path) -> Vec<Value> {
-    let envelope: Value =
-        serde_json::from_slice(&std::fs::read(home.join("scheduler/runs.json")).unwrap()).unwrap();
-    let inner: Value = serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap();
-    inner["runs"].as_array().unwrap().clone()
-}
+use crate::support::stored_runs;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_store_keeps_the_newest_hundred_terminal_runs_per_job() {
@@ -136,12 +131,8 @@ async fn the_store_keeps_the_newest_hundred_terminal_runs_per_job() {
             })
         })
         .collect();
-    let inner = json!({"version": 1, "runs": seeded}).to_string();
-    std::fs::write(
-        home.path().join("scheduler/runs.json"),
-        json!({"version": 1, "text": inner}).to_string(),
-    )
-    .unwrap();
+    crate::support::edit_runs(home.path(), |runs| runs.extend(seeded));
+    crate::support::refresh(&server).await;
 
     let accepted: Value = client
         .typed("schedule.run_now", json!({"job_id": job_id}))

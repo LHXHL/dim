@@ -1,4 +1,4 @@
-use crate::clock::Clock;
+use crate::{clock::Clock, methods::scheduler_for_test};
 use jiff::{SignedDuration, Timestamp};
 use rutis::host::BoxFuture;
 use std::{
@@ -18,12 +18,20 @@ const BOUND: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Holds {
     disable: Mutex<Option<Arc<DisableHold>>>,
+    retention: Mutex<Option<Arc<RetentionHold>>>,
     launch: Mutex<Option<Arc<Notify>>>,
     fail_release: AtomicBool,
     lose_input_reply: AtomicBool,
     pub loop_start: Notify,
     lookup_failures: AtomicUsize,
     reloading_lookups: AtomicUsize,
+}
+
+#[derive(Default)]
+pub struct RetentionHold {
+    pub decision: Notify,
+    pub delete: Notify,
+    pub resume: Notify,
 }
 
 #[derive(Default)]
@@ -58,6 +66,16 @@ impl Holds {
         if let Some(release) = release {
             release.notified().await;
         }
+    }
+
+    pub fn hold_next_retention(&self) -> Arc<RetentionHold> {
+        let hold = Arc::new(RetentionHold::default());
+        *self.retention.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) fn take_retention(&self) -> Option<Arc<RetentionHold>> {
+        self.retention.lock().unwrap().take()
     }
 
     pub fn hold_next_disable(&self) -> Arc<DisableHold> {
@@ -368,4 +386,56 @@ pub async fn startup_waiting(home: &Path, before: u64) {
     })
     .await
     .expect("the Scheduler reaches its publication wait");
+}
+
+pub async fn refresh(jobs: &crate::ScheduleJobs) {
+    scheduler_for_test(jobs).store.refresh().await.unwrap();
+}
+
+pub fn record_calls(jobs: &crate::ScheduleJobs) -> usize {
+    scheduler_for_test(jobs).store.calls.load(Ordering::Relaxed)
+}
+
+pub fn hold_loop_input(jobs: &crate::ScheduleJobs) -> Arc<Notify> {
+    let hold = Arc::new(Notify::new());
+    scheduler_for_test(jobs)
+        .store
+        .input_holds
+        .lock()
+        .unwrap()
+        .push_back(hold.clone());
+    hold
+}
+
+pub fn lose_commit_after_busy(jobs: &crate::ScheduleJobs) {
+    scheduler_for_test(jobs)
+        .store
+        .inject
+        .store(3, Ordering::Relaxed);
+}
+
+pub async fn hold_records(
+    jobs: Arc<crate::ScheduleJobs>,
+    write: bool,
+) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = std::sync::mpsc::channel();
+    let (send, entered) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _read_guard = if write {
+            None
+        } else {
+            Some(scheduler_for_test(&jobs).store.current.lock().await)
+        };
+        let _write_guard = if write {
+            Some(scheduler_for_test(&jobs).settling.lock().await)
+        } else {
+            None
+        };
+        send.send(()).unwrap();
+        tokio::task::spawn_blocking(move || held.recv_timeout(BOUND).unwrap())
+            .await
+            .unwrap();
+    });
+    entered.await.unwrap();
+    (release, task)
 }

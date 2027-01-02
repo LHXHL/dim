@@ -56,6 +56,9 @@ const TABLES: &[Table] = &[
         session_id: String, revision: i64, title: Option<String> => String::into_bytes,
         title_source: Option<String>),
 ];
+const RECORDS: Table = table!(plugin_records, "store,key",
+    store: String, key: String, revision: i64, body: String);
+
 const CATALOG: Table = table!(session_catalog, "session_id",
     session_id: String, updated_at_ms: i64, preview: Option<String> => String::into_bytes, cwd: String);
 
@@ -83,6 +86,37 @@ fn sqlite_column_exists(connection: &Connection, table: &str, column: &str) -> R
     Ok(false)
 }
 
+fn has_scheduler(db: &mut Connection) -> Result<bool> {
+    Ok(sqlite_table_exists(db, RECORDS.name)?
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM plugin_records WHERE store='scheduler' AND key='')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(error)?)
+}
+
+fn require_no_legacy_jobs(db: &mut Connection) -> Result<()> {
+    if sqlite_table_exists(db, "settings_documents")?
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings_documents WHERE source='user/schedule'
+            AND (json_type(document)!='object' OR
+            (json_type(document,'$.jobs') IS NOT NULL AND
+             (json_type(document,'$.jobs')!='array' OR json_array_length(document,'$.jobs')>0))))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(error)?
+    {
+        return Err(error(
+            "Start this version of Dim once with the original home before importing scheduled jobs into PostgreSQL",
+        ));
+    }
+    Ok(())
+}
+
 fn fingerprint(connection: &mut Connection) -> Result<String> {
     let mut hash = Sha256::new();
     let timelines = [
@@ -95,7 +129,16 @@ fn fingerprint(connection: &mut Connection) -> Result<String> {
         ),
     ];
     let records = TABLES.iter().chain([&CATALOG]).map(|t| (t.name, t.key));
-    for (table, key) in records.chain(timelines) {
+    let plugins = sqlite_table_exists(connection, RECORDS.name)?
+        && connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM plugin_records)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(error)?;
+    for (table, key) in records
+        .chain(timelines)
+        .chain(plugins.then_some((RECORDS.name, RECORDS.key)))
+    {
         if table == "workspace_grants" && !sqlite_table_exists(connection, table)? {
             continue;
         }
@@ -146,6 +189,25 @@ async fn copy_table(
             return Ok(());
         }
     }
+    let mut occupied = std::collections::HashSet::<String>::new();
+    if table.name == RECORDS.name {
+        if !db
+            .run_read(|db| sqlite_table_exists(db, RECORDS.name))
+            .await?
+        {
+            return Ok(());
+        }
+        tx.batch_execute("LOCK TABLE plugin_records IN SHARE ROW EXCLUSIVE MODE")
+            .await
+            .map_err(db_error)?;
+        for row in tx
+            .query("SELECT store FROM plugin_records WHERE key=''", &[])
+            .await
+            .map_err(db_error)?
+        {
+            occupied.insert(row.get(0));
+        }
+    }
     let columns = table.columns.join(",");
     let derived = if table.name == "agent_sessions" {
         let has_archived_at = db
@@ -179,6 +241,7 @@ async fn copy_table(
     let mut next = Some(i64::MIN);
     while let Some(first) = next {
         let sql = source_sql.clone();
+        let skip = occupied.clone();
         let page = db
             .run_read(move |connection| {
                 connection
@@ -186,7 +249,14 @@ async fn copy_table(
                     .and_then(|mut statement| {
                         statement
                             .query_map([first], |row| {
-                                Ok((row.get::<_, i64>(0)?, (table.values)(row)?))
+                                let fields = if !skip.is_empty()
+                                    && skip.contains(&row.get::<_, String>("store")?)
+                                {
+                                    Vec::new()
+                                } else {
+                                    (table.values)(row)?
+                                };
+                                Ok((row.get::<_, i64>(0)?, fields))
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()
                     })
@@ -195,6 +265,9 @@ async fn copy_table(
             .await?;
         next = page.last().and_then(|(id, _)| id.checked_add(1));
         for (_, fields) in &page {
+            if fields.is_empty() {
+                continue;
+            }
             let args: Vec<&(dyn ToSql + Sync)> =
                 fields.iter().map(|f| &**f as &(dyn ToSql + Sync)).collect();
             tx.execute(&insert, &args).await.map_err(db_error)?;
@@ -317,11 +390,20 @@ async fn copy_timeline(
     Ok(())
 }
 
-async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) -> Result<i64> {
+async fn transfer(
+    db: &Arc<SqliteStorage>,
+    pg: &PostgresStorage,
+    path: &Path,
+    check_legacy: bool,
+) -> Result<i64> {
     let mut client = pg.client().await?;
     let mut tx = client.transaction().await.map_err(db_error)?;
     let mut version = pg.checked_format(&tx).await?;
-    if version.is_none() {
+    let empty = version.is_none();
+    if empty {
+        if check_legacy {
+            db.run_read(require_no_legacy_jobs).await?;
+        }
         pg.admit_format(&tx, version).await?;
         tx.commit().await.map_err(db_error)?;
         pg.initialized.get_or_init(|| ());
@@ -349,6 +431,9 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) ->
         tx.commit().await.map_err(db_error)?;
         return Ok(previous.get(2));
     }
+    if check_legacy && !empty {
+        db.run_read(require_no_legacy_jobs).await?;
+    }
     let occupied: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents)
@@ -367,7 +452,7 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) ->
     binding::clear_pending_import(path)?;
     let digest = db.run_read(fingerprint).await?;
     pg.admit_format(&tx, version).await?;
-    for table in TABLES {
+    for table in TABLES.iter().chain([&RECORDS]) {
         copy_table(db, &tx, table).await?;
     }
     let sessions = db
@@ -408,14 +493,24 @@ pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Re
 }
 
 pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage) -> Result<i64> {
-    binding::check_import(path, pg.store_id())?;
+    let resuming = binding::check_import(path, pg.store_id())?;
     let (db, format) = SqliteStorage::open_read_only(path.to_path_buf())?;
     if !(57..=STORE_FORMAT).contains(&format) {
         return Err(error(format!(
             "SQLite format v{format} must be at v57 through v{STORE_FORMAT} before import"
         )));
     }
-    let result = transfer(&db, pg, path).await;
+    let result = async {
+        let migrated = db.run_read(has_scheduler).await?;
+        let count = transfer(&db, pg, path, !resuming && !migrated).await?;
+        if !migrated {
+            eprintln!(
+                "To bring over scheduled jobs and loops, start Dim once with the original home before changing hosts."
+            );
+        }
+        Ok(count)
+    }
+    .await;
     db.close().await?;
     result
 }
@@ -497,6 +592,7 @@ mod tests {
              INSERT INTO session_grants(session_id, path, kind, mode)
              VALUES ('s1', '/tmp/a', 'dir', 'read');
              PRAGMA foreign_keys=OFF;
+             DROP TABLE plugin_records;
              DROP TABLE workspace_grants;
              PRAGMA legacy_alter_table=ON;
              ALTER TABLE session_grants RENAME TO session_grants_v66;

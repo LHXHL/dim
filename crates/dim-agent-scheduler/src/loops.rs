@@ -30,7 +30,7 @@ pub const MIN_NEXT_SECONDS: i64 = 60;
 pub const MAX_NEXT_SECONDS: i64 = 3600;
 const DEFAULT_LIST_LIMIT: u32 = 50;
 const MAX_LIST_LIMIT: u32 = 200;
-const RETENTION_AFTER_TERMINAL: SignedDuration = SignedDuration::from_hours(7 * 24);
+pub(crate) const RETENTION_AFTER_TERMINAL: SignedDuration = SignedDuration::from_hours(7 * 24);
 const LIFETIME: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,15 +244,7 @@ fn decode(text: Option<&str>) -> Result<Vec<Loop>, SchedulerError> {
     Ok(file.loops)
 }
 
-fn encode(loops: Vec<Loop>) -> String {
-    serde_json::to_string(&LoopFile {
-        version: FORMAT_VERSION,
-        loops,
-    })
-    .expect("loop records contain only serializable fields")
-}
-
-pub async fn read(
+pub(crate) async fn read_legacy(
     files: &PluginFiles,
     cancel: &CancellationToken,
 ) -> Result<Vec<Loop>, SchedulerError> {
@@ -296,59 +288,12 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
     }
 }
 
-async fn update<R: Send + 'static>(
-    files: &PluginFiles,
+async fn update<R>(
+    store: &crate::storage::Store,
     cancel: &CancellationToken,
-    change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
+    mut change: impl FnMut(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError>,
 ) -> Result<R, SchedulerError> {
-    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let slot = result.clone();
-    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
-    PluginFiles::with_lock_with_cancel(
-        files,
-        cancel,
-        WithLock {
-            name: LOOPS_FILE.into(),
-        },
-        move |current| {
-            let slot = slot.clone();
-            let change = change.lock().unwrap().take().expect("one loop change");
-            Box::pin(async move {
-                let mut loops = match decode(current.as_deref()) {
-                    Ok(loops) => loops,
-                    Err(error) => {
-                        return Err(PluginFileError::Rejected {
-                            reason: error.stored_reason().into(),
-                            message: error.message().to_owned(),
-                        });
-                    }
-                };
-                let (text, value) = match change(&mut loops) {
-                    Ok((true, value)) => (Some(encode(loops)), value),
-                    Ok((false, value)) => (None, value),
-                    Err(error) => {
-                        return Err(PluginFileError::Rejected {
-                            reason: error.stored_reason().into(),
-                            message: error.message().to_owned(),
-                        });
-                    }
-                };
-                *slot.lock().unwrap() = Some(value);
-                Ok(Some(WithLockChange {
-                    text,
-                    value: serde_json::Value::Null,
-                }))
-            })
-        },
-    )
-    .await
-    .map_err(scheduler_error)?;
-    Ok(result
-        .lock()
-        .unwrap()
-        .take()
-        .expect("one loop change value"))
+    store.update(cancel, |state| change(&mut state.loops)).await
 }
 
 fn stamp(instant: Timestamp) -> String {
@@ -456,7 +401,7 @@ impl Loops {
         record.validate().map_err(SchedulerError::invalid_data)?;
         let created = record.clone();
         let cancel = CancellationToken::new();
-        let stored = update(&self.shared.files, &cancel, move |loops| {
+        let stored = update(&self.shared.store, &cancel, move |loops| {
             let live = loops
                 .iter()
                 .filter(|item| item.session_id == created.session_id && item.state.is_live())
@@ -466,11 +411,10 @@ impl Loops {
                     "a Session holds at most {MAX_LOOPS_PER_SESSION} loops"
                 )));
             }
-            loops.push(created);
-            Ok((true, record))
+            loops.push(created.clone());
+            Ok((true, record.clone()))
         })
         .await?;
-        self.note_live(&read(&self.shared.files, &cancel).await?);
         self.notice(&stored);
         Ok(stored)
     }
@@ -487,7 +431,12 @@ impl Loops {
             || async {
                 let at = self.shared.now() + SignedDuration::from_secs(clamp_next(delay_seconds));
                 let (record, _) = self
-                    .change(session_id, loop_id, move |record| {
+                    .change(session_id, loop_id, move |record, foreign| {
+                        if foreign {
+                            return Err(SchedulerError::schedule_conflict(
+                                "loop round is being delivered, retry later",
+                            ));
+                        }
                         if !record.state.is_live() {
                             return Ok((false, false));
                         }
@@ -516,7 +465,7 @@ impl Loops {
             || async {
                 let clock = self.shared.clock.clone();
                 let (record, settled) = self
-                    .change(session_id, loop_id, move |record| {
+                    .change(session_id, loop_id, move |record, _| {
                         if record.state.is_terminal() {
                             return Ok((false, false));
                         }
@@ -535,8 +484,12 @@ impl Loops {
     }
 
     pub async fn has_live_loop(&self, session_id: &str) -> Result<bool, SchedulerError> {
-        Ok(read(&self.shared.files, &self.shared.stop)
+        Ok(self
+            .shared
+            .store
+            .refresh()
             .await?
+            .loops
             .iter()
             .any(|record| record.session_id == session_id && record.state.is_live()))
     }
@@ -546,10 +499,15 @@ impl Loops {
         session_id: &str,
         branch_id: &str,
     ) -> Result<Vec<Loop>, SchedulerError> {
-        let mut own: Vec<Loop> = read(&self.shared.files, &self.shared.stop)
+        let mut own: Vec<Loop> = self
+            .shared
+            .store
+            .refresh()
             .await?
-            .into_iter()
+            .loops
+            .iter()
             .filter(|record| record.session_id == session_id && record.branch_id == branch_id)
+            .cloned()
             .collect();
         own.sort_by(compare_newest_first);
         Ok(own)
@@ -562,6 +520,9 @@ impl Loops {
         live_only: bool,
         cancel: &CancellationToken,
     ) -> Result<LoopPage, SchedulerError> {
+        if cancel.is_cancelled() {
+            return Err(SchedulerError::cancelled("loop list cancelled"));
+        }
         let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT);
         if !(1..=MAX_LIST_LIMIT).contains(&limit) {
             return Err(SchedulerError::loop_invalid(format!(
@@ -570,11 +531,16 @@ impl Loops {
         }
         let cursor = cursor.map(LoopCursor::decode).transpose()?;
         let limit = limit as usize;
-        let mut records: Vec<Loop> = read(&self.shared.files, cancel)
+        let mut records: Vec<Loop> = self
+            .shared
+            .store
+            .refresh()
             .await?
-            .into_iter()
+            .loops
+            .iter()
             .filter(|record| !live_only || record.state.is_live())
             .filter(|record| cursor.as_ref().is_none_or(|after| after.allows(record)))
+            .cloned()
             .collect();
         records.sort_by(compare_newest_first);
         let has_more = records.len() > limit;
@@ -595,54 +561,40 @@ impl Loops {
         change: F,
     ) -> Result<(Loop, R), SchedulerError>
     where
-        F: FnOnce(&mut Loop) -> Result<(bool, R), SchedulerError> + Send + 'static,
-        R: Send + 'static,
+        F: Fn(&mut Loop, bool) -> Result<(bool, R), SchedulerError> + Send,
+        R: Send,
     {
         let _hold = self.shared.loops.lock().await;
-        let clock = self.shared.clock.clone();
-        let session_id = session_id.to_owned();
-        let loop_id = loop_id.to_owned();
+        let clock = &self.shared.clock;
         let cancel = CancellationToken::new();
-        let (record, answer, changed) = update(&self.shared.files, &cancel, move |loops| {
-            let Some(record) = loops
-                .iter_mut()
-                .find(|record| record.loop_id == loop_id && record.session_id == session_id)
-            else {
-                return Err(SchedulerError::loop_not_found(format!("no loop {loop_id}")));
-            };
-            let (changed, answer) = change(record)?;
-            if record.state.is_terminal() && record.settled_at.is_none() {
-                record.settled_at = Some(stamp(clock.now()));
-            }
-            record.validate().map_err(SchedulerError::invalid_data)?;
-            let snapshot = record.clone();
-            let changed = changed || snapshot.state.is_terminal();
-            Ok((changed, (snapshot, answer, changed)))
-        })
-        .await?;
+        let store = &self.shared.store;
+        let (record, answer, changed) =
+            store
+                .update(&cancel, |state| {
+                    let foreign = state.foreign_loop_claim(loop_id, store).is_some();
+                    let Some(record) = state.loops.iter_mut().find(|record| {
+                        record.loop_id == loop_id && record.session_id == session_id
+                    }) else {
+                        return Err(SchedulerError::loop_not_found(format!("no loop {loop_id}")));
+                    };
+                    let (changed, answer) = change(record, foreign)?;
+                    if record.state.is_terminal() && record.settled_at.is_none() {
+                        record.settled_at = Some(stamp(clock.now()));
+                    }
+                    record.validate().map_err(SchedulerError::invalid_data)?;
+                    let snapshot = record.clone();
+                    let changed = changed || snapshot.state.is_terminal();
+                    Ok((changed, (snapshot, answer, changed)))
+                })
+                .await?;
         if changed {
-            self.note_live(&read(&self.shared.files, &cancel).await?);
             self.notice(&record);
         }
         Ok((record, answer))
     }
 }
 
-impl Loops {
-    pub(crate) fn note_live(&self, records: &[Loop]) {
-        let live = records.iter().any(|record| record.state.is_live());
-        self.shared
-            .live_loops
-            .store(live, std::sync::atomic::Ordering::Release);
-    }
-
-    fn any_live(&self) -> bool {
-        self.shared
-            .live_loops
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
+#[derive(Clone)]
 struct Change {
     loop_id: String,
     state: Option<LoopState>,
@@ -779,9 +731,6 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 
 impl Loops {
     pub(crate) async fn evaluate(&self) -> Result<(), SchedulerError> {
-        if !self.any_live() {
-            return Ok(());
-        }
         dim_agent_capabilities::ProcessActivity::keep_typed(
             &self.shared.activity,
             &self.shared.ctx,
@@ -794,12 +743,13 @@ impl Loops {
     async fn evaluate_inner(&self) -> Result<(), SchedulerError> {
         let _hold = self.shared.loops.lock().await;
         let now = self.shared.now();
-        let snapshot = read(&self.shared.files, &self.shared.stop).await?;
+        let state = self.shared.store.state().await;
+        let snapshot = &state.loops;
         let retention_cut = now - RETENTION_AFTER_TERMINAL;
 
         let mut changes: Vec<Change> = Vec::new();
         let mut due: Vec<Loop> = Vec::new();
-        for record in &snapshot {
+        for record in snapshot {
             if record.state.is_terminal() {
                 continue;
             }
@@ -808,7 +758,7 @@ impl Loops {
                 changes.push(Change::settle(&record.loop_id, LoopState::Expired, None));
                 continue;
             }
-            if record.state != LoopState::Running {
+            if record.state != LoopState::Running || record.delivering_round.is_some() {
                 continue;
             }
             let Some(next_at) = record.next_at.as_deref().and_then(canonical_instant) else {
@@ -865,25 +815,15 @@ impl Loops {
                     Pending::Consumed => {}
                 }
             }
-            let marked = update(&self.shared.files, &self.shared.stop, {
-                let loop_id = record.loop_id.clone();
-                move |loops| {
-                    let Some(item) = loops.iter_mut().find(|item| item.loop_id == loop_id) else {
-                        return Ok((false, ()));
-                    };
-                    let open = item.delivering_round.is_none()
-                        && item.round == round
-                        && item.state.is_live();
-                    if !open {
-                        return Ok((false, ()));
-                    }
-                    item.delivering_round = Some(round);
-                    Ok((true, ()))
-                }
-            })
-            .await;
-            if marked.is_err() {
+            if !self.shared.mark_loop(&record).await? {
                 continue;
+            }
+            #[cfg(feature = "testing")]
+            {
+                let hold = self.shared.store.input_holds.lock().unwrap().pop_front();
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
             }
             let input = InputMessageData {
                 submission_id: Some(submission(&record.loop_id, round)),
@@ -932,13 +872,10 @@ impl Loops {
             })
             .map(|record| record.loop_id.clone())
             .collect();
-        self.settle(changes, prune).await
+        self.settle(snapshot, changes, prune).await
     }
 
     pub(crate) async fn settle_delivering(&self) -> Result<Lookup, SchedulerError> {
-        if !self.any_live() {
-            return Ok(Lookup::Settled);
-        }
         dim_agent_capabilities::ProcessActivity::keep_typed(
             &self.shared.activity,
             &self.shared.ctx,
@@ -951,7 +888,8 @@ impl Loops {
     async fn settle_delivering_inner(&self) -> Result<Lookup, SchedulerError> {
         let _hold = self.shared.loops.lock().await;
         let now = self.shared.now();
-        let snapshot = read(&self.shared.files, &self.shared.stop).await?;
+        let state = self.shared.store.state().await;
+        let snapshot = &state.loops;
         let mut changes: Vec<Change> = Vec::new();
         let mut cadence = Lookup::Settled;
         for record in snapshot
@@ -1000,6 +938,13 @@ impl Loops {
                 cadence = merge(cadence, retry);
             }
             match answer {
+                Ok(Some(Value::Null))
+                    if state
+                        .foreign_loop_claim(&record.loop_id, &self.shared.store)
+                        .is_some_and(|at| crate::storage::recent(at, now)) =>
+                {
+                    continue;
+                }
                 Ok(Some(Value::Null)) => {
                     changes.push(Change {
                         loop_id: record.loop_id.clone(),
@@ -1016,18 +961,7 @@ impl Loops {
                     Ok(event) => {
                         changes.push(Change::delivered(record, round, Some(event.id), now));
                     }
-                    Err(_) => {
-                        changes.push(Change {
-                            loop_id: record.loop_id.clone(),
-                            state: None,
-                            stopped_reason: None,
-                            next_at: None,
-                            delivering_round: Some(None),
-                            last_round_at: None,
-                            last_input_id: None,
-                            round: None,
-                        });
-                    }
+                    Err(_) => cadence = merge(cadence, Lookup::NextMinute),
                 },
                 Ok(None) => {}
                 Err(error) if error.target_gone() => changes.push(Change::settle(
@@ -1057,25 +991,44 @@ impl Loops {
                 }
             }
         }
-        self.settle(changes, Vec::new()).await?;
+        self.settle(snapshot, changes, Vec::new()).await?;
         Ok(cadence)
     }
 
-    async fn settle(&self, changes: Vec<Change>, prune: Vec<String>) -> Result<(), SchedulerError> {
+    async fn settle(
+        &self,
+        snapshot: &[Loop],
+        changes: Vec<Change>,
+        prune: Vec<String>,
+    ) -> Result<(), SchedulerError> {
         if changes.is_empty() && prune.is_empty() {
             return Ok(());
         }
         let clock = self.shared.clock.clone();
         let cancel = CancellationToken::new();
-        let announced = update(&self.shared.files, &cancel, move |loops| {
+        let announced = update(&self.shared.store, &cancel, move |loops| {
             let mut touched: Vec<Loop> = Vec::new();
-            for change in changes {
+            for change in changes.iter().cloned() {
                 let Some(record) = loops
                     .iter_mut()
                     .find(|record| record.loop_id == change.loop_id)
                 else {
                     continue;
                 };
+                let Some(original) = snapshot.iter().find(|item| item.loop_id == record.loop_id)
+                else {
+                    continue;
+                };
+                let mut expected = original.clone();
+                if original.delivering_round.is_none()
+                    && (change.round.is_some()
+                        || change.stopped_reason.is_some() && record.delivering_round.is_some())
+                {
+                    expected.delivering_round = Some(original.round);
+                }
+                if record != &expected {
+                    continue;
+                }
                 change.apply(record, clock.now());
                 record.validate().map_err(SchedulerError::invalid_data)?;
                 touched.push(record.clone());
@@ -1084,8 +1037,6 @@ impl Loops {
             Ok((!touched.is_empty() || !prune.is_empty(), touched))
         })
         .await?;
-        let live = read(&self.shared.files, &cancel).await?;
-        self.note_live(&live);
         for record in announced {
             self.notice(&record);
         }

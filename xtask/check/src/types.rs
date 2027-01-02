@@ -865,6 +865,10 @@ fn declarations(
             "import('./plugin.js').FsEntryName",
         )
         .declared(
+            "dim_agent_capabilities::file_storage::plugin_records::Revision",
+            "string",
+        )
+        .declared(
             "dim_agent_capabilities::file_storage::RootRef",
             "import('./plugin.js').RootRef",
         )

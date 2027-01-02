@@ -258,31 +258,10 @@ fn marker_of(event: &Value) -> String {
 }
 
 fn stored_loops(home: &Path) -> Vec<Value> {
-    let path = home.join("scheduler/loops.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-    let inner: Value = serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap();
-    inner["loops"].as_array().cloned().unwrap_or_default()
+    crate::support::stored_records(home, "loop")
 }
-
 fn edit_loops(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
-    let path = home.join("scheduler/loops.json");
-    let mut inner: Value = match std::fs::read(&path) {
-        Ok(bytes) => {
-            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-            serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap()
-        }
-        Err(_) => json!({"version": 1, "loops": []}),
-    };
-    change(inner["loops"].as_array_mut().unwrap());
-    let text = serde_json::to_string(&inner).unwrap();
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&json!({"version": 1, "text": text})).unwrap(),
-    )
-    .unwrap();
+    crate::support::edit_records(home, "loop", change)
 }
 
 async fn wait_for(description: &str, mut check: impl FnMut() -> bool) {
@@ -468,6 +447,7 @@ async fn an_expired_loop_settles_expired() {
     edit_loops(home.path(), |loops| {
         loops[0]["expires_at"] = json!(past);
     });
+    crate::support::refresh(&server).await;
     dim_agent_scheduler::testing::clock(home.path()).advance(jiff::SignedDuration::from_secs(3610));
     dim_agent_scheduler::testing::step(home.path(), 1).await;
     wait_for("expiry", || {
@@ -509,6 +489,7 @@ async fn a_gone_branch_settles_stopped() {
         loops[0]["next_at"] = json!(at);
         loops[0]["delivering_round"] = Value::Null;
     });
+    crate::support::refresh(&server).await;
     dim_agent_scheduler::testing::clock(home.path()).advance(jiff::SignedDuration::from_secs(3610));
     dim_agent_scheduler::testing::step(home.path(), 1).await;
     wait_for("a stopped loop", || {
@@ -556,6 +537,7 @@ async fn a_restart_settles_a_delivering_round_by_lookup() {
         loops[0]["next_at"] = Value::Null;
         loops[0]["last_round_at"] = Value::Null;
     });
+    crate::support::refresh(&server).await;
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -605,6 +587,7 @@ async fn a_restart_retries_an_unanswered_lookup_on_the_next_tick() {
         loops[0]["next_at"] = Value::Null;
         loops[0]["last_round_at"] = Value::Null;
     });
+    crate::support::refresh(&server).await;
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
@@ -715,6 +698,7 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
     edit_loops(home.path(), |loops| {
         loops[0]["next_at"] = json!(due);
     });
+    crate::support::refresh(&server).await;
     dim_agent_scheduler::testing::clock(home.path()).advance(jiff::SignedDuration::from_secs(3610));
     wait_for("the skipped window", || {
         stored_loops(home.path()).first().is_some_and(|record| {
@@ -738,6 +722,7 @@ async fn a_fixed_loop_skips_a_window_while_its_round_is_pending() {
         edit_loops(home.path(), |loops| {
             loops[0]["next_at"] = json!(due);
         });
+        crate::support::refresh(&server).await;
         dim_agent_scheduler::testing::step(home.path(), 1).await;
         if loop_rounds(&history(&mut client, &session).await).len() == 2 {
             delivered = true;
@@ -787,11 +772,13 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
         loops[0]["next_at"] = json!(due);
         loops[0]["delivering_round"] = Value::Null;
     });
+    crate::support::refresh(&server).await;
 
-    let lock = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
-    lock.busy_timeout(std::time::Duration::from_secs(30))
-        .unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let lock = dim_agent_scheduler::testing::hold_loop_input(
+        &server
+            .service::<dim_agent_scheduler::ScheduleJobs>()
+            .unwrap(),
+    );
     clock.advance(jiff::SignedDuration::from_secs(3610));
 
     wait_for("the pass to reach its input write", || {
@@ -813,8 +800,7 @@ async fn a_next_accepted_while_the_pass_holds_the_lock_keeps_its_deadline() {
         "the next waits for the pass's loop lock"
     );
 
-    lock.execute_batch("COMMIT").unwrap();
-    drop(lock);
+    lock.notify_one();
     let armed = arming.await.unwrap();
     assert_eq!(armed.state.name(), "running", "{armed:?}");
 
@@ -888,11 +874,13 @@ async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
             }
         }
     });
+    crate::support::refresh(&server).await;
 
-    let lock = rusqlite::Connection::open(home.path().join("dimcode.sqlite")).unwrap();
-    lock.busy_timeout(std::time::Duration::from_secs(30))
-        .unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let lock = dim_agent_scheduler::testing::hold_loop_input(
+        &server
+            .service::<dim_agent_scheduler::ScheduleJobs>()
+            .unwrap(),
+    );
     clock.advance(jiff::SignedDuration::from_secs(3610));
 
     wait_for("the pass to reach its input write", || {
@@ -916,8 +904,7 @@ async fn a_start_racing_an_expiry_pass_waits_and_delivers_round_one() {
         "the start waits for the pass's loop lock"
     );
 
-    lock.execute_batch("COMMIT").unwrap();
-    drop(lock);
+    lock.notify_one();
     let started: Value = client.response(id).await.unwrap();
     let started = &started["loop"];
     assert_eq!(started["state"], json!("running"), "{started}");
@@ -1868,6 +1855,7 @@ async fn loop_list_discovers_feature_and_returns_all_sessions_states_and_wire_fi
             .unwrap();
         target["expires_at"] = json!(expire_at);
     });
+    crate::support::refresh(&server).await;
     clock.advance(jiff::SignedDuration::from_secs(310));
     dim_agent_scheduler::testing::step(home.path(), 1).await;
     wait_for("expired loop", || {
@@ -1990,6 +1978,7 @@ async fn loop_list_keyset_cursor_survives_concurrent_create_and_stop_and_ties() 
             }
         }
     });
+    crate::support::refresh(&server).await;
 
     let mut expected_initial: Vec<(String, String)> = created
         .iter()

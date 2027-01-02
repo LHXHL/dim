@@ -1,6 +1,5 @@
 use crate::support;
-use dim_agent_capabilities::file_storage::plugin_files::{PluginFiles, WithLock, WithLockChange};
-use rutis::Ctx;
+
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::*;
@@ -92,11 +91,13 @@ async fn concurrency_is_not_editable_and_job_mutations_preserve_the_legacy_docum
     let stored = || {
         rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
             .unwrap()
-            .query_row(
-                "SELECT version, document FROM settings_documents WHERE source = 'user/schedule'",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
+            .query_row(crate::support::STORED_JOBS, [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .unwrap()
     };
     let before = stored();
@@ -551,7 +552,7 @@ fn instant(stamped: &Value) -> jiff::Timestamp {
         .unwrap()
 }
 
-fn stopped_at_its_stop_time(history: &[Value]) -> bool {
+pub(super) fn stopped_at_its_stop_time(history: &[Value]) -> bool {
     history.iter().any(|event| {
         event["type"] == "stop"
             && event["name"] == "interrupt"
@@ -580,55 +581,16 @@ async fn branch_events(client: &mut dim_client::Client, session_id: &str) -> Vec
     }
 }
 
-async fn hold_runs_file(
+async fn hold_records(
     server: &dim_app_server::RunningServer,
 ) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-    use rutis::host::CtxHost;
-    let caller = rutis::Ctx::root().unwrap();
-    let files = server
-        .service::<PluginFiles>()
-        .expect("the App Server provides pluginFiles");
-    let (release, held) = std::sync::mpsc::channel();
-    let held = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
-    let (entered, entered_rx) = tokio::sync::oneshot::channel();
-    let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
-    let task = tokio::spawn(async move {
-        files
-            .with_lock(
-                &Ctx::root().unwrap(),
-                WithLock {
-                    name: "scheduler/runs.json".into(),
-                },
-                move |_| {
-                    let held = held.lock().unwrap().take().expect("one hold");
-                    let entered = entered.clone();
-                    Box::pin(async move {
-                        tokio::task::spawn_blocking(move || {
-                            entered
-                                .lock()
-                                .unwrap()
-                                .take()
-                                .expect("one enter")
-                                .send(())
-                                .unwrap();
-                            held.recv_timeout(std::time::Duration::from_secs(30))
-                                .unwrap();
-                        })
-                        .await
-                        .unwrap();
-                        Ok(Some(WithLockChange {
-                            text: None,
-                            value: serde_json::Value::Null,
-                        }))
-                    })
-                },
-            )
-            .await
-            .unwrap();
-        caller.shutdown().await.unwrap();
-    });
-    entered_rx.await.unwrap();
-    (release, task)
+    dim_agent_scheduler::testing::hold_records(
+        server
+            .service::<dim_agent_scheduler::ScheduleJobs>()
+            .unwrap(),
+        true,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -647,7 +609,7 @@ async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
         .unwrap();
     let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
 
-    let (release, held) = hold_runs_file(&server).await;
+    let (release, held) = hold_records(&server).await;
     let id = client
         .send("schedule.run_now", json!({"job_id": job_id}))
         .await
@@ -656,7 +618,7 @@ async fn a_launch_counts_its_stop_time_from_when_its_record_is_written() {
         tokio::time::timeout(std::time::Duration::from_secs(1), client.response(id))
             .await
             .is_err(),
-        "the launch waits for the runs file"
+        "the launch waits for the record transaction"
     );
 
     clock(home.path()).advance(jiff::SignedDuration::from_secs(6 * 60));
@@ -797,13 +759,7 @@ async fn a_document_written_by_the_typescript_scheduler_loads() {
         "created_by": "user",
         "policy_cap": {"preset": "read-only", "allowedTools": [], "disallowedTools": [],
             "fileAccess": "read-only", "toolApproval": "ask"}}]});
-    rusqlite::Connection::open(home.path().join("dimcode.sqlite"))
-        .unwrap()
-        .execute(
-            "UPDATE settings_documents SET document = ?1 WHERE source = 'user/schedule'",
-            [legacy.to_string()],
-        )
-        .unwrap();
+    crate::support::legacy_jobs(home.path(), legacy);
 
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = connect(&server).await;
@@ -1119,7 +1075,7 @@ async fn a_cancelled_blocked_record_write_keeps_admission_until_settled() {
         .service::<dim_app_server::ProcessActivity>()
         .expect("App Server provides processActivity");
 
-    let (release, held) = hold_runs_file(&server).await;
+    let (release, held) = hold_records(&server).await;
     let caller = {
         let jobs = jobs.clone();
         let job_id = job_id.clone();

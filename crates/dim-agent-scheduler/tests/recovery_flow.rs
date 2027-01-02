@@ -133,26 +133,7 @@ async fn select_model(client: &mut Client) {
         .unwrap();
 }
 
-fn edit_runs(home: &Path, change: impl FnOnce(&mut Vec<Value>)) {
-    let path = home.join("scheduler/runs.json");
-    let mut inner: Value = match std::fs::read(&path) {
-        Ok(bytes) => {
-            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-            serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap()
-        }
-        Err(_) => json!({"version": 1, "runs": []}),
-    };
-    change(inner["runs"].as_array_mut().unwrap());
-    let envelope = json!({"version": 1, "text": inner.to_string()});
-    std::fs::write(&path, envelope.to_string()).unwrap();
-}
-
-fn stored_runs(home: &Path) -> Vec<Value> {
-    let envelope: Value =
-        serde_json::from_slice(&std::fs::read(home.join("scheduler/runs.json")).unwrap()).unwrap();
-    let inner: Value = serde_json::from_str(envelope["text"].as_str().unwrap()).unwrap();
-    inner["runs"].as_array().unwrap().clone()
-}
+use crate::support::{edit_runs, stored_runs};
 
 const LEGACY_LAUNCH_STATES: [&str; 7] = [
     "launching",
@@ -566,6 +547,7 @@ async fn a_restarts_stop_timer_ends_when_its_record_is_gone() {
             edit_runs(home.path(), |runs| {
                 runs.retain(|run| run["run_id"] != run_id.as_str());
             });
+            crate::support::refresh(&server).await;
             if !stored_runs(home.path())
                 .iter()
                 .any(|run| run["run_id"] == run_id.as_str())
