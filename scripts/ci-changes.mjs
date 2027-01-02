@@ -55,7 +55,6 @@ const rules=[
   [/^scripts\/ci-web-check\.ps1$/,['scripts','web']],
   [/^scripts\/ci-windows-target\.ps1$/,['scripts','windows']],
   [/^scripts\/ci-windows-native-tools\.ps1$/,['scripts','windows','windows_native']],
-  [/^scripts\/(code-layout\/|code-layout-darwin\.test\.mjs$)/,['scripts','macos_scripts']],
   [/^scripts\/(stage-release|pack-release|native-binary|release\.test)\.mjs$/,['scripts','macos_scripts']],
   [/^scripts\//,['scripts']],
   [/^docker\//,['scripts']],
