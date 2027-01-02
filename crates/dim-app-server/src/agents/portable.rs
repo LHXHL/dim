@@ -742,7 +742,7 @@ pub(crate) async fn rpc_import(
             None => agent_unknown(),
         }
     })?;
-    if let Some(driver) = &host.driver
+    if let Some(driver) = host.driver()
         && !driver.prior_history
     {
         return Err(RpcError::app(
@@ -818,7 +818,7 @@ pub(crate) async fn rpc_import(
         }
     }
 
-    if let Some(driver) = host.driver.as_ref() {
+    if let Some(driver) = host.driver() {
         config.model = dim_agent_types::ModelSelection {
             provider_id: params
                 .model

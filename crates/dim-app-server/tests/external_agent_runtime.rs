@@ -7563,6 +7563,634 @@ async fn external_question_attention_matches_pre_live_behavior_while_waiting_wai
     server.join().await.expect("server shutdown");
 }
 
+fn assert_external_session_preflight_healthy(server: &RunningServer, session_id: &str) {
+    let index = server
+        .root()
+        .get::<dim_app_server::agents::AgentIndex>()
+        .expect("agent index");
+    let (host, session) = index
+        .session(session_id)
+        .expect("external session must be loaded");
+    assert!(host.is_external(), "expected external AgentHost");
+    let session_plugins = session.diagnostics().expect("session diagnostics").plugins;
+    let branch_plugins = session
+        .line(ROOT_BRANCH_ID)
+        .expect("root branch")
+        .diagnostics()
+        .plugins;
+    let scoped: Vec<_> = session_plugins
+        .iter()
+        .chain(branch_plugins.iter())
+        .collect();
+    let inactive: Vec<_> = scoped
+        .iter()
+        .filter(|plugin| plugin.state != rutis::host::FiberState::Active)
+        .map(|plugin| {
+            let unmet: Vec<_> = plugin
+                .injects
+                .iter()
+                .filter(|dep| dep.status != rutis::host::diagnostics::DependencyStatus::Ready)
+                .map(|dep| format!("{} {:?}", dep.key.describe(), dep.status))
+                .collect();
+            format!("{} ({:?}, unmet={:?})", plugin.name, plugin.state, unmet)
+        })
+        .collect();
+    assert!(
+        inactive.is_empty(),
+        "external session or root branch has inactive or dangling parts: {inactive:?}"
+    );
+    let excluded = [
+        "Loop",
+        "ModelProvider",
+        "ToolExecutor",
+        "CodeModeBranch",
+        "CodeModeSession",
+        "ConfiguredModel",
+        "PrepareModelHost",
+    ];
+    for forbidden in excluded {
+        assert!(
+            !scoped.iter().any(|plugin| plugin.name == forbidden),
+            "excluded native part `{forbidden}` was mounted on external session or branch"
+        );
+    }
+    assert!(
+        branch_plugins.iter().any(|plugin| {
+            plugin.name == "ExternalProxyBranchRunner"
+                && plugin.state == rutis::host::FiberState::Active
+        }),
+        "ExternalProxyBranchRunner must be active"
+    );
+    assert!(
+        branch_plugins.iter().any(|plugin| {
+            plugin.name == "ContextUsage" && plugin.state == rutis::host::FiberState::Active
+        }),
+        "ContextUsage must remain active on external session"
+    );
+}
+
+async fn start_product_external_server(
+    home: &std::path::Path,
+    work_dir: &std::path::Path,
+    idle_unload_after: Duration,
+) -> RunningServer {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    dim_agent_capabilities::prompt::sources::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    dim_agent_questions::install(&mut builder);
+    let mut config = ServerConfig {
+        product_home: Some(home.to_path_buf()),
+        target_home: Some(home.join("rust")),
+        file_roots: vec![work_dir.to_path_buf()],
+        code_mode: Some(dim_codemode::CodeModeConfig::default()),
+        idle_unload_after,
+        ..Default::default()
+    };
+    #[cfg(unix)]
+    {
+        config.unix_path = Some(home.join("dim.sock"));
+    }
+    #[cfg(windows)]
+    {
+        config.pipe_name = Some(format!(r"\\.\pipe\dim-ext-prod-{}", uuid::Uuid::new_v4()));
+    }
+    serve(builder, config)
+        .await
+        .expect("serve product external server")
+}
+
+async fn start_configured_model_external_server(
+    home: &std::path::Path,
+    work_dir: &std::path::Path,
+) -> RunningServer {
+    use dim_agent_aimux::AimuxModels;
+    use dim_agent_aimux::config::{ModelConfigFile, ModelEntry, ProviderConfig};
+    use dim_agent_capabilities::history::HistoryRenderer;
+    use dim_agent_capabilities::host::{
+        CompactionStrategyHost, ContextModelHost, IdentityContext, PrepareContextHost,
+    };
+    use dim_agent_types::{ModelConfig, ModelId, ModelProtocol};
+
+    let models = Arc::new(
+        AimuxModels::from_config(ModelConfigFile {
+            default_model: ModelId {
+                provider_id: "openai".into(),
+                model_id: "gpt-4.1-mini".into(),
+            },
+            providers: vec![ProviderConfig {
+                id: "openai".into(),
+                kind: ModelProtocol::OpenaiCompatible,
+                api_key_env: None,
+                base_url: "http://127.0.0.1:9".into(),
+                network: Default::default(),
+                headers: Default::default(),
+                compatible: None,
+                models: vec![ModelEntry {
+                    id: "gpt-4.1-mini".into(),
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(16_384),
+                    config: ModelConfig {
+                        max_tokens: Some(4_096.0),
+                        ..Default::default()
+                    },
+                }],
+            }],
+        })
+        .expect("configured model catalog"),
+    );
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_with_process_model(&mut builder);
+    dim_agent_capabilities::prompt::sources::install(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)));
+    dim_agent_aimux::install(&mut builder);
+
+    let mut config = ServerConfig {
+        database_path: Some(home.join("dimcode.sqlite")),
+        file_roots: vec![work_dir.to_path_buf()],
+        model_catalog: Some(models),
+        code_mode: Some(dim_codemode::CodeModeConfig::default()),
+        ..Default::default()
+    };
+    #[cfg(unix)]
+    {
+        config.unix_path = Some(home.join("dim.sock"));
+    }
+    #[cfg(windows)]
+    {
+        config.pipe_name = Some(format!(r"\\.\pipe\dim-ext-cfg-{}", uuid::Uuid::new_v4()));
+    }
+    serve(builder, config)
+        .await
+        .expect("serve configured-model external server")
+}
+
+async fn update_idle_branch(
+    server: &RunningServer,
+    client: &mut RpcClient,
+    session_id: &str,
+    branch: &str,
+) {
+    let (_, session) = server
+        .service::<dim_app_server::agents::AgentIndex>()
+        .unwrap()
+        .session(session_id)
+        .unwrap();
+    assert!(matches!(
+        session.line(branch),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    let update = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId": session_id, "branchId": branch, "modelId": "gemini-neon"}),
+        )
+        .await;
+    assert_ok(&update);
+    assert!(session.line(branch).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_product_mode_cold_restore_idle_unload_hot_reload_and_preflight() {
+    use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+    use dim_agent_runtime::{BranchOptions, Timeline, TimelineKey};
+    use dim_agent_types::{BranchSource, EventKind, InputAppliedData, InputMessageData, InputMode};
+    use dim_app_server::storage::SessionStore;
+
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-life-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private dir permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-life-")
+        .tempdir()
+        .expect("temp dir");
+    let home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let server = start_product_external_server(&home, &work_dir, Duration::from_millis(150)).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state_gen1 = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "gen1-reply".into(),
+            resume_token: Some("tok-1".into()),
+        },
+    );
+    let plugin_gen1 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state_gen1.clone(),
+    });
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    let preview_new = client
+        .rpc(
+            "session.model.preview",
+            json!({
+                "cwd": work_dir,
+                "agentId": "external:antigravity",
+                "model": { "modelId": "gemini-neon" },
+                "modelPreferences": { "reasoningEffort": "high" }
+            }),
+        )
+        .await;
+    assert_ok(&preview_new);
+    assert_eq!(preview_new["result"]["model"]["providerId"], "antigravity");
+    assert_eq!(preview_new["result"]["model"]["modelId"], "gemini-neon");
+    assert_eq!(
+        preview_new["result"]["modelPreferences"]["reasoningEffort"],
+        "high"
+    );
+
+    let sid = create_attached_session(&mut client, &work_dir, Some("external:antigravity")).await;
+    let preview_existing = client
+        .rpc(
+            "session.model.preview",
+            json!({ "cwd": work_dir, "sessionId": sid }),
+        )
+        .await;
+    assert_ok(&preview_existing);
+    assert_eq!(
+        preview_existing["result"]["agentId"],
+        "external:antigravity"
+    );
+    assert_eq!(
+        preview_existing["result"]["model"]["providerId"],
+        "antigravity"
+    );
+
+    submit_and_wait_turn_end(&mut client, &sid, "turn 1").await;
+    assert_external_session_preflight_healthy(&server, &sid);
+
+    let index = server
+        .root()
+        .get::<dim_app_server::agents::AgentIndex>()
+        .expect("agent index");
+    let (_, session) = index.session(&sid).unwrap();
+    let create = |prompt: &str| {
+        session.branch(
+            ROOT_BRANCH_ID.into(),
+            0,
+            BranchOptions {
+                prompt: prompt.into(),
+                source: BranchSource::User {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                },
+                title: None,
+            },
+        )
+    };
+    let idle = create("idle child").await.unwrap();
+    let pending = create("queued child").await.unwrap();
+    for child in [&idle, &pending] {
+        assert_ok(
+            &client
+                .rpc("session.idle", json!({"sessionId": sid, "branchId": child}))
+                .await,
+        );
+    }
+    let head = session.line(&idle).unwrap().timeline().committed();
+    let update = json!({"sessionId": sid, "branchId": idle, "modelId": "gemini-neon"});
+    drop(session);
+    drop(client);
+    let unload_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while index.session(&sid).is_some() {
+        assert!(
+            tokio::time::Instant::now() < unload_deadline,
+            "idle external session never unloaded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let saved = Timeline::restore(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: sid.clone(),
+            branch_id: pending.clone(),
+        },
+        vec![(ROOT_BRANCH_ID.into(), 0)],
+        server.service::<SessionStore>().unwrap().timeline_store(),
+    )
+    .await
+    .unwrap();
+    let input = saved
+        .append(
+            EventKind::InputMessage(InputMessageData::text(
+                "pending on reload",
+                Some(InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
+    saved
+        .append(
+            EventKind::InputApplied(InputAppliedData {
+                input_id: input.id.clone(),
+                mode: Some(InputMode::Queue),
+            })
+            .into(),
+        )
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&saved)
+        .await
+        .unwrap();
+    drop(saved);
+    let mut client = RpcClient::connect_local(&server).await;
+    let reattached = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_ok(&reattached);
+    let turns = wait_for_recorded_turns(&state_gen1, 4).await;
+    assert!(turn_input_text(&turns[3]).contains("pending on reload"));
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": pending}),
+            )
+            .await,
+    );
+    update_idle_branch(&server, &mut client, &sid, &idle).await;
+    assert_external_session_preflight_healthy(&server, &sid);
+    submit_and_wait_turn_end(&mut client, &sid, "turn 2 after idle unload").await;
+
+    plugin_gen1.dispose().await.expect("dispose gen1 driver");
+    wait_for_agent(&mut client, "external:antigravity", false).await;
+
+    let offline_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let offline_attach = loop {
+        let reply = client
+            .rpc("session.attach", json!({ "sessionId": sid }))
+            .await;
+        if reply["error"]["data"]["appError"] != "service_reloading" {
+            break reply;
+        }
+        assert!(
+            tokio::time::Instant::now() < offline_deadline,
+            "disposed external driver remained in service_reloading"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        offline_attach["error"]["data"]["appError"], "external_driver_unavailable",
+        "offline external attach must report external_driver_unavailable: {offline_attach}"
+    );
+    assert_eq!(offline_attach["error"]["data"]["driverId"], "antigravity");
+
+    let offline = client.rpc("session.model.update", update.clone()).await;
+    assert_eq!(app_error(&offline), "external_driver_unavailable");
+    let child_history = client
+        .rpc(
+            "session.history.static",
+            json!({"sessionId": sid, "branchId": idle, "after": 0, "through": head}),
+        )
+        .await;
+    assert_ok(&child_history);
+    assert!(
+        !child_history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(index.session(&sid).is_none());
+
+    let static_history = client
+        .rpc(
+            "session.history.static",
+            json!({ "sessionId": sid, "limit": 50 }),
+        )
+        .await;
+    assert_ok(&static_history);
+    assert!(
+        !static_history["result"]["events"]
+            .as_array()
+            .expect("events array")
+            .is_empty(),
+        "unloaded history read must work while external driver is offline"
+    );
+
+    let state_gen2 = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "gen2-reply".into(),
+            resume_token: Some("tok-2".into()),
+        },
+    );
+    let describe_started = Arc::new(Notify::new());
+    let describe_release = Arc::new(Notify::new());
+    state_gen2.hold_describe(describe_started.clone(), describe_release.clone());
+    let _plugin_gen2 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state_gen2.clone(),
+    });
+    tokio::time::timeout(Duration::from_secs(10), describe_started.notified())
+        .await
+        .expect("gen2 describe started");
+
+    let starting_attach = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_eq!(
+        starting_attach["error"]["data"]["appError"], "service_reloading",
+        "starting external driver must report retryable service_reloading: {starting_attach}"
+    );
+
+    let starting = client.rpc("session.model.update", update.clone()).await;
+    assert_eq!(app_error(&starting), "service_reloading");
+    describe_release.notify_waiters();
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    let hot_reloaded = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_ok(&hot_reloaded);
+    update_idle_branch(&server, &mut client, &sid, &idle).await;
+    assert_external_session_preflight_healthy(&server, &sid);
+    submit_and_wait_turn_end(&mut client, &sid, "turn 3 after hot reload").await;
+
+    drop(client);
+    server.shutdown();
+    server.join().await.expect("first product server shutdown");
+
+    let restarted = start_product_external_server(&home, &work_dir, Duration::from_secs(60)).await;
+    let mut client = RpcClient::connect_local(&restarted).await;
+
+    let before_driver = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_eq!(
+        before_driver["error"]["data"]["appError"], "external_driver_unavailable",
+        "restarted daemon before driver registration must report external_driver_unavailable: {before_driver}"
+    );
+    assert_eq!(before_driver["error"]["data"]["driverId"], "antigravity");
+
+    let offline = client.rpc("session.model.update", update).await;
+    assert_eq!(app_error(&offline), "external_driver_unavailable");
+    let static_before_driver = client
+        .rpc(
+            "session.history.static",
+            json!({ "sessionId": sid, "limit": 50 }),
+        )
+        .await;
+    assert_ok(&static_before_driver);
+    assert!(
+        !static_before_driver["result"]["events"]
+            .as_array()
+            .expect("events array")
+            .is_empty(),
+        "unloaded history read must work after restart before driver loads"
+    );
+
+    let state_restarted = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "restarted-reply".into(),
+            resume_token: Some("tok-3".into()),
+        },
+    );
+    let _plugin_restarted = restarted.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state_restarted.clone(),
+    });
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    let catalog = client.rpc("session.catalog", json!({})).await;
+    assert_ok(&catalog);
+    assert!(
+        catalog["result"]["sessions"]
+            .as_array()
+            .expect("catalog sessions")
+            .iter()
+            .any(|entry| entry["sessionId"] == sid),
+        "stored external session must appear in session.catalog once driver loads"
+    );
+
+    let reopened = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_ok(&reopened);
+    update_idle_branch(&restarted, &mut client, &sid, &idle).await;
+    assert_external_session_preflight_healthy(&restarted, &sid);
+    submit_and_wait_turn_end(&mut client, &sid, "turn 4 after daemon restart").await;
+
+    let turns = wait_for_recorded_turns(&state_restarted, 1).await;
+    assert_eq!(turns[0].resume_token.as_deref(), Some("tok-2"));
+
+    restarted.shutdown();
+    restarted
+        .join()
+        .await
+        .expect("restarted product server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_configured_model_mode_restores_across_restart_and_preflight() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-cfg-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private dir permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-cfg-")
+        .tempdir()
+        .expect("temp dir");
+    let home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let server = start_configured_model_external_server(&home, &work_dir).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let state = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "cfg-turn1".into(),
+            resume_token: Some("cfg-tok-1".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    let sid = create_attached_session(&mut client, &work_dir, Some("external:antigravity")).await;
+    submit_and_wait_turn_end(&mut client, &sid, "configured mode turn 1").await;
+    assert_external_session_preflight_healthy(&server, &sid);
+
+    drop(client);
+    server.shutdown();
+    server
+        .join()
+        .await
+        .expect("first configured server shutdown");
+
+    let restarted = start_configured_model_external_server(&home, &work_dir).await;
+    let mut client = RpcClient::connect_local(&restarted).await;
+    let state2 = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "cfg-turn2".into(),
+            resume_token: Some("cfg-tok-2".into()),
+        },
+    );
+    let _plugin2 = restarted.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state2.clone(),
+    });
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    let reopened = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_ok(&reopened);
+    assert_external_session_preflight_healthy(&restarted, &sid);
+    submit_and_wait_turn_end(&mut client, &sid, "configured mode turn 2").await;
+
+    restarted.shutdown();
+    restarted
+        .join()
+        .await
+        .expect("restarted configured server shutdown");
+}
+
 #[cfg(unix)]
 #[path = "transport_flow/acp_v2/external.rs"]
 mod acp_v2;
